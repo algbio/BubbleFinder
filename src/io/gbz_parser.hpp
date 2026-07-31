@@ -1,6 +1,9 @@
+// Reads nodes, lengths and links from a GBZ graph.
+// Keeps the edge directions and uses larger ids when the graph needs them.
 #pragma once
 
 #include "gfa_parser.hpp"
+#include "partitioned_input.hpp"
 
 #include <gbwtgraph/gbz.h>
 #include <gbwtgraph/gbwtgraph.h>
@@ -11,7 +14,7 @@
 #include <fstream>
 #include <atomic>
 #include <cstddef>
-#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -212,6 +215,8 @@ private:
             in.clear();
             in.seekg(start);
             index.load(in);
+            index.da_samples = gbwt::DASamples();
+            index.clearMetadata();
             return;
         }
 
@@ -319,18 +324,47 @@ private:
                             is_reverse == last_orientation) {
                             return true;
                         }
-                        bg.haplotype_steps.push_back({node, is_reverse});
-                        last_node = node;
-                        last_orientation = is_reverse;
                         return true;
                     });
+            });
+        };
 
                 rec.step_end = static_cast<uint64_t>(bg.haplotype_steps.size());
                 if (rec.step_end > rec.step_begin) {
                     bg.haplotype_paths.push_back(std::move(rec));
                 }
                 return true;
-            });
+            }
+            const std::size_t node = static_cast<std::size_t>(output);
+            if (have_sequence_lengths) {
+                result.node_bp_lengths[node] = static_cast<std::uint64_t>(
+                    graph.get_length(handle));
+                result.node_bp_length_known[node] = 1u;
+            }
+            return true;
+        }, threads > 1);
+        if (invalid_node_mapping.load(std::memory_order_relaxed)) {
+            throw std::runtime_error(
+                "GBZ node mapping changed during parallel length scan");
+        }
+
+        result.edges.resize(wide_size(static_cast<std::uint64_t>(edge_count),
+                                      "GBZ has too many links"),
+                            nodes == 0 ? 0 : nodes - 1);
+        std::size_t edge = 0;
+        graph.for_each_edge([&](const handlegraph::edge_t& current) {
+            result.edges.source[edge] = ids.at(graph.get_id(current.first));
+            result.edges.target[edge] = ids.at(graph.get_id(current.second));
+            result.edges.orientation[edge] = static_cast<std::uint8_t>(
+                (graph.get_is_reverse(current.first) ? 1u : 0u) |
+                (graph.get_is_reverse(current.second) ? 2u : 0u));
+            ++edge;
+            return true;
+        });
+        if (edge != result.edges.orientation.size()) {
+            throw std::runtime_error("GBZ links changed while reading");
+        }
+        return result;
     }
 
     static void build_from_segments(gbwtgraph::GBWTGraph& graph,
@@ -434,7 +468,6 @@ private:
             }
 
             bg.n_nodes = seg_total;
-            collect_haplotypes_if_requested();
             return;
         }
 
@@ -511,7 +544,6 @@ private:
         }
 
         bg.n_nodes = seg_total;
-        collect_haplotypes_if_requested();
     }
 
     static void build_from_nodes(gbwtgraph::GBWTGraph& graph,

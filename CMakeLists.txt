@@ -28,7 +28,8 @@ FetchContent_Declare(spdlog
     GIT_REPOSITORY https://github.com/gabime/spdlog.git
     GIT_TAG        v1.15.3)
 FetchContent_MakeAvailable(spdlog)
-
+# Private headers of the minimality code, found through -I.
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src/util/minimality_private")
 
 # Auto-fetch external submodules if missing (GBZ + spqr-rust)
 set(_needs_fetch FALSE)

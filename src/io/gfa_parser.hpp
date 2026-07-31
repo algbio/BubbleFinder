@@ -1,3 +1,5 @@
+// Reads GFA segments and links into a graph with 32 bit node ids.
+// Keeps node names and link directions in input order.
 #pragma once
 
 #include <cstdint>
@@ -49,8 +51,6 @@ struct BiGraph {
     std::vector<uint8_t>     numeric_node_name_valid;
     std::vector<std::pair<uint32_t, std::string>> string_node_names;
     std::vector<BiLink>      links;
-    std::vector<BiHaplotypePath> haplotype_paths;
-    std::vector<BiHaplotypeStep> haplotype_steps;
 };
 
 static_assert(sizeof(BiLink) == sizeof(uint32_t) * 3,
@@ -153,11 +153,90 @@ struct NameMap {
         }
     }
 
-    std::vector<std::string> to_names() const {
-        std::vector<std::string> v(count);
-        for (auto& s : slots)
-            if (s.used) v[s.id] = std::string(&store[s.name_off], s.name_len);
-        return v;
+    void add_child(size_t parent, size_t child) {
+        const unsigned char first =
+            static_cast<unsigned char>(store[nodes[child].name_off]);
+        if (nodes[parent].dense_children != no_index) {
+            DenseChildren& table = dense_tables[nodes[parent].dense_children];
+            table[first] = child;
+            ++nodes[parent].child_count;
+            nodes[child].next_sibling = no_index;
+            return;
+        }
+
+        nodes[child].next_sibling = nodes[parent].first_child;
+        nodes[parent].first_child = child;
+        ++nodes[parent].child_count;
+        if (nodes[parent].child_count <= small_child_limit) return;
+
+        DenseChildren table;
+        table.fill(no_index);
+        size_t current = nodes[parent].first_child;
+        while (current != no_index) {
+            table[static_cast<unsigned char>(
+                store[nodes[current].name_off])] = current;
+            current = nodes[current].next_sibling;
+        }
+        const size_t table_index = dense_tables.size();
+        dense_tables.push_back(std::move(table));
+        nodes[parent].dense_children = table_index;
+        nodes[parent].first_child = no_index;
+    }
+
+    size_t remember_name(StringView sv, uint32_t next_id) {
+        if (gfa_wide::needs_wide_ids(
+                static_cast<std::uint64_t>(next_id) + 1u, 0)) {
+            throw_gfa_u32_limit("assigning segment ids");
+        }
+        const size_t offset = store.size();
+        if (sv.len != 0) {
+            store.insert(store.end(), sv.ptr, sv.ptr + sv.len);
+        }
+        names_by_id.push_back({offset, sv.len});
+        ++count;
+        return offset;
+    }
+
+    Lookup split_and_insert(size_t child,
+                            uint32_t common,
+                            StringView sv,
+                            uint32_t input_offset,
+                            uint32_t next_id,
+                            bool mark_declared) {
+        const size_t stored = remember_name(sv, next_id);
+        Node suffix = nodes[child];
+        suffix.name_off += common;
+        suffix.name_len -= common;
+        suffix.next_sibling = no_index;
+        const size_t suffix_index = nodes.size();
+        nodes.push_back(suffix);
+
+        nodes[child].name_len = common;
+        nodes[child].first_child = no_index;
+        nodes[child].dense_children = no_index;
+        nodes[child].child_count = 0;
+        nodes[child].id = 0;
+        nodes[child].terminal = false;
+        nodes[child].declared = false;
+        add_child(child, suffix_index);
+
+        const uint32_t consumed = input_offset + common;
+        if (consumed == sv.len) {
+            nodes[child].id = next_id;
+            nodes[child].terminal = true;
+            nodes[child].declared = mark_declared;
+        } else {
+            const size_t leaf = nodes.size();
+            Node node;
+            node.name_off = stored + consumed;
+            node.name_len = sv.len - consumed;
+            node.id = next_id;
+            node.terminal = true;
+            node.declared = mark_declared;
+            nodes.push_back(node);
+            add_child(child, leaf);
+        }
+        return {next_id, true, false};
     }
 };
 
@@ -334,6 +413,8 @@ struct ParseState {
     NameMap  names;
     uint32_t next_id = 0;
     std::vector<BiLink> links;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
 
     ParseState() { names.init(1 << 20); }
 
@@ -375,6 +456,9 @@ struct ParseState {
                 require_more_gfa_links_fit_u32(links.size());
                 links.push_back({uid, vid, o1, o2});
                 p = skip_line(p, end);
+            }
+            else if (*p == 'S' || *p == 'L') {
+                throw std::runtime_error("invalid GFA record delimiter");
             }
             else {
                 p = skip_line(p, end);
@@ -422,8 +506,20 @@ inline void enlarge_pipe(FILE* pipe, size_t target = 1 << 20) {
 class GFAParser {
 public:
     static BiGraph parse_file(const std::string& path, int threads = 1) {
-        bool gz = (path.size() >= 3 && path.compare(path.size()-3, 3, ".gz") == 0) ||
-                  (path.size() >= 4 && path.compare(path.size()-4, 4, ".bgz") == 0);
+        const auto ends_with_case_insensitive = [](const std::string& value,
+                                                   const char* suffix) {
+            const std::size_t length = std::strlen(suffix);
+            if (value.size() < length) return false;
+            for (std::size_t i = 0; i < length; ++i) {
+                const auto left = static_cast<unsigned char>(
+                    value[value.size() - length + i]);
+                const auto right = static_cast<unsigned char>(suffix[i]);
+                if (std::tolower(left) != std::tolower(right)) return false;
+            }
+            return true;
+        };
+        bool gz = ends_with_case_insensitive(path, ".gz") ||
+                  ends_with_case_insensitive(path, ".bgz");
         return gz ? parse_gz(path, threads) : parse_mmap(path, threads);
     }
 

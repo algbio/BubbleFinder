@@ -1,3 +1,4 @@
+// Holds the graph, options and bubble results for one run.
 #pragma once
 
 #include "util/spqr_rust_all.hpp"
@@ -158,6 +159,8 @@ struct Context
     bool compactOutputChains = false;
     bool spqrWeakUltrabubbles = false;
     bool weakSuperbubbles = false;
+    // Set only for buildSnarlGraph() output. Parallel links are already split
+    bool snarlGraphNoNonLoopMultiedges = false;
 
     SpCompressMode spCompressMode = SpCompressMode::Off;
 
@@ -176,8 +179,6 @@ struct Context
     std::vector<std::uint8_t> nodeNumericNameValidByIndex;
     std::unordered_map<std::uint32_t, std::string> sparseNodeNamesByIndex;
     std::vector<std::uint8_t> isTrashNodeByIndex;
-    std::vector<InputHaplotypePath> inputHaplotypePaths;
-    std::vector<InputHaplotypeStep> inputHaplotypeSteps;
 
     std::vector<std::pair<spqr_compat::node, spqr_compat::node>> superbubbles;
 

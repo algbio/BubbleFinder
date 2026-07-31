@@ -1,3 +1,8 @@
+// Reads command options, builds and loads indexes, and runs the bubble searches.
+#include "util/safe_files.hpp"
+#include "io/snarl_clique_cover.hpp"
+#include "stats/commands.hpp"
+#include "util/nested_tree.hpp"
 #include "util/spqr_rust_all.hpp"
 
 #if defined(BF_HAVE_OPENMP) && BF_HAVE_OPENMP
@@ -28,7 +33,7 @@
 #include <atomic>
 #include <array>
 #include <cstdint>
-#include <set>      
+#include <set>
 #include <queue>
 #include <algorithm>
 #if defined(_OPENMP) && defined(__GLIBCXX__)
@@ -48,6 +53,8 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstring>
 
 #ifdef __linux__
@@ -62,11 +69,14 @@
 #endif
 
 #include <unistd.h>
+#include <spawn.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 #include "io/graph_io.hpp"
 #include "util/graph_index.hpp"
 #include "util/spqr_index.hpp"
+#include "util/spqr_partition_index.hpp"
 #include "util/timer.hpp"
 #include "util/logger.hpp"
 #include "util/profiling.hpp"
@@ -79,10 +89,13 @@
 
 #include "util/clsd_interface.hpp"
 #include "io/gfa_parser.hpp"
+#include "io/partitioned_input.hpp"
+#include "util/spqri_builder.hpp"
 
 #include "io/gbz_parser.hpp"
 
 bool VERBOSE = false;
+extern char **environ;
 #define VLOG     \
     if (VERBOSE) \
     std::cerr
@@ -216,11 +229,83 @@ inline void PHASE_RSS_UPDATE_IO() { metrics::updateRSS(metrics::Phase::IO); }
 inline void PHASE_RSS_UPDATE_BUILD() { metrics::updateRSS(metrics::Phase::BUILD); }
 inline void PHASE_RSS_UPDATE_LOGIC() { metrics::updateRSS(metrics::Phase::LOGIC); }
 
-
-
 using namespace spqr_compat;
 
 static std::string g_report_json_path;
+
+namespace {
+
+struct BlockShardNodeContext
+{
+    std::uint8_t flags = 0;
+    std::uint32_t bad_cut_count = 0;
+};
+
+constexpr std::uint8_t block_shard_tip = 1u;
+constexpr std::uint8_t block_shard_cut = 2u;
+constexpr std::uint8_t block_shard_good_cut = 4u;
+constexpr std::uint8_t block_shard_bad_here = 8u;
+
+std::vector<BlockShardNodeContext> g_block_shard_context;
+std::string g_block_shard_context_path;
+
+void writeBlockShardContext(const std::string& path,
+                            const std::vector<BlockShardNodeContext>& nodes)
+{
+    static constexpr std::array<char, 8> magic =
+        {'B', 'F', 'B', 'C', 'T', 'X', 'T', '\0'};
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("cannot create block shard context");
+    out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+    const std::uint32_t version = 1;
+    out.write(reinterpret_cast<const char*>(&version), sizeof(version));
+    const std::uint64_t count = nodes.size();
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (const auto& node : nodes) {
+        out.write(reinterpret_cast<const char*>(&node.flags), sizeof(node.flags));
+        out.write(reinterpret_cast<const char*>(&node.bad_cut_count),
+                  sizeof(node.bad_cut_count));
+    }
+    if (!out) throw std::runtime_error("cannot write block shard context");
+}
+
+void loadBlockShardContext(const std::string& path)
+{
+    static constexpr std::array<char, 8> magic =
+        {'B', 'F', 'B', 'C', 'T', 'X', 'T', '\0'};
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read block shard context");
+    std::array<char, 8> file_magic{};
+    std::uint32_t version = 0;
+    std::uint64_t count = 0;
+    in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
+    in.read(reinterpret_cast<char*>(&version), sizeof(version));
+    in.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if (!in || file_magic != magic || version != 1 ||
+        count > std::numeric_limits<std::size_t>::max()) {
+        throw std::runtime_error("invalid block shard context");
+    }
+    g_block_shard_context.resize(static_cast<std::size_t>(count));
+    for (auto& node : g_block_shard_context) {
+        in.read(reinterpret_cast<char*>(&node.flags), sizeof(node.flags));
+        in.read(reinterpret_cast<char*>(&node.bad_cut_count),
+                sizeof(node.bad_cut_count));
+        if (node.bad_cut_count >
+            static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("invalid block shard context");
+        }
+    }
+    if (!in || in.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("invalid block shard context");
+    }
+}
+
+bool hasBlockShardContext()
+{
+    return !g_block_shard_context_path.empty();
+}
+
+}
 
 #ifndef BUBBLEFINDER_VERSION
 #define BUBBLEFINDER_VERSION "unknown"
@@ -239,7 +324,6 @@ static void printVersion()
     std::fflush(stderr);
     std::_Exit(code);
 }
-
 
 static void usage(const char *prog, int exitCode)
 {
@@ -273,7 +357,7 @@ static void usage(const char *prog, int exitCode)
 
     static const OptionHelp options[] = {
         { "-g", "<file>",    "Input graph file (possibly compressed)" },
-        { "-o", "<file>",    "Output file" },
+        { "-o", "<file>", "Output file" },
         { "-j", "<threads>", "Number of threads" },
 
         { "--gfa", nullptr,          "Force GFA input (bidirected)" },
@@ -302,9 +386,13 @@ static void usage(const char *prog, int exitCode)
           "Graph profile used by spqr-tree (default: raw)" },
         { "--spqr-haplotypes", nullptr,
           "Include/load GBZ haplotype path metadata and steps in .spqri when available" },
+        { "--force-partitioned-spqri", nullptr,
+          "Opt in to component-partitioned .spqri construction for an uncompressed GFA (raw profile only)" },
+        { "--partitioned-spqri-workers", "<count>",
+          "Maximum components built concurrently in forced partitioned mode (default: min(8, threads))" },
 
         { "--sp-compress", "<mode>",
-          "Snarls SPQR compression mode: off, on, macro-direct (snarls default: macro-direct)" },
+          "Graph SPQR compression: on (default), off, macro-direct; snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -453,7 +541,6 @@ detectCompressionAndCoreExt(const std::string &path,
     return comp;
 }
 
-
 static bool inputFileReadable(const std::string &path, std::string &errOut)
 {
     struct stat st{};
@@ -518,6 +605,19 @@ void readArgs(int argc, char **argv)
 {
     auto &C = ctx();
 
+    if (const char *value = std::getenv("BF_FORCE_PARTITIONED_SPQRI"))
+    {
+        if (std::strcmp(value, "1") == 0)
+        {
+            C.forcePartitionedSpqri = true;
+        }
+        else if (std::strcmp(value, "0") != 0)
+        {
+            std::cerr << "Error: BF_FORCE_PARTITIONED_SPQRI must be exactly 0 or 1.\n";
+            std::exit(1);
+        }
+    }
+
     std::vector<std::string> args(argv, argv + argc);
     if (args.size() == 2 && args[1] == "--version")
     {
@@ -533,6 +633,7 @@ void readArgs(int argc, char **argv)
     std::size_t i = 1;
 
     const std::string cmd = args[i];
+    bool sp_compress_explicit = false;
     if (cmd == "-h" || cmd == "--help")
     {
         usage(args[0].c_str(), 0);
@@ -555,6 +656,7 @@ void readArgs(int argc, char **argv)
         C.spCompressMode = Context::SpCompressMode::MacroDirect;
         C.skipCanonicalizeRoot = true;
     }
+
     else if (cmd == "ultrabubbles")
     {
         C.bubbleType = Context::BubbleType::ULTRABUBBLE;
@@ -687,12 +789,22 @@ void readArgs(int argc, char **argv)
             }
             C.includeTrivial = true;
         }
+
         else if (s == "--compact-output-chains")
         {
+
             C.compactOutputChains = true;
         }
         else if (s == "--spqr-index")
         {
+            if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY ||
+                C.bubbleType == Context::BubbleType::SPQR_INDEX)
+            {
+                std::cerr << "Error: option '--spqr-index' is not supported with the "
+                             "'spqr-tree' or 'spqr-index' command.\n";
+                std::exit(1);
+            }
+
             C.spqrIndexPath = nextArgOrDie(args, i, "--spqr-index");
         }
         else if (s == "--spqr-profile")
@@ -711,8 +823,35 @@ void readArgs(int argc, char **argv)
         }
         else if (s == "--spqr-haplotypes")
         {
-            C.spqrHaplotypes = true;
+            C.forcePartitionedSpqri = true;
         }
+        else if (s == "--partitioned-spqri-workers")
+        {
+            const std::string value =
+                nextArgOrDie(args, i, "--partitioned-spqri-workers");
+            try
+            {
+                const unsigned long long parsed = std::stoull(value);
+                if (parsed == 0 ||
+                    parsed > std::numeric_limits<unsigned>::max())
+                {
+                    throw std::out_of_range("component worker count");
+                }
+                C.partitionedSpqriWorkers = static_cast<unsigned>(parsed);
+            }
+            catch (const std::exception &)
+            {
+                std::cerr << "Error: --partitioned-spqri-workers expects a positive integer.\n";
+                std::exit(1);
+            }
+        }
+        else if (s == "--internal-block-shard-context")
+        {
+            g_block_shard_context_path =
+                nextArgOrDie(args, i, "--internal-block-shard-context");
+            C.blockShardContext = true;
+        }
+
         else if (s == "-j")
         {
             const std::string v = nextArgOrDie(args, i, "-j");
@@ -757,6 +896,7 @@ void readArgs(int argc, char **argv)
         {
             std::exit(0);
         }
+
         else if (s == "--sp-compress")
         {
             const std::string v = nextArgOrDie(args, i, "--sp-compress");
@@ -803,6 +943,10 @@ void readArgs(int argc, char **argv)
         }
     }
 
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+        C.spqrWeakUltrabubbles && !sp_compress_explicit)
+        C.spCompressMode = Context::SpCompressMode::On;
+
     if (C.graphPath.empty())
     {
         std::cerr << "Error: missing -g <graphFile>.\n\n";
@@ -813,6 +957,83 @@ void readArgs(int argc, char **argv)
         std::cerr << "Error: missing -o <outputFile>.\n\n";
         usage(args[0].c_str(), 1);
     }
+    const auto validSha256 = [](const std::string& value) {
+        return value.size() == 64u && std::all_of(value.begin(), value.end(),
+            [](unsigned char ch) { return std::isdigit(ch) || (ch >= 'a' && ch <= 'f'); });
+    };
+    if (g_spqri_progress_work && !C.explicitBinarySpqriOutput)
+    {
+        std::cerr << "Error: --progress-work requires spqri-create.\n";
+        std::exit(1);
+    }
+    if (C.explicitBinarySpqriOutput)
+    {
+        if (C.spqrProgressSidecarPath.empty() || !C.spqrWatchdogModeExplicit ||
+            !C.spqrWatchdogCeilingExplicit ||
+            !validSha256(C.spqriSourceSha256))
+        {
+            std::cerr << "Error: spqri-create requires --progress-sidecar, an explicit "
+                         "watchdog mode/ceiling, and --source-sha256.\n";
+            std::exit(1);
+        }
+    }
+    if (C.spqrWatchdogMode == "measured" && !validSha256(C.spqrPilotPolicySha256))
+    {
+        std::cerr << "Error: measured watchdog mode requires --pilot-policy-sha256.\n";
+        std::exit(1);
+    }
+    if (C.spqrWatchdogMode == "measured" &&
+        C.spqrPilotPolicySha256 != bfcore::spqr_live::watchdog_policy_sha256(
+            C.spqrWatchdogCeilingSeconds))
+    {
+        std::cerr << "Error: measured watchdog ceiling differs from the frozen "
+                     "pilot policy SHA-256.\n";
+        std::exit(1);
+    }
+#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
+    if (g_spqr_stats && C.spqrProgressSidecarPath.empty()) {
+        const auto invocationStamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        C.spqrProgressSidecarPath = C.outputPath + ".spqr-rust.live." +
+            std::to_string(static_cast<unsigned long long>(::getpid())) + "." +
+            std::to_string(invocationStamp) + ".json";
+    }
+    if (g_spqr_stats && C.spqrWatchdogMode == "measured" &&
+        (!C.spqrWatchdogModeExplicit || !C.spqrWatchdogCeilingExplicit))
+    {
+        std::cerr << "Error: measured SPQR stats require an explicitly frozen "
+                     "--watchdog-mode and --watchdog-ceiling-seconds.\n";
+        std::exit(1);
+    }
+    if (!g_spqr_stats && g_spqr_stats_backend_explicit)
+    {
+        std::cerr << "Error: --backend is only supported by 'spqr-tree stats'.\n";
+        std::exit(1);
+    }
+    if (g_spqr_stats && C.spqrTreeViewExplicit)
+    {
+        std::cerr << "Error: --spqr-profile is only for normal 'spqr-tree' output; "
+                     "'spqr-tree stats' benchmarks the graph as supplied.\n";
+        std::exit(1);
+    }
+#if !defined(BF_ENABLE_SPQR_STATS_OGDF) || !BF_ENABLE_SPQR_STATS_OGDF
+    if (g_spqr_stats && g_spqr_stats_backend == SpqrStatsBackend::Ogdf)
+    {
+        std::cerr << "Error: the OGDF stats backend was not built; reconfigure with "
+                     "-DBUBBLEFINDER_ENABLE_SPQR_STATS_OGDF=ON.\n";
+        std::exit(1);
+    }
+#endif
+#if !defined(BF_ENABLE_SPQR_STATS_SAGEMATH) || !BF_ENABLE_SPQR_STATS_SAGEMATH
+    if (g_spqr_stats && g_spqr_stats_backend == SpqrStatsBackend::Sage)
+    {
+        std::cerr << "Error: the SageMath stats backend was not built; reconfigure with "
+                     "-DBUBBLEFINDER_ENABLE_SPQR_STATS_SAGEMATH=ON.\n";
+        std::exit(1);
+    }
+#endif
+    if (g_spqr_stats) C.spqrTreeView = "raw";
+#endif
 
     if (C.clsdTrees && C.bubbleType != Context::BubbleType::ULTRABUBBLE)
     {
@@ -835,8 +1056,30 @@ void readArgs(int argc, char **argv)
         }
     }
 
+    if (!g_block_shard_context_path.empty())
+    {
+        if (C.bubbleType != Context::BubbleType::SNARL)
+        {
+            std::cerr << "Error: internal block shard context is only valid for snarls.\n";
+            std::exit(1);
+        }
+        loadBlockShardContext(g_block_shard_context_path);
+    }
+
     std::string coreExt;
     C.compression = detectCompressionAndCoreExt(C.graphPath, coreExt);
+    std::string outputCoreExt;
+    const auto outputCompression =
+        detectCompressionAndCoreExt(C.outputPath, outputCoreExt);
+
+    if ((C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY ||
+         C.bubbleType == Context::BubbleType::SPQR_INDEX) &&
+        outputCompression != Context::Compression::None)
+    {
+        std::cerr << "Error: compressed SPQR output is not supported; "
+                     "write .spqr/.spqri first and compress it separately.\n";
+        std::exit(1);
+    }
 
     if (C.inputFormat == Context::InputFormat::Auto)
     {
@@ -868,8 +1111,51 @@ void readArgs(int argc, char **argv)
         }
     }
 
+    // --directed wins even when --gfa picked the parser
+    if (C.directedSuperbubbles &&
+        C.inputFormat == Context::InputFormat::Gfa) {
+        C.inputFormat = Context::InputFormat::GfaDirected;
+    }
+
     C.gfaInput = (C.inputFormat == Context::InputFormat::Gfa ||
                   C.inputFormat == Context::InputFormat::GfaDirected);
+
+    if (C.forcePartitionedSpqri)
+    {
+        if (!C.gfaInput || spqr_index::detail::ends_with(C.graphPath, ".gbz"))
+        {
+            std::cerr << "Error: --force-partitioned-spqri requires GFA input, not GBZ, graph, or SPQR input.\n";
+            std::exit(1);
+        }
+        if (C.compression != Context::Compression::None)
+        {
+            std::cerr << "Error: --force-partitioned-spqri requires a decompressed, uncompressed GFA; "
+                         "decompress it to node-local storage first.\n";
+            std::exit(1);
+        }
+        if (C.spqrTreeView != spqr_index::graph_profile_raw)
+        {
+            std::cerr << "Error: --force-partitioned-spqri currently supports only --spqr-profile raw.\n";
+            std::exit(1);
+        }
+        if (C.spqrHaplotypes)
+        {
+            std::cerr << "Error: --force-partitioned-spqri does not preserve GFA/GBZ haplotype paths; "
+                         "omit --spqr-haplotypes.\n";
+            std::exit(1);
+        }
+        if (C.bubbleType == Context::BubbleType::SPQR_INDEX)
+        {
+            std::cerr << "Error: --force-partitioned-spqri builds from GFA and cannot be used with spqr-index.\n";
+            std::exit(1);
+        }
+    }
+    else if (C.partitionedSpqriWorkers != 0)
+    {
+        std::cerr << "Error: --partitioned-spqri-workers requires --force-partitioned-spqri "
+                     "or BF_FORCE_PARTITIONED_SPQRI=1.\n";
+        std::exit(1);
+    }
 
     if (C.inputFormat == Context::InputFormat::SpqrIndex &&
         C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY)
@@ -1598,7 +1884,7 @@ namespace solver
 
                     std::atomic<uint64_t> pn_E3_fas_dag_skipped{0};
                 }
-        #endif 
+        #endif
 
         static spqr_compat::node chooseSPQRRootForPruning(BlockData &blk)
         {
@@ -3790,7 +4076,6 @@ namespace solver
                 return true;
             }
 
-
             void processEdge(spqr_compat::edge curr_edge, spqr_compat::EdgeArray<EdgeDP> &dp, NodeArray<NodeDPState> &node_dp, BlockData &blk)
             {
                 // PROFILE_FUNCTION();
@@ -3860,7 +4145,6 @@ namespace solver
                 //     return skelToNew[vSkel];
                 // };
 
-
                 // auto mapBlkToNew = [&](spqr_compat::node bV) -> spqr_compat::node {
                 //     if (!bV) return nullptr;
 
@@ -3875,7 +4159,6 @@ namespace solver
 
                 //     return cc.toOrig[vCc];
                 // };
-
 
                 spqr_compat::node nS{nullptr}, nT{nullptr};
 
@@ -7271,7 +7554,7 @@ namespace solver
                                         {
                                             cc->Gcc = std::make_unique<Graph>();
                                             cc->toOrig.init(*cc->Gcc, nullptr);
-                        
+
                                             std::unordered_map<node, node> orig_to_cc_local;
                                             orig_to_cc_local.reserve(bucket[cid].size());
 
@@ -7734,7 +8017,6 @@ namespace solver
                 }
             }
 
-
             BF_INSTR(
             {
                 const uint64_t b = tip_diag_spqr_blocks.load();
@@ -7757,36 +8039,36 @@ namespace solver
                 static void printPatch1Profiling()
                 {
                     namespace pp = profiling_patch;
-                
+
                     constexpr double NS_TO_MS = 1e-6;
                     const auto pct = [](double v, double total) {
                         return total > 0.0 ? (100.0 * v / total) : 0.0;
                     };
-                
+
                     const uint64_t n_blocks = pp::blocks_with_spqr.load();
                     const uint64_t n_tnodes = pp::total_tree_nodes.load();
                     const uint64_t n_pe = pp::pe_total_calls.load();
                     const uint64_t n_pn_full = pp::phase2_full_count.load();
                     const uint64_t n_pn_light = pp::phase2_light_count.load();
                     const uint64_t n_pn_total = n_pn_full + n_pn_light;
-                
+
                     const double t_p1 = pp::phase1_edge_dp_time_ns.load() * NS_TO_MS;
                     const double t_p2 = pp::phase2_node_dp_time_ns.load() * NS_TO_MS;
                     const double t_p3 = pp::phase3_collect_time_ns.load() * NS_TO_MS;
                     const double t_phases = t_p1 + t_p2 + t_p3;
-                
+
                     auto &os = std::cout;
                     auto old_flags = os.flags();
                     auto old_precision = os.precision();
-                
+
                     auto p3 = [&]() -> std::ostream& { os << std::fixed << std::setprecision(3); return os; };
                     auto p1 = [&]() -> std::ostream& { os << std::fixed << std::setprecision(1); return os; };
-                
+
                     p3() << "\nSPQR solver profile\n"
                         << n_blocks << " blocks, " << n_tnodes << " tree nodes (avg ";
                     p1() << (n_blocks ? (double)n_tnodes / (double)n_blocks : 0.0)
                         << "/block).\n";
-                
+
                     p3() << "\nPhases:\n"
                         << "  1  edge DP   (processEdge)          " << t_p1 << " ms (";
                     p1() << pct(t_p1, t_phases) << "%) / " << n_pe << " calls\n";
@@ -7795,7 +8077,7 @@ namespace solver
                         << n_pn_full << " full, " << n_pn_light << " pruned)\n";
                     p3() << "  3  collect   (collectSuperbubbles)  " << t_p3 << " ms (";
                     p1() << pct(t_p3, t_phases) << "%)\n";
-                
+
                     if (n_pn_total > 0) {
                         const uint64_t both = pp::phase2_pruned_both.load();
                         const uint64_t only_src = pp::phase2_pruned_tip.load()   - both;
@@ -7805,7 +8087,7 @@ namespace solver
                         os << " " << only_src << " by source/sink ancestor, "
                         << only_cyc << " by cycle, " << both << " by both.\n";
                     }
-                
+
                     if (n_blocks > 0) {
                         const uint64_t scanned = pp::reroot_spqr_nodes_scanned.load();
                         p3() << "\nRoot selection (chooseSPQRRootForPruning): "
@@ -7816,13 +8098,13 @@ namespace solver
                             << scanned << " skeletons scanned overall (avg ";
                         p1() << ((double)scanned / (double)n_blocks) << "/block).\n";
                     }
-                
+
                     auto row = [&](const char *label, double t, double sum) {
                         os << "  " << label;
                         p3() << t << " ms (";
                         p1() << pct(t, sum) << "%)\n";
                     };
-                
+
                     if (n_pe > 0) {
                         const double tA = pp::pe_A_setup_ns.load()* NS_TO_MS;
                         const double tB = pp::pe_B_build_ns.load() * NS_TO_MS;
@@ -7839,7 +8121,7 @@ namespace solver
                         row("leakage          ", tD, sum);
                         row("acyclicity       ", tE, sum);
                     }
-                
+
                     if (n_pn_full > 0) {
                         const double tA = pp::pn_A_setup_ns.load()* NS_TO_MS;
                         const double tB = pp::pn_B_build_ns.load()* NS_TO_MS;
@@ -7856,7 +8138,7 @@ namespace solver
                         const uint64_t n_e1 = pp::pn_E1_calls.load();
                         const uint64_t n_e2 = pp::pn_E2_calls.load();
                         const uint64_t n_e3 = pp::pn_E3_calls.load();
-                
+
                         os << "\nprocessNode: " << n_pn_full << " full calls, "
                         << pp::pn_pnode_early_returns.load()
                         << " P-node early returns, total ";
@@ -7881,7 +8163,7 @@ namespace solver
                         row("leakage prop     ", tG, sum);
                         row("pole fixup       ", tH, sum);
                     }
-                
+
                     const uint64_t n_pn_fast = pp::pn_fastpath_calls.load();
                     const uint64_t n_e3_total = pp::pn_E3_calls.load();
                     const uint64_t n_e3_skip = pp::pn_E3_fas_dag_skipped.load();
@@ -7893,12 +8175,11 @@ namespace solver
                         os << ".\n";
                     }
                     os << std::endl;
-                
+
                     os.precision(old_precision);
                     os.flags(old_flags);
                 }
         #endif  // BUBBLEFINDER_INSTRUMENT
- 
 
         void solve()
         {
@@ -7912,6 +8193,137 @@ namespace solver
 
     namespace snarls
     {
+        // Widens one 32 bit child id and moves its tag bit, one value at a time so the table is never copied
+        inline SpCompressChildRef widenMacroChild(std::uint32_t child) noexcept {
+            return (child & 0x7fffffffu) |
+                ((child & 0x80000000u) ? SP_COMPRESS_TAG_BIT : 0u);
+        }
+        struct MacroNodeColumn {
+            const SpCompressNode* wide = nullptr;
+            const SpCompressPackedNode* packed = nullptr;
+            MacroNodeColumn& operator=(const SpCompressNode* p) { wide=p; packed=nullptr; return *this; }
+            bool operator==(std::nullptr_t) const noexcept { return !wide && !packed; }
+            bool operator!=(std::nullptr_t) const noexcept { return wide || packed; }
+            SpCompressNode operator[](std::size_t i) const noexcept {
+                if (!packed) return wide[i];
+                const auto& n=packed[i];
+                return {n.kind, {0,0,0}, n.left, n.right, n.children_offset, n.children_count};
+            }
+        };
+        struct MacroChildColumn {
+            const SpCompressChildRef* wide = nullptr;
+            const std::uint32_t* packed = nullptr;
+            const std::uint32_t* macro_bits = nullptr;
+            MacroChildColumn& operator=(const SpCompressChildRef* p) { wide=p; packed=nullptr; macro_bits=nullptr; return *this; }
+            bool operator==(std::nullptr_t) const noexcept { return !wide && !packed; }
+            bool operator!=(std::nullptr_t) const noexcept { return wide || packed; }
+            SpCompressChildRef operator[](std::size_t i) const noexcept {
+                return packed ? sp_compress_unpack_native_child(packed[i], macro_bits, i) : wide[i];
+            }
+        };
+        struct MacroCoreColumn {
+            const SpCompressCoreEdge* wide = nullptr;
+            const SpCompressPackedCoreEdge* packed = nullptr;
+            const std::uint32_t* macro_bits = nullptr;
+            MacroCoreColumn& operator=(const SpCompressCoreEdge* p) { wide=p; packed=nullptr; macro_bits=nullptr; return *this; }
+            bool operator==(std::nullptr_t) const noexcept { return !wide && !packed; }
+            bool operator!=(std::nullptr_t) const noexcept { return wide || packed; }
+            SpCompressCoreEdge operator[](std::size_t i) const noexcept {
+                if (!packed) return wide[i];
+                const auto& e=packed[i]; return {e.u, e.v, sp_compress_unpack_native_child(e.child, macro_bits, i)};
+            }
+        };
+        struct SnarlMacroTreeView {
+            MacroNodeColumn macros_ptr;
+            SpCompressSize macros_len = 0;
+            MacroChildColumn children_ptr;
+            SpCompressSize children_len = 0;
+            MacroCoreColumn core_edges_ptr;
+            SpCompressSize core_edges_len = 0;
+            const std::uint32_t* core_nodes_ptr = nullptr;
+            SpCompressSize core_nodes_len = 0;
+            const std::uint32_t* input_endpoints_ptr = nullptr;
+            SpCompressSize input_endpoints_len = 0;
+            SpCompressStats stats{};
+            SnarlMacroTreeView() = default;
+            SnarlMacroTreeView(const SpCompressTreeView& v)
+                : macros_ptr{v.macros_ptr,nullptr}, macros_len(v.macros_len),
+                  children_ptr{v.children_ptr,nullptr}, children_len(v.children_len),
+                  core_edges_ptr{v.core_edges_ptr,nullptr}, core_edges_len(v.core_edges_len),
+                  core_nodes_ptr(v.core_nodes_ptr), core_nodes_len(v.core_nodes_len),
+                  input_endpoints_ptr(v.input_endpoints_ptr), input_endpoints_len(v.input_endpoints_len), stats(v.stats) {}
+            explicit SnarlMacroTreeView(const SpCompressNativeMacroView& v) : SnarlMacroTreeView(v.tree) {
+                if (v.packed) {
+                    macros_ptr.packed=v.packed_macros;
+                    children_ptr.packed=v.packed_children;
+                    core_edges_ptr.packed=v.packed_core_edges;
+                    children_ptr.macro_bits=sp_compress_native_child_macro_bits(&v);
+                    core_edges_ptr.macro_bits=sp_compress_native_core_macro_bits(&v);
+                }
+            }
+            operator SpCompressTreeView() const {
+                if (macros_ptr.packed || children_ptr.packed || core_edges_ptr.packed)
+                    throw std::logic_error("query macro columns cannot be implicitly widened");
+                return {macros_ptr.wide, macros_len, children_ptr.wide, children_len,
+                    core_edges_ptr.wide, core_edges_len, core_nodes_ptr, core_nodes_len,
+                    input_endpoints_ptr, input_endpoints_len, stats};
+            }
+        };
+        struct NativeFactorOutput;
+        thread_local NativeFactorOutput* native_factor_output = nullptr;
+        // Each query uses its worker thread's scratch space, so caches survive from one block to the next
+        struct NativeFactorOutput {
+            const spqr_partition_index::topology_view::MappedTopologyView& topology;
+            const spqr_partition_index::topology_view::TopologyBlockRecord& block;
+            haplobubble::spqr_topology::RawTopologySink& sink;
+            std::optional<haplobubble::spqr_topology::SnarlWorkspace> owned_workspace;
+            haplobubble::spqr_topology::SnarlWorkspace& workspace;
+            NativeFactorOutput* previous;
+            const std::vector<std::uint32_t>* macro_owners;
+            // Points into the compressed tree data, no copy.
+            // Empty for standalone snarls, with compression off, and in parallel mode
+            spqr_partition_index::spqr_view::BorrowedSpqrSpan<std::uint8_t> edge_shared_s;
+            std::array<std::uint32_t,3> owner_binding{{SPQR_INVALID,0u,0u}};
+            std::uint64_t next_factor = 0u;
+            NativeFactorOutput(const spqr_partition_index::topology_view::MappedTopologyView& t,
+                const spqr_partition_index::topology_view::TopologyBlockRecord& b,
+                haplobubble::spqr_topology::RawTopologySink& s, bool dense_cache = true,
+                const std::vector<std::uint32_t>* owners = nullptr)
+                : topology(t), block(b), sink(s), owned_workspace(std::in_place),
+                  workspace(*owned_workspace), previous(native_factor_output), macro_owners(owners) {
+                workspace.bind_native_factors(t, b, dense_cache);
+                native_factor_output = this;
+            }
+            NativeFactorOutput(const spqr_partition_index::topology_view::MappedTopologyView& t,
+                const spqr_partition_index::topology_view::TopologyBlockRecord& b,
+                haplobubble::spqr_topology::RawTopologySink& s,
+                haplobubble::spqr_topology::SnarlWorkspace& borrowed_workspace,
+                const std::vector<std::uint32_t>* owners)
+                : topology(t), block(b), sink(s), workspace(borrowed_workspace),
+                  previous(native_factor_output), macro_owners(owners) {
+                // Set the thread local pointer only after bind_native_factors succeeds
+                workspace.bind_native_factors(t, b, true);
+                native_factor_output = this;
+            }
+            ~NativeFactorOutput() { native_factor_output = previous; }
+            NativeFactorOutput(const NativeFactorOutput&) = delete;
+            NativeFactorOutput& operator=(const NativeFactorOutput&) = delete;
+        };
+        // Readers only borrow the prepared metadata, so they cannot write output or scratch
+        struct NativeFactorMetadataBinding {
+            const haplobubble::spqr_topology::SnarlWorkspace* workspace = nullptr;
+            const spqr_partition_index::topology_view::TopologyNodeRecord* nodes = nullptr;
+            std::uint64_t node_count = 0u;
+        };
+        thread_local NativeFactorMetadataBinding native_factor_metadata;
+        struct NativeFactorMetadataScope {
+            NativeFactorMetadataBinding previous;
+            explicit NativeFactorMetadataScope(NativeFactorMetadataBinding binding) noexcept
+                : previous(native_factor_metadata) { native_factor_metadata = binding; }
+            ~NativeFactorMetadataScope() { native_factor_metadata = previous; }
+            NativeFactorMetadataScope(const NativeFactorMetadataScope&) = delete;
+            NativeFactorMetadataScope& operator=(const NativeFactorMetadataScope&) = delete;
+        };
         inline void addSnarlTagged(const char *tag, std::vector<std::string> s);
 
         #if defined(BF_HAVE_OPENMP) && BF_HAVE_OPENMP
@@ -7921,7 +8333,7 @@ namespace solver
             static inline int omp_get_max_threads() { return 1; }
             static inline int omp_get_thread_num() { return 0; }
             static inline bool omp_in_parallel() { return false; }
-            #define BF_OMP_PRAGMA(x) 
+            #define BF_OMP_PRAGMA(x)
         #endif
 
         struct IntraPlan
@@ -8078,6 +8490,7 @@ namespace solver
             thread_local std::vector<uint64_t> *tls_fast_snarl_pair_buffer = nullptr;
             thread_local std::vector<std::vector<uint32_t>> *tls_fast_snarl_clique_buffer = nullptr;
             static std::mutex g_snarls_mtx;
+
             inline bool is_fast_snarl_endpoint_packable(uint64_t idx)
             {
                 return graph_index::fits_packed_endpoint_id(idx);
@@ -8402,6 +8815,11 @@ namespace solver
             inline bool hasMixedSelfLoopBetween(const SnarlEndpoint& a,
                                                 const SnarlEndpoint& b)
             {
+                if (native_factor_output) {
+                    return a.node && a.node == b.node && a.sign != b.sign &&
+                        a.sign != EdgePartType::NONE && b.sign != EdgePartType::NONE &&
+                        native_factor_output->workspace.native_mixed_self_loop(a.node.idx);
+                }
                 auto &C = ctx();
                 if (!a.node || a.node != b.node || a.sign == b.sign ||
                     a.sign == EdgePartType::NONE || b.sign == EdgePartType::NONE) {
@@ -8429,11 +8847,21 @@ namespace solver
                                                  uint64_t rightKey,
                                                  const size_t maxTouchedNodes)
             {
+                if (native_factor_output)
+                    return native_factor_output->workspace.native_verify_small_component(
+                        leftKey >> 1u, leftKey & 1u, rightKey >> 1u, rightKey & 1u);
+                constexpr size_t maxTouchedNodes = 1024;
                 auto &C = ctx();
                 const uint32_t leftIdx = static_cast<uint32_t>(leftKey >> 1);
                 const uint8_t leftSign = static_cast<uint8_t>(leftKey & 1u);
                 const uint32_t rightIdx = static_cast<uint32_t>(rightKey >> 1);
                 const uint8_t rightSign = static_cast<uint8_t>(rightKey & 1u);
+
+                const bool directIndexAdjacency =
+                    hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(C);
+                const bool compactAdjacency =
+                    (directIndexAdjacency) &&
+                    ensureMixedSelfLoopAdjacency(C);
 
                 thread_local std::vector<uint8_t> sideMask;
                 thread_local std::vector<uint32_t> touched;
@@ -8577,7 +9005,6 @@ namespace solver
                           << std::endl;
             }
 
-        
             #ifdef BUBBLEFINDER_INSTRUMENT
                         namespace profiling_patch
                         {
@@ -8812,6 +9239,17 @@ namespace solver
             }
         };
 
+        struct SpCompressSeparatorFactorsDeleter
+        {
+            void operator()(SpCompressSeparatorFactors *factors) const
+            {
+                if (factors)
+                {
+                    sp_compress_separator_factors_free(factors);
+                }
+            }
+        };
+
         struct BlockData
         {
             std::unique_ptr<spqr_compat::Graph> Gblk;
@@ -8821,9 +9259,8 @@ namespace solver
             std::vector<spqr_compat::node> flatNodeToOrig;
             std::vector<spqr_compat::node> flatNodeToCc;
             std::vector<spqr_compat::edge> flatEdgeToOrig;
+            std::vector<uint8_t> flatEdgeTypes;
             std::vector<SpCompressInputEdge> flatFfiEdges;
-            std::vector<uint32_t> flatEdgeSrc;
-            std::vector<uint32_t> flatEdgeDst;
             std::vector<int> flatDegPlus;
             std::vector<int> flatDegMinus;
             uint32_t flatEdgeCount{0};
@@ -8836,6 +9273,18 @@ namespace solver
             const SpqrTree *coreSpqrTree{nullptr};
             const uint32_t *coreNodeInv{nullptr};
             uint32_t coreNodeInvLen{0};
+            bool directMacroTreeView{false};
+            uint32_t directCoreLen{0};
+            uint32_t directCoreRoot{0};
+            const uint8_t *directCoreTypes{nullptr};
+            const uint32_t *directCoreParents{nullptr};
+            const uint32_t *directCoreChildrenOffsets{nullptr};
+            const uint32_t *directCoreChildren{nullptr};
+            const uint32_t *directCoreSkelOffsets{nullptr};
+            const SkeletonEdge *directCoreSkelEdges{nullptr};
+            const uint32_t *directCoreMapOffsets{nullptr};
+            const uint32_t *directCoreMapping{nullptr};
+            const uint32_t *directCoreSkeletonNumNodes{nullptr};
             spqr_compat::NodeArray<spqr_compat::node> blkToSkel;
 
             std::unordered_map<spqr_compat::edge, spqr_compat::edge> skel2tree;
@@ -8874,7 +9323,7 @@ namespace solver
             spqr_compat::NodeArray<bool> isGoodCutNode;
 
             spqr_compat::NodeArray<spqr_compat::node> lastBad;
-            spqr_compat::NodeArray<int> badCutCount;   
+            spqr_compat::NodeArray<int> badCutCount;
 
             spqr_compat::EdgeArray<spqr_compat::edge> auxToOriginal;
             // spqr_compat::NodeArray<std::array<std::vector<spqr_compat::node>, 3>> cutToBlocks; // 0-all -, 1 - all +, 2 - mixed
@@ -8885,6 +9334,95 @@ namespace solver
             std::unique_ptr<spqr_compat::BCTree> bc;
             std::vector<BlockData> blocks;
         };
+
+        inline spqr_compat::node ccNodeToOrig(const CcData &cc, spqr_compat::node v)
+        {
+            if (cc.borrowedIdentityNodeToOrig) {
+                if (static_cast<std::uint32_t>(v.idx) >=
+                    cc.borrowedNodeToOrigEnd - cc.borrowedNodeToOrigBegin) {
+                    throw std::out_of_range("borrowed CcData node id");
+                }
+                return spqr_compat::node{cc.borrowedNodeToOrigBegin + v.idx};
+            }
+            return cc.nodeToOrig[v];
+        }
+
+        inline const spqr_partition_index::topology_view::TopologyNodeRecord*
+        ccBorrowedNodeMetadataRecord(const CcData &cc, spqr_compat::node v)
+        {
+            if (!cc.borrowedNodeMetadata.available()) return nullptr;
+            const std::uint32_t graphNode = ccNodeToOrig(cc, v).idx;
+            if (static_cast<std::uint64_t>(graphNode) >= cc.borrowedNodeMetadata.nodeCount) {
+                return nullptr;
+            }
+            // Use the workspace copy of the node record, where self loop records are already replaced
+            if (native_factor_output) {
+                if (cc.borrowedNodeMetadata.nodes == native_factor_output->topology.nodes().data &&
+                    cc.borrowedNodeMetadata.nodeCount == native_factor_output->topology.nodes().size)
+                    return &native_factor_output->workspace.native_node_record(graphNode);
+            } else if (native_factor_metadata.workspace &&
+                cc.borrowedNodeMetadata.nodes == native_factor_metadata.nodes &&
+                cc.borrowedNodeMetadata.nodeCount == native_factor_metadata.node_count) {
+                return &native_factor_metadata.workspace->native_node_record(graphNode);
+            }
+            return cc.borrowedNodeMetadata.nodes + graphNode;
+        }
+
+        inline bool ccIsTip(const CcData &cc, spqr_compat::node v)
+        {
+            namespace topov = spqr_partition_index::topology_view;
+            if (const auto *rec = ccBorrowedNodeMetadataRecord(cc, v)) {
+                return (rec->flags & topov::node_tip_flag) != 0u;
+            }
+            return cc.isTip[v];
+        }
+
+        inline bool ccIsCutNode(const CcData &cc, spqr_compat::node v)
+        {
+            namespace topov = spqr_partition_index::topology_view;
+            if (const auto *rec = ccBorrowedNodeMetadataRecord(cc, v)) {
+                return (rec->flags & topov::node_cut_flag) != 0u;
+            }
+            return cc.isCutNode[v];
+        }
+
+        inline int ccBadCutCount(const CcData &cc, spqr_compat::node v)
+        {
+            namespace topov = spqr_partition_index::topology_view;
+            if (const auto *rec = ccBorrowedNodeMetadataRecord(cc, v)) {
+                const std::uint32_t badClass =
+                    (rec->reserved & topov::node_snarl_ready_bad_class_mask) >>
+                    topov::node_snarl_ready_bad_class_shift;
+                return badClass >= 2u ? 2 : static_cast<int>(badClass);
+            }
+            return cc.badCutCount[v];
+        }
+
+        inline spqr_compat::node ccLastBad(const CcData &cc, spqr_compat::node v)
+        {
+            namespace topov = spqr_partition_index::topology_view;
+            if (const auto *rec = ccBorrowedNodeMetadataRecord(cc, v)) {
+                const std::uint32_t badClass =
+                    (rec->reserved & topov::node_snarl_ready_bad_class_mask) >>
+                    topov::node_snarl_ready_bad_class_shift;
+                return badClass == 1u
+                    ? spqr_compat::node{rec->reserved & topov::node_snarl_ready_last_bad_mask}
+                    : spqr_compat::node{nullptr};
+            }
+            return cc.lastBad[v];
+        }
+
+        inline bool ccIsGoodCutNode(const CcData &cc, spqr_compat::node v)
+        {
+            namespace topov = spqr_partition_index::topology_view;
+            if (const auto *rec = ccBorrowedNodeMetadataRecord(cc, v)) {
+                const std::uint32_t badClass =
+                    (rec->reserved & topov::node_snarl_ready_bad_class_mask) >>
+                    topov::node_snarl_ready_bad_class_shift;
+                return (rec->flags & topov::node_cut_flag) != 0u && badClass == 0u;
+            }
+            return cc.isGoodCutNode[v];
+        }
 
         inline size_t blockNodeCount(const BlockData &blk)
         {
@@ -8964,6 +9502,22 @@ namespace solver
             return edges;
         }
 
+        template <typename Fn>
+        inline void forEachBlockEdge(const BlockData &blk, Fn &&fn)
+        {
+            if (blk.flatEdges)
+            {
+                for (uint32_t i = 0; i < blk.flatEdgeCount; ++i)
+                    fn(spqr_compat::edge{i});
+                return;
+            }
+            if (blk.Gblk)
+            {
+                for (spqr_compat::edge e : blk.Gblk->edges)
+                    fn(e);
+            }
+        }
+
         EdgePartType getNodeEdgeType(spqr_compat::node v, spqr_compat::edge e)
         {
             auto &C = ctx();
@@ -8980,6 +9534,35 @@ namespace solver
             {
                 return EdgePartType::NONE;
             }
+        }
+
+        inline std::pair<EdgePartType, EdgePartType> blockEdgePartTypes(
+            const BlockData &blk,
+            spqr_compat::edge e)
+        {
+            if (blk.flatEdges &&
+                static_cast<size_t>(e.idx) < blk.flatEdgeTypes.size())
+            {
+                const uint8_t packed = blk.flatEdgeTypes[e.idx];
+                return {
+                    static_cast<EdgePartType>(packed >> 2u),
+                    static_cast<EdgePartType>(packed & 3u)
+                };
+            }
+            return edgePartTypes(ctx(), blockEdgeToOrig(blk, e));
+        }
+
+        inline EdgePartType getBlockNodeEdgeType(
+            const BlockData &blk,
+            spqr_compat::node v,
+            spqr_compat::edge e)
+        {
+            const spqr_compat::node u = blockEdgeSource(blk, e);
+            const spqr_compat::node w = blockEdgeTarget(blk, e);
+            const auto types = blockEdgePartTypes(blk, e);
+            if (u == v) return types.first;
+            if (w == v) return types.second;
+            return EdgePartType::NONE;
         }
 
         inline void addIncidentTypeCount(int &plusCnt, int &minusCnt, EdgePartType t)
@@ -9065,6 +9648,28 @@ namespace solver
                 int localMinusS{0};
             };
 
+            inline void merge_block_edge_into_state(
+                EdgeDPState& state,
+                spqr_compat::node pole0Blk,
+                spqr_compat::node pole1Blk,
+                spqr_compat::edge eBlk,
+                const BlockData& blk)
+            {
+                const spqr_compat::node u = blockEdgeSource(blk, eBlk);
+                const spqr_compat::node v = blockEdgeTarget(blk, eBlk);
+                const auto types = blockEdgePartTypes(blk, eBlk);
+                const EdgePartType vt = (u == v) ? types.first : types.second;
+
+                if (u == pole0Blk)
+                    addIncidentTypeCount(state.localPlusS, state.localMinusS, types.first);
+                if (v == pole0Blk)
+                    addIncidentTypeCount(state.localPlusS, state.localMinusS, vt);
+                if (u == pole1Blk)
+                    addIncidentTypeCount(state.localPlusT, state.localMinusT, types.first);
+                if (v == pole1Blk)
+                    addIncidentTypeCount(state.localPlusT, state.localMinusT, vt);
+            }
+
             struct EdgeDP
             {
                 EdgeDPState down;
@@ -9085,8 +9690,6 @@ namespace solver
 
                 if (M == 0) return states;
 
-                auto &C = ctx();
-
                 for (uint32_t m_id = 0; m_id < M; ++m_id) {
                     const SpCompressNode &m = m_view.macros_ptr[m_id];
                     EdgeDPState &state = states[m_id];
@@ -9097,39 +9700,13 @@ namespace solver
                     state.localMinusS = 0;
                     state.localMinusT = 0;
 
-                    spqr_compat::node gS = blockNodeToOrig(blk, state.s);
-                    spqr_compat::node gT = blockNodeToOrig(blk, state.t);
-
                     for (uint32_t i = 0; i < m.children_count; ++i) {
                         SpCompressChildRef child_ref = m_view.children_ptr[m.children_offset + i];
 
                         if (SP_COMPRESS_CHILD_IS_EDGE(child_ref)) {
                             uint32_t block_edge_id = SP_COMPRESS_CHILD_AS_EDGE(child_ref);
                             spqr_compat::edge eBlk{block_edge_id};
-                            spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                            spqr_compat::node uG = C.G.source(eG);
-                            spqr_compat::node vG = C.G.target(eG);
-
-                            if (uG == gS) {
-                                auto t = getNodeEdgeType(uG, eG);
-                                if (t == EdgePartType::PLUS) state.localPlusS++;
-                                else if (t == EdgePartType::MINUS) state.localMinusS++;
-                            }
-                            if (vG == gS) {
-                                auto t = getNodeEdgeType(vG, eG);
-                                if (t == EdgePartType::PLUS) state.localPlusS++;
-                                else if (t == EdgePartType::MINUS) state.localMinusS++;
-                            }
-                            if (uG == gT) {
-                                auto t = getNodeEdgeType(uG, eG);
-                                if (t == EdgePartType::PLUS) state.localPlusT++;
-                                else if (t == EdgePartType::MINUS) state.localMinusT++;
-                            }
-                            if (vG == gT) {
-                                auto t = getNodeEdgeType(vG, eG);
-                                if (t == EdgePartType::PLUS) state.localPlusT++;
-                                else if (t == EdgePartType::MINUS) state.localMinusT++;
-                            }
+                            merge_block_edge_into_state(state, state.s, state.t, eBlk, blk);
                         } else {
                             uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(child_ref);
                             const EdgeDPState &sub = states[sub_id];
@@ -9206,7 +9783,6 @@ namespace solver
                     if (ch1 == SPQR_INVALID) continue;
 
                     spqr_compat::node uBlk{cur_node};
-                    spqr_compat::node uG = blockNodeToOrig(blk, uBlk);
                     spqr_compat::node uGcc = blockNodeToCc(blk, uBlk);
                     if (!uGcc) continue;
 
@@ -9220,8 +9796,7 @@ namespace solver
                         if (SP_COMPRESS_CHILD_IS_EDGE(cref)) {
                             uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(cref);
                             spqr_compat::edge eBlk{bid};
-                            spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                            return getNodeEdgeType(uG, eG);
+                            return getBlockNodeEdgeType(blk, uBlk, eBlk);
                         }
 
                         uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
@@ -9309,8 +9884,6 @@ namespace solver
                 const SpCompressNode &m = m_view.macros_ptr[macro_id];
                 if (m.kind != SP_COMPRESS_KIND_PARALLEL) return 0;
 
-                auto &C = ctx();
-
                 spqr_compat::node pole0Blk{m.left};
                 spqr_compat::node pole1Blk{m.right};
 
@@ -9370,10 +9943,9 @@ namespace solver
                     if (SP_COMPRESS_CHILD_IS_EDGE(cref)) {
                         uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(cref);
                         spqr_compat::edge eBlk{bid};
-                        spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
 
-                        o.lSign = getNodeEdgeType(pole0G, eG);
-                        o.rSign = getNodeEdgeType(pole1G, eG);
+                        o.lSign = getBlockNodeEdgeType(blk, pole0Blk, eBlk);
+                        o.rSign = getBlockNodeEdgeType(blk, pole1Blk, eBlk);
                     } else {
                         uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
                         const EdgeDPState &st = states[sub_id];
@@ -9409,19 +9981,8 @@ namespace solver
                                 if (SP_COMPRESS_CHILD_IS_EDGE(cref)) {
                                     uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(cref);
                                     spqr_compat::edge eBlk{bid};
-                                    spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                                    spqr_compat::node uG = C.G.source(eG);
-                                    spqr_compat::node vG = C.G.target(eG);
-                                    if (uG == pole0G || vG == pole0G) {
-                                        auto t = getNodeEdgeType(pole0G, eG);
-                                        if (t == EdgePartType::PLUS) series_context_state.localPlusS++;
-                                        else if (t == EdgePartType::MINUS) series_context_state.localMinusS++;
-                                    }
-                                    if (uG == pole1G || vG == pole1G) {
-                                        auto t = getNodeEdgeType(pole1G, eG);
-                                        if (t == EdgePartType::PLUS) series_context_state.localPlusT++;
-                                        else if (t == EdgePartType::MINUS) series_context_state.localMinusT++;
-                                    }
+                                    merge_block_edge_into_state(
+                                        series_context_state, pole0Blk, pole1Blk, eBlk, blk);
                                     return;
                                 }
 
@@ -9759,37 +10320,6 @@ namespace solver
                 return total;
             }
 
-
-            inline void merge_real_edge_into_state(
-                EdgeDPState& state,
-                spqr_compat::node pole0G, spqr_compat::node pole1G,
-                spqr_compat::edge eG)
-            {
-                auto& C = ctx();
-                spqr_compat::node uG = C.G.source(eG);
-                spqr_compat::node vG = C.G.target(eG);
-                if (uG == pole0G) {
-                    auto t = getNodeEdgeType(uG, eG);
-                    if (t == EdgePartType::PLUS) state.localPlusS++;
-                    else if (t == EdgePartType::MINUS) state.localMinusS++;
-                }
-                if (vG == pole0G) {
-                    auto t = getNodeEdgeType(vG, eG);
-                    if (t == EdgePartType::PLUS) state.localPlusS++;
-                    else if (t == EdgePartType::MINUS) state.localMinusS++;
-                }
-                if (uG == pole1G) {
-                    auto t = getNodeEdgeType(uG, eG);
-                    if (t == EdgePartType::PLUS) state.localPlusT++;
-                    else if (t == EdgePartType::MINUS) state.localMinusT++;
-                }
-                if (vG == pole1G) {
-                    auto t = getNodeEdgeType(vG, eG);
-                    if (t == EdgePartType::PLUS) state.localPlusT++;
-                    else if (t == EdgePartType::MINUS) state.localMinusT++;
-                }
-            }
-
             inline void merge_substate_into_state(
                 EdgeDPState& state,
                 spqr_compat::node pole0Blk, spqr_compat::node pole1Blk,
@@ -9885,19 +10415,14 @@ namespace solver
                 EdgeDPState& state,
                 spqr_compat::node pole0Blk,
                 spqr_compat::node pole1Blk,
-                spqr_compat::node pole0G,
-                spqr_compat::node pole1G,
                 SpCompressChildRef child_ref,
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
                 BlockData& blk)
             {
-                (void)m_view;
                 if (SP_COMPRESS_CHILD_IS_EDGE(child_ref)) {
                     uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(child_ref);
                     spqr_compat::edge eBlk{bid};
-                    spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                    merge_real_edge_into_state(state, pole0G, pole1G, eG);
+                    merge_block_edge_into_state(state, pole0Blk, pole1Blk, eBlk, blk);
                 } else {
                     uint32_t macro_id = SP_COMPRESS_CHILD_AS_MACRO(child_ref);
                     merge_substate_into_state(state, pole0Blk, pole1Blk,
@@ -9909,8 +10434,6 @@ namespace solver
                 EdgeDPState& state,
                 spqr_compat::node pole0Blk,
                 spqr_compat::node pole1Blk,
-                spqr_compat::node pole0G,
-                spqr_compat::node pole1G,
                 SpCompressChildRef child_ref,
                 const std::vector<EdgeDPState>& macro_states,
                 BlockData& blk)
@@ -9920,8 +10443,7 @@ namespace solver
                     reset_state_for_poles(tmp, pole0Blk, pole1Blk);
                     uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(child_ref);
                     spqr_compat::edge eBlk{bid};
-                    spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                    merge_real_edge_into_state(tmp, pole0G, pole1G, eG);
+                    merge_block_edge_into_state(tmp, pole0Blk, pole1Blk, eBlk, blk);
                     state.localPlusS  -= tmp.localPlusS;
                     state.localMinusS -= tmp.localMinusS;
                     state.localPlusT  -= tmp.localPlusT;
@@ -9945,7 +10467,7 @@ namespace solver
                 const uint32_t* node_mapping_offsets = nullptr;
                 const uint32_t* node_mapping = nullptr;
                 const uint32_t* core_node_inv = nullptr;
-                std::vector<uint32_t> post_order; 
+                std::vector<uint32_t> post_order;
             };
 
             inline bool build_T_core_context(BlockData& blk, TCoreContext& ctx_out)
@@ -10043,14 +10565,12 @@ namespace solver
                             break;
                         }
                     }
-                    if (parent_virt_idx == SPQR_INVALID) continue; 
+                    if (parent_virt_idx == SPQR_INVALID) continue;
 
                     uint32_t pole0_blk_id = tcore_local_to_block_id(tctx, tn, parent_pole0_local);
                     uint32_t pole1_blk_id = tcore_local_to_block_id(tctx, tn, parent_pole1_local);
                     spqr_compat::node pole0Blk{pole0_blk_id};
                     spqr_compat::node pole1Blk{pole1_blk_id};
-                    spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                    spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                     EdgeDPState& state = up_states[tn];
                     state.s = pole0Blk;
@@ -10067,8 +10587,8 @@ namespace solver
                             if (SP_COMPRESS_CHILD_IS_EDGE(cr)) {
                                 uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(cr);
                                 spqr_compat::edge eBlk{bid};
-                                spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                                merge_real_edge_into_state(state, pole0G, pole1G, eG);
+                                merge_block_edge_into_state(
+                                    state, pole0Blk, pole1Blk, eBlk, blk);
                             } else {
                                 uint32_t macro_id = SP_COMPRESS_CHILD_AS_MACRO(cr);
                                 merge_substate_into_state(state, pole0Blk, pole1Blk,
@@ -10106,17 +10626,14 @@ namespace solver
                     const uint32_t pole1_blk_id = tcore_local_to_block_id(tctx, tn, se.dst);
                     spqr_compat::node pole0Blk{pole0_blk_id};
                     spqr_compat::node pole1Blk{pole1_blk_id};
-                    spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                    spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                     EdgeDPState tmp;
                     reset_state_for_poles(tmp, pole0Blk, pole1Blk);
 
                     if (se.real_edge != SPQR_INVALID) {
                         SpCompressChildRef cr = m_view.core_edges_ptr[se.real_edge].child;
-                        merge_child_ref_into_state(tmp, pole0Blk, pole1Blk,
-                                                   pole0G, pole1G, cr,
-                                                   macro_states, m_view, blk);
+                        merge_child_ref_into_state(
+                            tmp, pole0Blk, pole1Blk, cr, macro_states, blk);
                     } else if (virtual_state) {
                         merge_substate_into_state(tmp, pole0Blk, pole1Blk,
                                                   *virtual_state);
@@ -10216,8 +10733,6 @@ namespace solver
                 const SpCompressNode& target = m_view.macros_ptr[macro_id];
                 spqr_compat::node pole0Blk{target.left};
                 spqr_compat::node pole1Blk{target.right};
-                spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
                 reset_state_for_poles(state, pole0Blk, pole1Blk);
 
                 uint32_t e_start = tctx.skel_offsets[tn];
@@ -10231,9 +10746,8 @@ namespace solver
 
                     if (se.real_edge != SPQR_INVALID) {
                         SpCompressChildRef cr = m_view.core_edges_ptr[se.real_edge].child;
-                        merge_child_ref_into_state(state, pole0Blk, pole1Blk,
-                                                   pole0G, pole1G, cr,
-                                                   macro_states, m_view, blk);
+                        merge_child_ref_into_state(
+                            state, pole0Blk, pole1Blk, cr, macro_states, blk);
                     } else {
                         uint32_t v = se.twin_tree_node;
                         const EdgeDPState* sub = nullptr;
@@ -10300,16 +10814,13 @@ namespace solver
                     const uint32_t pole1_blk_id = tcore_local_to_block_id(tctx, tn, se.dst);
                     spqr_compat::node pole0Blk{pole0_blk_id};
                     spqr_compat::node pole1Blk{pole1_blk_id};
-                    spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                    spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                     EdgeDPState tmp;
                     reset_state_for_poles(tmp, pole0Blk, pole1Blk);
                     if (se.real_edge != SPQR_INVALID) {
                         SpCompressChildRef cr = m_view.core_edges_ptr[se.real_edge].child;
-                        merge_child_ref_into_state(tmp, pole0Blk, pole1Blk,
-                                                   pole0G, pole1G, cr,
-                                                   macro_states, m_view, blk);
+                        merge_child_ref_into_state(
+                            tmp, pole0Blk, pole1Blk, cr, macro_states, blk);
                     } else if (virtual_state) {
                         merge_substate_into_state(tmp, pole0Blk, pole1Blk, *virtual_state);
                     }
@@ -10519,16 +11030,13 @@ namespace solver
                     if (parent.kind == SP_COMPRESS_KIND_PARALLEL) {
                         spqr_compat::node parent0Blk{parent.left};
                         spqr_compat::node parent1Blk{parent.right};
-                        spqr_compat::node parent0G = blockNodeToOrig(blk, parent0Blk);
-                        spqr_compat::node parent1G = blockNodeToOrig(blk, parent1Blk);
 
                         EdgeDPState total;
                         reset_state_for_poles(total, parent0Blk, parent1Blk);
                         for (uint32_t k = 0; k < parent.children_count; ++k) {
                             SpCompressChildRef cref = m_view.children_ptr[parent.children_offset + k];
-                            merge_child_ref_into_state(total, parent0Blk, parent1Blk,
-                                                       parent0G, parent1G, cref,
-                                                       macro_states, m_view, blk);
+                            merge_child_ref_into_state(
+                                total, parent0Blk, parent1Blk, cref, macro_states, blk);
                         }
                         if (parent_has_down) {
                             merge_substate_into_state(total, parent0Blk, parent1Blk,
@@ -10547,15 +11055,12 @@ namespace solver
                             const SpCompressNode& sub = m_view.macros_ptr[sub_id];
                             spqr_compat::node pole0Blk{sub.left};
                             spqr_compat::node pole1Blk{sub.right};
-                            spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                            spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                             EdgeDPState& state = out.states[sub_id];
                             reset_state_for_poles(state, pole0Blk, pole1Blk);
                             merge_substate_into_state(state, pole0Blk, pole1Blk, total);
-                            subtract_child_ref_from_state(state, pole0Blk, pole1Blk,
-                                                          pole0G, pole1G, child_ref,
-                                                          macro_states, blk);
+                            subtract_child_ref_from_state(
+                                state, pole0Blk, pole1Blk, child_ref, macro_states, blk);
                             finish_child(sub_id);
                         }
                     } else if (parent.kind == SP_COMPRESS_KIND_SERIES) {
@@ -10667,23 +11172,21 @@ namespace solver
                                     const SpCompressNode& sub = m_view.macros_ptr[sub_id];
                                     spqr_compat::node pole0Blk{sub.left};
                                     spqr_compat::node pole1Blk{sub.right};
-                                    spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                                    spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
                                     EdgeDPState& state = out.states[sub_id];
                                     reset_state_for_poles(state, pole0Blk, pole1Blk);
                                     if (child_idx > 0) {
                                         SpCompressChildRef prev_ref =
                                             m_view.children_ptr[parent.children_offset + child_idx - 1];
-                                        merge_child_ref_into_state(state, pole0Blk, pole1Blk,
-                                                                   pole0G, pole1G, prev_ref,
-                                                                   macro_states, m_view, blk);
+                                        merge_child_ref_into_state(
+                                            state, pole0Blk, pole1Blk, prev_ref,
+                                            macro_states, blk);
                                     }
                                     if (child_idx + 1 < k) {
                                         SpCompressChildRef next_ref =
                                             m_view.children_ptr[parent.children_offset + child_idx + 1];
-                                        merge_child_ref_into_state(state, pole0Blk, pole1Blk,
-                                                                   pole0G, pole1G, next_ref,
-                                                                   macro_states, m_view, blk);
+                                        merge_child_ref_into_state(
+                                            state, pole0Blk, pole1Blk, next_ref,
+                                            macro_states, blk);
                                     }
                                     if (parent_has_down) {
                                         merge_substate_into_state(state, pole0Blk, pole1Blk,
@@ -10703,8 +11206,6 @@ namespace solver
                                     const SpCompressNode& sub = m_view.macros_ptr[sub_id];
                                     spqr_compat::node pole0Blk{sub.left};
                                     spqr_compat::node pole1Blk{sub.right};
-                                    spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                                    spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                                     EdgeDPState& state = out.states[sub_id];
                                     reset_state_for_poles(state, pole0Blk, pole1Blk);
@@ -10712,17 +11213,17 @@ namespace solver
                                     if (i > 0) {
                                         uint32_t prev_path_child = path_order[i - 1];
                                         SpCompressChildRef prev_ref = ch_local[prev_path_child].cref;
-                                        merge_child_ref_into_state(state, pole0Blk, pole1Blk,
-                                                                   pole0G, pole1G, prev_ref,
-                                                                   macro_states, m_view, blk);
+                                        merge_child_ref_into_state(
+                                            state, pole0Blk, pole1Blk, prev_ref,
+                                            macro_states, blk);
                                     }
 
                                     if (i + 1 < k) {
                                         uint32_t next_path_child = path_order[i + 1];
                                         SpCompressChildRef next_ref = ch_local[next_path_child].cref;
-                                        merge_child_ref_into_state(state, pole0Blk, pole1Blk,
-                                                                   pole0G, pole1G, next_ref,
-                                                                   macro_states, m_view, blk);
+                                        merge_child_ref_into_state(
+                                            state, pole0Blk, pole1Blk, next_ref,
+                                            macro_states, blk);
                                     }
                                     if (parent_has_down) {
                                         merge_substate_into_state(state, pole0Blk, pole1Blk,
@@ -10745,8 +11246,6 @@ namespace solver
                             const SpCompressNode& sub = m_view.macros_ptr[sub_id];
                             spqr_compat::node pole0Blk{sub.left};
                             spqr_compat::node pole1Blk{sub.right};
-                            spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                            spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                             EdgeDPState& state = out.states[sub_id];
                             reset_state_for_poles(state, pole0Blk, pole1Blk);
@@ -10755,9 +11254,9 @@ namespace solver
                                 if (k == child_idx) continue;
                                 SpCompressChildRef sibling_ref =
                                     m_view.children_ptr[parent.children_offset + k];
-                                merge_child_ref_into_state(state, pole0Blk, pole1Blk,
-                                                           pole0G, pole1G, sibling_ref,
-                                                           macro_states, m_view, blk);
+                                merge_child_ref_into_state(
+                                    state, pole0Blk, pole1Blk, sibling_ref,
+                                    macro_states, blk);
                             }
 
                             if (parent_has_down) {
@@ -10805,16 +11304,13 @@ namespace solver
 
                     spqr_compat::node parent0Blk{parent.left};
                     spqr_compat::node parent1Blk{parent.right};
-                    spqr_compat::node parent0G = blockNodeToOrig(blk, parent0Blk);
-                    spqr_compat::node parent1G = blockNodeToOrig(blk, parent1Blk);
 
                     EdgeDPState total;
                     reset_state_for_poles(total, parent0Blk, parent1Blk);
                     for (uint32_t k = 0; k < parent.children_count; ++k) {
                         SpCompressChildRef cref = m_view.children_ptr[parent.children_offset + k];
-                        merge_child_ref_into_state(total, parent0Blk, parent1Blk,
-                                                   parent0G, parent1G, cref,
-                                                   macro_states, m_view, blk);
+                        merge_child_ref_into_state(
+                            total, parent0Blk, parent1Blk, cref, macro_states, blk);
                     }
                     merge_substate_into_state(total, parent0Blk, parent1Blk,
                                               context.states[parent_id]);
@@ -10833,15 +11329,12 @@ namespace solver
 
                         spqr_compat::node pole0Blk{sub.left};
                         spqr_compat::node pole1Blk{sub.right};
-                        spqr_compat::node pole0G = blockNodeToOrig(blk, pole0Blk);
-                        spqr_compat::node pole1G = blockNodeToOrig(blk, pole1Blk);
 
                         EdgeDPState& state = context.states[sub_id];
                         reset_state_for_poles(state, pole0Blk, pole1Blk);
                         merge_substate_into_state(state, pole0Blk, pole1Blk, total);
-                        subtract_child_ref_from_state(state, pole0Blk, pole1Blk,
-                                                      pole0G, pole1G, child_ref,
-                                                      macro_states, blk);
+                        subtract_child_ref_from_state(
+                            state, pole0Blk, pole1Blk, child_ref, macro_states, blk);
                         if (!context.has_state[sub_id]) {
                             ++filled;
                         }
@@ -10903,9 +11396,8 @@ namespace solver
                     // capture poles
                     auto resolve_real_edge = [&](uint32_t block_edge_id, ChildOri& out) {
                         spqr_compat::edge eBlk{block_edge_id};
-                        spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                        out.lSign = getNodeEdgeType(pole0G, eG);
-                        out.rSign = getNodeEdgeType(pole1G, eG);
+                        out.lSign = getBlockNodeEdgeType(blk, pole0Blk, eBlk);
+                        out.rSign = getBlockNodeEdgeType(blk, pole1Blk, eBlk);
                         out.gcc_kind = 0;
                         out.gcc_ref = SPQR_INVALID;
                     };
@@ -11258,14 +11750,12 @@ namespace solver
                     auto segment_sign_at = [&](const CycleSegment& seg,
                                                uint32_t blk_id) -> EdgePartType {
                         spqr_compat::node vBlk{blk_id};
-                        spqr_compat::node vG = blockNodeToOrig(blk, vBlk);
 
                         if (seg.kind == 0) {
                             if (SP_COMPRESS_CHILD_IS_EDGE(seg.ref)) {
                                 uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(seg.ref);
                                 spqr_compat::edge eBlk{bid};
-                                spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                                return getNodeEdgeType(vG, eG);
+                                return getBlockNodeEdgeType(blk, vBlk, eBlk);
                             }
                             uint32_t macro_id = SP_COMPRESS_CHILD_AS_MACRO(seg.ref);
                             return state_sign_at_block_node(macro_states[macro_id], vBlk);
@@ -11552,12 +12042,10 @@ namespace solver
                 };
 
                 auto orient_at = [&](SpCompressChildRef cref, spqr_compat::node uBlk) -> EdgePartType {
-                    spqr_compat::node uG = blockNodeToOrig(blk, uBlk);
                     if (SP_COMPRESS_CHILD_IS_EDGE(cref)) {
                         uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(cref);
                         spqr_compat::edge eBlk{bid};
-                        spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                        return getNodeEdgeType(uG, eG);
+                        return getBlockNodeEdgeType(blk, uBlk, eBlk);
                     }
                     uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
                     if (sub_id >= macro_states.size()) return EdgePartType::NONE;
@@ -11701,12 +12189,10 @@ namespace solver
                 };
 
                 auto orient_at = [&](SpCompressChildRef cref, spqr_compat::node uBlk) -> EdgePartType {
-                    spqr_compat::node uG = blockNodeToOrig(blk, uBlk);
                     if (SP_COMPRESS_CHILD_IS_EDGE(cref)) {
                         uint32_t bid = SP_COMPRESS_CHILD_AS_EDGE(cref);
                         spqr_compat::edge eBlk{bid};
-                        spqr_compat::edge eG = blockEdgeToOrig(blk, eBlk);
-                        return getNodeEdgeType(uG, eG);
+                        return getBlockNodeEdgeType(blk, uBlk, eBlk);
                     }
                     uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
                     if (sub_id >= macro_states.size()) return EdgePartType::NONE;
@@ -12046,6 +12532,8 @@ namespace solver
 
                 std::vector<uint32_t> local_counts(workers, 0);
                 std::vector<std::vector<SnarlEndpointPair>> local_snarls;
+                std::vector<std::vector<std::uint32_t>> local_macro_ids;
+                if (native_factor_output) local_macro_ids.resize(workers);
                 if (!count_only) {
                     local_snarls.resize(workers);
                 }
@@ -12057,7 +12545,10 @@ namespace solver
                         static_cast<uint32_t>((static_cast<uint64_t>(M) * tid) / workers);
                     const uint32_t end =
                         static_cast<uint32_t>((static_cast<uint64_t>(M) * (tid + 1)) / workers);
-                    threads.emplace_back([&, tid, begin, end]() {
+                    threads.emplace_back([&, tid, begin, end, native = native_factor_output]() {
+                        std::unique_ptr<NativeFactorOutput> native_scope;
+                        if (native) native_scope = std::make_unique<NativeFactorOutput>(
+                            native->topology, native->block, native->sink, false, native->macro_owners);
                         std::vector<SnarlEndpointPair>* out =
                             count_only ? nullptr : &local_snarls[tid];
                         local_counts[tid] = emit_macro_series_s_snarls_range(
@@ -12076,6 +12567,9 @@ namespace solver
                     emitted += local_counts[tid];
                     if (!count_only) {
                         for (const auto& p : local_snarls[tid]) {
+                            const auto mid = native_factor_output ? local_macro_ids[tid].at(ordinal) : SPQR_INVALID;
+                            NativeMacroOwnerScope native_owner(mid, m_view, blk);
+                            ++ordinal;
                             addSnarlTaggedPairNodes(
                                 "S:macro",
                                 p.first.node,
@@ -12149,8 +12643,8 @@ namespace solver
                 spqr_compat::node u = T.source(curr_edge);
                 spqr_compat::node v = T.target(curr_edge);
 
-                spqr_compat::node A = nullptr; 
-                spqr_compat::node B = nullptr; 
+                spqr_compat::node A = nullptr;
+                spqr_compat::node B = nullptr;
 
                 if (blk.parent[u] == v)
                 {
@@ -12173,7 +12667,7 @@ namespace solver
                 state.localMinusS = 0;
                 state.localMinusT = 0;
 
-                const Skeleton &skel = spqr.skeleton(B); 
+                const Skeleton &skel = spqr.skeleton(B);
                 const auto &skelGraph = skel.getGraph();
 
                 auto mapSkeletonToGlobal = [&](spqr_compat::node vSkel) -> spqr_compat::node
@@ -12304,7 +12798,7 @@ namespace solver
                         state.localMinusT += child.localMinusS;
                     }
                 }
-            
+
                 BF_INSTR(
                 auto __pe_tB_end = std::chrono::high_resolution_clock::now();
                 profiling_patch::pe_B_build_ns.fetch_add(
@@ -12389,7 +12883,6 @@ namespace solver
 
                     EdgeDPState *child = (B == parent_of_A ? &edge_dp[treeE].up : &edge_dp[treeE].down);
                     EdgeDPState *toUpdate = (B == parent_of_A ? &edge_dp[treeE].down : &edge_dp[treeE].up);
-
 
                     spqr_compat::node nS = blk.blkToSkel[child->s];
                     spqr_compat::node nT = blk.blkToSkel[child->t];
@@ -12770,13 +13263,8 @@ namespace solver
                             if (!skel.isVirtual(eSkel))
                             {
                                 spqr_compat::edge eB = skel.realEdge(eSkel);
-                                spqr_compat::edge eG = blockEdgeToOrig(blk, eB);
-
-                                spqr_compat::node pole0G = cc.nodeToOrig[pole0Gcc];
-                                spqr_compat::node pole1G = cc.nodeToOrig[pole1Gcc];
-
-                                lSign = getNodeEdgeType(pole0G, eG);
-                                rSign = getNodeEdgeType(pole1G, eG);
+                                lSign = getBlockNodeEdgeType(blk, pole0Blk, eB);
+                                rSign = getBlockNodeEdgeType(blk, pole1Blk, eB);
                             }
                             else
                             {
@@ -12979,7 +13467,7 @@ namespace solver
 
                 const uint64_t raw = bf_ceil_div(loop_weight, plan.quantum);
                 if (raw < 2 || n_iters < 2 || plan.numThreads <= 1)
-                    return 0; 
+                    return 0;
 
                 uint64_t target = std::max<uint64_t>(raw, 2ULL * static_cast<uint64_t>(plan.numThreads));
                 target = std::min<uint64_t>(target, n_iters);
@@ -13202,13 +13690,14 @@ namespace solver
                     if (!blk.Gblk || blockNodeCount(blk) < 3)
                         return;
 
-                    const SpCompressTreeView &m_view = blk.macroTreeView;
-                    if (m_view.macros_len == 0)
+                    if (!native_factor_output && ctx().fastSnarlPairsEnabled &&
+                        trySolveCompressedSmallCycle(blk, cc))
                         return;
 
                     const bool with_macro_down = false;
-                    const bool with_gcc_cuts = true;
-                    const bool with_macro_series_s = true;
+
+                    const bool with_gcc_cuts = !false;
+                    const bool with_macro_series_s = !false;
                     const bool count_only = false;
                     auto states = compute_all_macro_dp_states(m_view, blk);
                     std::unique_ptr<MacroSeriesGccCutsCache> macro_gcc_cuts_storage;
@@ -13224,6 +13713,11 @@ namespace solver
 		                    std::vector<SnarlEndpointPair> psnarls;
 		                    size_t macro_psnarls_end = 0;
 		                    auto *psnarls_out = count_only ? nullptr : &psnarls;
+                            const bool direct_emit_p_pairs = !count_only &&
+                                (native_factor_output || ctx().fastSnarlPairsEnabled);
+                            if (direct_emit_p_pairs) {
+                                psnarls_out = nullptr;
+                            }
 
                     if (build_T_core_context(blk, tctx))
                     {
@@ -13427,11 +13921,15 @@ namespace solver
                             return (oP == 0 && oM > 0);
                         };
 
-	                        std::vector<spqr_compat::edge> edge_prescan_md =
-	                            collectBlockEdges(blk);
+                        std::vector<spqr_compat::edge> edge_prescan_md;
+                        if (!blk.flatEdges)
+                            edge_prescan_md = collectBlockEdges(blk);
 
+                        const size_t prescan_edge_count_md = blk.flatEdges
+                            ? static_cast<size_t>(blk.flatEdgeCount)
+                            : edge_prescan_md.size();
                         const size_t prescan_workers_md =
-                            std::min(edge_prescan_md.size(),
+                            std::min(prescan_edge_count_md,
                                      static_cast<size_t>(std::max(1, plan.numThreads)));
                         struct ECandidateMd {
                             spqr_compat::edge eB;
@@ -13447,7 +13945,6 @@ namespace solver
                         auto prescan_edge_md = [&](spqr_compat::edge eB,
                                                    std::vector<uint32_t>& local_vertices,
                                                    std::vector<ECandidateMd>& local_candidates) {
-                            spqr_compat::edge eG = blockEdgeToOrig(blk, eB);
                             spqr_compat::node uB = blockEdgeSource(blk, eB);
                             spqr_compat::node vB = blockEdgeTarget(blk, eB);
                             spqr_compat::node uGcc = blockNodeToCc(blk, uB);
@@ -13460,8 +13957,8 @@ namespace solver
                                 hasDanglingOutside_prescan_md(vGcc)) {
                                 return;
                             }
-                            EdgePartType edgeSignU = getNodeEdgeType(uG, eG);
-                            EdgePartType edgeSignV = getNodeEdgeType(vG, eG);
+                            EdgePartType edgeSignU = getBlockNodeEdgeType(blk, uB, eB);
+                            EdgePartType edgeSignV = getBlockNodeEdgeType(blk, vB, eB);
                             EdgePartType flipU = flipSign_prescan_md(edgeSignU);
                             EdgePartType flipV = flipSign_prescan_md(edgeSignV);
                             bool original =
@@ -13479,27 +13976,38 @@ namespace solver
                             local_candidates.push_back(
                                 ECandidateMd{eB, edgeSignU, edgeSignV, original, flipped});
                         };
-                        if (prescan_workers_md <= 1 || edge_prescan_md.size() < 200000) {
-                            for (spqr_compat::edge eB : edge_prescan_md) {
+                        auto prescan_edge_at_md = [&](size_t i) {
+                            return blk.flatEdges
+                                ? spqr_compat::edge{static_cast<uint32_t>(i)}
+                                : edge_prescan_md[i];
+                        };
+
+                        if (prescan_workers_md <= 1 || prescan_edge_count_md < 200000) {
+                            for (size_t i = 0; i < prescan_edge_count_md; ++i) {
                                 prescan_edge_md(
-                                    eB,
+                                    prescan_edge_at_md(i),
                                     local_interesting_vertices[0],
                                     local_e_candidates[0]);
                             }
                         } else {
                             std::vector<std::thread> prescan_workers;
                             prescan_workers.reserve(prescan_workers_md);
+                            NativeFactorMetadataBinding metadata_binding;
+                            if (native_factor_output) {
+                                const auto nodes = native_factor_output->topology.nodes();
+                                metadata_binding = {&native_factor_output->workspace, nodes.data, nodes.size};
+                            }
                             for (size_t tid = 0; tid < prescan_workers_md; ++tid) {
                                 const size_t begin =
-                                    (edge_prescan_md.size() * tid) / prescan_workers_md;
+                                    (prescan_edge_count_md * tid) / prescan_workers_md;
                                 const size_t end =
-                                    (edge_prescan_md.size() * (tid + 1)) / prescan_workers_md;
+                                    (prescan_edge_count_md * (tid + 1)) / prescan_workers_md;
                                 prescan_workers.emplace_back([&, tid, begin, end]() {
                                     auto& local = local_interesting_vertices[tid];
                                     auto& local_candidates = local_e_candidates[tid];
                                     for (size_t i = begin; i < end; ++i) {
                                         prescan_edge_md(
-                                            edge_prescan_md[i],
+                                            prescan_edge_at_md(i),
                                             local,
                                             local_candidates);
                                     }
@@ -13696,7 +14204,10 @@ namespace solver
                                     (e_candidates_md.size() * tid) / workers_md;
                                 const size_t end =
                                     (e_candidates_md.size() * (tid + 1)) / workers_md;
-                                workers.emplace_back([&, tid, begin, end]() {
+                                workers.emplace_back([&, tid, begin, end, native = native_factor_output]() {
+                                    std::unique_ptr<NativeFactorOutput> native_scope;
+                                    if (native) native_scope = std::make_unique<NativeFactorOutput>(
+                                        native->topology, native->block, native->sink, false, native->macro_owners);
                                     std::vector<SnarlEndpointPair>* local_out =
                                         count_only ? nullptr : &local_e_snarls[tid];
                                     for (size_t i = begin; i < end; ++i) {
@@ -13872,7 +14383,7 @@ namespace solver
                 BF_INSTR(auto __sp_t0_p4 = std::chrono::high_resolution_clock::now();)
                 BF_INSTR(auto __p4_setup_t0 = std::chrono::high_resolution_clock::now();)
 
-                std::vector<std::vector<spqr_compat::node>> block_vertexInSnodes; 
+                std::vector<std::vector<spqr_compat::node>> block_vertexInSnodes;
                 std::vector<std::vector<spqr_compat::node>> *vertexInSnodes_ptr = nullptr;
 
                 thread_local std::vector<std::vector<spqr_compat::node>> tls_vertexInSnodes;
@@ -13956,8 +14467,6 @@ namespace solver
                 };
 
                 auto caseE_body = [&](spqr_compat::edge eB) {
-                    spqr_compat::edge eG = blockEdgeToOrig(blk, eB);
-
                     spqr_compat::node uB = blockEdgeSource(blk, eB);
                     spqr_compat::node vB = blockEdgeTarget(blk, eB);
 
@@ -13976,8 +14485,8 @@ namespace solver
                     if (hasDanglingOutside(uGcc) || hasDanglingOutside(vGcc))
                         return;
 
-                    EdgePartType edgeSignU = getNodeEdgeType(uG, eG);
-                    EdgePartType edgeSignV = getNodeEdgeType(vG, eG);
+                    EdgePartType edgeSignU = getBlockNodeEdgeType(blk, uB, eB);
+                    EdgePartType edgeSignV = getBlockNodeEdgeType(blk, vB, eB);
 
                     auto check_one_vertex = [&](spqr_compat::node vNode,
                                                 EdgePartType sign,
@@ -14025,9 +14534,7 @@ namespace solver
 
                 if (!plan.critical) {
                     BF_INSTR(auto __p4_body_t0 = std::chrono::high_resolution_clock::now();)
-	                    for (spqr_compat::edge eB : collectBlockEdges(blk)) {
-	                        caseE_body(eB);
-	                    }
+                    forEachBlockEdge(blk, caseE_body);
                     BF_INSTR(
                     auto __p4_body_t1 = std::chrono::high_resolution_clock::now();
                     uint64_t __dt_p4_body = std::chrono::duration_cast<std::chrono::nanoseconds>(__p4_body_t1 - __p4_body_t0).count();
@@ -14035,9 +14542,46 @@ namespace solver
                     if (bt) bt->phase4_caseE_body_ns = __dt_p4_body;
                     profiling_patch::taskloops_caseE_skipped.fetch_add(1, std::memory_order_relaxed);
                     )
+                } else if (blk.flatEdges) {
+                    const uint64_t n = static_cast<uint64_t>(blk.flatEdgeCount);
+                    const uint64_t W = blockEdgeCount(blk);
+                    const uint64_t nT = bf_choose_num_tasks(n, W, plan);
+
+                    BF_INSTR(auto __p4_body_t0 = std::chrono::high_resolution_clock::now();)
+                    if (nT == 0) {
+                        BF_INSTR(
+                        profiling_patch::taskloops_caseE_skipped.fetch_add(1, std::memory_order_relaxed);
+                        )
+                        for (uint32_t i = 0; i < blk.flatEdgeCount; ++i)
+                            caseE_body(spqr_compat::edge{i});
+                    } else {
+                        BF_INSTR(
+                        profiling_patch::taskloops_caseE_created.fetch_add(1, std::memory_order_relaxed);
+                        profiling_patch::tasks_requested_caseE_total.fetch_add(nT, std::memory_order_relaxed);
+                        if (bt) {
+                            bt->taskloops_caseE_created += 1;
+                            bt->tasks_requested_caseE += nT;
+                        }
+                        )
+                        if (plan.activeIntraTaskloops)
+                            plan.activeIntraTaskloops->fetch_add(1, std::memory_order_relaxed);
+
+                        BF_OMP_PRAGMA(omp taskloop num_tasks(nT) default(shared))
+                        for (long long i = 0; i < static_cast<long long>(blk.flatEdgeCount); ++i)
+                            caseE_body(spqr_compat::edge{static_cast<uint32_t>(i)});
+
+                        if (plan.activeIntraTaskloops)
+                            plan.activeIntraTaskloops->fetch_sub(1, std::memory_order_relaxed);
+                    }
+                    BF_INSTR(
+                    auto __p4_body_t1 = std::chrono::high_resolution_clock::now();
+                    uint64_t __dt_p4_body = std::chrono::duration_cast<std::chrono::nanoseconds>(__p4_body_t1 - __p4_body_t0).count();
+                    profiling_patch::sub_phase4_caseE_body_ns.fetch_add(__dt_p4_body, std::memory_order_relaxed);
+                    if (bt) bt->phase4_caseE_body_ns = __dt_p4_body;
+                    )
                 } else {
                     BF_INSTR(auto __p4_collect_t0 = std::chrono::high_resolution_clock::now();)
-	                    std::vector<spqr_compat::edge> blockEdges = collectBlockEdges(blk);
+                    std::vector<spqr_compat::edge> blockEdges = collectBlockEdges(blk);
                     BF_INSTR(
                     auto __p4_collect_t1 = std::chrono::high_resolution_clock::now();
                     uint64_t __dt_p4_collect = std::chrono::duration_cast<std::chrono::nanoseconds>(__p4_collect_t1 - __p4_collect_t0).count();
@@ -14419,9 +14963,8 @@ namespace solver
                 blk.edgeToOrig[e] = blk.flatEdgeToOrig[i];
             }
             blk.flatEdgeToOrig.clear();
+            blk.flatEdgeTypes.clear();
             blk.flatFfiEdges.clear();
-            blk.flatEdgeSrc.clear();
-            blk.flatEdgeDst.clear();
             blk.flatDegPlus.clear();
             blk.flatDegMinus.clear();
             blk.flatEdges = false;
@@ -15107,8 +15650,6 @@ namespace solver
                 if (blk.flatEdges)
                 {
                     std::vector<SpCompressInputEdge>().swap(blk.flatFfiEdges);
-                    std::vector<uint32_t>().swap(blk.flatEdgeSrc);
-                    std::vector<uint32_t>().swap(blk.flatEdgeDst);
                 }
                 return false;
             }
@@ -15191,6 +15732,7 @@ namespace solver
             if (useFlatEdges)
             {
                 blk.flatEdgeToOrig.reserve(hEdgeCount);
+                blk.flatEdgeTypes.reserve(hEdgeCount);
                 blk.flatFfiEdges.reserve(hEdgeCount);
             }
             auto addBlockEdge = [&](spqr_compat::edge eCc, spqr_compat::node uB, spqr_compat::node vB) {
@@ -15213,6 +15755,8 @@ namespace solver
                 const auto edgeTypes = edgePartTypes(C, eOrig);
                 EdgePartType tU = edgeTypes.first;
                 EdgePartType tV = edgeTypes.second;
+                if (blk.flatEdges)
+                    blk.flatEdgeTypes.push_back(packEdgePartTypes(tU, tV));
 
                 if (tU == EdgePartType::PLUS)
                 {
@@ -15793,12 +16337,43 @@ namespace solver
                 {
                     CcData *cc = (*components)[cid].get();
 
-                    findTips(*cc);
-                    if (cc->bc->numberOfCComps() > 0)
+                    if (hasBlockShardContext())
                     {
-                        processCutNodes(*cc);
+                        for (spqr_compat::node v : cc->Gcc->nodes)
+                        {
+                            const std::size_t original =
+                                static_cast<std::size_t>(cc->nodeToOrig[v].idx);
+                            if (original < g_block_shard_context.size()) {
+                                const auto& context = g_block_shard_context[original];
+                                cc->isTip[v] = (context.flags & block_shard_tip) != 0;
+                                cc->isCutNode[v] = (context.flags & block_shard_cut) != 0;
+                                cc->isGoodCutNode[v] =
+                                    (context.flags & block_shard_good_cut) != 0;
+                                cc->badCutCount[v] =
+                                    static_cast<int>(context.bad_cut_count);
+                                cc->lastBad[v] =
+                                    (context.flags & block_shard_bad_here) != 0
+                                        ? spqr_compat::node{static_cast<std::uint32_t>(0)}
+                                        : spqr_compat::node{nullptr};
+                            }
+                            else {
+                                cc->isTip[v] = cc->degPlus[v] == 0 || cc->degMinus[v] == 0;
+                                cc->isCutNode[v] = false;
+                                cc->isGoodCutNode[v] = false;
+                                cc->badCutCount[v] = 0;
+                                cc->lastBad[v] = spqr_compat::node{nullptr};
+                            }
+                        }
                     }
-                    findCutSnarl(*cc);
+                    else
+                    {
+                        findTips(*cc);
+                        if (cc->bc->numberOfCComps() > 0)
+                        {
+                            processCutNodes(*cc);
+                        }
+                        findCutSnarl(*cc);
+                    }
 
                     ++processed;
                 }
@@ -16166,7 +16741,7 @@ namespace solver
                 graph_index::fits_packed_endpoint_id(maxPackedEndpointIdx);
             C.fastSnarlPairsEnabled =
                 (C.spCompressMode == Context::SpCompressMode::MacroDirect &&
-                 fastSnarlOutputPackable);
+                 fastSnarlOutputPackable && !hasBlockShardContext());
             C.fastSnarlPairs.clear();
             C.fastSnarlCliques.clear();
             const bool streamBlockBuildSolve =
@@ -16174,6 +16749,10 @@ namespace solver
                 C.spCompressMode == Context::SpCompressMode::MacroDirect;
 
             Graph &G = C.G;
+            if (hasBlockShardContext() &&
+                g_block_shard_context.size() > G.numberOfNodes()) {
+                throw std::runtime_error("block shard context does not match its graph");
+            }
             int nCC = 0;
             std::vector<std::vector<node>> bucket;
             std::vector<std::vector<edge>> edgeBuckets;
@@ -18261,12 +18840,15 @@ namespace solver
                             ++stampBlk;
                             treeOriginalNodes.clear();
 
-                            const auto &skelG = spqr.skeleton(treeNode).getGraph();
-                            const spqr_compat::Skeleton &skel = spqr.skeleton(treeNode);
+                            const spqr_compat::Skeleton skel =
+                                spqr.skeleton(treeNode);
 
-                            for (spqr_compat::node h : skelG.nodes)
+                            for (std::uint32_t h = 0;
+                                 h < skel.numberOfNodes();
+                                 ++h)
                             {
-                                spqr_compat::node vB = skel.original(h);
+                                spqr_compat::node vB =
+                                    skel.original(spqr_compat::node(h));
                                 if (!vB)
                                     continue;
 
@@ -18477,9 +19059,9 @@ namespace solver
 
             struct Frame {
                 uint32_t v;
-                uint32_t parent;      
-                uint32_t edge_pos;     
-                int child_count;  
+                uint32_t parent;
+                uint32_t edge_pos;
+                int child_count;
             };
 
             std::vector<Frame> stk;
@@ -18599,7 +19181,7 @@ namespace solver
                 uint32_t v;
                 uint8_t order[2];
                 int order_idx;
-                uint32_t edge_pos;  
+                uint32_t edge_pos;
 
                 bool pending;
                 uint32_t pending_u;
@@ -18689,8 +19271,8 @@ namespace solver
             const std::vector<uint32_t> &cc,
             const std::vector<int> &localId,
             const Context &C,
-            std::vector<int> &comp_of,        
-            std::vector<uint32_t> &q)         
+            std::vector<int> &comp_of,
+            std::vector<uint32_t> &q)
         {
             const int k = (int)cc.size();
 
@@ -18705,7 +19287,7 @@ namespace solver
             {
                 uint32_t u = it->neighbor;
                 if (u == v) continue;
-                if (comp_of[localId[u]] != -1) 
+                if (comp_of[localId[u]] != -1)
                 continue;
 
                 comp_of[localId[u]] = n_comps;
@@ -18727,7 +19309,7 @@ namespace solver
                 n_comps++;
             }
 
-            if (n_comps <= 1) return true; 
+            if (n_comps <= 1) return true;
             int plus_count = 0, minus_count = 0;
             std::vector<uint8_t> plus_seen(n_comps, 0);
             std::vector<uint8_t> minus_seen(n_comps, 0);
@@ -18736,29 +19318,29 @@ namespace solver
                  it != end; ++it)
             {
                 uint32_t u = it->neighbor;
-                if (u == v) 
+                if (u == v)
                 continue;
                 int c = comp_of[localId[u]];
-                if (c < 0) 
+                if (c < 0)
                 continue;
                 if (it->type_self == UB_PLUS) {
-                    if (!plus_seen[c]) { 
-                        plus_seen[c] = true; 
-                        plus_count++; 
+                    if (!plus_seen[c]) {
+                        plus_seen[c] = true;
+                        plus_count++;
                     }
                 } else {
-                    if (!minus_seen[c]) { 
-                        minus_seen[c] = true; 
-                        minus_count++; 
+                    if (!minus_seen[c]) {
+                        minus_seen[c] = true;
+                        minus_count++;
                     }
                 }
             }
 
 
             if (plus_count == 1 && minus_count > 1)
-            return false;   
+            return false;
             if (minus_count == 1 && plus_count > 1)
-            return true;    
+            return true;
 
             return true;
         }
@@ -20556,6 +21138,1189 @@ static void maybeLoadOptionalSpqrIndex()
     C.spqrIndexBubbleEdgeTypesChecked = true;
 }
 
+namespace partitioned_snarls {
+
+constexpr std::size_t no_id = std::numeric_limits<std::size_t>::max();
+
+struct EndpointKey
+{
+    std::uint64_t node = 0;
+    std::uint8_t sign = 0;
+
+    bool operator==(const EndpointKey& other) const noexcept
+    {
+        return node == other.node && sign == other.sign;
+    }
+};
+
+struct EndpointKeyHash
+{
+    std::size_t operator()(const EndpointKey& key) const noexcept
+    {
+        const std::size_t h = std::hash<std::uint64_t>{}(key.node);
+        return h ^ (static_cast<std::size_t>(key.sign) + 0x9e3779b9u +
+                    (h << 6u) + (h >> 2u));
+    }
+};
+
+class DisjointSet
+{
+public:
+    explicit DisjointSet(std::size_t size = 0)
+    {
+        parent_.reserve(size);
+        rank_.reserve(size);
+        for (std::size_t i = 0; i < size; ++i) add();
+    }
+
+    std::size_t add()
+    {
+        const std::size_t id = parent_.size();
+        parent_.push_back(id);
+        rank_.push_back(0);
+        return id;
+    }
+
+    std::size_t find(std::size_t value)
+    {
+        std::size_t root = value;
+        while (parent_[root] != root) root = parent_[root];
+        while (parent_[value] != value) {
+            const std::size_t next = parent_[value];
+            parent_[value] = root;
+            value = next;
+        }
+        return root;
+    }
+
+    void join(std::size_t left, std::size_t right)
+    {
+        left = find(left);
+        right = find(right);
+        if (left == right) return;
+        if (rank_[left] < rank_[right]) std::swap(left, right);
+        parent_[right] = left;
+        if (rank_[left] == rank_[right]) ++rank_[left];
+    }
+
+    std::size_t size() const noexcept
+    {
+        return parent_.size();
+    }
+
+private:
+    std::vector<std::size_t> parent_;
+    std::vector<std::uint8_t> rank_;
+};
+
+std::vector<std::uint64_t> readShardMapping(
+    const std::string& path,
+    const spqr_partition_index::ShardDescriptor& descriptor)
+{
+    if (descriptor.offset >
+        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        throw std::runtime_error("partitioned shard offset is too large");
+    }
+    if (descriptor.counts.nodes > std::numeric_limits<std::size_t>::max()) {
+        throw std::runtime_error("partitioned shard has too many nodes");
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read partitioned shard mapping");
+    in.seekg(static_cast<std::streamoff>(descriptor.offset), std::ios::beg);
+    if (!in) throw std::runtime_error("cannot seek partitioned shard mapping");
+    if (readLittleU64(in, "partitioned shard mapping count") != descriptor.counts.nodes) {
+        throw std::runtime_error("partitioned shard mapping count mismatch");
+    }
+    readLittleU64(in, "partitioned shard payload size");
+
+    std::vector<std::uint64_t> mapping(static_cast<std::size_t>(descriptor.counts.nodes));
+    for (auto& node : mapping) node = readLittleU64(in, "partitioned shard mapping");
+    return mapping;
+}
+
+std::optional<spqr_partition_index::BlockCutManifest>
+readBlockCutManifest(const spqr_partition_index::Reader& reader, const std::string& path)
+{
+    std::optional<spqr_partition_index::BlockCutManifest> manifest;
+    for (std::size_t i = 0; i < reader.sections().size(); ++i) {
+        if (reader.sections()[i].type != spqr_partition_index::block_cut_section_type) {
+            continue;
+        }
+        if (manifest) throw std::runtime_error("duplicate block-cut manifest");
+        const auto& section = reader.sections()[i];
+        if (section.offset > std::numeric_limits<std::streamoff>::max() ||
+            section.size > std::numeric_limits<std::uint64_t>::max() - section.offset ||
+            section.offset + section.size >
+                static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+            throw std::runtime_error("block-cut manifest section is too large");
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot open block-cut manifest");
+        input.seekg(static_cast<std::streamoff>(section.offset), std::ios::beg);
+        if (!input) throw std::runtime_error("cannot seek block-cut manifest");
+        manifest = spqr_partition_index::BlockCutManifest::read(input);
+        const std::streampos end = input.tellg();
+        if (end == std::streampos(-1) ||
+            static_cast<std::streamoff>(end) !=
+                static_cast<std::streamoff>(section.offset + section.size)) {
+            throw std::runtime_error("block-cut manifest has trailing data");
+        }
+    }
+    return manifest;
+}
+
+struct LoadedShard
+{
+    std::vector<std::uint64_t> mapping;
+    spqr_index::IndexedSpqrTree index;
+};
+
+LoadedShard loadShard(const std::string& bundle_path,
+                      const spqr_partition_index::ShardDescriptor& descriptor,
+                      const std::string& payload_path)
+{
+    spqr_index::LoadOptions options;
+    options.graph_only = true;
+    LoadedShard shard{readShardMapping(bundle_path, descriptor),
+                      spqr_index::IndexedSpqrTree::load_binary(payload_path, options)};
+    if (shard.index.graph_node_count() != shard.mapping.size() ||
+        shard.index.graph_edges.size() != descriptor.counts.edges ||
+        shard.index.graph_edge_type_pairs.size() != shard.index.graph_edges.size()) {
+        throw std::runtime_error("partitioned shard does not contain a complete graph table");
+    }
+    return shard;
+}
+
+std::uint8_t endpointSign(std::uint8_t type)
+{
+    if (type == 1u) return 0u;
+    if (type == 2u) return 1u;
+    throw std::runtime_error("partitioned shard has an invalid endpoint type");
+}
+
+std::uint8_t sourceType(std::uint8_t pair)
+{
+    return static_cast<std::uint8_t>((pair >> 4u) & 0x0fu);
+}
+
+std::uint8_t targetType(std::uint8_t pair)
+{
+    return static_cast<std::uint8_t>(pair & 0x0fu);
+}
+
+bool isGeneratedTrashName(const std::string& name, std::uint32_t ordinal)
+{
+    if (name.rfind("__BF__", 0) != 0) return false;
+    const std::string suffix = "N" + std::to_string(ordinal);
+    if (name.size() >= suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        return true;
+    }
+    std::size_t marker = std::string::npos;
+    for (std::size_t i = 6; i < name.size(); ++i) {
+        if (name[i] == 'N') {
+            marker = i;
+            break;
+        }
+        if (name[i] != '_') return false;
+    }
+    if (marker == std::string::npos || marker + 1 == name.size()) return false;
+    for (std::size_t i = marker + 1; i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    return true;
+}
+
+std::string nodeName(const spqr_index::IndexedSpqrTree& index, std::uint32_t ordinal)
+{
+    if (ordinal >= index.graph_node_count()) {
+        throw std::runtime_error("partitioned shard has an invalid graph node");
+    }
+    if (index.node_names.size() == index.graph_node_count()) {
+        std::string name = index.name(index.node_names[ordinal]);
+        return isGeneratedTrashName(name, ordinal) ? "_trash" : name;
+    }
+    if (index.has_compact_numeric_graph_node_names()) {
+        const auto it = std::lower_bound(
+            index.graph_node_string_names.begin(), index.graph_node_string_names.end(), ordinal,
+            [](const auto& item, std::uint32_t value) { return item.first < value; });
+        const bool has_string =
+            it != index.graph_node_string_names.end() && it->first == ordinal;
+        const bool numeric = !has_string &&
+            (index.graph_node_numeric_name_valid.empty() ||
+             (ordinal < index.graph_node_numeric_name_valid.size() &&
+              index.graph_node_numeric_name_valid[ordinal] != 0));
+        if (numeric) return std::to_string(index.graph_node_numeric_name_at(ordinal));
+        if (has_string) return isGeneratedTrashName(it->second, ordinal)
+            ? "_trash" : it->second;
+    }
+    return std::to_string(ordinal);
+}
+
+struct CutState
+{
+    std::uint8_t degree_mask = 0;
+    std::uint32_t bad_count = 0;
+};
+
+struct LocalCut
+{
+    std::uint64_t node = 0;
+    std::size_t cut = 0;
+    std::uint8_t block_mask = 0;
+};
+
+struct BlockState
+{
+    std::uint64_t shard = 0;
+    std::vector<LocalCut> cuts;
+    std::unordered_map<std::uint64_t, std::size_t> cut_by_node;
+};
+
+struct EndpointRecord
+{
+    EndpointKey key;
+    std::string name;
+    bool trash = false;
+};
+
+struct PortComponent
+{
+    std::size_t terminal = no_id;
+    std::vector<std::size_t> bad_cuts;
+};
+
+struct PreparedSnarl
+{
+    std::vector<EndpointKey> endpoints;
+    std::vector<std::string> names;
+};
+
+struct PreparedBlockSolve
+{
+    std::vector<std::uint8_t> block_shards;
+    std::vector<std::string> context_paths;
+    std::unordered_map<std::string, std::uint64_t> node_by_name;
+    std::vector<PreparedSnarl> cut_snarls;
+};
+
+PreparedBlockSolve prepareBlockSolve(
+    const spqr_partition_index::Reader& reader,
+    const spqr_partition_index::BlockCutManifest& manifest,
+    const std::string& bundle_path,
+    const std::vector<std::string>& payload_paths,
+    const std::string& directory)
+{
+    if (payload_paths.size() != reader.shards().size()) {
+        throw std::runtime_error("partitioned shard paths do not match the index");
+    }
+
+    std::vector<std::uint64_t> shard_nodes;
+    shard_nodes.reserve(reader.shards().size());
+    for (const auto& shard : reader.shards()) shard_nodes.push_back(shard.counts.nodes);
+    manifest.validate(reader.global_counts().nodes, shard_nodes);
+    if (manifest.blocks.empty()) {
+        throw std::runtime_error("block-cut manifest has no block shards");
+    }
+
+    PreparedBlockSolve prepared;
+    prepared.block_shards.assign(reader.shards().size(), 0);
+    prepared.context_paths.resize(reader.shards().size());
+
+    std::vector<BlockState> blocks(manifest.blocks.size());
+    std::vector<std::size_t> shard_to_block(reader.shards().size(), no_id);
+    std::vector<std::size_t> block_component(manifest.blocks.size(), no_id);
+    for (std::size_t component = 0; component < manifest.components.size(); ++component) {
+        const auto& range = manifest.components[component];
+        for (std::uint64_t offset = 0; offset < range.block_count; ++offset) {
+            const std::size_t block = static_cast<std::size_t>(range.first_block + offset);
+            block_component[block] = component;
+        }
+    }
+    for (std::size_t block = 0; block < blocks.size(); ++block) {
+        const std::uint64_t shard = manifest.blocks[block].shard;
+        if ((manifest.blocks[block].flags &
+             spqr_partition_index::block_cut_wide_spqr_flag) != 0) {
+            throw std::runtime_error(
+                "partitioned block solve does not support wide SPQR payloads yet");
+        }
+        if (shard >= reader.shards().size() || shard_to_block[shard] != no_id) {
+            throw std::runtime_error("block-cut manifest reuses a shard");
+        }
+        blocks[block].shard = shard;
+        shard_to_block[shard] = block;
+        prepared.block_shards[shard] = 1;
+    }
+
+    std::vector<CutState> cuts(manifest.cuts.size());
+    std::unordered_set<std::uint64_t> cut_nodes;
+    cut_nodes.reserve(manifest.cuts.size());
+    for (std::size_t cut = 0; cut < manifest.cuts.size(); ++cut) {
+        const auto& vertex = manifest.cuts[cut];
+        if (!cut_nodes.insert(vertex.global_node).second) {
+            throw std::runtime_error("block-cut manifest repeats an articulation node");
+        }
+        std::size_t component = no_id;
+        for (std::uint64_t offset = 0; offset < vertex.incidence_count; ++offset) {
+            const auto& incidence = manifest.incidences[vertex.first_incidence + offset];
+            if (component == no_id) component = block_component[incidence.block];
+            if (component == no_id || block_component[incidence.block] != component) {
+                throw std::runtime_error("block-cut articulation spans disconnected components");
+            }
+            auto& block = blocks[incidence.block];
+            const std::size_t position = block.cuts.size();
+            if (!block.cut_by_node.emplace(incidence.local_node, position).second) {
+                throw std::runtime_error("block-cut manifest repeats an articulation incidence");
+            }
+            block.cuts.push_back({incidence.local_node, cut, 0});
+        }
+    }
+
+    for (auto& block : blocks) {
+        const auto& descriptor = reader.shards()[block.shard];
+        LoadedShard shard = loadShard(
+            bundle_path, descriptor, payload_paths[static_cast<std::size_t>(block.shard)]);
+        if (descriptor.counts.blocks != 1) {
+            throw std::runtime_error(
+                "block-cut recomposition needs one BC block in each block shard");
+        }
+        for (const auto& local_cut : block.cuts) {
+            if (local_cut.node >= shard.mapping.size() ||
+                shard.mapping[local_cut.node] != manifest.cuts[local_cut.cut].global_node) {
+                throw std::runtime_error("block-cut incidence maps to the wrong global node");
+            }
+        }
+        for (std::size_t edge = 0; edge < shard.index.graph_edges.size(); ++edge) {
+            const auto endpoints = shard.index.graph_edges[edge];
+            if (endpoints.src >= shard.mapping.size() || endpoints.dst >= shard.mapping.size()) {
+                throw std::runtime_error("partitioned shard edge is outside its node table");
+            }
+            const std::uint8_t src_type = sourceType(shard.index.graph_edge_type_pairs[edge]);
+            const std::uint8_t dst_type = targetType(shard.index.graph_edge_type_pairs[edge]);
+            const std::uint8_t src_sign = endpointSign(src_type);
+            const std::uint8_t dst_sign = endpointSign(dst_type);
+            auto add_degree = [&](std::uint32_t node, std::uint8_t sign) {
+                const auto found = block.cut_by_node.find(node);
+                if (found != block.cut_by_node.end()) {
+                    cuts[block.cuts[found->second].cut].degree_mask |=
+                        static_cast<std::uint8_t>(1u << sign);
+                }
+            };
+            auto add_block_type = [&](std::uint32_t node, std::uint8_t sign) {
+                const auto found = block.cut_by_node.find(node);
+                if (found != block.cut_by_node.end()) {
+                    block.cuts[found->second].block_mask |=
+                        static_cast<std::uint8_t>(1u << sign);
+                }
+            };
+            add_degree(endpoints.src, src_sign);
+            add_degree(endpoints.dst, dst_sign);
+            if (endpoints.src == endpoints.dst) {
+                if (src_type != dst_type) {
+                    add_block_type(endpoints.src, src_sign);
+                    add_block_type(endpoints.dst, dst_sign);
+                }
+            }
+            else {
+                add_block_type(endpoints.src, src_sign);
+                add_block_type(endpoints.dst, dst_sign);
+            }
+        }
+        for (const auto& cut : block.cuts) {
+            if (cut.block_mask != 3u) continue;
+            auto& state = cuts[cut.cut];
+            if (state.bad_count < 2) ++state.bad_count;
+        }
+    }
+
+    std::unordered_map<EndpointKey, std::size_t, EndpointKeyHash> endpoint_ids;
+    std::vector<EndpointRecord> endpoints;
+    DisjointSet endpoint_sets;
+    std::vector<PortComponent> ports;
+    std::vector<std::vector<std::size_t>> bad_cut_ports(cuts.size());
+
+    auto endpoint_id = [&](std::uint64_t node, std::uint8_t sign,
+                           const std::string& name) {
+        const EndpointKey key{node, sign};
+        const auto found = endpoint_ids.find(key);
+        if (found != endpoint_ids.end()) {
+            const auto& old = endpoints[found->second];
+            if (old.name != name) {
+                throw std::runtime_error("partitioned shards disagree on a node name");
+            }
+            return found->second;
+        }
+        const std::size_t id = endpoint_sets.add();
+        endpoint_ids.emplace(key, id);
+        endpoints.push_back({key, name, name == "_trash"});
+        return id;
+    };
+
+    for (auto& block : blocks) {
+        const auto& descriptor = reader.shards()[block.shard];
+        LoadedShard shard = loadShard(
+            bundle_path, descriptor, payload_paths[static_cast<std::size_t>(block.shard)]);
+        const std::size_t node_count = shard.mapping.size();
+        if (node_count > std::numeric_limits<std::size_t>::max() / 2u) {
+            throw std::runtime_error("block shard has too many endpoint states");
+        }
+        std::vector<std::string> names(node_count);
+        for (std::size_t node = 0; node < node_count; ++node) {
+            names[node] = nodeName(shard.index, static_cast<std::uint32_t>(node));
+            if (names[node] == "_trash") continue;
+            const auto [it, inserted] = prepared.node_by_name.emplace(
+                names[node], shard.mapping[node]);
+            if (!inserted && it->second != shard.mapping[node]) {
+                throw std::runtime_error("partitioned shards reuse a node name");
+            }
+        }
+
+        std::vector<std::uint8_t> degree_mask(node_count, 0);
+        DisjointSet local_sets(node_count * 2u);
+        for (std::size_t edge = 0; edge < shard.index.graph_edges.size(); ++edge) {
+            const auto edge_endpoints = shard.index.graph_edges[edge];
+            if (edge_endpoints.src >= node_count || edge_endpoints.dst >= node_count) {
+                throw std::runtime_error("partitioned shard edge is outside its node table");
+            }
+            const std::uint8_t src_sign =
+                endpointSign(sourceType(shard.index.graph_edge_type_pairs[edge]));
+            const std::uint8_t dst_sign =
+                endpointSign(targetType(shard.index.graph_edge_type_pairs[edge]));
+            degree_mask[edge_endpoints.src] |= static_cast<std::uint8_t>(1u << src_sign);
+            degree_mask[edge_endpoints.dst] |= static_cast<std::uint8_t>(1u << dst_sign);
+            local_sets.join(static_cast<std::size_t>(edge_endpoints.src) * 2u + src_sign,
+                            static_cast<std::size_t>(edge_endpoints.dst) * 2u + dst_sign);
+        }
+
+        std::vector<BlockShardNodeContext> context(node_count);
+        for (std::size_t node = 0; node < node_count; ++node) {
+            const auto found = block.cut_by_node.find(static_cast<std::uint64_t>(node));
+            const LocalCut* local_cut =
+                found == block.cut_by_node.end() ? nullptr : &block.cuts[found->second];
+            const CutState* cut = local_cut == nullptr ? nullptr : &cuts[local_cut->cut];
+            const std::uint8_t mask = cut == nullptr ? degree_mask[node] : cut->degree_mask;
+            const bool tip = mask != 3u;
+            const bool good_cut = cut != nullptr && cut->bad_count == 0;
+            if (tip) context[node].flags |= block_shard_tip;
+            if (cut != nullptr) context[node].flags |= block_shard_cut;
+            if (good_cut) context[node].flags |= block_shard_good_cut;
+            if (local_cut != nullptr && local_cut->block_mask == 3u) {
+                context[node].flags |= block_shard_bad_here;
+            }
+            if (cut != nullptr) context[node].bad_cut_count = cut->bad_count;
+            if (!tip && !good_cut) {
+                local_sets.join(node * 2u, node * 2u + 1u);
+            }
+        }
+        const std::string context_path =
+            directory + "/context_" + std::to_string(block.shard);
+        writeBlockShardContext(context_path, context);
+        prepared.context_paths[static_cast<std::size_t>(block.shard)] = context_path;
+
+        std::unordered_map<std::size_t, std::size_t> port_by_root;
+        auto port_for_root = [&](std::size_t root) {
+            const auto found = port_by_root.find(root);
+            if (found != port_by_root.end()) return found->second;
+            const std::size_t port = ports.size();
+            port_by_root.emplace(root, port);
+            ports.push_back({});
+            return port;
+        };
+
+        for (std::size_t node = 0; node < node_count; ++node) {
+            if (shard.mapping[node] >= reader.global_counts().nodes) {
+                throw std::runtime_error("partitioned shard mapping is outside the graph");
+            }
+            const auto found = block.cut_by_node.find(static_cast<std::uint64_t>(node));
+            const LocalCut* local_cut =
+                found == block.cut_by_node.end() ? nullptr : &block.cuts[found->second];
+            const CutState* cut = local_cut == nullptr ? nullptr : &cuts[local_cut->cut];
+            const bool tip = (cut == nullptr ? degree_mask[node] : cut->degree_mask) != 3u;
+            const bool good_cut = cut != nullptr && cut->bad_count == 0;
+            if (!tip && !good_cut) continue;
+            for (std::uint8_t sign = 0; sign != 2; ++sign) {
+                const std::size_t port = port_for_root(local_sets.find(node * 2u + sign));
+                const std::size_t endpoint = endpoint_id(
+                    shard.mapping[node], sign, names[node]);
+                if (ports[port].terminal == no_id) {
+                    ports[port].terminal = endpoint;
+                }
+                else {
+                    endpoint_sets.join(ports[port].terminal, endpoint);
+                }
+            }
+        }
+
+        for (const auto& local_cut : block.cuts) {
+            const CutState& cut = cuts[local_cut.cut];
+            const bool tip = cut.degree_mask != 3u;
+            if (tip || cut.bad_count == 0) continue;
+            const std::size_t root = local_sets.find(
+                static_cast<std::size_t>(local_cut.node) * 2u);
+            const std::size_t port = port_for_root(root);
+            ports[port].bad_cuts.push_back(local_cut.cut);
+            bad_cut_ports[local_cut.cut].push_back(port);
+        }
+    }
+
+    std::vector<std::uint8_t> seen_ports(ports.size(), 0);
+    std::vector<std::uint8_t> seen_cuts(cuts.size(), 0);
+    std::vector<std::size_t> queue;
+    for (std::size_t start = 0; start < ports.size(); ++start) {
+        if (seen_ports[start]) continue;
+        std::size_t first_terminal = no_id;
+        queue.clear();
+        queue.push_back(start);
+        seen_ports[start] = 1;
+        for (std::size_t at = 0; at < queue.size(); ++at) {
+            const auto& port = ports[queue[at]];
+            if (port.terminal != no_id) {
+                if (first_terminal == no_id) first_terminal = port.terminal;
+                else endpoint_sets.join(first_terminal, port.terminal);
+            }
+            for (const std::size_t cut : port.bad_cuts) {
+                if (seen_cuts[cut]) continue;
+                seen_cuts[cut] = 1;
+                for (const std::size_t other : bad_cut_ports[cut]) {
+                    if (!seen_ports[other]) {
+                        seen_ports[other] = 1;
+                        queue.push_back(other);
+                    }
+                }
+            }
+        }
+    }
+
+    std::unordered_map<std::size_t, std::vector<std::size_t>> grouped;
+    grouped.reserve(endpoints.size());
+    for (std::size_t endpoint = 0; endpoint < endpoints.size(); ++endpoint) {
+        grouped[endpoint_sets.find(endpoint)].push_back(endpoint);
+    }
+    for (const auto& item : grouped) {
+        std::vector<std::pair<std::string, EndpointKey>> endpoints_in_order;
+        endpoints_in_order.reserve(item.second.size());
+        for (const std::size_t endpoint : item.second) {
+            const auto& record = endpoints[endpoint];
+            if (record.trash) continue;
+            std::string value = record.name;
+            value.push_back(record.key.sign == 0 ? '+' : '-');
+            endpoints_in_order.emplace_back(std::move(value), record.key);
+        }
+        if (endpoints_in_order.size() < 2) continue;
+        std::sort(endpoints_in_order.begin(), endpoints_in_order.end(),
+                  [](const auto& left, const auto& right) {
+                      return left.first < right.first;
+                  });
+        PreparedSnarl snarl;
+        snarl.names.reserve(endpoints_in_order.size());
+        snarl.endpoints.reserve(endpoints_in_order.size());
+        for (auto& endpoint : endpoints_in_order) {
+            snarl.names.push_back(std::move(endpoint.first));
+            snarl.endpoints.push_back(endpoint.second);
+        }
+        prepared.cut_snarls.push_back(std::move(snarl));
+    }
+    std::sort(prepared.cut_snarls.begin(), prepared.cut_snarls.end(),
+              [](const PreparedSnarl& left, const PreparedSnarl& right) {
+                  return left.names < right.names;
+              });
+    return prepared;
+}
+
+struct OutputSnarl
+{
+    std::vector<std::string> names;
+    std::vector<std::optional<EndpointKey>> endpoints;
+};
+
+struct NeighborState
+{
+    std::uint64_t node = 0;
+    bool seen = false;
+    bool multiple = false;
+};
+
+struct DeferredNeighbor
+{
+    EndpointKey endpoint;
+    std::uint64_t trash = 0;
+};
+
+void canonicalizeOutputSnarl(std::vector<std::string>& names)
+{
+    if (names.size() == 2) {
+        if (names[1] < names[0]) std::swap(names[0], names[1]);
+    }
+    else if (names.size() > 2) {
+        std::sort(names.begin(), names.end());
+    }
+}
+
+std::vector<std::string> splitOutputRecord(const std::string& record)
+{
+    std::istringstream input(record);
+    std::vector<std::string> names;
+    std::string name;
+    while (input >> name) names.push_back(std::move(name));
+    if (names.empty()) throw std::runtime_error("partitioned shard emitted an empty snarl");
+    return names;
+}
+
+std::optional<EndpointKey> resolveOutputEndpoint(
+    const std::string& name,
+    const PreparedBlockSolve& prepared)
+{
+    if (name.size() < 2) return std::nullopt;
+    const char sign = name.back();
+    if (sign != '+' && sign != '-') return std::nullopt;
+    const std::string node(name.data(), name.size() - 1);
+    if (node == "_trash") return std::nullopt;
+    const auto found = prepared.node_by_name.find(node);
+    if (found == prepared.node_by_name.end()) return std::nullopt;
+    return EndpointKey{found->second, static_cast<std::uint8_t>(sign == '-' ? 1 : 0)};
+}
+
+OutputSnarl makeOutputSnarl(std::vector<std::string> names,
+                            const PreparedBlockSolve& prepared)
+{
+    canonicalizeOutputSnarl(names);
+    OutputSnarl snarl;
+    snarl.names = std::move(names);
+    snarl.endpoints.reserve(snarl.names.size());
+    for (const auto& name : snarl.names) {
+        snarl.endpoints.push_back(resolveOutputEndpoint(name, prepared));
+    }
+    return snarl;
+}
+
+OutputSnarl makeOutputSnarl(const PreparedSnarl& snarl)
+{
+    OutputSnarl output;
+    output.names = snarl.names;
+    output.endpoints.reserve(snarl.endpoints.size());
+    for (const auto& endpoint : snarl.endpoints) output.endpoints.push_back(endpoint);
+    return output;
+}
+
+void addUniqueNeighbor(
+    std::unordered_map<EndpointKey, NeighborState, EndpointKeyHash>& neighbors,
+    const EndpointKey& endpoint,
+    std::uint64_t node)
+{
+    auto& state = neighbors[endpoint];
+    if (!state.seen) {
+        state.node = node;
+        state.seen = true;
+    }
+    else if (state.node != node) {
+        state.multiple = true;
+    }
+}
+
+std::unordered_map<EndpointKey, NeighborState, EndpointKeyHash>
+findUniqueBlockNeighbors(
+    const spqr_partition_index::Reader& reader,
+    const std::string& bundle_path,
+    const std::vector<std::string>& payload_paths,
+    const PreparedBlockSolve& prepared,
+    const std::vector<OutputSnarl>& snarls)
+{
+    std::unordered_set<EndpointKey, EndpointKeyHash> wanted;
+    for (const auto& snarl : snarls) {
+        for (const auto& endpoint : snarl.endpoints) {
+            if (endpoint) wanted.insert(*endpoint);
+        }
+    }
+    if (wanted.empty()) return {};
+
+    std::unordered_map<EndpointKey, NeighborState, EndpointKeyHash> neighbors;
+    neighbors.reserve(wanted.size());
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> trash_neighbors;
+    std::vector<DeferredNeighbor> deferred;
+
+    for (std::size_t shard_number = 0; shard_number < reader.shards().size(); ++shard_number) {
+        if (prepared.block_shards[shard_number] == 0) continue;
+        LoadedShard shard = loadShard(bundle_path,
+                                      reader.shards()[shard_number],
+                                      payload_paths[shard_number]);
+        std::vector<std::uint8_t> is_trash(shard.mapping.size(), 0);
+        for (std::size_t node = 0; node < shard.mapping.size(); ++node) {
+            is_trash[node] = nodeName(shard.index, static_cast<std::uint32_t>(node)) == "_trash";
+        }
+
+        for (std::size_t edge = 0; edge < shard.index.graph_edges.size(); ++edge) {
+            const auto endpoints = shard.index.graph_edges[edge];
+            if (endpoints.src >= shard.mapping.size() || endpoints.dst >= shard.mapping.size()) {
+                throw std::runtime_error("partitioned shard edge is outside its node table");
+            }
+            const std::uint64_t source = shard.mapping[endpoints.src];
+            const std::uint64_t target = shard.mapping[endpoints.dst];
+            if (is_trash[endpoints.src]) trash_neighbors[source].push_back(target);
+            if (is_trash[endpoints.dst]) trash_neighbors[target].push_back(source);
+
+            const EndpointKey source_key{
+                source,
+                endpointSign(sourceType(shard.index.graph_edge_type_pairs[edge]))};
+            const EndpointKey target_key{
+                target,
+                endpointSign(targetType(shard.index.graph_edge_type_pairs[edge]))};
+            auto add_endpoint = [&](const EndpointKey& endpoint,
+                                    std::uint64_t other,
+                                    bool other_is_trash) {
+                if (wanted.find(endpoint) == wanted.end()) return;
+                if (other_is_trash) deferred.push_back({endpoint, other});
+                else addUniqueNeighbor(neighbors, endpoint, other);
+            };
+            add_endpoint(source_key, target, is_trash[endpoints.dst] != 0);
+            add_endpoint(target_key, source, is_trash[endpoints.src] != 0);
+        }
+    }
+
+    for (const auto& item : deferred) {
+        const auto found = trash_neighbors.find(item.trash);
+        if (found == trash_neighbors.end()) continue;
+        for (const std::uint64_t neighbor : found->second) {
+            if (neighbor != item.endpoint.node) {
+                addUniqueNeighbor(neighbors, item.endpoint, neighbor);
+            }
+        }
+    }
+    return neighbors;
+}
+
+bool isTrivialPair(
+    const std::optional<EndpointKey>& left,
+    const std::optional<EndpointKey>& right,
+    const std::unordered_map<EndpointKey, NeighborState, EndpointKeyHash>& neighbors)
+{
+    if (!left || !right) return false;
+    const auto left_neighbor = neighbors.find(*left);
+    if (left_neighbor == neighbors.end() || !left_neighbor->second.seen ||
+        left_neighbor->second.multiple || left_neighbor->second.node != right->node) {
+        return false;
+    }
+    const auto right_neighbor = neighbors.find(*right);
+    return right_neighbor != neighbors.end() && right_neighbor->second.seen &&
+        !right_neighbor->second.multiple &&
+        right_neighbor->second.node == left->node;
+}
+
+std::vector<std::pair<std::string, std::string>> collectBlockPairs(
+    const spqr_partition_index::Reader& reader,
+    const std::string& bundle_path,
+    const std::vector<std::string>& payload_paths,
+    const PreparedBlockSolve& prepared,
+    const std::vector<OutputSnarl>& snarls)
+{
+    const auto neighbors = findUniqueBlockNeighbors(
+        reader, bundle_path, payload_paths, prepared, snarls);
+    std::set<std::pair<std::string, std::string>> pairs;
+    for (const auto& snarl : snarls) {
+        for (std::size_t left = 0; left < snarl.names.size(); ++left) {
+            for (std::size_t right = left + 1; right < snarl.names.size(); ++right) {
+                if (isTrivialPair(snarl.endpoints[left], snarl.endpoints[right], neighbors)) {
+                    continue;
+                }
+                std::pair<std::string, std::string> pair{
+                    snarl.names[left], snarl.names[right]};
+                if (pair.second < pair.first) std::swap(pair.first, pair.second);
+                pairs.insert(std::move(pair));
+            }
+        }
+    }
+    return {pairs.begin(), pairs.end()};
+}
+
+std::vector<std::string> readCountedShardOutput(const std::string& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot read partitioned shard output");
+    std::string text((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+    const std::size_t header_end = text.find('\n');
+    if (header_end == std::string::npos) {
+        throw std::runtime_error("partitioned shard output has no record count");
+    }
+    const std::string_view header(text.data(), header_end);
+    std::uint64_t count = 0;
+    const auto parsed = std::from_chars(header.data(), header.data() + header.size(), count);
+    if (parsed.ec != std::errc() || parsed.ptr != header.data() + header.size()) {
+        throw std::runtime_error("partitioned shard output has an invalid record count");
+    }
+
+    std::vector<std::string> records;
+    if (count > std::numeric_limits<std::size_t>::max()) {
+        throw std::runtime_error("partitioned shard output has too many records");
+    }
+    records.reserve(static_cast<std::size_t>(count));
+    std::size_t begin = header_end + 1;
+    while (begin < text.size()) {
+        const std::size_t end = text.find('\n', begin);
+        const std::size_t length = (end == std::string::npos ? text.size() : end) - begin;
+        if (length != 0) records.emplace_back(text, begin, length);
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    if (records.size() != count) {
+        throw std::runtime_error("partitioned shard output count does not match its records");
+    }
+    return records;
+}
+
+}
+
+static void runPartitionedSpqrInput(int argc,
+                                    char **argv,
+                                    const std::string& index_path)
+{
+    auto &C = ctx();
+    if (hasBlockShardContext()) {
+        throw std::runtime_error("block shard context is only valid in an internal worker");
+    }
+    spqr_partition_index::Reader reader(index_path);
+    reader.validate();
+    const auto manifest = partitioned_snarls::readBlockCutManifest(reader, index_path);
+    if (manifest && C.bubbleType != Context::BubbleType::SNARL) {
+        throw std::runtime_error(
+            "partitioned block shards currently support global recomposition for snarls only");
+    }
+    if (manifest && C.compactOutputChains) {
+        throw std::runtime_error(
+            "--compact-output-chains is not available with partitioned block shards");
+    }
+
+    const char *tmp = std::getenv("TMPDIR");
+    std::string dir = (tmp != nullptr && *tmp != '\0') ? tmp : "/tmp";
+    if (!dir.empty() && dir.back() != '/') dir.push_back('/');
+    dir += "bubblefinder_spqri_XXXXXX";
+    std::vector<char> name(dir.begin(), dir.end());
+    name.push_back('\0');
+    if (::mkdtemp(name.data()) == nullptr) {
+        throw std::runtime_error("cannot create temporary directory for partitioned .spqri");
+    }
+    dir.assign(name.data());
+
+    struct Cleanup {
+        std::string dir;
+        std::size_t count;
+        ~Cleanup()
+        {
+            for (std::size_t i = 0; i < count; ++i) {
+                std::remove((dir + "/input_" + std::to_string(i) + ".spqri").c_str());
+                std::remove((dir + "/output_" + std::to_string(i)).c_str());
+                std::remove((dir + "/context_" + std::to_string(i)).c_str());
+            }
+            ::rmdir(dir.c_str());
+        }
+    } cleanup{dir, reader.shards().size()};
+
+    const std::size_t shard_count = reader.shards().size();
+    const std::size_t workers = std::max<std::size_t>(
+        1, std::min<std::size_t>(
+               shard_count,
+               std::max<unsigned>(1, static_cast<unsigned>(
+                   std::sqrt(static_cast<double>(C.threads))))));
+    const unsigned child_threads =
+        std::max<unsigned>(1, C.threads / static_cast<unsigned>(workers));
+
+    std::vector<std::string> payload_paths(shard_count);
+    std::atomic<std::size_t> next_payload{0};
+    std::exception_ptr payload_error;
+    std::mutex payload_error_mutex;
+    std::vector<std::thread> extractors;
+    extractors.reserve(workers);
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        extractors.emplace_back([&]() {
+            try {
+                while (true) {
+                    const std::size_t shard = next_payload.fetch_add(1);
+                    if (shard >= shard_count) break;
+                    payload_paths[shard] =
+                        dir + "/input_" + std::to_string(shard) + ".spqri";
+                    std::ofstream out(payload_paths[shard], std::ios::binary);
+                    if (!out) {
+                        throw std::runtime_error("cannot create temporary .spqri shard");
+                    }
+                    reader.copy_payload(shard, out);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(payload_error_mutex);
+                if (!payload_error) payload_error = std::current_exception();
+                next_payload.store(shard_count);
+            }
+        });
+    }
+    for (auto& extractor : extractors) extractor.join();
+    if (payload_error) std::rethrow_exception(payload_error);
+
+    std::optional<partitioned_snarls::PreparedBlockSolve> block_solve;
+    if (manifest) {
+        block_solve.emplace(partitioned_snarls::prepareBlockSolve(
+            reader, *manifest, index_path, payload_paths, dir));
+    }
+
+    std::atomic<std::size_t> next{0};
+    std::atomic<int> failed{0};
+    std::vector<std::thread> pool;
+    pool.reserve(workers);
+
+    std::vector<std::string> child_environment_storage;
+    for (char **entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        static constexpr char selection[] = "BF_FORCE_PARTITIONED_SPQRI=";
+        if (std::strncmp(*entry, selection, sizeof(selection) - 1) != 0) {
+            child_environment_storage.emplace_back(*entry);
+        }
+    }
+    child_environment_storage.emplace_back("BF_FORCE_PARTITIONED_SPQRI=0");
+    std::vector<char *> child_environment;
+    child_environment.reserve(child_environment_storage.size() + 1);
+    for (auto& entry : child_environment_storage) {
+        child_environment.push_back(entry.data());
+    }
+    child_environment.push_back(nullptr);
+
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        pool.emplace_back([&, child_threads]() {
+            while (failed.load(std::memory_order_relaxed) == 0) {
+                const std::size_t shard = next.fetch_add(1, std::memory_order_relaxed);
+                if (shard >= shard_count) break;
+
+                std::vector<std::string> args;
+                args.reserve(static_cast<std::size_t>(argc) + 5);
+                bool has_output = false;
+                bool has_threads = false;
+                bool has_trivial = false;
+                for (int i = 0; i < argc; ++i) {
+                    if (std::strcmp(argv[i], "--gfa") == 0 ||
+                        std::strcmp(argv[i], "--gfa-directed") == 0 ||
+                        std::strcmp(argv[i], "--graph") == 0) {
+                        continue;
+                    }
+                    if (std::strcmp(argv[i], "--force-partitioned-spqri") == 0) {
+                        continue;
+                    }
+                    if (std::strcmp(argv[i], "--partitioned-spqri-workers") == 0) {
+                        if (++i >= argc) {
+                            failed.store(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        continue;
+                    }
+                    if (std::strcmp(argv[i], "--internal-block-shard-context") == 0) {
+                        if (++i >= argc) {
+                            failed.store(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        continue;
+                    }
+                    args.emplace_back(argv[i]);
+                    if (args.back() == "-g" && i + 1 < argc) {
+                        args.emplace_back(payload_paths[shard]);
+                        ++i;
+                    } else if (args.back() == "-o" && i + 1 < argc) {
+                        args.emplace_back(
+                            dir + "/output_" + std::to_string(shard));
+                        has_output = true;
+                        ++i;
+                    } else if (args.back() == "-j" && i + 1 < argc) {
+                        args.emplace_back(std::to_string(child_threads));
+                        has_threads = true;
+                        ++i;
+                    } else if (args.back() == "-T" ||
+                               args.back() == "--include-trivial") {
+                        has_trivial = true;
+                    }
+                }
+                if (failed.load(std::memory_order_relaxed) != 0) break;
+                if (!has_output) {
+                    args.emplace_back("-o");
+                    args.emplace_back(dir + "/output_" + std::to_string(shard));
+                }
+                if (!has_threads) {
+                    args.emplace_back("-j");
+                    args.emplace_back(std::to_string(child_threads));
+                }
+                if (block_solve && block_solve->block_shards[shard] != 0) {
+                    if (!has_trivial) args.emplace_back("-T");
+                    args.emplace_back("--internal-block-shard-context");
+                    args.emplace_back(block_solve->context_paths[shard]);
+                }
+
+                std::vector<char *> raw;
+                raw.reserve(args.size() + 1);
+                for (auto &arg : args) raw.push_back(arg.data());
+                raw.push_back(nullptr);
+
+                pid_t pid = 0;
+                if (::posix_spawnp(&pid, raw[0], nullptr, nullptr,
+                                   raw.data(), child_environment.data()) != 0) {
+                    failed.store(1, std::memory_order_relaxed);
+                    break;
+                }
+                int status = 0;
+                if (::waitpid(pid, &status, 0) < 0 ||
+                    !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    failed.store(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto &worker : pool) worker.join();
+    if (failed.load(std::memory_order_relaxed) != 0) {
+        throw std::runtime_error("a partitioned .spqri shard failed");
+    }
+
+    std::ofstream output_file;
+    std::ostream *output = &std::cout;
+    if (!C.outputPath.empty()) {
+        output_file.open(C.outputPath, std::ios::binary);
+        if (!output_file) throw std::runtime_error("cannot create partitioned output");
+        output = &output_file;
+    }
+
+    if (block_solve) {
+        std::vector<partitioned_snarls::OutputSnarl> block_snarls;
+        std::vector<std::string> other_records;
+        for (std::size_t shard = 0; shard < shard_count; ++shard) {
+            const auto records = partitioned_snarls::readCountedShardOutput(
+                dir + "/output_" + std::to_string(shard));
+            if (block_solve->block_shards[shard] == 0) {
+                other_records.insert(other_records.end(), records.begin(), records.end());
+                continue;
+            }
+            for (const auto& record : records) {
+                block_snarls.push_back(partitioned_snarls::makeOutputSnarl(
+                    partitioned_snarls::splitOutputRecord(record), *block_solve));
+            }
+        }
+        for (const auto& snarl : block_solve->cut_snarls) {
+            block_snarls.push_back(partitioned_snarls::makeOutputSnarl(snarl));
+        }
+
+        if (C.includeTrivial) {
+            std::set<std::vector<std::string>> snarls;
+            for (const auto& record : other_records) {
+                auto names = partitioned_snarls::splitOutputRecord(record);
+                partitioned_snarls::canonicalizeOutputSnarl(names);
+                snarls.insert(std::move(names));
+            }
+            for (const auto& snarl : block_snarls) snarls.insert(snarl.names);
+            *output << snarls.size() << '\n';
+            for (const auto& snarl : snarls) {
+                for (std::size_t i = 0; i < snarl.size(); ++i) {
+                    if (i != 0) *output << ' ';
+                    *output << snarl[i];
+                }
+                *output << '\n';
+            }
+        }
+        else {
+            const auto pairs = partitioned_snarls::collectBlockPairs(
+                reader, index_path, payload_paths, *block_solve, block_snarls);
+            *output << other_records.size() + pairs.size() << '\n';
+            for (const auto& record : other_records) *output << record << '\n';
+            for (const auto& pair : pairs) {
+                *output << pair.first << ' ' << pair.second << '\n';
+            }
+        }
+    }
+    else {
+        std::vector<std::vector<std::string>> records(shard_count);
+        std::uint64_t total = 0;
+        for (std::size_t shard = 0; shard < shard_count; ++shard) {
+            records[shard] = partitioned_snarls::readCountedShardOutput(
+                dir + "/output_" + std::to_string(shard));
+            total += records[shard].size();
+        }
+        *output << total << '\n';
+        for (const auto& shard_records : records) {
+            for (const auto& record : shard_records) *output << record << '\n';
+        }
+    }
+    if (!*output) throw std::runtime_error("cannot write partitioned output");
+}
+
+static bool runWideGfaInput(int argc, char **argv)
+{
+    auto& C = ctx();
+    const bool is_gfa =
+        C.inputFormat == Context::InputFormat::Gfa ||
+        C.inputFormat == Context::InputFormat::GfaDirected;
+    if (C.forcePartitionedSpqri) {
+        if (!is_gfa || C.compression != Context::Compression::None ||
+            spqr_index::detail::ends_with(C.graphPath, ".gbz") ||
+            C.spqrTreeView != spqr_index::graph_profile_raw ||
+            C.spqrHaplotypes) {
+            throw std::runtime_error(
+                "invalid forced partitioned .spqri configuration");
+        }
+    } else if (!is_gfa || C.compression != Context::Compression::None ||
+               spqr_index::detail::ends_with(C.graphPath, ".gbz")) {
+        return false;
+    }
+
+    std::optional<gfa_wide::Graph> wide_graph;
+    if (!C.forcePartitionedSpqri) {
+        wide_graph = gfa_wide::read_mmap_if_wide(C.graphPath, C.threads);
+        if (!wide_graph) return false;
+    }
+    const auto build_partitioned = [&](const std::string& output_path) {
+        if (C.forcePartitionedSpqri) {
+            const std::uint32_t max_component_workers =
+                C.partitionedSpqriWorkers == 0
+                    ? std::min<std::uint32_t>(
+                          8, std::max<std::uint32_t>(1, C.threads))
+                    : C.partitionedSpqriWorkers;
+            std::cerr << "[spqri] forced component-partitioned construction for "
+                      << C.graphPath << "; max concurrent components "
+                      << max_component_workers << '\n';
+            spqr_index::build_partitioned_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers);
+        } else {
+            spqr_index::build_partitioned_spqri(
+                *wide_graph, output_path, C.threads);
+        }
+    };
+
+    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
+        if (C.outputPath.empty() ||
+            !spqr_index::detail::ends_with(C.outputPath, ".spqri")) {
+            throw std::runtime_error(
+                "a GFA with wide ids needs partitioned .spqri output");
+        }
+        if (C.spqrTreeView != spqr_index::graph_profile_raw) {
+            throw std::runtime_error(
+                "partitioned wide GFA input currently supports the raw SPQR profile");
+        }
+        build_partitioned(C.outputPath);
+        return true;
+    }
+    if (!C.spqrIndexPath.empty()) {
+        throw std::runtime_error(
+            "--spqr-index cannot be combined with a wide GFA input");
+    }
+
+    const char* tmp = std::getenv("TMPDIR");
+    std::string path = (tmp != nullptr && *tmp != '\0') ? tmp : "/tmp";
+    if (!path.empty() && path.back() != '/') path.push_back('/');
+    path += "bubblefinder_wide_XXXXXX";
+    std::vector<char> pattern(path.begin(), path.end());
+    pattern.push_back('\0');
+    const int fd = ::mkstemp(pattern.data());
+    if (fd < 0) throw std::runtime_error("cannot create temporary wide .spqri");
+    ::close(fd);
+    path.assign(pattern.data());
+    struct RemoveFile {
+        std::string path;
+        ~RemoveFile() { std::remove(path.c_str()); }
+    } remove_file{path};
+
+    build_partitioned(path);
+    runPartitionedSpqrInput(argc, argv, path);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     try
@@ -20573,6 +22338,11 @@ int main(int argc, char **argv)
         logger::init();
 
         readArgs(argc, argv);
+        ::spqr_set_thread_count(ctx().threads);
+
+        if (ctx().bubbleType == Context::BubbleType::SNARL) {
+            ::spqr_set_canonicalize_root_enabled(ctx().skipCanonicalizeRoot ? 0 : 1);
+        }
 
         std::string err;
 
@@ -20585,7 +22355,9 @@ int main(int argc, char **argv)
                 return 1;
             }
 
-            if (!outputParentDirWritable(ctx().outputPath, err))
+            if (!outputTargetWritable(ctx().outputPath,
+                                      false,
+                                      err))
             {
                 std::cerr << "Error: cannot write output file '"
                           << ctx().outputPath << "': "
@@ -20602,6 +22374,47 @@ int main(int argc, char **argv)
                               << err << "\n";
                     return 1;
                 }
+            }
+
+            const bool allowedSpqrIndexInPlace =
+                ctx().bubbleType == Context::BubbleType::SPQR_INDEX &&
+                ctx().compression == Context::Compression::None &&
+                sameInputFile(ctx().graphPath, ctx().outputPath);
+            const auto rejectAlias = [](const std::string& leftLabel,
+                                        const std::string& left,
+                                        const std::string& rightLabel,
+                                        const std::string& right) {
+                if (left.empty() || right.empty() || !sameInputFile(left, right)) {
+                    return false;
+                }
+                std::cerr << "Error: " << leftLabel << " '" << left
+                          << "' aliases " << rightLabel << " '" << right
+                          << "'.\n";
+                return true;
+            };
+
+            if (!allowedSpqrIndexInPlace &&
+                rejectAlias("output file", ctx().outputPath,
+                            "input graph file", ctx().graphPath))
+            {
+                return 1;
+            }
+            if (!ctx().spqrIndexPath.empty() &&
+                rejectAlias("output file", ctx().outputPath,
+                            "optional SPQR index", ctx().spqrIndexPath))
+            {
+                return 1;
+            }
+            if (ctx().clsdTrees &&
+                (rejectAlias("CLSD trees file", ctx().clsdTreesPath,
+                             "input graph file", ctx().graphPath) ||
+                 (!ctx().spqrIndexPath.empty() &&
+                  rejectAlias("CLSD trees file", ctx().clsdTreesPath,
+                              "optional SPQR index", ctx().spqrIndexPath)) ||
+                 rejectAlias("CLSD trees file", ctx().clsdTreesPath,
+                             "output file", ctx().outputPath)))
+            {
+                return 1;
             }
         }
 
@@ -20621,12 +22434,56 @@ int main(int argc, char **argv)
         fastSuccessfulExit(0);
     }
 
+    if (ctx().inputFormat == Context::InputFormat::SpqrIndex &&
+        spqr_partition_index::is_partitioned(ctx().graphPath))
+    {
+        runPartitionedSpqrInput(argc, argv, ctx().graphPath);
+        fastSuccessfulExit(0);
+    }
+
+    if (runWideGfaInput(argc, argv))
+    {
+        fastSuccessfulExit(0);
+    }
+
     maybeLoadOptionalSpqrIndex();
 
     {
         MARK_SCOPE_MEM("io/read_graph");
         PROFILE_BLOCK("Graph reading");
-        ::GraphIO::readGraph();
+
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        if (std::getenv("BF_DIAGNOSTIC_WIDE_SNARLS") != nullptr) {
+            const auto& options = ctx();
+            if (options.bubbleType != Context::BubbleType::SNARL ||
+                options.inputFormat != Context::InputFormat::Gfa ||
+                options.compression != Context::Compression::None ||
+                options.forcePartitionedSpqri || !options.spqrIndexPath.empty()) {
+                throw std::logic_error("bounded wide snarl seam requires plain GFA snarls");
+            }
+            std::vector<std::uint64_t> legacy_order;
+            wide_graph = options.spCompressMode == Context::SpCompressMode::On && options.threads == 1u
+                ? gfa_wide::read_mmap_with_legacy_order(options.graphPath, legacy_order, 1)
+                : gfa_wide::read_mmap(options.graphPath, options.threads);
+            if (wide_graph->node_count() > 32u || wide_graph->edge_count() > 256u) {
+                throw std::logic_error("wide snarl diagnostic exceeds bounded fixture size");
+            }
+            std::cerr << "[diagnostic] bounded standalone wide snarls route\n";
+        } else
+#endif
+        wide_graph = ::GraphIO::readGraphDynamic();
+    }
+    bubblefinder::stats::query_endpoint_read_ready(
+        "dispatch-route-probes-optional-index-loading-and-GraphIO-readGraphDynamic");
+    if (wide_graph) {
+        if (bfcore::native_metrics::active()) {
+            bfcore::native_metrics::begin_solve();
+        }
+        runWideGraphInput(*wide_graph);
+        if (bfcore::native_metrics::active()) {
+            bfcore::native_metrics::publish_success();
+        }
+        successful_exit();
     }
 
     {

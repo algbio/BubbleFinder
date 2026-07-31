@@ -1,6 +1,12 @@
+// Loads graphs and SPQR indexes and prepares them for bubble searches.
 #include "graph_io.hpp"
+#include "snarl_clique_cover.hpp"
+#include "util/run_reports.hpp"
+#include "util/safe_files.hpp"
 #include "util/context.hpp"
 #include "util/graph_index.hpp"
+#include "util/spqr_partition_index.hpp"
+#include "util/certificates.hpp"
 #include "util/timer.hpp"
 #include "util/logger.hpp"
 #include "util/profiling_macros.hpp"
@@ -307,9 +313,27 @@ bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal)
 
 bool useCompactSnarlNameTables(const Context &C)
 {
-    return C.bubbleType == Context::BubbleType::SNARL &&
-           C.includeTrivial &&
-           C.spCompressMode == Context::SpCompressMode::MacroDirect;
+    if (C.blockShardContext) {
+        return false;
+    }
+    if (bfcore::native_metrics::active()) {
+        return false;
+    }
+    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
+        return !C.retainSpqrReadyState &&
+               (C.explicitBinarySpqriOutput ||
+                spqr_index::detail::ends_with_case_insensitive(
+                    C.outputPath, ".spqri")) &&
+               spqr_index::graph_profile_is_raw(C.spqrTreeView);
+    }
+    if (C.bubbleType != Context::BubbleType::SNARL) {
+        return false;
+    }
+    if (C.spCompressMode == Context::SpCompressMode::MacroDirect) {
+        return C.includeTrivial;
+    }
+    return C.spCompressMode == Context::SpCompressMode::Off ||
+           C.spCompressMode == Context::SpCompressMode::On;
 }
 
 bool useCompactSuperbubbleNameTables(const Context &C,
@@ -1689,10 +1713,10 @@ void readSpqrIndexGraph()
     loadOptions.skip_macro_tree_cache = true;
     loadOptions.graph_only =
         C.bubbleType == Context::BubbleType::SNARL &&
-        !keepDirectInputIndex;
+        !snarlDirectInputIndex;
     loadOptions.load_graph_components =
         C.bubbleType == Context::BubbleType::SNARL;
-    loadOptions.load_haplotypes = C.spqrHaplotypes;
+    loadOptions.load_snarl_ready = snarlDirectInputIndex;
     if (C.bubbleType == Context::BubbleType::SUPERBUBBLE)
     {
         loadOptions.eager_block_hash_lookup = true;
@@ -1704,6 +1728,9 @@ void readSpqrIndexGraph()
 
     auto loaded = std::make_unique<spqr_index::IndexedSpqrTree>(
         spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
+
+    const std::string loadedProfile =
+        spqr_index::canonical_graph_profile(loaded->graph_view);
     C.spqrIndexInputLoaded = true;
     C.spqrIndexInputGraphView =
         spqr_index::canonical_graph_profile(loaded->graph_view);
@@ -1860,7 +1887,13 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
             C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
             spqr_index::detail::ends_with(C.outputPath, ".spqri");
         logger::info("GBZ parser: reading '{}'", path);
-        auto bg = GBZParser::parse_file(path, threads, load_haplotypes);
+        auto parsed = GBZParser::parse_dynamic_file(path, threads);
+        if (auto* wide = std::get_if<gfa_wide::Graph>(&parsed)) {
+            logger::info("GBZ parser: {} segments, {} links",
+                         wide->node_count(), wide->edge_count());
+            return std::move(*wide);
+        }
+        bg = std::get<BiGraph>(std::move(parsed));
         logger::info("GBZ parser: {} segments, {} links", bg.n_nodes, bg.links.size());
         return bg;
     }
@@ -1876,35 +1909,6 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
 void readGFA()
 {
     auto &C = ctx();
-    if (C.graphPath.empty())
-        throw std::runtime_error("GFA input needs -g <file>");
-
-    auto bg = parse_graph_input(C.graphPath, (int)C.threads);
-    C.inputHaplotypePaths.clear();
-    C.inputHaplotypeSteps.clear();
-    if (bg.n_nodes == 0) { logger::info("Empty graph"); return; }
-    if (!bg.haplotype_paths.empty()) {
-        C.inputHaplotypePaths.reserve(bg.haplotype_paths.size());
-        for (auto &path_rec : bg.haplotype_paths) {
-            InputHaplotypePath rec;
-            rec.name = std::move(path_rec.name);
-            rec.sample = std::move(path_rec.sample);
-            rec.locus = std::move(path_rec.locus);
-            rec.haplotype = path_rec.haplotype;
-            rec.phase_block = path_rec.phase_block;
-            rec.sense = path_rec.sense;
-            rec.step_begin = path_rec.step_begin;
-            rec.step_end = path_rec.step_end;
-            C.inputHaplotypePaths.push_back(std::move(rec));
-        }
-        C.inputHaplotypeSteps.reserve(bg.haplotype_steps.size());
-        for (const auto &step : bg.haplotype_steps) {
-            C.inputHaplotypeSteps.push_back({step.node, step.is_reverse});
-        }
-        std::vector<BiHaplotypePath>().swap(bg.haplotype_paths);
-        std::vector<BiHaplotypeStep>().swap(bg.haplotype_steps);
-    }
-
     switch (C.bubbleType) {
         case Context::BubbleType::ULTRABUBBLE:
             if (C.doubledUltrabubbles) {
@@ -1935,6 +1939,54 @@ void readGFA()
             break;
     }
 
+static std::optional<gfa_wide::Graph> readGfaDynamic()
+{
+    auto &C = ctx();
+    if (C.graphPath.empty())
+        throw std::runtime_error("GFA input needs -g <file>");
+
+    BiGraph bg;
+    const bool is_gbz =
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.gz") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.bgz") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.bz2") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.xz");
+    const bool materialize =
+        C.compression == Context::Compression::Bzip2 ||
+        C.compression == Context::Compression::Xz ||
+        (is_gbz && C.compression != Context::Compression::None);
+    std::string temporary_path;
+    const std::string* input_path = &C.graphPath;
+    Context::Compression compression = C.compression;
+    if (materialize) {
+        temporary_path = decompressInputToTempFile(C.graphPath, C.compression);
+        input_path = &temporary_path;
+        compression = Context::Compression::None;
+    }
+    struct RemoveTemporaryInput {
+        std::string* path;
+        ~RemoveTemporaryInput() { if (path != nullptr) std::remove(path->c_str()); }
+    } remove_temporary{temporary_path.empty() ? nullptr : &temporary_path};
+    bool direct_snarl_graph_built = false;
+    if (auto wide = parse_graph_input(
+            *input_path, (int)C.threads, bg, direct_snarl_graph_built,
+            is_gbz, compression)) {
+        if (bfcore::native_metrics::active())
+            bfcore::metrics_topology::record(*wide);
+        return wide;
+    }
+    if (direct_snarl_graph_built) {
+        logger::info("spqr-rust graph built: {} nodes, {} edges",
+                     C.G.numberOfNodes(), C.G.numberOfEdges());
+        return std::nullopt;
+    }
+    if (bfcore::native_metrics::active())
+        bfcore::metrics_topology::record(bg);
+    if (bg.n_nodes == 0) { logger::info("Empty graph"); return std::nullopt; }
+    buildGfaGraph(bg);
+
+    if (C.bubbleType != Context::BubbleType::ULTRABUBBLE || C.doubledUltrabubbles) {
     logger::info("spqr-rust graph built: {} nodes, {} edges", C.G.numberOfNodes(), C.G.numberOfEdges());
 }
 
@@ -3049,6 +3101,78 @@ void appendFallbackStringSnarlsToFastPairs(Context &C)
     C.snarls.clear();
 }
 
+// Each snarl in the text output is a clique of endpoints. Never expand a clique into pairs just to filter it
+void prepareFastSnarlCliqueFactors(
+    const FastSnarlOutputTables& tables,
+    std::vector<FastPairKey>& pairs,
+    std::vector<std::vector<FastEndpointKey>>& cliques, bool filter_trivial)
+{
+    for (auto& clique : cliques) {
+        std::sort(clique.begin(), clique.end());
+        clique.erase(std::unique(clique.begin(), clique.end()), clique.end());
+    }
+    cliques.erase(std::remove_if(cliques.begin(),cliques.end(),
+        [](const auto& c){return c.size()<2;}),cliques.end());
+    std::sort(cliques.begin(),cliques.end());
+    cliques.erase(std::unique(cliques.begin(),cliques.end()),cliques.end());
+    if (!pairs.empty() && !cliques.empty()) {
+        if (cliques.size()>std::numeric_limits<std::uint32_t>::max())
+            throw std::overflow_error("snarl clique count overflow");
+        std::size_t memberships=0;
+        for (const auto& c:cliques) {
+            if(c.size()>std::numeric_limits<std::size_t>::max()-memberships)
+                throw std::overflow_error("snarl clique membership overflow");
+            memberships+=c.size();
+        }
+        std::vector<std::uint64_t> incidence;
+        incidence.reserve(memberships);
+        for(std::size_t id=0;id<cliques.size();++id)
+            for(auto v:cliques[id])incidence.push_back((std::uint64_t{v}<<32)|id);
+        std::sort(incidence.begin(),incidence.end());
+        auto range=[&](std::uint32_t v) {
+            const auto lo=std::uint64_t{v}<<32;
+            return std::make_pair(std::lower_bound(incidence.begin(),incidence.end(),lo),
+                std::upper_bound(incidence.begin(),incidence.end(),lo|0xffffffffu));
+        };
+        pairs.erase(std::remove_if(pairs.begin(),pairs.end(),[&](FastPairKey key) {
+            if(filter_trivial && fastPairIsTrivial(tables,key))return true;
+            const auto a=std::uint32_t(key>>32), b=std::uint32_t(key);
+            if(a==b)return false;
+            auto x=range(a),y=range(b);
+            if(x.second-x.first>y.second-y.first)std::swap(x,y);
+            for(auto it=x.first;it!=x.second;++it) {
+                const auto id=std::uint32_t(*it);
+                if(std::binary_search(y.first,y.second,
+                    (*y.first&0xffffffff00000000ull)|id))return true;
+            }
+            return false;
+        }),pairs.end());
+    }
+    std::vector<std::vector<FastEndpointKey>> factors;
+    factors.reserve(cliques.size());
+    for(auto& clique:cliques) {
+        std::vector<std::pair<std::uint32_t,std::uint32_t>> exclusions;
+        if(filter_trivial) for(std::size_t i=0;i<clique.size();++i) {
+            const auto a=clique[i], raw=a>>1;
+            if(raw>=tables.unique_plus.size())continue;
+            const auto neighbor=(a&1u)?tables.unique_minus[raw]:tables.unique_plus[raw];
+            if(neighbor<0)continue;
+            for(std::uint32_t sign=0;sign<2;++sign) {
+                const auto b=(std::uint32_t(neighbor)<<1)|sign;
+                if(b<=a || !fastPairIsTrivial(tables,(std::uint64_t{a}<<32)|b))continue;
+                const auto found=std::lower_bound(clique.begin(),clique.end(),b);
+                if(found!=clique.end() && *found==b)
+                    exclusions.emplace_back(static_cast<std::uint32_t>(i),
+                        static_cast<std::uint32_t>(found-clique.begin()));
+            }
+        }
+        if(exclusions.empty())factors.push_back(std::move(clique));
+        else bubblefinder::io_detail::emit_nontrivial_clique_cover(clique,std::move(exclusions),
+            [&](auto factor){factors.push_back(std::move(factor));});
+    }
+    cliques.swap(factors);
+}
+
 void writeFastSnarlPairs(std::ostream &out, Context &C)
 {
     appendFallbackStringSnarlsToFastPairs(C);
@@ -3057,7 +3181,8 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
     auto tables = buildFastSnarlOutputTables(C, filter_trivial);
     auto &pairs = C.fastSnarlPairs;
     auto &cliques = C.fastSnarlCliques;
-
+    if (!C.compactOutputChains)
+        prepareFastSnarlCliqueFactors(tables,pairs,cliques,filter_trivial);
     auto endpointLess = [&](FastEndpointKey a, FastEndpointKey b) {
         return fastEndpointKeyLess(tables, a, b);
     };
@@ -3083,8 +3208,12 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
     std::vector<FastPairKey> coveredPairs;
     std::vector<std::vector<FastEndpointKey>> outputCliques;
     std::vector<FastPairKey> cliquePairs;
+    const bool standardPairExpandedSnarls =
+        C.bubbleType == Context::BubbleType::SNARL &&
+        C.spCompressMode != Context::SpCompressMode::MacroDirect;
 
-    for (auto &clique : cliques) {
+    if (!C.compactOutputChains) outputCliques.swap(cliques);
+    else for (auto &clique : cliques) {
         cliquePairs.clear();
         cliquePairs.reserve(clique.size() * (clique.size() - 1) / 2);
         bool canCompact = true;
@@ -3789,6 +3918,67 @@ void writeSuperbubbles()
                 if (countMinus == 1) uniqueRealNbr[{static_cast<uint32_t>(u.idx), 1}] = nbrMinus;
             }
 
+
+            if (bfcore::native_metrics::active()) {
+                // Same rule here as for normal snarls. Never list every pair of a big clique
+                const auto visit = [&](auto&& emit) {
+                for (const auto& snarl : C.snarls) {
+                    auto endpoints = snarl;
+                    std::sort(endpoints.begin(), endpoints.end());
+                    endpoints.erase(std::unique(endpoints.begin(), endpoints.end()), endpoints.end());
+                    if (endpoints.size() < 2) continue;
+                    if (endpoints.size() > std::numeric_limits<std::uint32_t>::max())
+                        throw std::overflow_error("snarl clique local index overflow");
+                    std::vector<std::pair<std::uint64_t,std::uint32_t>> lookup;
+                    for (std::uint32_t i=0; i<endpoints.size(); ++i) {
+                        const auto& value=endpoints[i];
+                        if (value.size()<2 || (value.back()!='+' && value.back()!='-')) continue;
+                        const auto name=value.substr(0,value.size()-1);
+                        if (name=="_trash") continue;
+                        const auto found=C.name2node.find(name);
+                        if (found==C.name2node.end()) continue;
+                        const auto node=static_cast<std::uint64_t>(found->second.idx);
+                        lookup.emplace_back((node<<1)|(value.back()=='-'),i);
+                    }
+                    std::sort(lookup.begin(),lookup.end());
+                    std::vector<std::pair<std::uint32_t,std::uint32_t>> excluded;
+                    for (const auto& [side,i] : lookup) {
+                        if (side>=uniqueRealNbr.size() || uniqueRealNbr[side]==no_real_nbr) continue;
+                        for (std::uint64_t sign=0; sign<2; ++sign) {
+                            const auto target=(std::uint64_t{uniqueRealNbr[side]}<<1)|sign;
+                            const auto found=std::lower_bound(lookup.begin(),lookup.end(),
+                                std::make_pair(target,std::uint32_t{0}));
+                            if (found==lookup.end() || found->first!=target || i>=found->second) continue;
+                            if (target<uniqueRealNbr.size() && uniqueRealNbr[target]==(side>>1))
+                                excluded.emplace_back(i,found->second);
+                        }
+                    }
+                    bubblefinder::io_detail::emit_nontrivial_clique_cover(endpoints,std::move(excluded),emit);
+                }
+                };
+                // The output can't seek, so count records in a first pass and don't keep them in RAM
+                std::size_t records = 0;
+                visit([&](const auto&) {
+                    if (records==std::numeric_limits<std::size_t>::max())
+                        throw std::overflow_error("snarl clique record count overflow");
+                    ++records;
+                });
+                out << records << '\n';
+                std::size_t written=0;
+                visit([&](const auto& factor) {
+                            bfcore::native_metrics::record_scientific_clique(factor);
+                            for (std::size_t i=0;i<factor.size();++i) {
+                                if (i) out.put(' ');
+                                out.write(factor[i].data(),static_cast<std::streamsize>(factor[i].size()));
+                            }
+                            out.put('\n');
+                            if (!out) throw std::runtime_error("cannot write snarl clique record");
+                            ++written;
+                        });
+                if (!out || written!=records) throw std::runtime_error("cannot publish snarl clique count");
+                bfcore::native_metrics::finish_scientific_output(records);
+                return records;
+            }
 
             std::vector<std::pair<uint32_t, uint8_t>> snarl_nodes;
 

@@ -1,0 +1,1530 @@
+// Reads big GFA files with several threads and cuts the graph into parts, so a .spqri index can be built part
+// by part.
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <exception>
+#include <fcntl.h>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+
+#include "partitioned_input.hpp"
+
+namespace gfa_wide
+{
+    namespace
+    {
+
+        constexpr std::uint64_t no_component = std::numeric_limits<std::uint64_t>::max();
+
+        std::size_t as_size(std::uint64_t value, const char *what)
+        {
+            if (value > std::numeric_limits<std::size_t>::max())
+            {
+                throw std::overflow_error(what);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        std::uint64_t checked_add(std::uint64_t left, std::uint64_t right, const char *what)
+        {
+            if (right > std::numeric_limits<std::uint64_t>::max() - left)
+            {
+                throw std::overflow_error(what);
+            }
+            return left + right;
+        }
+
+        std::size_t worker_count(std::size_t work, std::uint32_t requested)
+        {
+            if (work == 0)
+                return 1;
+            std::size_t workers = requested;
+            if (workers == 0)
+            {
+                workers = std::thread::hardware_concurrency();
+            }
+            workers = std::max<std::size_t>(workers, 1);
+            return std::min(workers, work);
+        }
+
+        template <class Function>
+        void parallel_ranges(std::size_t count, std::uint32_t requested, Function &&function)
+        {
+            const std::size_t workers = worker_count(count, requested);
+            if (workers == 1)
+            {
+                if (count != 0)
+                    function(0, count);
+                return;
+            }
+
+            std::exception_ptr error;
+            std::mutex error_mutex;
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            const std::size_t base = count / workers;
+            const std::size_t extra = count % workers;
+            for (std::size_t worker = 0; worker < workers; ++worker)
+            {
+                const std::size_t begin = base * worker + std::min(worker, extra);
+                const std::size_t end = begin + base + (worker < extra);
+                threads.emplace_back(
+                    [&, begin, end]()
+                    {
+                        try
+                        {
+                            function(begin, end);
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            if (!error)
+                                error = std::current_exception();
+                        }
+                    });
+            }
+            for (auto &thread : threads)
+                thread.join();
+            if (error)
+                std::rethrow_exception(error);
+        }
+
+        struct ByteRange
+        {
+            std::size_t begin = 0;
+            std::size_t end = 0;
+        };
+
+        std::vector<ByteRange> split_lines(const char *data, std::size_t size)
+        {
+            if (size == 0)
+                return {};
+
+            constexpr std::size_t range_bytes = 64u << 20;
+            const std::size_t chunks = 1 + (size - 1) / range_bytes;
+
+            std::vector<std::size_t> bounds;
+            bounds.reserve(chunks + 1);
+            bounds.push_back(0);
+            for (std::size_t chunk = 1; chunk < chunks; ++chunk)
+            {
+                std::size_t position = chunk * range_bytes;
+                while (position < size && data[position - 1] != '\n')
+                    ++position;
+                if (position != bounds.back() && position != size)
+                {
+                    bounds.push_back(position);
+                }
+            }
+            bounds.push_back(size);
+
+            std::vector<ByteRange> ranges;
+            ranges.reserve(bounds.size() - 1);
+            for (std::size_t i = 1; i < bounds.size(); ++i)
+            {
+                if (bounds[i - 1] != bounds[i])
+                {
+                    ranges.push_back({bounds[i - 1], bounds[i]});
+                }
+            }
+            return ranges;
+        }
+
+        void discard_mapped_range(const char *data, ByteRange range)
+        {
+#ifdef MADV_DONTNEED
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (page_size <= 0)
+                return;
+            const std::uintptr_t page = static_cast<std::uintptr_t>(page_size);
+            const std::uintptr_t begin = reinterpret_cast<std::uintptr_t>(data + range.begin);
+            const std::uintptr_t end = reinterpret_cast<std::uintptr_t>(data + range.end);
+            const std::uintptr_t first = (begin + page - 1) & ~(page - 1);
+            const std::uintptr_t last = end & ~(page - 1);
+            if (first < last)
+            {
+                madvise(reinterpret_cast<void *>(first), last - first, MADV_DONTNEED);
+            }
+#else
+            (void)data;
+            (void)range;
+#endif
+        }
+
+        template <class Function>
+        void for_each_line(const char *data, ByteRange range, Function &&function)
+        {
+            const char *current = data + range.begin;
+            const char *end = data + range.end;
+            while (current < end)
+            {
+                const char *line = current;
+                while (current < end && *current != '\n')
+                    ++current;
+                const char *line_end = current;
+                if (line_end > line && line_end[-1] == '\r')
+                    --line_end;
+                function(line, line_end);
+                if (current < end)
+                    ++current;
+            }
+        }
+
+        struct Token
+        {
+            const char *begin = nullptr;
+            const char *end = nullptr;
+
+            std::size_t size() const noexcept { return static_cast<std::size_t>(end - begin); }
+            std::string_view view() const noexcept { return {begin, size()}; }
+        };
+
+        Token next_field(const char *&current, const char *end)
+        {
+            const char *begin = current;
+            while (current < end && *current != '\t')
+                ++current;
+            Token token{begin, current};
+            if (current < end)
+                ++current;
+            return token;
+        }
+
+        Token segment_name(const char *line, const char *end)
+        {
+            if (end - line < 3 || line[0] != 'S' || line[1] != '\t')
+            {
+                throw std::runtime_error("invalid GFA segment record");
+            }
+            const char *current = line + 2;
+            Token name = next_field(current, end);
+            if (name.size() == 0)
+            {
+                throw std::runtime_error("GFA segment record has an empty name");
+            }
+            return name;
+        }
+
+        struct LinkFields
+        {
+            Token source;
+            Token source_orientation;
+            Token target;
+            Token target_orientation;
+        };
+
+        LinkFields link_fields(const char *line, const char *end)
+        {
+            if (end - line < 3 || line[0] != 'L' || line[1] != '\t')
+            {
+                throw std::runtime_error("invalid GFA link record");
+            }
+            const char *current = line + 2;
+            LinkFields fields{
+                next_field(current, end),
+                next_field(current, end),
+                next_field(current, end),
+                next_field(current, end),
+            };
+            return fields;
+        }
+
+        bool is_padding_link(const LinkFields &fields)
+        {
+            return fields.source.size() == 0 || fields.source_orientation.size() == 0 ||
+                   fields.target.size() == 0 || fields.target_orientation.size() == 0;
+        }
+
+        struct ChunkCounts
+        {
+            std::uint64_t nodes = 0;
+            std::uint64_t edges = 0;
+            std::uint64_t name_bytes = 0;
+            std::uint64_t first_numeric_name = 0;
+            std::uint64_t numeric_names = 0;
+            bool all_names_numeric = true;
+            bool numeric_names_are_consecutive = true;
+        };
+
+        struct BufferScan
+        {
+            std::vector<ByteRange> ranges;
+            std::vector<ChunkCounts> counts;
+            std::uint64_t nodes = 0;
+            std::uint64_t edges = 0;
+        };
+
+        bool parse_u64(std::string_view token, std::uint64_t &value);
+
+        ChunkCounts count_records(const char *data, ByteRange range)
+        {
+            ChunkCounts counts;
+            for_each_line(
+                data, range,
+                [&](const char *line, const char *end)
+                {
+                    if (end - line >= 2 && line[1] == '\t' && line[0] == 'S')
+                    {
+                        const Token name = segment_name(line, end);
+                        counts.nodes = checked_add(counts.nodes, 1, "too many GFA segments");
+                        counts.name_bytes =
+                            checked_add(counts.name_bytes, static_cast<std::uint64_t>(name.size()),
+                                        "GFA names are too large");
+                        std::uint64_t numeric_name = 0;
+                        if (!parse_u64(name.view(), numeric_name))
+                        {
+                            counts.all_names_numeric = false;
+                        }
+                        else
+                        {
+                            if (counts.numeric_names == 0)
+                            {
+                                counts.first_numeric_name = numeric_name;
+                            }
+                            else if (counts.first_numeric_name >
+                                         std::numeric_limits<std::uint64_t>::max() -
+                                             counts.numeric_names ||
+                                     numeric_name !=
+                                         counts.first_numeric_name + counts.numeric_names)
+                            {
+                                counts.numeric_names_are_consecutive = false;
+                            }
+                            counts.numeric_names = checked_add(
+                                counts.numeric_names, 1, "too many numeric GFA segment names");
+                        }
+                    }
+                    else if (end - line >= 2 && line[1] == '\t' && line[0] == 'L')
+                    {
+                        if (is_padding_link(link_fields(line, end)))
+                            return;
+                        counts.edges = checked_add(counts.edges, 1, "too many GFA links");
+                    }
+                });
+            return counts;
+        }
+
+        BufferScan scan_buffer(const char *data, std::size_t size, std::uint32_t threads,
+                               bool release_mapped_pages)
+        {
+            BufferScan scan;
+            scan.ranges = split_lines(data, size);
+            scan.counts.resize(scan.ranges.size());
+            parallel_ranges(scan.ranges.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t range = begin; range < end; ++range)
+                                {
+                                    scan.counts[range] = count_records(data, scan.ranges[range]);
+                                    if (release_mapped_pages)
+                                        discard_mapped_range(data, scan.ranges[range]);
+                                }
+                            });
+            for (const auto &count : scan.counts)
+            {
+                scan.nodes = checked_add(scan.nodes, count.nodes, "too many GFA segments");
+                scan.edges = checked_add(scan.edges, count.edges, "too many GFA links");
+            }
+            return scan;
+        }
+
+        bool parse_u64(std::string_view token, std::uint64_t &value)
+        {
+            if (token.empty())
+                return false;
+            std::uint64_t result = 0;
+            for (char current : token)
+            {
+                if (current < '0' || current > '9')
+                    return false;
+                const std::uint64_t digit = static_cast<std::uint64_t>(current - '0');
+                if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
+                {
+                    return false;
+                }
+                result = result * 10 + digit;
+            }
+            value = result;
+            return true;
+        }
+
+        bool parse_u64(Token token, std::uint64_t &value)
+        {
+            return parse_u64(token.view(), value);
+        }
+
+        std::uint64_t hash_name(std::string_view value) noexcept
+        {
+            std::uint64_t hash = 14695981039346656037ull;
+            for (char c : value)
+            {
+                hash ^= static_cast<unsigned char>(c);
+                hash *= 1099511628211ull;
+            }
+            return hash;
+        }
+
+        std::size_t hash_slot(std::uint64_t hash, std::size_t mask) noexcept
+        {
+            hash ^= hash >> 33;
+            hash *= 0xff51afd7ed558ccdull;
+            hash ^= hash >> 33;
+            hash *= 0xc4ceb9fe1a85ec53ull;
+            hash ^= hash >> 33;
+            return static_cast<std::size_t>(hash) & mask;
+        }
+
+        class ParallelNameIndex
+        {
+          public:
+            ParallelNameIndex(const Graph &graph, std::uint32_t threads)
+                : graph_(graph),
+                  capacity_(capacity_for(as_size(graph.node_count(), "too many GFA segments"))),
+                  mask_(capacity_ - 1), slots_(new Slot[capacity_])
+            {
+                parallel_ranges(capacity_, threads,
+                                [&](std::size_t begin, std::size_t end)
+                                {
+                                    for (std::size_t slot = begin; slot < end; ++slot)
+                                    {
+                                        slots_[slot].state.store(empty, std::memory_order_relaxed);
+                                    }
+                                });
+                parallel_ranges(as_size(graph_.node_count(), "too many GFA segments"), threads,
+                                [&](std::size_t begin, std::size_t end)
+                                {
+                                    for (std::size_t node = begin; node < end; ++node)
+                                    {
+                                        insert(static_cast<std::uint64_t>(node));
+                                    }
+                                });
+            }
+
+            std::uint64_t find(std::string_view name) const
+            {
+                const std::uint64_t hash = hash_name(name);
+                std::size_t slot = hash_slot(hash, mask_);
+                while (true)
+                {
+                    const std::uint64_t state = slots_[slot].state.load(std::memory_order_acquire);
+                    if (state == empty)
+                        return no_component;
+                    if (state == pending)
+                    {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    const std::uint64_t node = state - node_offset;
+                    if (slots_[slot].hash == hash && graph_.node_name(node) == name)
+                    {
+                        return node;
+                    }
+                    slot = (slot + 1) & mask_;
+                }
+            }
+
+          private:
+            struct Slot
+            {
+                std::atomic<std::uint64_t> state;
+                std::uint64_t hash;
+            };
+
+            static constexpr std::uint64_t empty = 0;
+            static constexpr std::uint64_t pending = 1;
+            static constexpr std::uint64_t node_offset = 2;
+
+            static std::size_t capacity_for(std::size_t names)
+            {
+                const std::size_t extra = 3 * (names / 4) + names % 4;
+                if (names > std::numeric_limits<std::size_t>::max() - extra)
+                {
+                    throw std::overflow_error("too many GFA segments for name index");
+                }
+                const std::size_t required = std::max<std::size_t>(2, names + extra);
+                std::size_t capacity = 1;
+                while (capacity < required)
+                {
+                    if (capacity > std::numeric_limits<std::size_t>::max() / 2)
+                    {
+                        throw std::overflow_error("too many GFA segments for name index");
+                    }
+                    capacity *= 2;
+                }
+                return capacity;
+            }
+
+            void insert(std::uint64_t node)
+            {
+                const std::string_view name = graph_.node_name(node);
+                const std::uint64_t hash = hash_name(name);
+                std::size_t slot = hash_slot(hash, mask_);
+                while (true)
+                {
+                    std::uint64_t state = slots_[slot].state.load(std::memory_order_acquire);
+                    if (state == empty)
+                    {
+                        if (slots_[slot].state.compare_exchange_weak(state, pending,
+                                                                     std::memory_order_acq_rel,
+                                                                     std::memory_order_acquire))
+                        {
+                            slots_[slot].hash = hash;
+                            slots_[slot].state.store(node + node_offset, std::memory_order_release);
+                            return;
+                        }
+                        continue;
+                    }
+                    if (state == pending)
+                    {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    const std::uint64_t other = state - node_offset;
+                    if (slots_[slot].hash == hash && graph_.node_name(other) == name)
+                    {
+                        throw std::runtime_error("duplicate GFA segment name");
+                    }
+                    slot = (slot + 1) & mask_;
+                }
+            }
+
+            const Graph &graph_;
+            std::size_t capacity_;
+            std::size_t mask_;
+            std::unique_ptr<Slot[]> slots_;
+        };
+
+        class NameResolver
+        {
+          public:
+            NameResolver(const Graph &graph, NodeNameMode mode, std::uint32_t threads)
+                : graph_(graph), mode_(mode)
+            {
+                if (mode_ == NodeNameMode::stored)
+                {
+                    names_ = std::make_unique<ParallelNameIndex>(graph_, threads);
+                }
+            }
+
+            bool has_dense_numeric_names() const noexcept { return mode_ != NodeNameMode::stored; }
+
+            std::uint64_t numeric_name_base() const
+            {
+                return mode_ == NodeNameMode::dense_one_based ? 1 : 0;
+            }
+
+            std::uint64_t resolve(Token name) const
+            {
+                const auto unknown = [&]()
+                {
+                    const std::size_t length = std::min<std::size_t>(name.size(), 80);
+                    throw std::runtime_error("GFA link refers to unknown segment: " +
+                                             std::string(name.begin, length));
+                };
+                if (mode_ != NodeNameMode::stored)
+                {
+                    std::uint64_t value = 0;
+                    if (!parse_u64(name, value))
+                    {
+                        unknown();
+                    }
+                    if (mode_ == NodeNameMode::dense_one_based)
+                    {
+                        if (value == 0)
+                            unknown();
+                        --value;
+                    }
+                    if (value >= graph_.node_count())
+                    {
+                        unknown();
+                    }
+                    return value;
+                }
+
+                const std::uint64_t node = names_->find(name.view());
+                if (node == no_component)
+                    unknown();
+                return node;
+            }
+
+          private:
+            const Graph &graph_;
+            NodeNameMode mode_ = NodeNameMode::stored;
+            std::unique_ptr<ParallelNameIndex> names_;
+        };
+
+        class MappedFile
+        {
+          public:
+            explicit MappedFile(const std::string &path)
+            {
+                fd_ = open(path.c_str(), O_RDONLY);
+                if (fd_ < 0)
+                    throw std::runtime_error("cannot open GFA file");
+
+                struct stat status
+                {
+                };
+                if (fstat(fd_, &status) != 0)
+                {
+                    close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error("cannot stat GFA file");
+                }
+                if (status.st_size < 0)
+                {
+                    close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error("invalid GFA file size");
+                }
+
+                size_ = as_size(static_cast<std::uint64_t>(status.st_size),
+                                "GFA file is too large to map");
+                if (size_ == 0)
+                    return;
+
+                data_ = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+                if (data_ == MAP_FAILED)
+                {
+                    data_ = nullptr;
+                    close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error("cannot map GFA file");
+                }
+#ifdef MADV_SEQUENTIAL
+                madvise(data_, size_, MADV_SEQUENTIAL);
+#endif
+            }
+
+            MappedFile(const MappedFile &) = delete;
+            MappedFile &operator=(const MappedFile &) = delete;
+
+            ~MappedFile()
+            {
+                if (data_ != nullptr)
+                    munmap(data_, size_);
+                if (fd_ >= 0)
+                    close(fd_);
+            }
+
+            const char *data() const noexcept { return static_cast<const char *>(data_); }
+            std::size_t size() const noexcept { return size_; }
+
+          private:
+            int fd_ = -1;
+            void *data_ = nullptr;
+            std::size_t size_ = 0;
+        };
+
+        class ConcurrentDisjointSet
+        {
+          public:
+            ConcurrentDisjointSet(std::uint64_t count, std::uint32_t threads)
+                : count_(count),
+                  parent_(new std::atomic<std::uint64_t>[as_size(count, "too many GFA segments")])
+            {
+                parallel_ranges(as_size(count_, "too many GFA segments"), threads,
+                                [&](std::size_t begin, std::size_t end)
+                                {
+                                    for (std::size_t node = begin; node < end; ++node)
+                                    {
+                                        parent_[node].store(static_cast<std::uint64_t>(node),
+                                                            std::memory_order_relaxed);
+                                    }
+                                });
+            }
+
+            void unite(std::uint64_t left, std::uint64_t right)
+            {
+                while (true)
+                {
+                    left = find(left);
+                    right = find(right);
+                    if (left == right)
+                        return;
+
+                    const std::uint64_t low = std::min(left, right);
+                    const std::uint64_t high = std::max(left, right);
+                    std::uint64_t expected = high;
+                    if (parent_[as_size(high, "invalid GFA segment id")].compare_exchange_weak(
+                            expected, low, std::memory_order_relaxed, std::memory_order_relaxed))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            void compress(std::uint32_t threads)
+            {
+                parallel_ranges(as_size(count_, "too many GFA segments"), threads,
+                                [&](std::size_t begin, std::size_t end)
+                                {
+                                    for (std::size_t node = begin; node < end; ++node)
+                                    {
+                                        parent_[node].store(find(static_cast<std::uint64_t>(node)),
+                                                            std::memory_order_relaxed);
+                                    }
+                                });
+            }
+
+            std::uint64_t root(std::uint64_t node) const
+            {
+                return parent_[as_size(node, "invalid GFA segment id")].load(
+                    std::memory_order_relaxed);
+            }
+
+            void clear()
+            {
+                parent_.reset();
+                count_ = 0;
+            }
+
+          private:
+            std::uint64_t find(std::uint64_t node)
+            {
+                while (true)
+                {
+                    const std::size_t current = as_size(node, "invalid GFA segment id");
+                    const std::uint64_t parent = parent_[current].load(std::memory_order_relaxed);
+                    if (parent == node)
+                        return node;
+
+                    const std::uint64_t grandparent =
+                        parent_[as_size(parent, "invalid GFA segment id")].load(
+                            std::memory_order_relaxed);
+                    if (parent != grandparent)
+                    {
+                        std::uint64_t expected = parent;
+                        parent_[current].compare_exchange_weak(expected, grandparent,
+                                                               std::memory_order_relaxed,
+                                                               std::memory_order_relaxed);
+                    }
+                    node = parent;
+                }
+            }
+
+            std::uint64_t count_;
+            std::unique_ptr<std::atomic<std::uint64_t>[]> parent_;
+        };
+
+        class AtomicCounters
+        {
+          public:
+            AtomicCounters(std::size_t count, std::uint32_t threads)
+                : count_(count), values_(new std::atomic<std::uint64_t>[count])
+            {
+                parallel_ranges(count_, threads,
+                                [&](std::size_t begin, std::size_t end)
+                                {
+                                    for (std::size_t index = begin; index < end; ++index)
+                                    {
+                                        values_[index].store(0, std::memory_order_relaxed);
+                                    }
+                                });
+            }
+
+            std::uint64_t add(std::size_t index, std::uint64_t value)
+            {
+                return values_[index].fetch_add(value, std::memory_order_relaxed);
+            }
+
+            std::uint64_t load(std::size_t index) const
+            {
+                return values_[index].load(std::memory_order_relaxed);
+            }
+
+            void store(std::size_t index, std::uint64_t value)
+            {
+                values_[index].store(value, std::memory_order_relaxed);
+            }
+
+          private:
+            std::size_t count_;
+            std::unique_ptr<std::atomic<std::uint64_t>[]> values_;
+        };
+
+        std::uint64_t parallel_exclusive_prefix(std::vector<std::uint64_t> &values,
+                                                std::uint32_t threads)
+        {
+            constexpr std::size_t block_size = 1u << 20;
+            if (values.empty())
+                return 0;
+
+            const std::size_t blocks = 1 + (values.size() - 1) / block_size;
+            std::vector<std::uint64_t> block_bases(blocks);
+            parallel_ranges(blocks, threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t block = begin; block < end; ++block)
+                                {
+                                    const std::size_t first = block * block_size;
+                                    const std::size_t last = values.size() - first < block_size
+                                                                 ? values.size()
+                                                                 : first + block_size;
+                                    std::uint64_t total = 0;
+                                    for (std::size_t index = first; index < last; ++index)
+                                    {
+                                        const std::uint64_t value = values[index];
+                                        values[index] = total;
+                                        total =
+                                            checked_add(total, value, "GFA prefix sum overflow");
+                                    }
+                                    block_bases[block] = total;
+                                }
+                            });
+
+            std::uint64_t total = 0;
+            for (std::uint64_t &base : block_bases)
+            {
+                const std::uint64_t block_total = base;
+                base = total;
+                total = checked_add(total, block_total, "GFA prefix sum overflow");
+            }
+
+            parallel_ranges(blocks, threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t block = begin; block < end; ++block)
+                                {
+                                    const std::uint64_t base = block_bases[block];
+                                    if (base == 0)
+                                        continue;
+                                    const std::size_t first = block * block_size;
+                                    const std::size_t last = values.size() - first < block_size
+                                                                 ? values.size()
+                                                                 : first + block_size;
+                                    for (std::size_t index = first; index < last; ++index)
+                                    {
+                                        values[index] = checked_add(values[index], base,
+                                                                    "GFA prefix sum overflow");
+                                    }
+                                }
+                            });
+            return total;
+        }
+
+        class ChunkHistogram
+        {
+          public:
+            static constexpr std::size_t max_items = 1u << 14;
+
+            struct Bucket
+            {
+                std::uint64_t component = 0;
+                std::uint64_t count = 0;
+                std::uint64_t next = 0;
+            };
+
+            ChunkHistogram()
+                : slots_(max_items * 2), buckets_(max_items), bucket_for_item_(max_items)
+            {
+            }
+
+            void reset()
+            {
+                ++generation_;
+                if (generation_ == 0)
+                {
+                    for (auto &slot : slots_)
+                        slot.generation = 0;
+                    generation_ = 1;
+                }
+                bucket_count_ = 0;
+            }
+
+            std::size_t add(std::uint64_t component)
+            {
+                std::size_t slot_index = hash_slot(component, slots_.size() - 1);
+                while (true)
+                {
+                    Slot &slot = slots_[slot_index];
+                    if (slot.generation != generation_)
+                    {
+                        const std::size_t bucket = bucket_count_++;
+                        slot = {component, static_cast<std::uint32_t>(bucket), generation_};
+                        buckets_[bucket] = {component, 1, 0};
+                        return bucket;
+                    }
+                    if (slot.component == component)
+                    {
+                        ++buckets_[slot.bucket].count;
+                        return slot.bucket;
+                    }
+                    slot_index = (slot_index + 1) & (slots_.size() - 1);
+                }
+            }
+
+            std::size_t size() const noexcept { return bucket_count_; }
+            Bucket &bucket(std::size_t index) noexcept { return buckets_[index]; }
+            std::uint32_t &bucket_for_item(std::size_t index) noexcept
+            {
+                return bucket_for_item_[index];
+            }
+            std::uint32_t bucket_for_item(std::size_t index) const noexcept
+            {
+                return bucket_for_item_[index];
+            }
+
+          private:
+            struct Slot
+            {
+                std::uint64_t component = 0;
+                std::uint32_t bucket = 0;
+                std::uint32_t generation = 0;
+            };
+
+            std::vector<Slot> slots_;
+            std::vector<Bucket> buckets_;
+            std::vector<std::uint32_t> bucket_for_item_;
+            std::uint32_t generation_ = 0;
+            std::size_t bucket_count_ = 0;
+        };
+
+        template <class ComponentAt>
+        void count_by_component(std::size_t item_count, std::uint32_t threads,
+                                AtomicCounters &counts, ComponentAt &&component_at)
+        {
+            parallel_ranges(
+                item_count, threads,
+                [&](std::size_t begin, std::size_t end)
+                {
+                    ChunkHistogram histogram;
+                    for (std::size_t chunk = begin; chunk < end;)
+                    {
+                        const std::size_t last = end - chunk < ChunkHistogram::max_items
+                                                     ? end
+                                                     : chunk + ChunkHistogram::max_items;
+                        histogram.reset();
+                        for (std::size_t item = chunk; item < last; ++item)
+                        {
+                            histogram.add(component_at(item));
+                        }
+                        for (std::size_t bucket = 0; bucket < histogram.size(); ++bucket)
+                        {
+                            const auto &entry = histogram.bucket(bucket);
+                            counts.add(as_size(entry.component, "too many GFA components"),
+                                       entry.count);
+                        }
+                        chunk = last;
+                    }
+                });
+        }
+
+        template <class ComponentAt, class Writer>
+        void scatter_by_component(std::size_t item_count, std::uint32_t threads,
+                                  AtomicCounters &cursors, ComponentAt &&component_at,
+                                  Writer &&writer)
+        {
+            parallel_ranges(
+                item_count, threads,
+                [&](std::size_t begin, std::size_t end)
+                {
+                    ChunkHistogram histogram;
+                    for (std::size_t chunk = begin; chunk < end;)
+                    {
+                        const std::size_t last = end - chunk < ChunkHistogram::max_items
+                                                     ? end
+                                                     : chunk + ChunkHistogram::max_items;
+                        histogram.reset();
+                        for (std::size_t item = chunk; item < last; ++item)
+                        {
+                            histogram.bucket_for_item(item - chunk) =
+                                static_cast<std::uint32_t>(histogram.add(component_at(item)));
+                        }
+                        for (std::size_t bucket = 0; bucket < histogram.size(); ++bucket)
+                        {
+                            auto &entry = histogram.bucket(bucket);
+                            entry.next = cursors.add(
+                                as_size(entry.component, "too many GFA components"), entry.count);
+                        }
+                        for (std::size_t item = chunk; item < last; ++item)
+                        {
+                            auto &entry = histogram.bucket(histogram.bucket_for_item(item - chunk));
+                            writer(item, entry.component, entry.next++);
+                        }
+                        chunk = last;
+                    }
+                });
+        }
+
+        void validate_edge_columns(const Graph &graph)
+        {
+            if (graph.edges.source.size() != graph.edges.target.size() ||
+                graph.edges.source.size() != graph.edges.orientation.size())
+            {
+                throw std::invalid_argument("GFA edge columns have different lengths");
+            }
+        }
+
+    }
+
+    std::uint64_t EdgeColumns::size() const noexcept
+    {
+        return static_cast<std::uint64_t>(source.size());
+    }
+
+    bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
+    {
+        return nodes > std::numeric_limits<std::uint32_t>::max() ||
+               edges > std::numeric_limits<std::uint32_t>::max();
+    }
+
+    std::uint64_t Graph::node_count() const noexcept
+    {
+        return nodes;
+    }
+
+    std::uint64_t Graph::edge_count() const noexcept
+    {
+        return edges.size();
+    }
+
+    bool Graph::has_stored_node_names() const noexcept
+    {
+        return node_name_mode == NodeNameMode::stored;
+    }
+
+    bool Graph::has_dense_numeric_names() const noexcept
+    {
+        return node_name_mode != NodeNameMode::stored;
+    }
+
+    std::uint64_t Graph::numeric_name_base() const
+    {
+        if (node_name_mode == NodeNameMode::dense_zero_based)
+            return 0;
+        if (node_name_mode == NodeNameMode::dense_one_based)
+            return 1;
+        throw std::logic_error("GFA names are not dense numeric ids");
+    }
+
+    std::string_view Graph::node_name(std::uint64_t node) const
+    {
+        const std::size_t index = as_size(node, "invalid GFA segment id");
+        if (!has_stored_node_names())
+        {
+            throw std::logic_error("GFA names are not stored");
+        }
+        if (index >= as_size(nodes, "invalid GFA segment id") ||
+            node_name_offsets.size() !=
+                as_size(checked_add(nodes, 1, "invalid GFA segment id"), "invalid GFA segment id"))
+        {
+            throw std::out_of_range("invalid GFA segment id");
+        }
+        const std::size_t begin = as_size(node_name_offsets[index], "invalid GFA name offset");
+        const std::size_t end = as_size(node_name_offsets[index + 1], "invalid GFA name offset");
+        if (end < begin || end > node_name_bytes.size())
+        {
+            throw std::runtime_error("invalid GFA name storage");
+        }
+        return {node_name_bytes.data() + begin, end - begin};
+    }
+
+    void Graph::set_dense_numeric_names(std::uint64_t base)
+    {
+        if (base == 0)
+        {
+            node_name_mode = NodeNameMode::dense_zero_based;
+        }
+        else if (base == 1)
+        {
+            node_name_mode = NodeNameMode::dense_one_based;
+        }
+        else
+        {
+            throw std::invalid_argument("dense GFA names must start at zero or one");
+        }
+        std::vector<std::uint64_t>().swap(node_name_offsets);
+        std::vector<char>().swap(node_name_bytes);
+    }
+
+    Graph parse_buffer_impl(const char *data, std::size_t size, std::uint32_t threads,
+                            bool release_mapped_pages, BufferScan *previous_scan = nullptr)
+    {
+        if (size != 0 && data == nullptr)
+        {
+            throw std::invalid_argument("cannot parse a null GFA buffer");
+        }
+        if (size == 0)
+            return {};
+
+        BufferScan scan;
+        if (previous_scan == nullptr)
+        {
+            scan = scan_buffer(data, size, threads, release_mapped_pages);
+            previous_scan = &scan;
+        }
+        const auto &ranges = previous_scan->ranges;
+        const auto &counts = previous_scan->counts;
+
+        std::vector<std::uint64_t> node_starts(ranges.size());
+        std::vector<std::uint64_t> edge_starts(ranges.size());
+        std::vector<std::uint64_t> name_starts(ranges.size());
+        std::uint64_t node_count = 0;
+        std::uint64_t edge_count = 0;
+        std::uint64_t name_bytes = 0;
+        for (std::size_t range = 0; range < ranges.size(); ++range)
+        {
+            node_starts[range] = node_count;
+            edge_starts[range] = edge_count;
+            name_starts[range] = name_bytes;
+            node_count = checked_add(node_count, counts[range].nodes, "too many GFA segments");
+            edge_count = checked_add(edge_count, counts[range].edges, "too many GFA links");
+            name_bytes =
+                checked_add(name_bytes, counts[range].name_bytes, "GFA names are too large");
+        }
+
+        bool dense_zero_based = node_count != 0;
+        bool dense_one_based = node_count != 0;
+        for (std::size_t range = 0; range < ranges.size(); ++range)
+        {
+            if (counts[range].nodes == 0)
+                continue;
+            const auto &count = counts[range];
+            if (!count.all_names_numeric || !count.numeric_names_are_consecutive ||
+                count.numeric_names != count.nodes)
+            {
+                dense_zero_based = false;
+                dense_one_based = false;
+                break;
+            }
+            const std::uint64_t node_begin = node_starts[range];
+            dense_zero_based = dense_zero_based && count.first_numeric_name == node_begin;
+            dense_one_based = dense_one_based &&
+                              node_begin != std::numeric_limits<std::uint64_t>::max() &&
+                              count.first_numeric_name == node_begin + 1;
+        }
+
+        Graph graph;
+        graph.nodes = node_count;
+        const NodeNameMode detected_name_mode = dense_zero_based  ? NodeNameMode::dense_zero_based
+                                                : dense_one_based ? NodeNameMode::dense_one_based
+                                                                  : NodeNameMode::stored;
+        if (detected_name_mode == NodeNameMode::stored)
+        {
+            graph.node_name_offsets.resize(as_size(
+                checked_add(node_count, 1, "too many GFA segments"), "too many GFA segments"));
+            graph.node_name_bytes.resize(as_size(name_bytes, "GFA names are too large"));
+        }
+        else
+        {
+            graph.node_name_mode = detected_name_mode;
+        }
+        graph.edges.source.resize(as_size(edge_count, "too many GFA links"));
+        graph.edges.target.resize(as_size(edge_count, "too many GFA links"));
+        graph.edges.orientation.resize(as_size(edge_count, "too many GFA links"));
+
+        if (detected_name_mode == NodeNameMode::stored)
+        {
+            parallel_ranges(
+                ranges.size(), threads,
+                [&](std::size_t begin, std::size_t end)
+                {
+                    for (std::size_t range = begin; range < end; ++range)
+                    {
+                        std::uint64_t node = node_starts[range];
+                        std::uint64_t name_offset = name_starts[range];
+                        for_each_line(
+                            data, ranges[range],
+                            [&](const char *line, const char *line_end)
+                            {
+                                if (line_end - line >= 2 && line[0] == 'S' && line[1] == '\t')
+                                {
+                                    const Token name = segment_name(line, line_end);
+                                    graph
+                                        .node_name_offsets[as_size(node, "too many GFA segments")] =
+                                        name_offset;
+                                    std::memcpy(graph.node_name_bytes.data() +
+                                                    as_size(name_offset, "GFA names are too large"),
+                                                name.begin, name.size());
+                                    ++node;
+                                    name_offset = checked_add(
+                                        name_offset, static_cast<std::uint64_t>(name.size()),
+                                        "GFA names are too large");
+                                }
+                            });
+                        if (node != node_starts[range] + counts[range].nodes ||
+                            name_offset != name_starts[range] + counts[range].name_bytes)
+                        {
+                            throw std::runtime_error("inconsistent GFA segment scan");
+                        }
+                        if (release_mapped_pages)
+                            discard_mapped_range(data, ranges[range]);
+                    }
+                });
+            graph.node_name_offsets.back() = name_bytes;
+        }
+
+        const NameResolver resolver(graph, detected_name_mode, threads);
+        if (resolver.has_dense_numeric_names())
+        {
+            graph.set_dense_numeric_names(resolver.numeric_name_base());
+        }
+        parallel_ranges(
+            ranges.size(), threads,
+            [&](std::size_t begin, std::size_t end)
+            {
+                for (std::size_t range = begin; range < end; ++range)
+                {
+                    std::uint64_t edge = edge_starts[range];
+                    for_each_line(
+                        data, ranges[range],
+                        [&](const char *line, const char *line_end)
+                        {
+                            if (line_end - line >= 2 && line[0] == 'L' && line[1] == '\t')
+                            {
+                                const LinkFields fields = link_fields(line, line_end);
+                                if (is_padding_link(fields))
+                                    return;
+                                const std::size_t index = as_size(edge, "too many GFA links");
+                                graph.edges.source[index] = resolver.resolve(fields.source);
+                                graph.edges.target[index] = resolver.resolve(fields.target);
+                                graph.edges.orientation[index] = static_cast<std::uint8_t>(
+                                    (fields.source_orientation.begin[0] == '-' ? 1 : 0) |
+                                    (fields.target_orientation.begin[0] == '-' ? 2 : 0));
+                                ++edge;
+                            }
+                        });
+                    if (edge != edge_starts[range] + counts[range].edges)
+                    {
+                        throw std::runtime_error("inconsistent GFA link scan");
+                    }
+                    if (release_mapped_pages)
+                        discard_mapped_range(data, ranges[range]);
+                }
+            });
+
+        return graph;
+    }
+
+    Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads)
+    {
+        return parse_buffer_impl(data, size, threads, false);
+    }
+
+    Graph read_mmap(const std::string &path, std::uint32_t threads)
+    {
+        MappedFile file(path);
+        return parse_buffer_impl(file.data(), file.size(), threads, true);
+    }
+
+    std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads)
+    {
+        MappedFile file(path);
+        constexpr std::uint64_t smallest_wide_gfa = ((std::uint64_t(1) << 32) * 4) - 1;
+        if (file.size() < smallest_wide_gfa)
+            return std::nullopt;
+
+        BufferScan scan = scan_buffer(file.data(), file.size(), threads, true);
+        if (!needs_wide_ids(scan.nodes, scan.edges))
+            return std::nullopt;
+        return parse_buffer_impl(file.data(), file.size(), threads, true, &scan);
+    }
+
+    Partition partition_connected_impl(const Graph &graph, Graph *releasing_graph,
+                                       std::uint32_t threads)
+    {
+        validate_edge_columns(graph);
+        const std::uint64_t nodes = graph.node_count();
+        const std::size_t node_size = as_size(nodes, "too many GFA segments");
+        if (nodes == 0)
+            return {};
+
+        parallel_ranges(
+            graph.edges.source.size(), threads,
+            [&](std::size_t begin, std::size_t end)
+            {
+                for (std::size_t edge = begin; edge < end; ++edge)
+                {
+                    if (graph.edges.source[edge] >= nodes || graph.edges.target[edge] >= nodes)
+                    {
+                        throw std::invalid_argument("GFA link refers to an invalid segment id");
+                    }
+                }
+            });
+
+        ConcurrentDisjointSet sets(nodes, threads);
+        parallel_ranges(graph.edges.source.size(), threads,
+                        [&](std::size_t begin, std::size_t end)
+                        {
+                            for (std::size_t edge = begin; edge < end; ++edge)
+                            {
+                                sets.unite(graph.edges.source[edge], graph.edges.target[edge]);
+                            }
+                        });
+        sets.compress(threads);
+
+        std::vector<std::uint64_t> component_by_root(node_size);
+        parallel_ranges(node_size, threads,
+                        [&](std::size_t begin, std::size_t end)
+                        {
+                            for (std::size_t node = begin; node < end; ++node)
+                            {
+                                component_by_root[node] =
+                                    sets.root(static_cast<std::uint64_t>(node)) == node ? 1 : 0;
+                            }
+                        });
+        const std::uint64_t component_count = parallel_exclusive_prefix(component_by_root, threads);
+
+        Partition partition;
+        partition.components.resize(as_size(component_count, "too many GFA components"));
+        parallel_ranges(node_size, threads,
+                        [&](std::size_t begin, std::size_t end)
+                        {
+                            for (std::size_t node = begin; node < end; ++node)
+                            {
+                                if (sets.root(static_cast<std::uint64_t>(node)) == node)
+                                {
+                                    const std::size_t component =
+                                        as_size(component_by_root[node], "too many GFA components");
+                                    partition.components[component].root = node;
+                                }
+                            }
+                        });
+
+        if (component_count == 1)
+        {
+            auto &component = partition.components.front();
+            component.node_begin = 0;
+            component.node_count = nodes;
+            component.edge_begin = 0;
+            component.edge_count = graph.edge_count();
+            component.uses_u32_local_ids =
+                nodes <= std::numeric_limits<std::uint32_t>::max() &&
+                graph.edge_count() <= std::numeric_limits<std::uint32_t>::max();
+            component.identity_mapping = true;
+            sets.clear();
+            std::vector<std::uint64_t>().swap(component_by_root);
+
+            const std::size_t edges = graph.edges.source.size();
+            if (component.uses_u32_local_ids)
+            {
+                partition.local_to_global_nodes.resize(node_size);
+                partition.local_sources.resize(edges);
+                partition.local_targets.resize(edges);
+                partition.local_orientations.resize(edges);
+                parallel_ranges(
+                    std::max(node_size, edges), threads,
+                    [&](std::size_t begin, std::size_t end)
+                    {
+                        for (std::size_t node = begin; node < std::min(end, node_size); ++node)
+                        {
+                            partition.local_to_global_nodes[node] = node;
+                        }
+                        for (std::size_t edge = begin; edge < std::min(end, edges); ++edge)
+                        {
+                            partition.local_sources[edge] =
+                                static_cast<std::uint32_t>(graph.edges.source[edge]);
+                            partition.local_targets[edge] =
+                                static_cast<std::uint32_t>(graph.edges.target[edge]);
+                            partition.local_orientations[edge] = graph.edges.orientation[edge];
+                        }
+                    });
+            }
+            else if (releasing_graph != nullptr)
+            {
+                partition.wide_edge_indices.source = std::move(releasing_graph->edges.source);
+                partition.wide_edge_indices.target = std::move(releasing_graph->edges.target);
+                partition.wide_edge_indices.orientation =
+                    std::move(releasing_graph->edges.orientation);
+            }
+            else
+            {
+                partition.wide_edge_indices.resize(edges);
+                parallel_ranges(edges, threads,
+                                [&](std::size_t begin, std::size_t end)
+                                {
+                                    for (std::size_t edge = begin; edge < end; ++edge)
+                                    {
+                                        partition.wide_edge_indices.source[edge] =
+                                            graph.edges.source[edge];
+                                        partition.wide_edge_indices.target[edge] =
+                                            graph.edges.target[edge];
+                                        partition.wide_edge_indices.orientation[edge] =
+                                            graph.edges.orientation[edge];
+                                    }
+                                });
+            }
+            return partition;
+        }
+
+        const auto component_for_node = [&](std::size_t node)
+        {
+            const std::uint64_t root = sets.root(static_cast<std::uint64_t>(node));
+            return component_by_root[as_size(root, "invalid GFA segment id")];
+        };
+
+        std::vector<std::uint32_t> local_id_by_global(node_size,
+                                                      std::numeric_limits<std::uint32_t>::max());
+        {
+            AtomicCounters node_counts(partition.components.size(), threads);
+            count_by_component(node_size, threads, node_counts, component_for_node);
+
+            std::vector<std::uint64_t> node_offsets(partition.components.size());
+            parallel_ranges(partition.components.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t component = begin; component < end; ++component)
+                                {
+                                    const std::uint64_t count = node_counts.load(component);
+                                    partition.components[component].node_count = count;
+                                    partition.components[component].uses_u32_local_ids =
+                                        count <= std::numeric_limits<std::uint32_t>::max();
+                                    node_offsets[component] = count;
+                                }
+                            });
+            const std::uint64_t local_nodes = parallel_exclusive_prefix(node_offsets, threads);
+            if (local_nodes != nodes)
+                throw std::runtime_error("inconsistent GFA component sizes");
+            partition.local_to_global_nodes.resize(as_size(local_nodes, "too many GFA segments"));
+
+            AtomicCounters node_cursors(partition.components.size(), threads);
+            parallel_ranges(partition.components.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t component = begin; component < end; ++component)
+                                {
+                                    partition.components[component].node_begin =
+                                        node_offsets[component];
+                                    node_cursors.store(component, node_offsets[component]);
+                                }
+                            });
+            scatter_by_component(
+                node_size, threads, node_cursors, component_for_node,
+                [&](std::size_t node, std::uint64_t component, std::uint64_t position)
+                {
+                    const auto &range =
+                        partition.components[as_size(component, "too many GFA components")];
+                    partition.local_to_global_nodes[as_size(position, "too many GFA segments")] =
+                        node;
+                    if (range.uses_u32_local_ids)
+                    {
+                        local_id_by_global[node] =
+                            static_cast<std::uint32_t>(position - range.node_begin);
+                    }
+                });
+        }
+
+        const auto component_for_edge = [&](std::size_t edge)
+        { return component_for_node(as_size(graph.edges.source[edge], "invalid GFA segment id")); };
+        {
+            AtomicCounters edge_counts(partition.components.size(), threads);
+            count_by_component(graph.edges.source.size(), threads, edge_counts, component_for_edge);
+
+            std::vector<std::uint64_t> edge_offsets(partition.components.size());
+            parallel_ranges(
+                partition.components.size(), threads,
+                [&](std::size_t begin, std::size_t end)
+                {
+                    for (std::size_t component = begin; component < end; ++component)
+                    {
+                        auto &range = partition.components[component];
+                        range.edge_count = edge_counts.load(component);
+                        range.uses_u32_local_ids =
+                            range.uses_u32_local_ids &&
+                            range.edge_count <= std::numeric_limits<std::uint32_t>::max();
+                        edge_offsets[component] = range.uses_u32_local_ids ? range.edge_count : 0;
+                    }
+                });
+            const std::uint64_t local_edges = parallel_exclusive_prefix(edge_offsets, threads);
+            parallel_ranges(partition.components.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t component = begin; component < end; ++component)
+                                {
+                                    if (partition.components[component].uses_u32_local_ids)
+                                    {
+                                        partition.components[component].edge_begin =
+                                            edge_offsets[component];
+                                    }
+                                    edge_offsets[component] =
+                                        partition.components[component].uses_u32_local_ids
+                                            ? 0
+                                            : partition.components[component].edge_count;
+                                }
+                            });
+            const std::uint64_t wide_edges = parallel_exclusive_prefix(edge_offsets, threads);
+            parallel_ranges(partition.components.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t component = begin; component < end; ++component)
+                                {
+                                    if (!partition.components[component].uses_u32_local_ids)
+                                    {
+                                        partition.components[component].edge_begin =
+                                            edge_offsets[component];
+                                    }
+                                }
+                            });
+
+            partition.local_sources.resize(as_size(local_edges, "too many GFA links"));
+            partition.local_targets.resize(as_size(local_edges, "too many GFA links"));
+            partition.local_orientations.resize(as_size(local_edges, "too many GFA links"));
+            partition.wide_edge_indices.resize(as_size(wide_edges, "too many GFA links"));
+
+            AtomicCounters edge_cursors(partition.components.size(), threads);
+            parallel_ranges(partition.components.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t component = begin; component < end; ++component)
+                                {
+                                    edge_cursors.store(component,
+                                                       partition.components[component].edge_begin);
+                                }
+                            });
+            scatter_by_component(
+                graph.edges.source.size(), threads, edge_cursors, component_for_edge,
+                [&](std::size_t edge, std::uint64_t component, std::uint64_t position)
+                {
+                    const auto &range =
+                        partition.components[as_size(component, "too many GFA components")];
+                    if (range.uses_u32_local_ids)
+                    {
+                        const std::uint32_t source = local_id_by_global[as_size(
+                            graph.edges.source[edge], "invalid GFA segment id")];
+                        const std::uint32_t target = local_id_by_global[as_size(
+                            graph.edges.target[edge], "invalid GFA segment id")];
+                        if (source == std::numeric_limits<std::uint32_t>::max() ||
+                            target == std::numeric_limits<std::uint32_t>::max())
+                        {
+                            throw std::runtime_error("inconsistent local GFA ids");
+                        }
+                        const std::size_t local_edge = as_size(position, "too many GFA links");
+                        partition.local_sources[local_edge] = source;
+                        partition.local_targets[local_edge] = target;
+                        partition.local_orientations[local_edge] = graph.edges.orientation[edge];
+                    }
+                    else
+                    {
+                        const std::size_t wide_edge = as_size(position, "too many GFA links");
+                        partition.wide_edge_indices.source[wide_edge] = graph.edges.source[edge];
+                        partition.wide_edge_indices.target[wide_edge] = graph.edges.target[edge];
+                        partition.wide_edge_indices.orientation[wide_edge] =
+                            graph.edges.orientation[edge];
+                    }
+                });
+        }
+
+        return partition;
+    }
+
+    Partition partition_connected(const Graph &graph, std::uint32_t threads)
+    {
+        return partition_connected_impl(graph, nullptr, threads);
+    }
+
+    Partition partition_connected_releasing_edges(Graph &graph, std::uint32_t threads)
+    {
+        return partition_connected_impl(graph, &graph, threads);
+    }
+
+}
