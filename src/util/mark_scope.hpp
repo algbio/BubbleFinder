@@ -181,7 +181,7 @@ inline void report_to_json(const std::string& path, std::size_t topN = 0) {
     logger::info("Detailed time marks written to JSON {}", path);
 }
 
-} 
+}
 #define MARK_JOIN_IMPL(a, b) a##b
 #define MARK_JOIN(a, b)      MARK_JOIN_IMPL(a, b)
 

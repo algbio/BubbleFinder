@@ -1,6 +1,6 @@
 #include "fas.h"
 
-void FeedbackArcSet::run_fas(const spqr_compat::Graph &graph, 
+void FeedbackArcSet::run_fas(const spqr_compat::Graph &graph,
                              std::vector<spqr_compat::edge> &result)
 {
     spqr_compat::NodeArray<int>  disc(graph, 0), dfsNum(graph, 0);
@@ -21,7 +21,7 @@ void FeedbackArcSet::run_fas(const spqr_compat::Graph &graph,
         }
         
         graph.forEachAdj(u, [&](node v, edge e) {
-            if (graph.source(e) != u) return;  
+            if (graph.source(e) != u) return;
             
             if (colour[v] == 0) {
                 etype[e] = TREE;
@@ -72,7 +72,7 @@ void FeedbackArcSet::run_fas(const spqr_compat::Graph &graph,
         result.push_back(singleBackEdge);
     }
 
-    spqr_compat::node z = graph.firstNode(); 
+    spqr_compat::node z = graph.firstNode();
     {
         std::function<void(spqr_compat::node, spqr_compat::node)> dfsSubtree =
             [&](spqr_compat::node u, spqr_compat::node prev) {
@@ -236,8 +236,8 @@ void FeedbackArcSet::run_fas(const spqr_compat::Graph &graph,
                 if (dfsNum[v] + 1 == dfsNum[v2]) {
                     if (edgeToAdd != nullptr) {
                         edgeToAdd = nullptr;
-                        return; 
-                    } 
+                        return;
+                    }
                     edgeToAdd = e;
                     ++cntVnext;
                 }
@@ -348,7 +348,7 @@ bool FeedbackArcSet::run_or_acyclic(std::vector<spqr_compat::edge> &out) {
 
     if (nonTrivial >= 2) {
         out.clear();
-        return false;  
+        return false;
     } else if (nonTrivial == 1) {
         spqr_compat::NodeArray<bool> toRemove(this->G, false);
         for (spqr_compat::node v : this->G.nodes) {
@@ -357,9 +357,9 @@ bool FeedbackArcSet::run_or_acyclic(std::vector<spqr_compat::edge> &out) {
 
         out.clear();
         this->find_feedback_arcs(out, toRemove);
-        return false;  
+        return false;
     } else {
         out.clear();
-        return true; 
+        return true;
     }
 }
