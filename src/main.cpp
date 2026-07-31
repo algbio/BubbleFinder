@@ -713,6 +713,35 @@ void readArgs(int argc, char **argv)
         {
             C.spqrHaplotypes = true;
         }
+        else if (s == "--force-partitioned-spqri")
+        {
+            C.forcePartitionedSpqri = true;
+        }
+        else if (s == "--partitioned-spqri-workers")
+        {
+            const std::string value =
+                nextArgOrDie(args, i, "--partitioned-spqri-workers");
+            try
+            {
+                const unsigned long long parsed = std::stoull(value);
+                if (parsed == 0 ||
+                    parsed > std::numeric_limits<unsigned>::max())
+                {
+                    throw std::out_of_range("component worker count");
+                }
+                C.partitionedSpqriWorkers = static_cast<unsigned>(parsed);
+            }
+            catch (const std::exception &)
+            {
+                std::cerr << "Error: --partitioned-spqri-workers expects a positive integer.\n";
+                std::exit(1);
+            }
+        }
+        else if (s == "--internal-block-shard-context")
+        {
+            g_block_shard_context_path =
+                nextArgOrDie(args, i, "--internal-block-shard-context");
+        }
         else if (s == "-j")
         {
             const std::string v = nextArgOrDie(args, i, "-j");
@@ -20554,6 +20583,19 @@ static void maybeLoadOptionalSpqrIndex()
     C.spqrIndexHasCompleteBubbleEdgeTypes =
         C.spqrIndex->has_complete_bubble_edge_types();
     C.spqrIndexBubbleEdgeTypesChecked = true;
+}
+
+std::uint64_t readLittleU64(std::istream& in, const char* what)
+{
+    std::uint64_t value = 0;
+    for (unsigned shift = 0; shift != 64; shift += 8) {
+        const int byte = in.get();
+        if (byte == std::char_traits<char>::eof()) {
+            throw std::runtime_error(std::string("cannot read ") + what);
+        }
+        value |= static_cast<std::uint64_t>(static_cast<unsigned char>(byte)) << shift;
+    }
+    return value;
 }
 
 int main(int argc, char **argv)

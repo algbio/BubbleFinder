@@ -114,6 +114,8 @@ struct Context
     std::string spqrTreeView = "raw";
     bool spqrTreeViewExplicit = false;
     bool spqrHaplotypes = false;
+    bool forcePartitionedSpqri = false;
+    unsigned partitionedSpqriWorkers = 0;
     std::unique_ptr<spqr_index::IndexedSpqrTree> spqrIndex;
     bool spqrIndexBubbleEdgeTypesChecked = false;
     bool spqrIndexHasCompleteBubbleEdgeTypes = false;
