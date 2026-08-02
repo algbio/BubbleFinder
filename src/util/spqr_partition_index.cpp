@@ -1,0 +1,1272 @@
+// Writes and reads a partitioned .spqri index, its node names and the links between blocks and cut nodes.
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <istream>
+#include <limits>
+#include <ostream>
+#include <stdexcept>
+#include <string_view>
+#include <unistd.h>
+
+#include "util/spqr_partition_index.hpp"
+
+// Writes and reads the partitioned SPQR index file and checks its sections.
+namespace spqr_partition_index
+{
+    namespace
+    {
+
+        constexpr std::array<char, 8> file_magic = {'B', 'F', 'S', 'P', 'Q', 'R', 'P', 'I'};
+        constexpr std::array<char, 8> directory_magic = {'B', 'F', 'S', 'P', 'D', 'I', 'R', 'X'};
+        constexpr std::uint32_t header_size = 72;
+        constexpr std::uint32_t directory_header_size = 40;
+        constexpr std::uint32_t shard_header_size = 16;
+        constexpr std::uint32_t shard_entry_size = 48;
+        constexpr std::uint32_t section_entry_size = 24;
+        constexpr std::size_t copy_buffer_size = 1u << 20;
+
+        std::runtime_error error(const std::string &path, std::string_view what)
+        {
+            return std::runtime_error(std::string(what) + ": " + path);
+        }
+
+        std::string temporary_path(const std::string &path)
+        {
+            std::string pattern = path + ".tmp.XXXXXX";
+            const int fd = mkstemp(pattern.data());
+            if (fd == -1)
+                throw error(path, "cannot create temporary partition index");
+            close(fd);
+            return pattern;
+        }
+
+        std::uint64_t checked_add(std::uint64_t left, std::uint64_t right, const std::string &path,
+                                  std::string_view what)
+        {
+            if (left > std::numeric_limits<std::uint64_t>::max() - right)
+            {
+                throw error(path, what);
+            }
+            return left + right;
+        }
+
+        std::uint64_t checked_mul(std::uint64_t left, std::uint64_t right, const std::string &path,
+                                  std::string_view what)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                throw error(path, what);
+            }
+            return left * right;
+        }
+
+        std::uint64_t as_u64(std::size_t value, const std::string &path, std::string_view what)
+        {
+            if (value > static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))
+            {
+                throw error(path, what);
+            }
+            return static_cast<std::uint64_t>(value);
+        }
+
+        std::size_t as_size(std::uint64_t value, const std::string &path, std::string_view what)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                throw error(path, what);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        std::streamoff as_streamoff(std::uint64_t value, const std::string &path,
+                                    std::string_view what)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            {
+                throw error(path, what);
+            }
+            return static_cast<std::streamoff>(value);
+        }
+
+        void write_bytes(std::ostream &out, const char *data, std::uint64_t size,
+                         const std::string &path, std::string_view what)
+        {
+            while (size != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(size, copy_buffer_size);
+                out.write(data, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    throw error(path, what);
+                data += static_cast<std::size_t>(chunk);
+                size -= chunk;
+            }
+        }
+
+        void read_bytes(std::istream &in, char *data, std::uint64_t size, const std::string &path,
+                        std::string_view what)
+        {
+            while (size != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(size, copy_buffer_size);
+                in.read(data, static_cast<std::streamsize>(chunk));
+                if (!in)
+                    throw error(path, what);
+                data += static_cast<std::size_t>(chunk);
+                size -= chunk;
+            }
+        }
+
+        void write_u32(std::ostream &out, std::uint32_t value, const std::string &path)
+        {
+            char bytes[4];
+            for (std::size_t i = 0; i != sizeof(bytes); ++i)
+            {
+                bytes[i] = static_cast<char>((value >> (i * 8)) & 0xffu);
+            }
+            write_bytes(out, bytes, sizeof(bytes), path, "cannot write partition index");
+        }
+
+        void write_u64(std::ostream &out, std::uint64_t value, const std::string &path)
+        {
+            char bytes[8];
+            for (std::size_t i = 0; i != sizeof(bytes); ++i)
+            {
+                bytes[i] = static_cast<char>((value >> (i * 8)) & 0xffu);
+            }
+            write_bytes(out, bytes, sizeof(bytes), path, "cannot write partition index");
+        }
+
+        void write_u64_array(std::ostream &out, const std::uint64_t *values, std::uint64_t count,
+                             const std::string &path)
+        {
+            if (count != 0 && values == nullptr)
+            {
+                throw error(path, "cannot write partition index mapping");
+            }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            write_bytes(out, reinterpret_cast<const char *>(values),
+                        checked_mul(count, sizeof(std::uint64_t), path,
+                                    "partition index mapping size overflow"),
+                        path, "cannot write partition index mapping");
+#else
+            for (std::uint64_t i = 0; i < count; ++i)
+                write_u64(out, values[i], path);
+#endif
+        }
+
+        void write_identity_array(std::ostream &out, std::uint64_t count, const std::string &path)
+        {
+            constexpr std::size_t chunk_elements = 1u << 14;
+            std::array<std::uint64_t, chunk_elements> values{};
+            for (std::uint64_t begin = 0; begin < count;)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(
+                    count - begin, static_cast<std::uint64_t>(values.size()));
+                for (std::uint64_t i = 0; i < chunk; ++i)
+                {
+                    values[static_cast<std::size_t>(i)] = begin + i;
+                }
+                write_u64_array(out, values.data(), chunk, path);
+                begin += chunk;
+            }
+        }
+
+        std::uint32_t read_u32(std::istream &in, const std::string &path, std::string_view what)
+        {
+            char bytes[4];
+            read_bytes(in, bytes, sizeof(bytes), path, what);
+            std::uint32_t value = 0;
+            for (std::size_t i = 0; i != sizeof(bytes); ++i)
+            {
+                value |= static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[i]))
+                         << (i * 8);
+            }
+            return value;
+        }
+
+        std::uint64_t read_u64(std::istream &in, const std::string &path, std::string_view what)
+        {
+            char bytes[8];
+            read_bytes(in, bytes, sizeof(bytes), path, what);
+            std::uint64_t value = 0;
+            for (std::size_t i = 0; i != sizeof(bytes); ++i)
+            {
+                value |= static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i]))
+                         << (i * 8);
+            }
+            return value;
+        }
+
+        std::uint64_t tellp(std::ostream &out, const std::string &path)
+        {
+            const std::streampos position = out.tellp();
+            if (position == std::streampos(-1))
+            {
+                throw error(path, "cannot determine partition index output position");
+            }
+            return static_cast<std::uint64_t>(position);
+        }
+
+        void seekp(std::ostream &out, std::uint64_t offset, const std::string &path)
+        {
+            out.seekp(as_streamoff(offset, path, "partition index offset does not fit stream"),
+                      std::ios::beg);
+            if (!out)
+                throw error(path, "cannot seek partition index output");
+        }
+
+        void seekg(std::istream &in, std::uint64_t offset, const std::string &path)
+        {
+            in.seekg(as_streamoff(offset, path, "partition index offset does not fit stream"),
+                     std::ios::beg);
+            if (!in)
+                throw error(path, "cannot seek partition index input");
+        }
+
+        std::uint64_t file_size(std::ifstream &in, const std::string &path)
+        {
+            in.seekg(0, std::ios::end);
+            const std::streampos position = in.tellg();
+            if (position == std::streampos(-1))
+            {
+                throw error(path, "cannot determine partition index size");
+            }
+            const auto offset = static_cast<std::streamoff>(position);
+            if (offset < 0)
+                throw error(path, "invalid partition index size");
+            in.seekg(0, std::ios::beg);
+            if (!in)
+                throw error(path, "cannot seek partition index input");
+            return static_cast<std::uint64_t>(offset);
+        }
+
+        void write_counts(std::ostream &out, const ShardCounts &counts, const std::string &path)
+        {
+            write_u64(out, counts.nodes, path);
+            write_u64(out, counts.edges, path);
+            write_u64(out, counts.components, path);
+            write_u64(out, counts.blocks, path);
+        }
+
+        ShardCounts read_counts(std::istream &in, const std::string &path, std::string_view what)
+        {
+            ShardCounts counts;
+            counts.nodes = read_u64(in, path, what);
+            counts.edges = read_u64(in, path, what);
+            counts.components = read_u64(in, path, what);
+            counts.blocks = read_u64(in, path, what);
+            return counts;
+        }
+
+        void write_header(std::ostream &out, const GlobalCounts &counts, std::uint64_t shard_count,
+                          std::uint64_t section_count, std::uint64_t directory_offset,
+                          const std::string &path)
+        {
+            write_bytes(out, file_magic.data(), file_magic.size(), path,
+                        "cannot write partition index header");
+            write_u32(out, format_version, path);
+            write_u32(out, header_size, path);
+            write_u64(out, counts.nodes, path);
+            write_u64(out, counts.edges, path);
+            write_u64(out, counts.components, path);
+            write_u64(out, counts.blocks, path);
+            write_u64(out, shard_count, path);
+            write_u64(out, section_count, path);
+            write_u64(out, directory_offset, path);
+        }
+
+        GlobalCounts read_header(std::istream &in, const std::string &path,
+                                 std::uint64_t &shard_count, std::uint64_t &section_count,
+                                 std::uint64_t &directory_offset)
+        {
+            std::array<char, file_magic.size()> magic{};
+            read_bytes(in, magic.data(), magic.size(), path, "cannot read partition index header");
+            if (magic != file_magic)
+                throw error(path, "not a partitioned .spqri file");
+            if (read_u32(in, path, "cannot read partition index version") != format_version)
+            {
+                throw error(path, "unsupported partition index version");
+            }
+            if (read_u32(in, path, "cannot read partition index header size") != header_size)
+            {
+                throw error(path, "unsupported partition index header");
+            }
+
+            GlobalCounts counts;
+            counts.nodes = read_u64(in, path, "cannot read global node count");
+            counts.edges = read_u64(in, path, "cannot read global edge count");
+            counts.components = read_u64(in, path, "cannot read global component count");
+            counts.blocks = read_u64(in, path, "cannot read global block count");
+            shard_count = read_u64(in, path, "cannot read shard count");
+            section_count = read_u64(in, path, "cannot read section count");
+            directory_offset = read_u64(in, path, "cannot read partition index directory offset");
+            return counts;
+        }
+
+        std::uint64_t shard_size(const ShardCounts &counts, std::uint64_t payload_size,
+                                 const std::string &path)
+        {
+            const std::uint64_t mapping_size = checked_mul(
+                counts.nodes, sizeof(std::uint64_t), path, "partition index mapping size overflow");
+            return checked_add(checked_add(shard_header_size, mapping_size, path,
+                                           "partition index shard size overflow"),
+                               payload_size, path, "partition index shard size overflow");
+        }
+
+        void check_mapping(const std::vector<std::uint64_t> &local_to_global,
+                           const ShardCounts &counts, const GlobalCounts &global_counts,
+                           const std::string &path)
+        {
+            if (as_u64(local_to_global.size(), path, "too many local nodes") != counts.nodes)
+            {
+                throw error(path, "local-to-global mapping does not match shard node count");
+            }
+            for (std::uint64_t global_node : local_to_global)
+            {
+                if (global_node >= global_counts.nodes)
+                {
+                    throw error(path, "local-to-global mapping is outside global node range");
+                }
+            }
+        }
+
+        std::ifstream open_input(const std::string &path)
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (!in)
+                throw error(path, "cannot open partition index");
+            return in;
+        }
+
+        void write_directory(std::ostream &out, const std::vector<ShardDescriptor> &shards,
+                             const std::vector<SectionDescriptor> &sections,
+                             const std::string &path)
+        {
+            write_bytes(out, directory_magic.data(), directory_magic.size(), path,
+                        "cannot write partition index directory");
+            write_u32(out, format_version, path);
+            write_u32(out, directory_header_size, path);
+            write_u32(out, shard_entry_size, path);
+            write_u32(out, section_entry_size, path);
+            write_u64(out, as_u64(shards.size(), path, "too many shards"), path);
+            write_u64(out, as_u64(sections.size(), path, "too many sections"), path);
+            for (const ShardDescriptor &shard : shards)
+            {
+                write_u64(out, shard.offset, path);
+                write_u64(out, shard.size, path);
+                write_counts(out, shard.counts, path);
+            }
+            for (const SectionDescriptor &section : sections)
+            {
+                write_bytes(out, section.type.data(), section.type.size(), path,
+                            "cannot write partition index section type");
+                write_u64(out, section.offset, path);
+                write_u64(out, section.size, path);
+            }
+        }
+
+        void read_directory_header(std::istream &in, const std::string &path,
+                                   std::uint64_t expected_shard_count,
+                                   std::uint64_t expected_section_count)
+        {
+            std::array<char, directory_magic.size()> magic{};
+            read_bytes(in, magic.data(), magic.size(), path,
+                       "cannot read partition index directory");
+            if (magic != directory_magic)
+                throw error(path, "invalid partition index directory");
+            if (read_u32(in, path, "cannot read partition index directory version") !=
+                format_version)
+            {
+                throw error(path, "unsupported partition index directory version");
+            }
+            if (read_u32(in, path, "cannot read partition index directory header size") !=
+                directory_header_size)
+            {
+                throw error(path, "unsupported partition index directory header");
+            }
+            if (read_u32(in, path, "cannot read shard directory entry size") != shard_entry_size)
+            {
+                throw error(path, "unsupported partition index shard directory entry");
+            }
+            if (read_u32(in, path, "cannot read section directory entry size") !=
+                section_entry_size)
+            {
+                throw error(path, "unsupported partition index section directory entry");
+            }
+            if (read_u64(in, path, "cannot read shard directory count") != expected_shard_count)
+            {
+                throw error(path, "partition index shard count mismatch");
+            }
+            if (read_u64(in, path, "cannot read section directory count") != expected_section_count)
+            {
+                throw error(path, "partition index section count mismatch");
+            }
+        }
+
+        ShardDescriptor read_descriptor(std::istream &in, const std::string &path)
+        {
+            ShardDescriptor descriptor;
+            descriptor.offset = read_u64(in, path, "cannot read shard offset");
+            descriptor.size = read_u64(in, path, "cannot read shard size");
+            descriptor.counts = read_counts(in, path, "cannot read shard counts");
+            return descriptor;
+        }
+
+        SectionDescriptor read_section_descriptor(std::istream &in, const std::string &path)
+        {
+            SectionDescriptor descriptor;
+            read_bytes(in, descriptor.type.data(), descriptor.type.size(), path,
+                       "cannot read partition index section type");
+            descriptor.offset = read_u64(in, path, "cannot read partition index section offset");
+            descriptor.size = read_u64(in, path, "cannot read partition index section size");
+            return descriptor;
+        }
+
+        void validate_descriptor(const ShardDescriptor &shard, std::uint64_t expected_offset,
+                                 std::uint64_t directory_offset, const std::string &path)
+        {
+            if (shard.offset != expected_offset)
+            {
+                throw error(path, "partition index shards are not contiguous");
+            }
+            const std::uint64_t end = checked_add(shard.offset, shard.size, path,
+                                                  "partition index shard bounds overflow");
+            if (end > directory_offset)
+                throw error(path, "partition index shard is outside payload area");
+            if (shard.size < shard_size(shard.counts, 0, path))
+            {
+                throw error(path, "partition index shard is too short");
+            }
+        }
+
+        void validate_section_descriptor(const SectionDescriptor &section,
+                                         std::uint64_t expected_offset,
+                                         std::uint64_t directory_offset, const std::string &path)
+        {
+            if (section.offset != expected_offset)
+            {
+                throw error(path, "partition index sections are not contiguous");
+            }
+            const std::uint64_t end = checked_add(section.offset, section.size, path,
+                                                  "partition index section bounds overflow");
+            if (end > directory_offset)
+            {
+                throw error(path, "partition index section is outside payload area");
+            }
+        }
+
+        void validate_shard_header(std::istream &in, const ShardDescriptor &descriptor,
+                                   const std::string &path)
+        {
+            seekg(in, descriptor.offset, path);
+            const std::uint64_t mapping_count =
+                read_u64(in, path, "cannot read shard mapping count");
+            const std::uint64_t payload_size = read_u64(in, path, "cannot read shard payload size");
+            if (mapping_count != descriptor.counts.nodes)
+            {
+                throw error(path, "partition index shard mapping count mismatch");
+            }
+            if (descriptor.size != shard_size(descriptor.counts, payload_size, path))
+            {
+                throw error(path, "partition index shard size mismatch");
+            }
+        }
+
+        void validate_mapping(std::istream &in, const ShardDescriptor &descriptor,
+                              const GlobalCounts &global_counts, const std::string &path)
+        {
+            seekg(in,
+                  checked_add(descriptor.offset, shard_header_size, path,
+                              "partition index mapping offset overflow"),
+                  path);
+            for (std::uint64_t i = 0; i != descriptor.counts.nodes; ++i)
+            {
+                if (read_u64(in, path, "cannot read local-to-global mapping") >=
+                    global_counts.nodes)
+                {
+                    throw error(path, "local-to-global mapping is outside global node range");
+                }
+            }
+        }
+
+        std::uint64_t payload_offset(const ShardDescriptor &descriptor, const std::string &path)
+        {
+            const std::uint64_t mapping_size =
+                checked_mul(descriptor.counts.nodes, sizeof(std::uint64_t), path,
+                            "partition index mapping size overflow");
+            return checked_add(checked_add(descriptor.offset, shard_header_size, path,
+                                           "partition index payload offset overflow"),
+                               mapping_size, path, "partition index payload offset overflow");
+        }
+
+        std::uint64_t payload_size(const ShardDescriptor &descriptor, const std::string &path)
+        {
+            return descriptor.size - shard_size(descriptor.counts, 0, path);
+        }
+
+    }
+
+    bool is_partitioned(const std::string &path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            return false;
+        std::array<char, file_magic.size()> magic{};
+        in.read(magic.data(), magic.size());
+        return in.gcount() == static_cast<std::streamsize>(magic.size()) && magic == file_magic;
+    }
+
+    Writer::Writer(const std::string &path, GlobalCounts global_counts)
+        : path_(path), temporary_path_(temporary_path(path)), global_counts_(global_counts)
+    {
+        try
+        {
+            output_.open(temporary_path_, std::ios::binary | std::ios::trunc);
+            if (!output_)
+                throw error(path_, "cannot create partition index");
+            write_header(output_, global_counts_, 0, 0, 0, path_);
+        }
+        catch (...)
+        {
+            std::remove(temporary_path_.c_str());
+            throw;
+        }
+    }
+
+    Writer::~Writer()
+    {
+        if (!finished_)
+        {
+            output_.close();
+            std::remove(temporary_path_.c_str());
+        }
+    }
+
+    void Writer::write_shard_prefix(const ShardCounts &counts,
+                                    const std::vector<std::uint64_t> &local_to_global,
+                                    std::uint64_t payload_size)
+    {
+        if (finished_)
+            throw error(path_, "cannot add a shard after finishing partition index");
+        if (sections_started_)
+            throw error(path_, "cannot add a shard after a section");
+        check_mapping(local_to_global, counts, global_counts_, path_);
+
+        ShardDescriptor descriptor;
+        descriptor.offset = tellp(output_, path_);
+        descriptor.size = shard_size(counts, payload_size, path_);
+        descriptor.counts = counts;
+        if (checked_add(descriptor.offset, descriptor.size, path_,
+                        "partition index output offset overflow") < descriptor.offset)
+        {
+            throw error(path_, "partition index output offset overflow");
+        }
+
+        write_u64(output_, counts.nodes, path_);
+        write_u64(output_, payload_size, path_);
+        write_u64_array(output_, local_to_global.data(), counts.nodes, path_);
+        shards_.push_back(descriptor);
+    }
+
+    void Writer::add_shard(const ShardCounts &counts,
+                           const std::vector<std::uint64_t> &local_to_global,
+                           const std::vector<std::uint8_t> &payload)
+    {
+        const std::uint64_t size = as_u64(payload.size(), path_, "payload is too large");
+        write_shard_prefix(counts, local_to_global, size);
+        if (!payload.empty())
+        {
+            write_bytes(output_, reinterpret_cast<const char *>(payload.data()), size, path_,
+                        "cannot write shard payload");
+        }
+    }
+
+    void Writer::add_shard(const ShardCounts &counts,
+                           const std::vector<std::uint64_t> &local_to_global, std::istream &payload,
+                           std::uint64_t size)
+    {
+        write_shard_prefix(counts, local_to_global, size);
+        std::array<char, copy_buffer_size> buffer{};
+        std::uint64_t remaining = size;
+        while (remaining != 0)
+        {
+            const std::uint64_t chunk = std::min<std::uint64_t>(remaining, buffer.size());
+            payload.read(buffer.data(), static_cast<std::streamsize>(chunk));
+            if (!payload)
+                throw error(path_, "cannot read shard payload input");
+            write_bytes(output_, buffer.data(), chunk, path_, "cannot write shard payload");
+            remaining -= chunk;
+        }
+    }
+
+    void Writer::add_shard(const ShardCounts &counts,
+                           const std::vector<std::uint64_t> &local_to_global,
+                           const std::function<void(std::ostream &)> &write_payload)
+    {
+        add_shard(counts, local_to_global.data(),
+                  as_u64(local_to_global.size(), path_, "too many local nodes"), write_payload);
+    }
+
+    void Writer::add_shard(const ShardCounts &counts, const std::uint64_t *local_to_global,
+                           std::uint64_t mapping_count,
+                           const std::function<void(std::ostream &)> &write_payload)
+    {
+        if (finished_)
+            throw error(path_, "cannot add a shard after finishing partition index");
+        if (sections_started_)
+            throw error(path_, "cannot add a shard after a section");
+        if (mapping_count != counts.nodes || (mapping_count != 0 && local_to_global == nullptr))
+        {
+            throw error(path_, "local-to-global mapping does not match shard node count");
+        }
+        for (std::uint64_t i = 0; i < mapping_count; ++i)
+        {
+            if (local_to_global[i] >= global_counts_.nodes)
+            {
+                throw error(path_, "local-to-global mapping is outside global node range");
+            }
+        }
+
+        ShardDescriptor descriptor;
+        descriptor.offset = tellp(output_, path_);
+        descriptor.counts = counts;
+        write_u64(output_, counts.nodes, path_);
+        const std::uint64_t size_field = tellp(output_, path_);
+        write_u64(output_, 0, path_);
+        write_u64_array(output_, local_to_global, mapping_count, path_);
+        const std::uint64_t payload_begin = tellp(output_, path_);
+        write_payload(output_);
+        if (!output_)
+            throw error(path_, "cannot write shard payload");
+        const std::uint64_t end = tellp(output_, path_);
+        if (end < payload_begin)
+        {
+            throw error(path_, "shard payload writer moved before its payload");
+        }
+        const std::uint64_t payload_size = end - payload_begin;
+        descriptor.size = shard_size(counts, payload_size, path_);
+
+        seekp(output_, size_field, path_);
+        write_u64(output_, payload_size, path_);
+        seekp(output_, end, path_);
+        shards_.push_back(descriptor);
+    }
+
+    void Writer::add_identity_shard(const ShardCounts &counts,
+                                    const std::function<void(std::ostream &)> &write_payload)
+    {
+        if (finished_)
+            throw error(path_, "cannot add a shard after finishing partition index");
+        if (sections_started_)
+            throw error(path_, "cannot add a shard after a section");
+        if (counts.nodes > global_counts_.nodes)
+        {
+            throw error(path_, "identity shard is outside global node range");
+        }
+
+        ShardDescriptor descriptor;
+        descriptor.offset = tellp(output_, path_);
+        descriptor.counts = counts;
+        write_u64(output_, counts.nodes, path_);
+        const std::uint64_t size_field = tellp(output_, path_);
+        write_u64(output_, 0, path_);
+        write_identity_array(output_, counts.nodes, path_);
+        const std::uint64_t payload_begin = tellp(output_, path_);
+        write_payload(output_);
+        if (!output_)
+            throw error(path_, "cannot write shard payload");
+        const std::uint64_t end = tellp(output_, path_);
+        if (end < payload_begin)
+        {
+            throw error(path_, "shard payload writer moved before its payload");
+        }
+        const std::uint64_t payload_size = end - payload_begin;
+        descriptor.size = shard_size(counts, payload_size, path_);
+
+        seekp(output_, size_field, path_);
+        write_u64(output_, payload_size, path_);
+        seekp(output_, end, path_);
+        shards_.push_back(descriptor);
+    }
+
+    void Writer::add_section(const SectionType &type, const std::vector<std::uint8_t> &payload)
+    {
+        const std::uint64_t size = as_u64(payload.size(), path_, "section is too large");
+        add_section(type,
+                    [&](std::ostream &out)
+                    {
+                        if (!payload.empty())
+                        {
+                            write_bytes(out, reinterpret_cast<const char *>(payload.data()), size,
+                                        path_, "cannot write partition index section");
+                        }
+                    });
+    }
+
+    void Writer::add_section(const SectionType &type, std::istream &payload, std::uint64_t size)
+    {
+        add_section(type,
+                    [&](std::ostream &out)
+                    {
+                        std::array<char, copy_buffer_size> buffer{};
+                        std::uint64_t remaining = size;
+                        while (remaining != 0)
+                        {
+                            const std::uint64_t chunk =
+                                std::min<std::uint64_t>(remaining, buffer.size());
+                            payload.read(buffer.data(), static_cast<std::streamsize>(chunk));
+                            if (!payload)
+                                throw error(path_, "cannot read partition index section input");
+                            write_bytes(out, buffer.data(), chunk, path_,
+                                        "cannot write partition index section");
+                            remaining -= chunk;
+                        }
+                    });
+    }
+
+    void Writer::add_section(const SectionType &type,
+                             const std::function<void(std::ostream &)> &write_payload)
+    {
+        if (finished_)
+            throw error(path_, "cannot add a section after finishing partition index");
+        sections_started_ = true;
+
+        SectionDescriptor descriptor;
+        descriptor.type = type;
+        descriptor.offset = tellp(output_, path_);
+        write_payload(output_);
+        if (!output_)
+            throw error(path_, "cannot write partition index section");
+        const std::uint64_t end = tellp(output_, path_);
+        if (end < descriptor.offset)
+            throw error(path_, "partition index section size overflow");
+        descriptor.size = end - descriptor.offset;
+        sections_.push_back(descriptor);
+    }
+
+    void Writer::set_global_counts(GlobalCounts counts)
+    {
+        if (finished_)
+            throw error(path_, "cannot change counts after finishing partition index");
+        global_counts_ = counts;
+    }
+
+    void Writer::finish()
+    {
+        if (finished_)
+            throw error(path_, "partition index is already finished");
+        const std::uint64_t directory_offset = tellp(output_, path_);
+        write_directory(output_, shards_, sections_, path_);
+        seekp(output_, 0, path_);
+        write_header(output_, global_counts_, as_u64(shards_.size(), path_, "too many shards"),
+                     as_u64(sections_.size(), path_, "too many sections"), directory_offset, path_);
+        output_.flush();
+        if (!output_)
+            throw error(path_, "cannot finish partition index");
+        output_.close();
+        if (output_.fail())
+            throw error(path_, "cannot close partition index");
+        if (std::rename(temporary_path_.c_str(), path_.c_str()) != 0)
+        {
+            throw error(path_, "cannot publish partition index");
+        }
+        finished_ = true;
+    }
+
+    bool Writer::finished() const noexcept
+    {
+        return finished_;
+    }
+
+    const std::vector<ShardDescriptor> &Writer::shards() const noexcept
+    {
+        return shards_;
+    }
+
+    Reader::Reader(const std::string &path) : path_(path)
+    {
+        std::ifstream in = open_input(path_);
+        const std::uint64_t size = file_size(in, path_);
+        if (size < header_size + directory_header_size)
+        {
+            throw error(path_, "partition index is too short");
+        }
+
+        std::uint64_t shard_count = 0;
+        std::uint64_t section_count = 0;
+        std::uint64_t directory_offset = 0;
+        global_counts_ = read_header(in, path_, shard_count, section_count, directory_offset);
+        if (directory_offset < header_size || directory_offset > size)
+        {
+            throw error(path_, "partition index directory is outside file");
+        }
+
+        const std::uint64_t shard_entries_size = checked_mul(
+            shard_count, shard_entry_size, path_, "partition index shard directory size overflow");
+        const std::uint64_t section_entries_size =
+            checked_mul(section_count, section_entry_size, path_,
+                        "partition index section directory size overflow");
+        const std::uint64_t directory_size =
+            checked_add(directory_header_size,
+                        checked_add(shard_entries_size, section_entries_size, path_,
+                                    "partition index directory size overflow"),
+                        path_, "partition index directory size overflow");
+        if (checked_add(directory_offset, directory_size, path_,
+                        "partition index directory bounds overflow") != size)
+        {
+            throw error(path_, "partition index directory does not end at file end");
+        }
+
+        seekg(in, directory_offset, path_);
+        read_directory_header(in, path_, shard_count, section_count);
+        shards_.reserve(as_size(shard_count, path_, "too many shards"));
+        sections_.reserve(as_size(section_count, path_, "too many sections"));
+        std::uint64_t expected_offset = header_size;
+        for (std::uint64_t i = 0; i != shard_count; ++i)
+        {
+            ShardDescriptor descriptor = read_descriptor(in, path_);
+            validate_descriptor(descriptor, expected_offset, directory_offset, path_);
+            expected_offset = checked_add(descriptor.offset, descriptor.size, path_,
+                                          "partition index shard bounds overflow");
+            shards_.push_back(descriptor);
+        }
+        for (std::uint64_t i = 0; i != section_count; ++i)
+        {
+            SectionDescriptor descriptor = read_section_descriptor(in, path_);
+            validate_section_descriptor(descriptor, expected_offset, directory_offset, path_);
+            expected_offset = checked_add(descriptor.offset, descriptor.size, path_,
+                                          "partition index section bounds overflow");
+            sections_.push_back(descriptor);
+        }
+        if (expected_offset != directory_offset)
+        {
+            throw error(path_, "partition index payload area has a gap");
+        }
+
+        for (const ShardDescriptor &descriptor : shards_)
+        {
+            validate_shard_header(in, descriptor, path_);
+        }
+    }
+
+    const GlobalCounts &Reader::global_counts() const noexcept
+    {
+        return global_counts_;
+    }
+
+    const std::vector<ShardDescriptor> &Reader::shards() const noexcept
+    {
+        return shards_;
+    }
+
+    const std::vector<SectionDescriptor> &Reader::sections() const noexcept
+    {
+        return sections_;
+    }
+
+    const ShardDescriptor &Reader::shard_descriptor(std::uint64_t shard_index) const
+    {
+        if (shard_index >= shards_.size())
+            throw error(path_, "partition index shard is outside table");
+        return shards_[static_cast<std::size_t>(shard_index)];
+    }
+
+    const SectionDescriptor &Reader::section_descriptor(std::uint64_t section_index) const
+    {
+        if (section_index >= sections_.size())
+        {
+            throw error(path_, "partition index section is outside directory");
+        }
+        return sections_[static_cast<std::size_t>(section_index)];
+    }
+
+    Shard Reader::read_shard(std::uint64_t shard_index) const
+    {
+        const ShardDescriptor &descriptor = shard_descriptor(shard_index);
+        std::ifstream in = open_input(path_);
+        validate_shard_header(in, descriptor, path_);
+        seekg(in,
+              checked_add(descriptor.offset, shard_header_size, path_,
+                          "partition index mapping offset overflow"),
+              path_);
+
+        Shard shard;
+        shard.counts = descriptor.counts;
+        shard.local_to_global.resize(
+            as_size(descriptor.counts.nodes, path_, "too many local nodes"));
+        for (std::uint64_t &global_node : shard.local_to_global)
+        {
+            global_node = read_u64(in, path_, "cannot read local-to-global mapping");
+            if (global_node >= global_counts_.nodes)
+            {
+                throw error(path_, "local-to-global mapping is outside global node range");
+            }
+        }
+
+        const std::uint64_t size = payload_size(descriptor, path_);
+        shard.payload.resize(as_size(size, path_, "shard payload is too large"));
+        if (!shard.payload.empty())
+        {
+            read_bytes(in, reinterpret_cast<char *>(shard.payload.data()), size, path_,
+                       "cannot read shard payload");
+        }
+        return shard;
+    }
+
+    Section Reader::read_section(std::uint64_t section_index) const
+    {
+        const SectionDescriptor &descriptor = section_descriptor(section_index);
+        std::ifstream in = open_input(path_);
+        seekg(in, descriptor.offset, path_);
+
+        Section section;
+        section.type = descriptor.type;
+        section.payload.resize(as_size(descriptor.size, path_, "section is too large"));
+        if (!section.payload.empty())
+        {
+            read_bytes(in, reinterpret_cast<char *>(section.payload.data()), descriptor.size, path_,
+                       "cannot read partition index section");
+        }
+        return section;
+    }
+
+    void Reader::copy_payload(std::uint64_t shard_index, std::ostream &out) const
+    {
+        const ShardDescriptor &descriptor = shard_descriptor(shard_index);
+        std::ifstream in = open_input(path_);
+        validate_shard_header(in, descriptor, path_);
+        validate_mapping(in, descriptor, global_counts_, path_);
+        seekg(in, payload_offset(descriptor, path_), path_);
+
+        std::array<char, copy_buffer_size> buffer{};
+        std::uint64_t remaining = payload_size(descriptor, path_);
+        while (remaining != 0)
+        {
+            const std::uint64_t chunk = std::min<std::uint64_t>(remaining, buffer.size());
+            read_bytes(in, buffer.data(), chunk, path_, "cannot read shard payload");
+            write_bytes(out, buffer.data(), chunk, path_, "cannot copy shard payload");
+            remaining -= chunk;
+        }
+    }
+
+    void Reader::copy_section(std::uint64_t section_index, std::ostream &out) const
+    {
+        const SectionDescriptor &descriptor = section_descriptor(section_index);
+        std::ifstream in = open_input(path_);
+        seekg(in, descriptor.offset, path_);
+
+        std::array<char, copy_buffer_size> buffer{};
+        std::uint64_t remaining = descriptor.size;
+        while (remaining != 0)
+        {
+            const std::uint64_t chunk = std::min<std::uint64_t>(remaining, buffer.size());
+            read_bytes(in, buffer.data(), chunk, path_, "cannot read partition index section");
+            write_bytes(out, buffer.data(), chunk, path_, "cannot copy partition index section");
+            remaining -= chunk;
+        }
+    }
+
+    void Reader::validate() const
+    {
+        std::ifstream in = open_input(path_);
+        for (const ShardDescriptor &descriptor : shards_)
+        {
+            validate_shard_header(in, descriptor, path_);
+            validate_mapping(in, descriptor, global_counts_, path_);
+        }
+    }
+
+    // Writes and reads the block and cut vertex list of the graph in the index.
+    namespace
+    {
+
+        constexpr std::array<char, 8> magic = {'B', 'F', 'B', 'C', 'F', 'M', '\0', '\0'};
+        constexpr std::uint32_t version = 3;
+        constexpr std::size_t io_bytes = 1u << 20;
+
+        static_assert(sizeof(BlockCutComponent) == 16);
+        static_assert(sizeof(BlockCutBlock) == 16);
+        static_assert(sizeof(BlockCutVertex) == 24);
+        static_assert(sizeof(BlockCutIncidence) == 16);
+        static_assert(offsetof(BlockCutBlock, flags) == 8);
+
+        template <class T> void write_array(std::ostream &out, const std::vector<T> &values)
+        {
+            const char *data = reinterpret_cast<const char *>(values.data());
+            std::size_t bytes = values.size() * sizeof(T);
+            while (bytes != 0)
+            {
+                const std::size_t chunk = std::min(bytes, io_bytes);
+                out.write(data, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    throw std::runtime_error("cannot write block-cut manifest");
+                data += chunk;
+                bytes -= chunk;
+            }
+        }
+
+        template <class T> void read_array(std::istream &in, std::vector<T> &values)
+        {
+            char *data = reinterpret_cast<char *>(values.data());
+            std::size_t bytes = values.size() * sizeof(T);
+            while (bytes != 0)
+            {
+                const std::size_t chunk = std::min(bytes, io_bytes);
+                in.read(data, static_cast<std::streamsize>(chunk));
+                if (!in)
+                    throw std::runtime_error("truncated block-cut manifest");
+                data += chunk;
+                bytes -= chunk;
+            }
+        }
+
+        void manifest_write_u32(std::ostream &out, std::uint32_t value)
+        {
+            std::array<char, 4> bytes{};
+            for (unsigned shift = 0; shift != 32; shift += 8)
+            {
+                bytes[shift / 8] = static_cast<char>(value >> shift);
+            }
+            out.write(bytes.data(), bytes.size());
+            if (!out)
+                throw std::runtime_error("cannot write block-cut manifest");
+        }
+
+        void manifest_write_u64(std::ostream &out, std::uint64_t value)
+        {
+            std::array<char, 8> bytes{};
+            for (unsigned shift = 0; shift != 64; shift += 8)
+            {
+                bytes[shift / 8] = static_cast<char>(value >> shift);
+            }
+            out.write(bytes.data(), bytes.size());
+            if (!out)
+                throw std::runtime_error("cannot write block-cut manifest");
+        }
+
+        void write_blocks(std::ostream &out, const std::vector<BlockCutBlock> &blocks)
+        {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            constexpr std::size_t record_size = 16;
+            std::vector<char> buffer(std::min(blocks.size(), io_bytes / record_size) * record_size);
+            const std::size_t records_per_chunk = buffer.size() / record_size;
+            for (std::size_t first = 0; first < blocks.size();)
+            {
+                const std::size_t count = std::min(blocks.size() - first, records_per_chunk);
+                const std::size_t bytes = count * record_size;
+                std::fill(buffer.begin(), buffer.begin() + bytes, 0);
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    const auto &block = blocks[first + i];
+                    std::memcpy(buffer.data() + i * record_size, &block.shard, sizeof(block.shard));
+                    std::memcpy(buffer.data() + i * record_size + 8, &block.flags,
+                                sizeof(block.flags));
+                }
+                out.write(buffer.data(), static_cast<std::streamsize>(bytes));
+                if (!out)
+                    throw std::runtime_error("cannot write block-cut manifest");
+                first += count;
+            }
+#else
+            for (const auto &block : blocks)
+            {
+                manifest_write_u64(out, block.shard);
+                manifest_write_u32(out, block.flags);
+                manifest_write_u32(out, 0);
+            }
+#endif
+        }
+
+        std::uint32_t manifest_read_u32(std::istream &in)
+        {
+            std::uint32_t value = 0;
+            for (unsigned shift = 0; shift != 32; shift += 8)
+            {
+                const int byte = in.get();
+                if (byte == std::char_traits<char>::eof())
+                {
+                    throw std::runtime_error("truncated block-cut manifest");
+                }
+                value |= static_cast<std::uint32_t>(byte) << shift;
+            }
+            return value;
+        }
+
+        std::uint64_t manifest_read_u64(std::istream &in)
+        {
+            std::uint64_t value = 0;
+            for (unsigned shift = 0; shift != 64; shift += 8)
+            {
+                const int byte = in.get();
+                if (byte == std::char_traits<char>::eof())
+                {
+                    throw std::runtime_error("truncated block-cut manifest");
+                }
+                value |= static_cast<std::uint64_t>(byte) << shift;
+            }
+            return value;
+        }
+
+        std::size_t size_of(std::uint64_t value)
+        {
+            if (value > std::numeric_limits<std::size_t>::max())
+            {
+                throw std::runtime_error("block-cut manifest is too large");
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+    }
+
+    void BlockCutManifest::validate(std::uint64_t global_nodes,
+                                    const std::vector<std::uint64_t> &shard_nodes) const
+    {
+        std::uint64_t next_block = 0;
+        for (const auto &component : components)
+        {
+            if (component.first_block != next_block || next_block > blocks.size() ||
+                component.block_count > blocks.size() - static_cast<std::size_t>(next_block))
+            {
+                throw std::runtime_error("invalid block-cut component range");
+            }
+            next_block += component.block_count;
+        }
+        if (next_block != blocks.size())
+        {
+            throw std::runtime_error("block-cut components do not cover all blocks");
+        }
+        for (const auto &block : blocks)
+        {
+            if (block.shard >= shard_nodes.size())
+            {
+                throw std::runtime_error("block-cut block refers to an unknown shard");
+            }
+        }
+
+        std::uint64_t next_incidence = 0;
+        for (const auto &cut : cuts)
+        {
+            if (cut.global_node >= global_nodes || cut.incidence_count < 2 ||
+                cut.first_incidence != next_incidence || next_incidence > incidences.size() ||
+                cut.incidence_count > incidences.size() - static_cast<std::size_t>(next_incidence))
+            {
+                throw std::runtime_error("invalid block-cut vertex");
+            }
+            next_incidence += cut.incidence_count;
+        }
+        if (next_incidence != incidences.size())
+        {
+            throw std::runtime_error("block-cut vertices do not cover all incidences");
+        }
+        for (const auto &incidence : incidences)
+        {
+            if (incidence.block >= blocks.size())
+            {
+                throw std::runtime_error("block-cut incidence refers to an unknown block");
+            }
+            const auto shard = blocks[incidence.block].shard;
+            if (incidence.local_node >= shard_nodes[shard])
+            {
+                throw std::runtime_error("block-cut incidence has an invalid local node");
+            }
+        }
+    }
+
+    void write_block_cut_manifest_prefix(std::ostream &out,
+                                         const std::vector<BlockCutComponent> &components,
+                                         const std::vector<BlockCutBlock> &blocks,
+                                         std::uint64_t cut_count, std::uint64_t incidence_count)
+    {
+        out.write(magic.data(), magic.size());
+        manifest_write_u32(out, version);
+        manifest_write_u32(out, 0);
+        manifest_write_u64(out, components.size());
+        manifest_write_u64(out, blocks.size());
+        manifest_write_u64(out, cut_count);
+        manifest_write_u64(out, incidence_count);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        write_array(out, components);
+#else
+        for (const auto &component : components)
+        {
+            manifest_write_u64(out, component.first_block);
+            manifest_write_u64(out, component.block_count);
+        }
+#endif
+        write_blocks(out, blocks);
+    }
+
+    void BlockCutManifest::write(std::ostream &out) const
+    {
+        write_block_cut_manifest_prefix(out, components, blocks, cuts.size(), incidences.size());
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        write_array(out, cuts);
+        write_array(out, incidences);
+#else
+        for (const auto &cut : cuts)
+        {
+            manifest_write_u64(out, cut.global_node);
+            manifest_write_u64(out, cut.first_incidence);
+            manifest_write_u64(out, cut.incidence_count);
+        }
+        for (const auto &incidence : incidences)
+        {
+            manifest_write_u64(out, incidence.block);
+            manifest_write_u64(out, incidence.local_node);
+        }
+#endif
+    }
+
+    BlockCutManifest BlockCutManifest::read(std::istream &in)
+    {
+        std::array<char, magic.size()> file_magic{};
+        in.read(file_magic.data(), file_magic.size());
+        if (file_magic != magic || manifest_read_u32(in) != version)
+        {
+            throw std::runtime_error("unsupported block-cut manifest");
+        }
+        manifest_read_u32(in);
+
+        BlockCutManifest manifest;
+        manifest.components.resize(size_of(manifest_read_u64(in)));
+        manifest.blocks.resize(size_of(manifest_read_u64(in)));
+        manifest.cuts.resize(size_of(manifest_read_u64(in)));
+        manifest.incidences.resize(size_of(manifest_read_u64(in)));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        read_array(in, manifest.components);
+        read_array(in, manifest.blocks);
+        read_array(in, manifest.cuts);
+        read_array(in, manifest.incidences);
+#else
+        for (auto &component : manifest.components)
+        {
+            component.first_block = manifest_read_u64(in);
+            component.block_count = manifest_read_u64(in);
+        }
+        for (auto &block : manifest.blocks)
+        {
+            block.shard = manifest_read_u64(in);
+            block.flags = manifest_read_u32(in);
+            manifest_read_u32(in);
+        }
+        for (auto &cut : manifest.cuts)
+        {
+            cut.global_node = manifest_read_u64(in);
+            cut.first_incidence = manifest_read_u64(in);
+            cut.incidence_count = manifest_read_u64(in);
+        }
+        for (auto &incidence : manifest.incidences)
+        {
+            incidence.block = manifest_read_u64(in);
+            incidence.local_node = manifest_read_u64(in);
+        }
+#endif
+        return manifest;
+    }
+
+}
