@@ -2,6 +2,7 @@
 // spqr_bubbles.hpp, kept apart so that normal blocks keep their smaller 32 bit ids.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -9,7 +10,142 @@
 #include <utility>
 #include <vector>
 
+#include "util/spqr64_index_reader.hpp"
 #include "spqr_tree.h"
+#include "io/partitioned_input.hpp"
+
+// Finds snarls directly on an SPQR tree stored with 64 bit ids
+namespace spqr_partition_index
+{
+
+    constexpr std::uint8_t wide_snarl_tip = 1u;
+    constexpr std::uint8_t wide_snarl_cut = 2u;
+    constexpr std::uint8_t wide_snarl_bad_here = 4u;
+    constexpr std::uint8_t wide_snarl_trash = 8u;
+
+    struct WideSnarlContext
+    {
+        std::vector<std::uint8_t> flags;
+        std::vector<std::uint8_t> bad_cut_counts;
+    };
+
+    struct WideSnarlEndpoint
+    {
+        std::uint64_t node = 0;
+        std::uint8_t sign = 0;
+
+        bool operator<(const WideSnarlEndpoint &other) const noexcept
+        {
+            return node < other.node || (node == other.node && sign < other.sign);
+        }
+
+        bool operator==(const WideSnarlEndpoint &other) const noexcept
+        {
+            return node == other.node && sign == other.sign;
+        }
+    };
+
+    struct WideSnarlPair
+    {
+        WideSnarlEndpoint first;
+        WideSnarlEndpoint second;
+
+        bool operator<(const WideSnarlPair &other) const noexcept
+        {
+            return first < other.first || (!(other.first < first) && second < other.second);
+        }
+
+        bool operator==(const WideSnarlPair &other) const noexcept
+        {
+            return first == other.first && second == other.second;
+        }
+    };
+
+    std::vector<WideSnarlPair> solve_wide_spqr_snarls(const WideSpqrPayload &payload,
+                                                      const WideSnarlContext &context);
+
+}
+
+// Superbubble search for graphs with 64 bit node ids.
+// Node ids are stored in 32, 40 or 64 bits to save memory.
+namespace wide_clsd
+{
+
+    using Vertex = std::uint64_t;
+    using Bubble = std::pair<Vertex, Vertex>;
+
+    struct Tree
+    {
+        Vertex entrance = 0;
+        Vertex exit = 0;
+        std::vector<Tree> children;
+
+        Tree() = default;
+        Tree(Vertex first, Vertex second) : entrance(first), exit(second) {}
+        Tree(const Tree &other);
+        Tree(Tree &&other) noexcept = default;
+        Tree &operator=(Tree other);
+        ~Tree();
+
+        void swap(Tree &other) noexcept;
+    };
+
+    class IdColumn
+    {
+      public:
+        enum class Width : std::uint8_t
+        {
+            u32,
+            u40,
+            u64
+        };
+
+        IdColumn() = default;
+        explicit IdColumn(std::vector<Vertex> values);
+
+        void assign(std::vector<Vertex> values);
+        void reserve(Vertex count);
+        // After resize(), threads may set() different indices at the same time
+        void resize(Vertex count, Vertex max_value_hint);
+        void push_back(Vertex value);
+        void set(Vertex index, Vertex value);
+
+        Vertex operator[](Vertex index) const;
+        Vertex size() const { return size_; }
+        bool empty() const { return size_ == 0; }
+        Width width() const { return width_; }
+
+      private:
+        void promote(Width width);
+        void append(Vertex value);
+
+        Width width_ = Width::u32;
+        Vertex size_ = 0;
+        std::vector<std::uint32_t> u32_;
+        std::vector<std::uint8_t> u40_;
+        std::vector<Vertex> u64_;
+    };
+
+    struct EdgeList
+    {
+        Vertex node_count = 0;
+        IdColumn source;
+        IdColumn target;
+    };
+
+    struct Options
+    {
+        bool include_weak = true;
+        bool include_trivial = true;
+        std::size_t threads = 1;
+    };
+
+    std::vector<Bubble> detect(const EdgeList &edges, Options options = {},
+                               std::vector<Tree> *trees = nullptr);
+    std::vector<Bubble> detect(EdgeList &&edges, Options options = {},
+                               std::vector<Tree> *trees = nullptr);
+
+}
 
 // Small C++ wrapper that reads the block cut tree arrays from the Rust code, with 64 bit ids
 namespace spqr_index
@@ -66,17 +202,8 @@ namespace spqr_index
         WideArray cut_vertices;
     };
 
-    inline WideBlocks build_wide_blocks(std::uint64_t node_count, const std::uint32_t *source_low,
-                                        const std::uint8_t *source_high,
-                                        const std::uint32_t *target_low,
-                                        const std::uint8_t *target_high, std::uint64_t edge_count,
-                                        bool compact = false)
+    inline WideBlocks take_wide_blocks(SpqrWideBCTreeFFI *raw, bool compact)
     {
-        SpqrWideBCTreeFFI *raw =
-            compact ? spqr_wide_bc_tree_from_packed_arrays_compact_u40(
-                          node_count, source_low, source_high, target_low, target_high, edge_count)
-                    : spqr_wide_bc_tree_from_packed_arrays_u40(node_count, source_low, source_high,
-                                                               target_low, target_high, edge_count);
         if (raw == nullptr)
         {
             throw std::runtime_error("wide BC-tree construction failed");
@@ -161,5 +288,146 @@ namespace spqr_index
                                nullptr, cut_count, 0};
         return result;
     }
+
+    inline WideBlocks build_wide_blocks(std::uint64_t node_count, const std::uint32_t *source_low,
+                                        const std::uint8_t *source_high,
+                                        const std::uint32_t *target_low,
+                                        const std::uint8_t *target_high, std::uint64_t edge_count,
+                                        bool compact = false)
+    {
+        SpqrWideBCTreeFFI *raw =
+            compact ? spqr_wide_bc_tree_from_packed_arrays_compact_u40(
+                          node_count, source_low, source_high, target_low, target_high, edge_count)
+                    : spqr_wide_bc_tree_from_packed_arrays_u40(node_count, source_low, source_high,
+                                                               target_low, target_high, edge_count);
+        return take_wide_blocks(raw, compact);
+    }
+
+    inline WideBlocks build_wide_blocks(std::uint64_t node_count, const std::uint64_t *sources,
+                                        const std::uint64_t *targets, std::uint64_t edge_count)
+    {
+        return take_wide_blocks(
+            spqr_wide_bc_tree_from_arrays_u64(node_count, sources, targets, edge_count), false);
+    }
+
+    inline WideBlocks
+    build_wide_cyclic_blocks(std::uint64_t node_count, const std::uint32_t *source_low,
+                             const std::uint8_t *source_high, const std::uint32_t *target_low,
+                             const std::uint8_t *target_high, std::uint64_t edge_count)
+    {
+        return take_wide_blocks(
+            spqr_wide_bc_tree_from_packed_arrays_cyclic_compact_u40(
+                node_count, source_low, source_high, target_low, target_high, edge_count),
+            true);
+    }
+
+    inline WideBlocks build_wide_cyclic_blocks(std::uint64_t node_count,
+                                               const std::uint64_t *sources,
+                                               const std::uint64_t *targets,
+                                               std::uint64_t edge_count)
+    {
+        return take_wide_blocks(
+            spqr_wide_bc_tree_from_arrays_cyclic_u64(node_count, sources, targets, edge_count),
+            false);
+    }
+
+    inline WideBlocks
+    build_wide_ordered_blocks(std::uint64_t node_count, const std::uint32_t *source_low,
+                              const std::uint8_t *source_high, const std::uint32_t *target_low,
+                              const std::uint8_t *target_high, std::uint64_t edge_count)
+    {
+        return take_wide_blocks(
+            spqr_wide_bc_tree_from_packed_arrays_ordered_u40(node_count, source_low, source_high,
+                                                             target_low, target_high, edge_count),
+            false);
+    }
+
+    inline WideBlocks build_wide_ordered_blocks(std::uint64_t node_count,
+                                                const std::uint64_t *sources,
+                                                const std::uint64_t *targets,
+                                                std::uint64_t edge_count)
+    {
+        return take_wide_blocks(
+            spqr_wide_bc_tree_from_arrays_ordered_u64(node_count, sources, targets, edge_count),
+            false);
+    }
+
+}
+
+// Finds superbubbles, ultrabubbles and snarls in graphs whose node ids need 64 bits.
+namespace wide_bubbles
+{
+
+    enum class Mode
+    {
+        oriented_superbubbles,
+        directed_superbubbles,
+        bidirected_superbubbles,
+        ultrabubbles,
+        doubled_ultrabubbles,
+    };
+
+    struct Endpoint
+    {
+        std::uint64_t node = 0;
+        bool plus = false;
+    };
+
+    using Bubble = std::pair<Endpoint, Endpoint>;
+
+    struct Snarl
+    {
+        std::vector<Endpoint> endpoints;
+        bool trivial = false;
+    };
+
+    struct Tree
+    {
+        Endpoint entrance;
+        Endpoint exit;
+        std::vector<Tree> children;
+
+        Tree() = default;
+        Tree(Endpoint first, Endpoint second) : entrance(first), exit(second) {}
+        Tree(const Tree &other);
+        Tree(Tree &&other) noexcept = default;
+        Tree &operator=(Tree other);
+        ~Tree();
+
+        void swap(Tree &other) noexcept;
+    };
+
+    struct OrientedGraph
+    {
+        std::uint64_t original_node_count = 0;
+        std::uint64_t node_count = 0;
+        gfa_wide::PackedEdgeIndices source;
+        gfa_wide::PackedEdgeIndices target;
+        std::vector<std::uint64_t> original_nodes;
+        std::vector<std::uint8_t> plus_direction;
+
+        std::uint64_t edge_count() const noexcept { return source.size(); }
+    };
+
+    void canonicalize_ultrabubbles(std::vector<Bubble> &bubbles);
+    Bubble canonicalize_ultrabubble(Bubble bubble);
+
+    OrientedGraph orient_ultrabubble_graph(gfa_wide::Partition &partition, std::size_t component,
+                                           std::size_t threads);
+
+    void sort_oriented_edges(OrientedGraph &graph);
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reject_closed_cyclic_candidates(
+        const OrientedGraph &graph,
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> candidates);
+
+    std::vector<Snarl> find_cut_snarls(gfa_wide::Partition &partition, std::size_t component,
+                                       const std::vector<std::uint64_t> &cut_vertices,
+                                       const std::vector<std::uint64_t> &bad_cut_vertices,
+                                       std::size_t threads);
+
+    std::vector<Bubble> find(gfa_wide::Partition &partition, std::size_t component, Mode mode,
+                             bool include_trivial, std::size_t threads,
+                             std::vector<Tree> *trees = nullptr);
 
 }

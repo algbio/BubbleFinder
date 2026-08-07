@@ -691,29 +691,36 @@ void Config::writeStats(std::vector<Vertex>& vertexList) {
 
 
 
-void deletetree (supertree* t ) {
-	if (! t->childreen.empty()) {
-		for(long unsigned int i = 0; i < t->childreen.size(); i++) {
-			deletetree(t->childreen[i]);
-		}
+void deletetree(supertree* root) {
+	std::vector<supertree*> stack{root};
+	while (!stack.empty()) {
+		supertree* tree = stack.back();
+		stack.pop_back();
+		for (supertree* child : tree->childreen) stack.push_back(child);
+		delete tree;
 	}
-	delete t;
 }
 
-void Config::outputTree(supertree* t, std::ostream& treefile) {
-	if (! t->childreen.empty()) {
-		treefile << "(";
-		for(long unsigned int i = 0; i < t->childreen.size(); i++) {
-			outputTree(t->childreen[i], treefile);
-			if (i != t->childreen.size()-1) {
-				treefile << ",";
-			}
+void Config::outputTree(supertree* root, std::ostream& treefile) {
+	struct Frame { supertree* tree; std::size_t child; bool opened; };
+	std::vector<Frame> stack{{root, 0, false}};
+	while (!stack.empty()) {
+		Frame& frame = stack.back();
+		if (!frame.opened) {
+			if (!frame.tree->childreen.empty()) treefile << "(";
+			frame.opened = true;
 		}
-		treefile << ")";
+		if (frame.child < frame.tree->childreen.size()) {
+			if (frame.child != 0) treefile << ",";
+			stack.push_back({frame.tree->childreen[frame.child++], 0, false});
+			continue;
+		}
+		if (!frame.tree->childreen.empty()) treefile << ")";
+		treefile << "<" << frame.tree->entrance->getID();
+		treefile << "," << frame.tree->exit->getID();
+		treefile << ">";
+		stack.pop_back();
 	}
-	treefile << "<" << t->entrance->getID();
-	treefile << "," << t->exit->getID();
-	treefile << ">";
 }
 
 void Config::writeTree() {
@@ -769,8 +776,8 @@ void Config::writeTree() {
 		if (!t->childreen.empty()) {
 			outputTree(t, *output);
 			*output << "\n";
-			deletetree(t);
 		}
+		deletetree(t);
 	}
 	if (treespath != "-") {
 		(*((std::ofstream*)output)).close();

@@ -768,25 +768,21 @@ class TaskPool
     {
         workers = std::max<std::size_t>(1, workers);
         threads_.reserve(workers);
-        for (std::size_t i = 0; i < workers; ++i)
+        try
         {
-            threads_.emplace_back([this]() { worker_loop(); });
+            for (std::size_t i = 0; i < workers; ++i)
+            {
+                threads_.emplace_back([this]() { worker_loop(); });
+            }
+        }
+        catch (...)
+        {
+            stop();
+            throw;
         }
     }
 
-    ~TaskPool()
-    {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-        }
-        cv_.notify_all();
-        for (std::thread &thread : threads_)
-        {
-            if (thread.joinable())
-                thread.join();
-        }
-    }
+    ~TaskPool() { stop(); }
 
     TaskPool(const TaskPool &) = delete;
     TaskPool &operator=(const TaskPool &) = delete;
@@ -809,6 +805,20 @@ class TaskPool
     }
 
   private:
+    void stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (std::thread &thread : threads_)
+        {
+            if (thread.joinable())
+                thread.join();
+        }
+    }
+
     void worker_loop()
     {
         for (;;)
@@ -3285,9 +3295,20 @@ struct NodeRemapTable
 NodeRemapTable build_node_remap_table() const
 {
     NodeRemapTable remap;
-    if (has_compact_numeric_graph_node_names())
+    const std::uint32_t n = graph_node_count();
+    const bool compact_string_names = node_names.empty() && graph_node_string_names.size() == n;
+    if (compact_string_names)
     {
-        const std::uint32_t n = graph_node_count();
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            if (graph_node_string_names[i].first != i)
+            {
+                throw std::runtime_error("SPQR compact index graph node table is not ordered");
+            }
+        }
+    }
+    if (has_compact_numeric_graph_node_names() || compact_string_names)
+    {
         if (node_names.empty())
         {
             remap.identity = true;
@@ -4843,6 +4864,8 @@ void write_graph_node_names_payload(std::ostream &out) const
 
     const std::uint32_t graph_nodes = graph_node_count();
     const bool compact_numeric_source = has_compact_numeric_graph_node_names();
+    const bool compact_string_source = !compact_numeric_source && node_names.empty() &&
+                                       graph_node_string_names.size() == graph_nodes;
     auto sparse_it = graph_node_string_names.begin();
 
     auto sparse_string_at = [&](std::uint32_t compact) -> const std::string *
@@ -4860,10 +4883,14 @@ void write_graph_node_names_payload(std::ostream &out) const
 
     auto source_numeric = [&](std::uint32_t compact, std::uint64_t &out_numeric) -> bool
     {
-        if (compact_numeric_source)
+        if (compact_numeric_source || compact_string_source)
         {
             if (sparse_string_at(compact) != nullptr)
                 return false;
+            if (compact_string_source)
+            {
+                throw std::runtime_error("SPQR compact index graph node name out of range");
+            }
             out_numeric = graph_node_numeric_name_at(compact);
             return true;
         }
@@ -4882,11 +4909,15 @@ void write_graph_node_names_payload(std::ostream &out) const
 
     auto source_string = [&](std::uint32_t compact) -> std::string
     {
-        if (compact_numeric_source)
+        if (compact_numeric_source || compact_string_source)
         {
             if (const std::string *sparse = sparse_string_at(compact))
             {
                 return *sparse;
+            }
+            if (compact_string_source)
+            {
+                throw std::runtime_error("SPQR compact index graph node name out of range");
             }
             if (uses_oriented_numeric_graph_node_names())
             {

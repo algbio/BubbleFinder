@@ -272,3 +272,29 @@ edgePartTypes(const Context &C, spqr_compat::edge e)
 }
 
 Context &ctx();
+
+class ContextOverride
+{
+public:
+    explicit ContextOverride(Context &context);
+    ~ContextOverride();
+
+    ContextOverride(const ContextOverride &) = delete;
+    ContextOverride &operator=(const ContextOverride &) = delete;
+
+private:
+    Context *previous;
+};
+
+class ThreadContextOverride
+{
+public:
+    explicit ThreadContextOverride(Context &context);
+    ~ThreadContextOverride();
+
+    ThreadContextOverride(const ThreadContextOverride &) = delete;
+    ThreadContextOverride &operator=(const ThreadContextOverride &) = delete;
+
+private:
+    Context *previous;
+};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gfa_parser.hpp"
+#include "partitioned_input.hpp"
 
 #include <gbwtgraph/gbz.h>
 #include <gbwtgraph/gbwtgraph.h>
@@ -22,6 +23,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <variant>
 #include <ios>
 #ifdef _OPENMP
 #include <omp.h>
@@ -29,6 +31,8 @@
 
 class GBZParser {
 public:
+    using ParsedGraph = std::variant<BiGraph, gfa_wide::Graph>;
+
     static gbwtgraph::GBZ load_topology_file(const std::string& path,
                                              int threads = 1,
                                              bool load_haplotypes = false) {
@@ -49,6 +53,35 @@ public:
         gbwtgraph::GBZ gbz = load_topology_file(path, threads, load_haplotypes);
 
         auto& graph = gbz.graph;
+        const std::uint64_t nodes = static_cast<std::uint64_t>(graph.get_node_count());
+        const std::uint64_t edges = static_cast<std::uint64_t>(graph.get_edge_count());
+        if (nodes == 0) return BiGraph{};
+        const auto min_node = graph.min_node_id();
+        const auto max_node = graph.max_node_id();
+        const std::uint64_t span = gbz_parser_detail::node_span(min_node, max_node);
+        std::size_t map_entries = graph.has_segment_names()
+            ? graph.segments.size() : graph.get_node_count();
+        std::uint64_t output_nodes = graph.has_segment_names()
+            ? static_cast<std::uint64_t>(graph.segments.size()) : nodes;
+        auto needs_wide = [&]() {
+            return max_node == std::numeric_limits<handlegraph::nid_t>::max() ||
+                   gfa_wide::needs_wide_ids(output_nodes, edges) ||
+                   gbz_parser_detail::sparse_node_map(span, map_entries);
+        };
+        if (graph.has_segment_names() && needs_wide()) {
+            output_nodes = 0;
+            for_each_segment(graph, [&](gbwt::size_type, handlegraph::nid_t,
+                                        handlegraph::nid_t) {
+                add_wide_count(output_nodes, 1, "GBZ has too many segments");
+            });
+            map_entries = wide_size(output_nodes, "GBZ has too many segments");
+        }
+        if (needs_wide()) {
+            if (graph.has_segment_names()) {
+                return build_wide_from_segments(graph, map_entries, load_haplotypes);
+            }
+            return build_wide_from_nodes(graph, load_haplotypes);
+        }
         BiGraph bg;
 
         if (graph.has_segment_names()) {
@@ -62,32 +95,58 @@ public:
 
 private:
 
+    static size_t checked_size_mul(size_t left, size_t right, const char* what) {
+        if (left != 0 && right > std::numeric_limits<size_t>::max() / left) {
+            throw sdsl::simple_sds::InvalidData(what);
+        }
+        return left * right;
+    }
+
+    static size_t checked_size_add(size_t left, size_t right, const char* what) {
+        if (right > std::numeric_limits<size_t>::max() - left) {
+            throw sdsl::simple_sds::InvalidData(what);
+        }
+        return left + right;
+    }
+
     static void skip_stream_bytes(std::istream& in, size_t bytes) {
-        if (bytes == 0) return;
         const std::streampos pos = in.tellg();
         if (pos != std::streampos(-1)) {
-            in.seekg(static_cast<std::streamoff>(bytes), std::ios_base::cur);
-            if (!in) {
-                throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to seek over data");
+            while (bytes != 0) {
+                const size_t chunk = std::min<size_t>(
+                    bytes, static_cast<size_t>(std::numeric_limits<std::streamoff>::max()));
+                in.seekg(static_cast<std::streamoff>(chunk), std::ios_base::cur);
+                if (!in) {
+                    throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to seek over data");
+                }
+                bytes -= chunk;
             }
             return;
         }
-        in.ignore(static_cast<std::streamsize>(bytes));
-        if (!in) {
-            throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to skip data");
+        while (bytes != 0) {
+            const size_t chunk = std::min<size_t>(
+                bytes, static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
+            in.ignore(static_cast<std::streamsize>(chunk));
+            if (!in) {
+                throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to skip data");
+            }
+            bytes -= chunk;
         }
     }
 
     static void skip_simple_sds_data(std::istream& in, size_t bytes) {
-        const size_t padded_bytes =
-            sdsl::simple_sds::data_size(bytes) *
-            sizeof(sdsl::simple_sds::element_type);
+        constexpr size_t width = sizeof(sdsl::simple_sds::element_type);
+        const size_t elements = bytes / width + (bytes % width != 0);
+        const size_t padded_bytes = checked_size_mul(
+            elements, width, "GBZ topology load: serialized data size overflow");
         skip_stream_bytes(in, padded_bytes);
     }
 
     static void skip_simple_sds_option_seekable(std::istream& in) {
         const size_t size = sdsl::simple_sds::load_value<size_t>(in);
-        skip_stream_bytes(in, size * sizeof(sdsl::simple_sds::element_type));
+        skip_stream_bytes(in, checked_size_mul(
+            size, sizeof(sdsl::simple_sds::element_type),
+            "GBZ topology load: option size overflow"));
     }
 
     template<typename Item>
@@ -95,7 +154,8 @@ private:
         static_assert(sizeof(Item) == 1 || sizeof(Item) % sizeof(sdsl::simple_sds::element_type) == 0,
                       "The size of an item must be 1 byte or a multiple of the Simple-SDS element size");
         const size_t n = sdsl::simple_sds::load_value<size_t>(in);
-        skip_simple_sds_data(in, n * sizeof(Item));
+        skip_simple_sds_data(in, checked_size_mul(
+            n, sizeof(Item), "GBZ topology load: vector size overflow"));
     }
 
     static size_t skip_zstd_even_string_array(std::istream& in) {
@@ -103,6 +163,9 @@ private:
         index.simple_sds_load(in);
         (void)sdsl::simple_sds::load_value<size_t>(in);
         skip_simple_sds_vector<char>(in);
+        if (index.ones() > std::numeric_limits<size_t>::max() / 2) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: sequence count overflow");
+        }
         return 2 * index.ones();
     }
 
@@ -114,14 +177,57 @@ private:
             return;
         }
 
-        const gbwt::node_type first = index.firstNode();
-        const size_t potential_nodes = index.sigma() - first;
-        graph.real_nodes = sdsl::bit_vector(potential_nodes / 2, 0);
-        for (gbwt::node_type node = first; node < index.sigma(); node += 2) {
+        if (index.header.offset == std::numeric_limits<gbwt::node_type>::max()) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: invalid GBWT alphabet");
+        }
+        const gbwt::node_type first = index.header.offset + 1;
+        const gbwt::node_type sigma = index.sigma();
+        if (sigma < first || ((sigma - first) & 1u) != 0) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: invalid GBWT alphabet");
+        }
+        const gbwt::node_type potential = (sigma - first) / 2;
+        if (potential > std::numeric_limits<size_t>::max()) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: alphabet is too large");
+        }
+        const size_t potential_nodes = static_cast<size_t>(potential);
+        graph.real_nodes = sdsl::bit_vector(potential_nodes, 0);
+        for (gbwt::node_type node = first; node < sigma;) {
             if (!index.empty(node)) {
                 graph.real_nodes[(node - first) / 2] = 1;
                 graph.header.nodes++;
             }
+            if (sigma - node <= 2) break;
+            node += 2;
+        }
+    }
+
+    static void validate_gbz_graph_topology(const gbwtgraph::GBWTGraph& graph,
+                                            const gbwt::GBWT& index,
+                                            bool derived_real_nodes) {
+        size_t potential = graph.sequences.size();
+        if (!index.empty()) {
+            const gbwt::node_type first = index.firstNode();
+            const gbwt::node_type sigma = index.sigma();
+            if (sigma < first || ((sigma - first) & 1u) != 0 ||
+                sigma - first > std::numeric_limits<size_t>::max()) {
+                throw sdsl::simple_sds::InvalidData("GBZ topology load: invalid GBWT alphabet");
+            }
+            potential = static_cast<size_t>(sigma - first);
+            if (graph.sequences.size() != potential) {
+                throw sdsl::simple_sds::InvalidData("GBZ topology load: sequence count mismatch");
+            }
+        }
+        if (graph.real_nodes.size() != potential / 2) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: real-node range mismatch");
+        }
+        if (!derived_real_nodes && sdsl::util::cnt_one_bits(graph.real_nodes) != graph.header.nodes) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: real-node count mismatch");
+        }
+        if (graph.node_to_segment.ones() != graph.segments.size() ||
+            (graph.segments.size() > 0 && graph.node_to_segment.size() < index.sigma() / 2) ||
+            graph.header.get(gbwtgraph::GBWTGraph::Header::FLAG_TRANSLATION) !=
+                (graph.segments.size() > 0)) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: invalid translation");
         }
     }
 
@@ -158,6 +264,10 @@ private:
                 try {
                     if (use_zstd) {
                         const size_t sequence_count = skip_zstd_even_string_array(in);
+                        if (sequence_count == std::numeric_limits<size_t>::max()) {
+                            throw sdsl::simple_sds::InvalidData(
+                                "GBZ topology load: sequence count overflow");
+                        }
                         graph.sequences.index = sdsl::int_vector<>(sequence_count + 1, 0, 1);
                         graph.sequences.strings.clear();
                     } else {
@@ -173,6 +283,10 @@ private:
             } else {
                 if (use_zstd) {
                     const size_t sequence_count = skip_zstd_even_string_array(in);
+                    if (sequence_count == std::numeric_limits<size_t>::max()) {
+                        throw sdsl::simple_sds::InvalidData(
+                            "GBZ topology load: sequence count overflow");
+                    }
                     graph.sequences.index = sdsl::int_vector<>(sequence_count + 1, 0, 1);
                     graph.sequences.strings.clear();
                 } else {
@@ -182,11 +296,6 @@ private:
                 graph.segments.simple_sds_load(in);
                 graph.node_to_segment.simple_sds_load(in);
             }
-            if (graph.header.get(gbwtgraph::GBWTGraph::Header::FLAG_TRANSLATION) !=
-                (graph.segments.size() > 0)) {
-                throw sdsl::simple_sds::InvalidData(
-                    "GBZ topology load: invalid translation flag in GBWTGraph header");
-            }
         } else {
             graph.sequences.load(in);
             graph.real_nodes.load(in);
@@ -195,6 +304,7 @@ private:
                 graph.node_to_segment.load(in);
             }
         }
+        validate_gbz_graph_topology(graph, index, simple_sds);
     }
 
     static void load_gbwt_topology_only(gbwt::GBWT& index, std::istream& in) {
@@ -278,7 +388,7 @@ private:
 
     template <typename MapNodeFn>
     static void collect_haplotype_paths(gbwtgraph::GBWTGraph& graph,
-                                        BiGraph& bg,
+                                        Result& result,
                                         MapNodeFn&& map_node,
                                         bool collapse_consecutive) {
         auto encode_optional_path_number = [](size_t value) -> uint64_t {
@@ -303,8 +413,10 @@ private:
                 rec.sense = 2u;
                 rec.step_begin = static_cast<uint64_t>(bg.haplotype_steps.size());
 
-                uint32_t last_node = UINT32_MAX;
+                std::uint64_t last_node = std::numeric_limits<std::uint64_t>::max();
                 uint8_t last_orientation = 2u;
+                handlegraph::nid_t last_raw_node = 0;
+                bool have_last_raw_node = false;
                 graph.for_each_step_in_path(
                     path,
                     [&](const handlegraph::step_handle_t& step) {
@@ -314,9 +426,18 @@ private:
                         if (!map_node(graph.get_id(handle), node)) return true;
                         const uint8_t is_reverse =
                             graph.get_is_reverse(handle) ? 1u : 0u;
-                        if (collapse_consecutive &&
-                            node == last_node &&
-                            is_reverse == last_orientation) {
+                        const bool continues_segment =
+                            have_last_raw_node && node == last_node &&
+                            is_reverse == last_orientation &&
+                            ((!is_reverse &&
+                              last_raw_node != std::numeric_limits<handlegraph::nid_t>::max() &&
+                              raw_node == last_raw_node + 1) ||
+                             (is_reverse &&
+                              last_raw_node != std::numeric_limits<handlegraph::nid_t>::min() &&
+                              raw_node == last_raw_node - 1));
+                        last_raw_node = raw_node;
+                        have_last_raw_node = true;
+                        if (collapse_consecutive && continues_segment) {
                             return true;
                         }
                         bg.haplotype_steps.push_back({node, is_reverse});
@@ -335,30 +456,34 @@ private:
 
     static void build_from_segments(gbwtgraph::GBWTGraph& graph,
                                     BiGraph& bg,
+                                    std::size_t segment_count,
                                     int threads,
                                     bool load_haplotypes) {
         using nid_t = handlegraph::nid_t;
 
         nid_t min_nid = graph.min_node_id();
         nid_t max_nid = graph.max_node_id();
-        size_t range = (size_t)(max_nid - min_nid + 1);
+        const size_t range = wide_size(
+            gbz_parser_detail::node_span(min_nid, max_nid),
+            "GBZ node id range is too large");
+        const auto node_offset = [&](nid_t node) {
+            return gbz_parser_detail::node_offset(node, min_nid, range);
+        };
 
         std::vector<uint32_t> nid_to_seg(range, UINT32_MAX);
+        const auto map_segment = [&](nid_t node, uint32_t& segment) noexcept {
+            if (node < min_nid || node > max_nid) return false;
+            segment = nid_to_seg[static_cast<std::size_t>(
+                static_cast<std::uint64_t>(node) - static_cast<std::uint64_t>(min_nid))];
+            return segment != UINT32_MAX;
+        };
         std::vector<std::pair<nid_t, nid_t>> seg_ranges;
+        seg_ranges.reserve(segment_count);
         uint32_t seg_count = 0;
-        bg.numeric_node_names.reserve(graph.segments.size());
-        bg.numeric_node_name_valid.reserve(graph.segments.size());
+        bg.numeric_node_names.reserve(segment_count);
+        bg.numeric_node_name_valid.reserve(segment_count);
 
-        auto segment_iter = graph.node_to_segment.one_begin();
-        while (segment_iter != graph.node_to_segment.one_end()) {
-            const gbwt::size_type segment_id = segment_iter->first;
-            const nid_t start = segment_iter->second;
-            ++segment_iter;
-            const nid_t limit = segment_iter->second;
-            if (!graph.has_node(start)) {
-                continue;
-            }
-
+        for_each_segment(graph, [&](gbwt::size_type segment_id, nid_t start, nid_t limit) {
             uint32_t id = seg_count++;
             std::string_view name = graph.segments.view(segment_id);
             uint64_t parsed = 0;
@@ -374,20 +499,24 @@ private:
             std::pair<nid_t, nid_t> nodes(start, limit);
             seg_ranges.push_back(nodes);
             for (nid_t n = nodes.first; n < nodes.second; n++) {
-                nid_to_seg[(size_t)(n - min_nid)] = id;
+                nid_to_seg[node_offset(n)] = id;
             }
-        }
+        });
 
         const uint32_t seg_total = seg_count;
+        if (seg_total != segment_count) {
+            throw std::runtime_error("GBZ segment count changed while reading");
+        }
         if (threads > 1) {
             set_worker_count(threads);
         }
         auto collect_haplotypes_if_requested = [&]() {
             if (!load_haplotypes) return;
-            auto map_node = [&](nid_t nid, uint32_t& out) -> bool {
-                if (nid < min_nid || nid > max_nid) return false;
-                out = nid_to_seg[(size_t)(nid - min_nid)];
-                return out != UINT32_MAX;
+            auto map_node = [&](nid_t nid, std::uint64_t& out) -> bool {
+                uint32_t segment = 0;
+                if (!map_segment(nid, segment)) return false;
+                out = segment;
+                return true;
             };
             collect_haplotype_paths(graph, bg, map_node, true);
         };
@@ -401,8 +530,10 @@ private:
                 nid_t from_nid = graph.get_id(from);
                 nid_t to_nid   = graph.get_id(to);
 
-                uint32_t src = nid_to_seg[(size_t)(from_nid - min_nid)];
-                uint32_t dst = nid_to_seg[(size_t)(to_nid   - min_nid)];
+                uint32_t src = 0, dst = 0;
+                if (!map_segment(from_nid, src) || !map_segment(to_nid, dst)) {
+                    throw std::runtime_error("GBZ edge has an unknown segment");
+                }
 
                 char o1 = graph.get_is_reverse(from) ? '-' : '+';
                 char o2 = graph.get_is_reverse(to)   ? '-' : '+';
@@ -438,6 +569,7 @@ private:
             return;
         }
 
+        std::atomic<bool> invalid_mapping{false};
         auto append_links_for_segment = [&](uint32_t sid,
                                             std::vector<BiLink>& out_links,
                                             gbwt::CachedGBWT& cache) {
@@ -448,8 +580,11 @@ private:
                 nid_t from_nid = graph.get_id(from);
                 nid_t to_nid   = graph.get_id(to);
 
-                uint32_t src = nid_to_seg[(size_t)(from_nid - min_nid)];
-                uint32_t dst = nid_to_seg[(size_t)(to_nid   - min_nid)];
+                uint32_t src = 0, dst = 0;
+                if (!map_segment(from_nid, src) || !map_segment(to_nid, dst)) {
+                    invalid_mapping.store(true, std::memory_order_relaxed);
+                    return;
+                }
 
                 char o1 = graph.get_is_reverse(from) ? '-' : '+';
                 char o2 = graph.get_is_reverse(to)   ? '-' : '+';
@@ -497,9 +632,13 @@ private:
             }
         }
 
+        if (invalid_mapping.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("GBZ edge has an unknown segment");
+        }
         std::vector<size_t> chunk_offsets(chunk_count + 1, 0);
         for (size_t ci = 0; ci < chunk_count; ++ci) {
-            chunk_offsets[ci + 1] = chunk_offsets[ci] + chunks[ci].size();
+            chunk_offsets[ci + 1] = checked_size_add(
+                chunk_offsets[ci], chunks[ci].size(), "GBZ has too many links");
         }
         bg.links.resize(chunk_offsets[chunk_count]);
 
@@ -522,11 +661,25 @@ private:
 
         nid_t min_nid = graph.min_node_id();
         nid_t max_nid = graph.max_node_id();
-        size_t range = (size_t)(max_nid - min_nid + 1);
+        const size_t range = wide_size(
+            gbz_parser_detail::node_span(min_nid, max_nid),
+            "GBZ node id range is too large");
+        const auto node_offset = [&](nid_t node) {
+            return gbz_parser_detail::node_offset(node, min_nid, range);
+        };
 
         if (threads > 1) set_worker_count(threads);
 
-        std::unique_ptr<uint32_t[]> nid_to_id(new uint32_t[range]);
+        std::unique_ptr<uint32_t[]> nid_to_id(new uint32_t[range]());
+        const auto map_node_id = [&](nid_t node, uint32_t& id) noexcept {
+            if (node < min_nid || node > max_nid) return false;
+            const uint32_t encoded = nid_to_id[static_cast<std::size_t>(
+                static_cast<std::uint64_t>(node) - static_cast<std::uint64_t>(min_nid))];
+            if (encoded == 0) return false;
+            id = encoded - 1;
+            return true;
+        };
+        std::atomic<bool> invalid_mapping{false};
         uint32_t next_id = 0;
         if (load_haplotypes) {
             #pragma omp parallel for schedule(static) if(threads > 1 && range > 4096)
@@ -562,7 +715,7 @@ private:
                         first_node + static_cast<gbwt::node_type>(2 * rel);
                     const nid_t nid = static_cast<nid_t>(gbwt::Node::id(node));
                     const uint32_t id = static_cast<uint32_t>(rank_i - 1);
-                    nid_to_id[static_cast<size_t>(nid - min_nid)] = id;
+                    nid_to_id[node_offset(nid)] = id + 1;
                     bg.numeric_node_names[id] = static_cast<uint64_t>(nid);
                 }
 
@@ -572,16 +725,11 @@ private:
         }
 
         if (!built_mapping_from_real_nodes) {
-            #pragma omp parallel for schedule(static) if(threads > 1 && range > 4096)
-            for (int64_t i = 0; i < static_cast<int64_t>(range); ++i) {
-                nid_to_id[static_cast<size_t>(i)] = UINT32_MAX;
-            }
-
             graph.for_each_handle([&](const handlegraph::handle_t& h) {
                 nid_t nid = graph.get_id(h);
-                size_t idx = (size_t)(nid - min_nid);
-                if (nid_to_id[idx] == UINT32_MAX) {
-                    nid_to_id[idx] = next_id++;
+                size_t idx = node_offset(nid);
+                if (nid_to_id[idx] == 0) {
+                    nid_to_id[idx] = ++next_id;
                     bg.node_names.push_back(std::to_string(nid));
                 }
                 return true;
@@ -594,8 +742,11 @@ private:
             nid_t from_nid = graph.get_id(from);
             nid_t to_nid   = graph.get_id(to);
 
-            uint32_t src = nid_to_id[(size_t)(from_nid - min_nid)];
-            uint32_t dst = nid_to_id[(size_t)(to_nid   - min_nid)];
+            uint32_t src = 0, dst = 0;
+            if (!map_node_id(from_nid, src) || !map_node_id(to_nid, dst)) {
+                invalid_mapping.store(true, std::memory_order_relaxed);
+                return;
+            }
 
             char o1 = graph.get_is_reverse(from) ? '-' : '+';
             char o2 = graph.get_is_reverse(to)   ? '-' : '+';
@@ -609,8 +760,11 @@ private:
             const nid_t from_nid = static_cast<nid_t>(gbwt::Node::id(from));
             const nid_t to_nid = static_cast<nid_t>(gbwt::Node::id(to));
 
-            uint32_t src = nid_to_id[(size_t)(from_nid - min_nid)];
-            uint32_t dst = nid_to_id[(size_t)(to_nid - min_nid)];
+            uint32_t src = 0, dst = 0;
+            if (!map_node_id(from_nid, src) || !map_node_id(to_nid, dst)) {
+                invalid_mapping.store(true, std::memory_order_relaxed);
+                return;
+            }
 
             char o1 = gbwt::Node::is_reverse(from) ? '-' : '+';
             char o2 = gbwt::Node::is_reverse(to) ? '-' : '+';
@@ -721,8 +875,8 @@ private:
                     static_cast<size_t>((limit - first_node) / 2);
                 const size_t rank_begin = (*real_rank)(rel_begin);
                 const size_t rank_end = (*real_rank)(rel_limit);
-                for (size_t rank_i = rank_begin + 1; rank_i <= rank_end; ++rank_i) {
-                    const size_t rel = (*real_select)(rank_i);
+                for (size_t rank_i = rank_begin; rank_i < rank_end; ++rank_i) {
+                    const size_t rel = (*real_select)(rank_i + 1);
                     const gbwt::node_type node =
                         first_node + static_cast<gbwt::node_type>(2 * rel);
                     if (invalid_job == nullptr) {
@@ -738,7 +892,8 @@ private:
             auto move_chunks_to_graph = [&](std::vector<std::vector<BiLink>>& chunks) {
                 std::vector<size_t> chunk_offsets(chunks.size() + 1, 0);
                 for (size_t ci = 0; ci < chunks.size(); ++ci) {
-                    chunk_offsets[ci + 1] = chunk_offsets[ci] + chunks[ci].size();
+                    chunk_offsets[ci + 1] = checked_size_add(
+                        chunk_offsets[ci], chunks[ci].size(), "GBZ has too many links");
                 }
                 bg.links.resize(chunk_offsets[chunks.size()]);
 
@@ -751,19 +906,22 @@ private:
             };
 
             const size_t chunk_nodes = 1 << 20;
-            const size_t node_span = static_cast<size_t>(max_nid - min_nid + 1);
-            const size_t chunk_count = (node_span + chunk_nodes - 1) / chunk_nodes;
+            const size_t node_span = range;
+            const size_t chunk_count = node_span / chunk_nodes + (node_span % chunk_nodes != 0);
+            const size_t graph_edges = graph.get_edge_count();
+            const size_t chunk_reserve = std::min(
+                chunk_nodes, graph_edges / chunk_count + (graph_edges % chunk_count != 0));
             std::vector<std::vector<BiLink>> chunks(chunk_count);
 
             #pragma omp parallel for schedule(dynamic, 1) if(threads > 1 && chunk_count > 1)
             for (int64_t ci_i = 0; ci_i < static_cast<int64_t>(chunk_count); ++ci_i) {
                 const size_t ci = static_cast<size_t>(ci_i);
-                const nid_t begin = min_nid + static_cast<nid_t>(ci * chunk_nodes);
-                const nid_t end = std::min<nid_t>(
-                    max_nid + 1,
-                    begin + static_cast<nid_t>(chunk_nodes));
+                const size_t begin_offset = ci * chunk_nodes;
+                const size_t end_offset = std::min(node_span, begin_offset + chunk_nodes);
+                const nid_t begin = min_nid + static_cast<nid_t>(begin_offset);
+                const nid_t end = min_nid + static_cast<nid_t>(end_offset);
                 std::vector<BiLink>& local = chunks[ci];
-                local.reserve(1 << 20);
+                local.reserve(chunk_reserve);
                 gbwt::CachedGBWT cache = graph.get_single_cache();
                 append_edges_for_node_range(begin, end, local, cache, nullptr);
             }
@@ -771,12 +929,16 @@ private:
             move_chunks_to_graph(chunks);
         }
 
+        if (invalid_mapping.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("GBZ edge has an unknown node");
+        }
         bg.n_nodes = next_id;
         if (load_haplotypes) {
-            auto map_node = [&](nid_t nid, uint32_t& out) -> bool {
-                if (nid < min_nid || nid > max_nid) return false;
-                out = nid_to_id[(size_t)(nid - min_nid)];
-                return out != UINT32_MAX;
+            auto map_node = [&](nid_t nid, std::uint64_t& out) -> bool {
+                uint32_t id = 0;
+                if (!map_node_id(nid, id)) return false;
+                out = id;
+                return true;
             };
             collect_haplotype_paths(graph, bg, map_node, false);
         }
