@@ -2,8 +2,11 @@
 // by part.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -19,6 +22,7 @@ namespace gfa_wide
         stored,
         dense_zero_based,
         dense_one_based,
+        dense_numeric,
     };
 
     class PackedEdgeIndices
@@ -47,46 +51,130 @@ namespace gfa_wide
             std::size_t index_;
         };
 
-        void resize(std::size_t size)
+        void resize(std::size_t size) { resize(size, packed_max); }
+
+        void resize(std::size_t size, std::uint64_t max_value)
         {
-            low_.resize(size);
-            high_.resize(size);
+            wide_ = max_value > packed_max;
+            if (wide_)
+            {
+                std::vector<std::uint32_t>().swap(low_);
+                std::vector<std::uint8_t>().swap(high_);
+                values_.resize(size);
+            }
+            else
+            {
+                std::vector<std::uint64_t>().swap(values_);
+                low_.resize(size);
+                high_.resize(size);
+            }
         }
 
         void clear() noexcept
         {
             std::vector<std::uint32_t>().swap(low_);
             std::vector<std::uint8_t>().swap(high_);
+            std::vector<std::uint64_t>().swap(values_);
+            wide_ = false;
         }
 
-        std::size_t size() const noexcept { return low_.size(); }
-        bool empty() const noexcept { return low_.empty(); }
-        const std::uint32_t *low_data() const noexcept { return low_.data(); }
-        const std::uint8_t *high_data() const noexcept { return high_.data(); }
+        void reserve(std::size_t size)
+        {
+            if (wide_)
+                values_.reserve(size);
+            else
+            {
+                low_.reserve(size);
+                high_.reserve(size);
+            }
+        }
+
+        void truncate(std::size_t size)
+        {
+            if (size > this->size())
+                throw std::out_of_range("wide GFA column truncation");
+            if (wide_)
+                values_.resize(size);
+            else
+            {
+                low_.resize(size);
+                high_.resize(size);
+            }
+        }
+
+        void reverse()
+        {
+            if (wide_)
+                std::reverse(values_.begin(), values_.end());
+            else
+            {
+                std::reverse(low_.begin(), low_.end());
+                std::reverse(high_.begin(), high_.end());
+            }
+        }
+
+        void push_back(std::uint64_t value)
+        {
+            if (!wide_ && value > packed_max)
+                promote();
+            if (wide_)
+                values_.push_back(value);
+            else
+            {
+                low_.push_back(static_cast<std::uint32_t>(value));
+                high_.push_back(static_cast<std::uint8_t>(value >> 32));
+            }
+        }
+
+        std::size_t size() const noexcept { return wide_ ? values_.size() : low_.size(); }
+        bool empty() const noexcept { return size() == 0; }
+        bool uses_u64() const noexcept { return wide_; }
+        const std::uint32_t *low_data() const noexcept { return wide_ ? nullptr : low_.data(); }
+        const std::uint8_t *high_data() const noexcept { return wide_ ? nullptr : high_.data(); }
+        const std::uint64_t *u64_data() const noexcept { return wide_ ? values_.data() : nullptr; }
 
         Reference operator[](std::size_t index) { return Reference(*this, index); }
 
         std::uint64_t operator[](std::size_t index) const noexcept { return get(index); }
 
       private:
-        static constexpr std::uint64_t max_value = (std::uint64_t(1) << 40) - 1;
+        static constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
 
         void set(std::size_t index, std::uint64_t value)
         {
-            if (value > max_value)
-                throw std::overflow_error("too many wide GFA edges");
+            if (wide_)
+            {
+                values_[index] = value;
+                return;
+            }
+            if (value > packed_max)
+                throw std::overflow_error("wide GFA id does not fit its column");
             low_[index] = static_cast<std::uint32_t>(value);
             high_[index] = static_cast<std::uint8_t>(value >> 32);
         }
 
         std::uint64_t get(std::size_t index) const noexcept
         {
+            if (wide_)
+                return values_[index];
             return static_cast<std::uint64_t>(low_[index]) |
                    (static_cast<std::uint64_t>(high_[index]) << 32);
         }
 
+        void promote()
+        {
+            values_.resize(low_.size());
+            for (std::size_t i = 0; i < low_.size(); ++i)
+                values_[i] = get(i);
+            std::vector<std::uint32_t>().swap(low_);
+            std::vector<std::uint8_t>().swap(high_);
+            wide_ = true;
+        }
+
         std::vector<std::uint32_t> low_;
         std::vector<std::uint8_t> high_;
+        std::vector<std::uint64_t> values_;
+        bool wide_ = false;
     };
 
     struct EdgeColumns
@@ -95,23 +183,82 @@ namespace gfa_wide
         PackedEdgeIndices target;
         std::vector<std::uint8_t> orientation;
 
+        void resize(std::size_t size)
+        {
+            source.resize(size);
+            target.resize(size);
+            orientation.resize(size);
+        }
+
+        void resize(std::size_t size, std::uint64_t max_node)
+        {
+            source.resize(size, max_node);
+            target.resize(size, max_node);
+            orientation.resize(size);
+        }
+
+        void clear() noexcept
+        {
+            source.clear();
+            target.clear();
+            std::vector<std::uint8_t>().swap(orientation);
+        }
+
         std::uint64_t size() const noexcept;
+        bool empty() const noexcept { return source.empty(); }
+    };
+
+    struct HaplotypePath
+    {
+        std::string name;
+        std::string sample;
+        std::string locus;
+        std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
+        std::uint8_t sense = 0;
+        std::uint64_t step_begin = 0;
+        std::uint64_t step_end = 0;
+    };
+
+    struct HaplotypeSteps
+    {
+        PackedEdgeIndices nodes;
+        std::vector<std::uint8_t> reverse;
+
+        std::size_t size() const noexcept { return nodes.size(); }
+        bool empty() const noexcept { return nodes.empty(); }
+
+        void push_back(std::uint64_t node, std::uint8_t is_reverse)
+        {
+            nodes.push_back(node);
+            reverse.push_back(is_reverse);
+        }
     };
 
     struct Graph
     {
         std::uint64_t nodes = 0;
         NodeNameMode node_name_mode = NodeNameMode::stored;
+        std::uint64_t dense_name_base = 0;
+        std::uint64_t trash_node_begin = std::numeric_limits<std::uint64_t>::max();
         std::vector<std::uint64_t> node_name_offsets;
         std::vector<char> node_name_bytes;
         EdgeColumns edges;
+        std::vector<HaplotypePath> haplotype_paths;
+        HaplotypeSteps haplotype_steps;
 
         std::uint64_t node_count() const noexcept;
         std::uint64_t edge_count() const noexcept;
         bool has_stored_node_names() const noexcept;
         bool has_dense_numeric_names() const noexcept;
+        bool has_numeric_node_names() const noexcept;
+        bool node_has_numeric_name(std::uint64_t node) const noexcept;
+        std::uint64_t named_node_count() const noexcept;
         std::uint64_t numeric_name_base() const;
+        std::uint64_t numeric_node_name(std::uint64_t node) const;
         std::string_view node_name(std::uint64_t node) const;
+        std::string node_name_string(std::uint64_t node) const;
+        std::string oriented_node_name_string(std::uint64_t node) const;
         void set_dense_numeric_names(std::uint64_t base);
     };
 
@@ -133,36 +280,159 @@ namespace gfa_wide
         std::vector<std::uint32_t> local_sources;
         std::vector<std::uint32_t> local_targets;
         std::vector<std::uint8_t> local_orientations;
-        struct WideEdgeColumns
-        {
-            PackedEdgeIndices source;
-            PackedEdgeIndices target;
-            std::vector<std::uint8_t> orientation;
-
-            void resize(std::size_t size)
-            {
-                source.resize(size);
-                target.resize(size);
-                orientation.resize(size);
-            }
-
-            void clear() noexcept
-            {
-                source.clear();
-                target.clear();
-                std::vector<std::uint8_t>().swap(orientation);
-            }
-
-            std::size_t size() const noexcept { return source.size(); }
-            bool empty() const noexcept { return source.empty(); }
-        } wide_edge_indices;
+        EdgeColumns wide_edge_indices;
+        std::uint64_t isolated_components = 0;
     };
 
     Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads = 1);
     Graph read_mmap(const std::string &path, std::uint32_t threads = 1);
+    Graph read_gzip(const std::string &path, std::uint32_t threads = 1);
     bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept;
     std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads = 1);
+    std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads = 1);
     Partition partition_connected(const Graph &graph, std::uint32_t threads = 1);
     Partition partition_connected_releasing_edges(Graph &graph, std::uint32_t threads = 1);
+
+}
+
+// Maps GBZ node ids to their place in the graph, with a small version for sparse ids.
+namespace gbz_parser_detail
+{
+
+    template <class Id> std::uint64_t node_span(Id first, Id last)
+    {
+        if (first < 0 || last < first)
+            throw std::runtime_error("invalid GBZ node id range");
+        return static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first) + 1;
+    }
+
+    template <class Id> std::size_t node_offset(Id node, Id first, std::size_t range)
+    {
+        if (node < first || node < 0)
+            throw std::runtime_error("GBZ edge has an invalid node id");
+        const std::uint64_t offset =
+            static_cast<std::uint64_t>(node) - static_cast<std::uint64_t>(first);
+        if (offset >= range)
+            throw std::runtime_error("GBZ edge has an invalid node id");
+        return static_cast<std::size_t>(offset);
+    }
+
+    inline bool sparse_node_map(std::uint64_t span, std::size_t entries)
+    {
+        return span > (std::uint64_t(1) << 20) &&
+               static_cast<std::uint64_t>(entries) < (span - 1) / 4 + 1;
+    }
+
+    template <class Id> class NodeMap
+    {
+      public:
+        NodeMap(Id first, Id last, std::size_t entries, std::uint64_t max_encoded)
+            : first_(first), last_(last), max_encoded_(max_encoded),
+              sparse_(sparse_node_map(node_span(first, last), entries))
+        {
+            if (sparse_)
+                ranges_.reserve(entries);
+            else
+            {
+                const std::uint64_t span = node_span(first, last);
+                if (span > std::numeric_limits<std::size_t>::max())
+                {
+                    throw std::overflow_error("GBZ node id range is too large");
+                }
+                dense_.resize(static_cast<std::size_t>(span), max_encoded);
+            }
+        }
+
+        void add(Id first, Id last, std::uint64_t ordinal)
+        {
+            if (finished_ || first < first_ || last > last_ || last < first ||
+                ordinal >= max_encoded_)
+            {
+                throw std::runtime_error("invalid GBZ node range");
+            }
+            if (sparse_)
+            {
+                ranges_.push_back({first, last, ordinal});
+                return;
+            }
+            const std::size_t begin = node_offset(first, first_, dense_.size());
+            const std::size_t end = node_offset(last, first_, dense_.size());
+            for (std::size_t i = begin;; ++i)
+            {
+                if (dense_[i] != 0)
+                    throw std::runtime_error("GBZ has duplicate nodes");
+                dense_[i] = ordinal + 1;
+                if (i == end)
+                    break;
+            }
+        }
+
+        void finish()
+        {
+            if (finished_)
+                return;
+            finished_ = true;
+            if (!sparse_)
+                return;
+            std::sort(ranges_.begin(), ranges_.end(), [](const Range &left, const Range &right)
+                      { return left.first < right.first; });
+            for (std::size_t i = 1; i < ranges_.size(); ++i)
+            {
+                if (ranges_[i].first <= ranges_[i - 1].last)
+                {
+                    throw std::runtime_error("GBZ has overlapping node ranges");
+                }
+            }
+        }
+
+        bool find(Id node, std::uint64_t &ordinal) const
+        {
+            if (!finished_)
+                throw std::runtime_error("unfinished GBZ node map");
+            if (node < first_ || node > last_)
+                return false;
+            if (!sparse_)
+            {
+                const std::uint64_t encoded = dense_[node_offset(node, first_, dense_.size())];
+                if (encoded == 0)
+                    return false;
+                ordinal = encoded - 1;
+                return true;
+            }
+            const auto it =
+                std::upper_bound(ranges_.begin(), ranges_.end(), node,
+                                 [](Id value, const Range &range) { return value < range.first; });
+            if (it == ranges_.begin())
+                return false;
+            const Range &range = *std::prev(it);
+            if (node > range.last)
+                return false;
+            ordinal = range.ordinal;
+            return true;
+        }
+
+        std::uint64_t at(Id node) const
+        {
+            std::uint64_t ordinal = 0;
+            if (!find(node, ordinal))
+                throw std::runtime_error("GBZ edge has an unknown node");
+            return ordinal;
+        }
+
+        bool sparse() const noexcept { return sparse_; }
+
+      private:
+        struct Range
+        {
+            Id first, last;
+            std::uint64_t ordinal;
+        };
+        Id first_, last_;
+        std::uint64_t max_encoded_;
+        bool sparse_;
+        bool finished_ = false;
+        gfa_wide::PackedEdgeIndices dense_;
+        std::vector<Range> ranges_;
+    };
 
 }

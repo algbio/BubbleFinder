@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
@@ -625,6 +627,237 @@ namespace gfa_wide
             std::size_t size_ = 0;
         };
 
+        std::string shell_quote(const std::string &value)
+        {
+            std::string quoted;
+            quoted.reserve(value.size() + 2);
+            quoted.push_back('\'');
+            for (char c : value)
+            {
+                if (c == '\'')
+                    quoted += "'\\''";
+                else
+                    quoted.push_back(c);
+            }
+            quoted.push_back('\'');
+            return quoted;
+        }
+
+        bool has_pigz()
+        {
+            static const bool available = std::system("pigz --version >/dev/null 2>&1") == 0;
+            return available;
+        }
+
+        class GzipLineReader
+        {
+          public:
+            GzipLineReader(const std::string &path, std::uint32_t threads)
+            {
+                std::string command;
+                if (threads > 2 && has_pigz())
+                {
+                    command = "pigz -dc -p " + std::to_string(threads - 1) + " -- ";
+                }
+                else
+                {
+                    command = "gzip -dc -- ";
+                }
+                command += shell_quote(path);
+                pipe_ = ::popen(command.c_str(), "r");
+                if (pipe_ == nullptr)
+                    throw std::runtime_error("cannot decompress GFA input");
+            }
+
+            ~GzipLineReader()
+            {
+                if (pipe_ != nullptr)
+                    ::pclose(pipe_);
+                std::free(line_);
+            }
+
+            GzipLineReader(const GzipLineReader &) = delete;
+            GzipLineReader &operator=(const GzipLineReader &) = delete;
+
+            bool next(std::string_view &line)
+            {
+                const ssize_t length = ::getline(&line_, &capacity_, pipe_);
+                if (length < 0)
+                {
+                    if (std::ferror(pipe_))
+                        throw std::runtime_error("cannot read compressed GFA input");
+                    return false;
+                }
+                std::size_t end = static_cast<std::size_t>(length);
+                if (end != 0 && line_[end - 1] == '\n')
+                    --end;
+                if (end != 0 && line_[end - 1] == '\r')
+                    --end;
+                line = {line_, end};
+                return true;
+            }
+
+            void finish()
+            {
+                if (pipe_ == nullptr)
+                    return;
+                const int status = ::pclose(pipe_);
+                pipe_ = nullptr;
+                if (status != 0)
+                    throw std::runtime_error("cannot decompress GFA input");
+            }
+
+          private:
+            FILE *pipe_ = nullptr;
+            char *line_ = nullptr;
+            std::size_t capacity_ = 0;
+        };
+
+        template <class Function>
+        void for_each_gzip_line(const std::string &path, std::uint32_t threads, Function &&function)
+        {
+            GzipLineReader input(path, threads);
+            std::string_view line;
+            while (input.next(line))
+                function(line.data(), line.data() + line.size());
+            input.finish();
+        }
+
+        ChunkCounts scan_gzip(const std::string &path, std::uint32_t threads)
+        {
+            ChunkCounts counts;
+            for_each_gzip_line(
+                path, threads,
+                [&](const char *line, const char *end)
+                {
+                    if (end - line >= 2 && line[0] == 'S' && line[1] == '\t')
+                    {
+                        const Token name = segment_name(line, end);
+                        counts.nodes = checked_add(counts.nodes, 1, "too many GFA segments");
+                        counts.name_bytes =
+                            checked_add(counts.name_bytes, static_cast<std::uint64_t>(name.size()),
+                                        "GFA names are too large");
+                        std::uint64_t numeric_name = 0;
+                        if (!parse_u64(name, numeric_name))
+                        {
+                            counts.all_names_numeric = false;
+                        }
+                        else
+                        {
+                            if (counts.numeric_names == 0)
+                            {
+                                counts.first_numeric_name = numeric_name;
+                            }
+                            else if (counts.first_numeric_name >
+                                         std::numeric_limits<std::uint64_t>::max() -
+                                             counts.numeric_names ||
+                                     numeric_name !=
+                                         counts.first_numeric_name + counts.numeric_names)
+                            {
+                                counts.numeric_names_are_consecutive = false;
+                            }
+                            counts.numeric_names = checked_add(
+                                counts.numeric_names, 1, "too many numeric GFA segment names");
+                        }
+                    }
+                    else if (end - line >= 2 && line[0] == 'L' && line[1] == '\t')
+                    {
+                        if (!is_padding_link(link_fields(line, end)))
+                        {
+                            counts.edges = checked_add(counts.edges, 1, "too many GFA links");
+                        }
+                    }
+                });
+            return counts;
+        }
+
+        NodeNameMode gzip_name_mode(const ChunkCounts &counts)
+        {
+            if (counts.nodes == 0 || !counts.all_names_numeric ||
+                !counts.numeric_names_are_consecutive || counts.numeric_names != counts.nodes)
+            {
+                return NodeNameMode::stored;
+            }
+            if (counts.first_numeric_name == 0)
+                return NodeNameMode::dense_zero_based;
+            if (counts.first_numeric_name == 1)
+                return NodeNameMode::dense_one_based;
+            return NodeNameMode::stored;
+        }
+
+        Graph read_gzip_from_scan(const std::string &path, std::uint32_t threads,
+                                  const ChunkCounts &counts)
+        {
+            Graph graph;
+            graph.nodes = counts.nodes;
+            const NodeNameMode name_mode = gzip_name_mode(counts);
+            if (name_mode == NodeNameMode::stored)
+            {
+                graph.node_name_offsets.resize(
+                    as_size(checked_add(counts.nodes, 1, "too many GFA segments"),
+                            "too many GFA segments"));
+                graph.node_name_bytes.resize(as_size(counts.name_bytes, "GFA names are too large"));
+                std::uint64_t node = 0;
+                std::uint64_t name_offset = 0;
+                for_each_gzip_line(
+                    path, threads,
+                    [&](const char *line, const char *end)
+                    {
+                        if (end - line < 2 || line[0] != 'S' || line[1] != '\t')
+                            return;
+                        const Token name = segment_name(line, end);
+                        graph.node_name_offsets[as_size(node, "too many GFA segments")] =
+                            name_offset;
+                        std::memcpy(graph.node_name_bytes.data() +
+                                        as_size(name_offset, "GFA names are too large"),
+                                    name.begin, name.size());
+                        ++node;
+                        name_offset =
+                            checked_add(name_offset, static_cast<std::uint64_t>(name.size()),
+                                        "GFA names are too large");
+                    });
+                if (node != counts.nodes || name_offset != counts.name_bytes)
+                {
+                    throw std::runtime_error("inconsistent compressed GFA segment scan");
+                }
+                graph.node_name_offsets.back() = name_offset;
+            }
+            else
+            {
+                graph.node_name_mode = name_mode;
+            }
+            graph.edges.resize(as_size(counts.edges, "too many GFA links"),
+                               counts.nodes == 0 ? 0 : counts.nodes - 1);
+
+            const NameResolver resolver(graph, name_mode, threads);
+            if (resolver.has_dense_numeric_names())
+            {
+                graph.set_dense_numeric_names(resolver.numeric_name_base());
+            }
+            std::uint64_t edge = 0;
+            for_each_gzip_line(path, threads,
+                               [&](const char *line, const char *end)
+                               {
+                                   if (end - line < 2 || line[0] != 'L' || line[1] != '\t')
+                                       return;
+                                   const LinkFields fields = link_fields(line, end);
+                                   if (is_padding_link(fields))
+                                       return;
+                                   const std::size_t index = as_size(edge, "too many GFA links");
+                                   graph.edges.source[index] = resolver.resolve(fields.source);
+                                   graph.edges.target[index] = resolver.resolve(fields.target);
+                                   graph.edges.orientation[index] = static_cast<std::uint8_t>(
+                                       (fields.source_orientation.begin[0] == '-' ? 1 : 0) |
+                                       (fields.target_orientation.begin[0] == '-' ? 2 : 0));
+                                   ++edge;
+                               });
+            if (edge != counts.edges)
+            {
+                throw std::runtime_error("inconsistent compressed GFA link scan");
+            }
+            return graph;
+        }
+
         class ConcurrentDisjointSet
         {
           public:
@@ -1119,9 +1352,8 @@ namespace gfa_wide
         {
             graph.node_name_mode = detected_name_mode;
         }
-        graph.edges.source.resize(as_size(edge_count, "too many GFA links"));
-        graph.edges.target.resize(as_size(edge_count, "too many GFA links"));
-        graph.edges.orientation.resize(as_size(edge_count, "too many GFA links"));
+        graph.edges.resize(as_size(edge_count, "too many GFA links"),
+                           node_count == 0 ? 0 : node_count - 1);
 
         if (detected_name_mode == NodeNameMode::stored)
         {
@@ -1217,17 +1449,43 @@ namespace gfa_wide
         return parse_buffer_impl(file.data(), file.size(), threads, true);
     }
 
+    Graph read_gzip(const std::string &path, std::uint32_t threads)
+    {
+        const ChunkCounts counts = scan_gzip(path, threads);
+        return read_gzip_from_scan(path, threads, counts);
+    }
+
     std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads)
     {
-        MappedFile file(path);
         constexpr std::uint64_t smallest_wide_gfa = ((std::uint64_t(1) << 32) * 4) - 1;
-        if (file.size() < smallest_wide_gfa)
-            return std::nullopt;
 
+        struct stat status
+        {
+        };
+        if (stat(path.c_str(), &status) != 0)
+        {
+            throw std::runtime_error("cannot stat GFA file");
+        }
+        if (status.st_size < 0)
+            throw std::runtime_error("invalid GFA file size");
+        if (static_cast<std::uint64_t>(status.st_size) < smallest_wide_gfa)
+        {
+            return std::nullopt;
+        }
+
+        MappedFile file(path);
         BufferScan scan = scan_buffer(file.data(), file.size(), threads, true);
         if (!needs_wide_ids(scan.nodes, scan.edges))
             return std::nullopt;
         return parse_buffer_impl(file.data(), file.size(), threads, true, &scan);
+    }
+
+    std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads)
+    {
+        const ChunkCounts counts = scan_gzip(path, threads);
+        if (!needs_wide_ids(counts.nodes, counts.edges))
+            return std::nullopt;
+        return read_gzip_from_scan(path, threads, counts);
     }
 
     Partition partition_connected_impl(const Graph &graph, Graph *releasing_graph,
@@ -1339,7 +1597,7 @@ namespace gfa_wide
             }
             else
             {
-                partition.wide_edge_indices.resize(edges);
+                partition.wide_edge_indices.resize(edges, nodes == 0 ? 0 : nodes - 1);
                 parallel_ranges(edges, threads,
                                 [&](std::size_t begin, std::size_t end)
                                 {
@@ -1363,8 +1621,10 @@ namespace gfa_wide
             return component_by_root[as_size(root, "invalid GFA segment id")];
         };
 
-        std::vector<std::uint32_t> local_id_by_global(node_size,
-                                                      std::numeric_limits<std::uint32_t>::max());
+        std::vector<std::uint32_t> local_id_by_global;
+        std::vector<std::uint8_t> wide_local_high;
+        std::vector<std::uint64_t> wide_local_ids;
+        bool local_ids_use_u64 = false;
         {
             AtomicCounters node_counts(partition.components.size(), threads);
             count_by_component(node_size, threads, node_counts, component_for_node);
@@ -1386,6 +1646,24 @@ namespace gfa_wide
             if (local_nodes != nodes)
                 throw std::runtime_error("inconsistent GFA component sizes");
             partition.local_to_global_nodes.resize(as_size(local_nodes, "too many GFA segments"));
+            constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
+            local_ids_use_u64 = std::any_of(
+                partition.components.begin(), partition.components.end(),
+                [](const ComponentRange &range) { return range.node_count > packed_max; });
+            if (local_ids_use_u64)
+            {
+                wide_local_ids.resize(node_size, std::numeric_limits<std::uint64_t>::max());
+            }
+            else
+            {
+                local_id_by_global.resize(node_size, std::numeric_limits<std::uint32_t>::max());
+            }
+            if (!local_ids_use_u64 &&
+                std::any_of(partition.components.begin(), partition.components.end(),
+                            [](const ComponentRange &range) { return !range.uses_u32_local_ids; }))
+            {
+                wide_local_high.resize(node_size, 0);
+            }
 
             AtomicCounters node_cursors(partition.components.size(), threads);
             parallel_ranges(partition.components.size(), threads,
@@ -1406,13 +1684,31 @@ namespace gfa_wide
                         partition.components[as_size(component, "too many GFA components")];
                     partition.local_to_global_nodes[as_size(position, "too many GFA segments")] =
                         node;
-                    if (range.uses_u32_local_ids)
+                    const std::uint64_t local = position - range.node_begin;
+                    if (local_ids_use_u64)
                     {
-                        local_id_by_global[node] =
-                            static_cast<std::uint32_t>(position - range.node_begin);
+                        wide_local_ids[node] = local;
+                    }
+                    else
+                    {
+                        local_id_by_global[node] = static_cast<std::uint32_t>(local);
+                    }
+                    if (!local_ids_use_u64 && !range.uses_u32_local_ids)
+                    {
+                        wide_local_high[node] = static_cast<std::uint8_t>(local >> 32u);
                     }
                 });
         }
+
+        const auto local_id = [&](std::size_t node)
+        {
+            if (local_ids_use_u64)
+                return wide_local_ids[node];
+            return static_cast<std::uint64_t>(local_id_by_global[node]) |
+                   (wide_local_high.empty()
+                        ? 0
+                        : static_cast<std::uint64_t>(wide_local_high[node]) << 32u);
+        };
 
         const auto component_for_edge = [&](std::size_t edge)
         { return component_for_node(as_size(graph.edges.source[edge], "invalid GFA segment id")); };
@@ -1453,6 +1749,7 @@ namespace gfa_wide
                                 }
                             });
             const std::uint64_t wide_edges = parallel_exclusive_prefix(edge_offsets, threads);
+            std::uint64_t max_wide_node = 0;
             parallel_ranges(partition.components.size(), threads,
                             [&](std::size_t begin, std::size_t end)
                             {
@@ -1465,11 +1762,19 @@ namespace gfa_wide
                                     }
                                 }
                             });
+            for (const auto &range : partition.components)
+            {
+                if (!range.uses_u32_local_ids && range.node_count != 0)
+                {
+                    max_wide_node = std::max(max_wide_node, range.node_count - 1);
+                }
+            }
 
             partition.local_sources.resize(as_size(local_edges, "too many GFA links"));
             partition.local_targets.resize(as_size(local_edges, "too many GFA links"));
             partition.local_orientations.resize(as_size(local_edges, "too many GFA links"));
-            partition.wide_edge_indices.resize(as_size(wide_edges, "too many GFA links"));
+            partition.wide_edge_indices.resize(as_size(wide_edges, "too many GFA links"),
+                                               max_wide_node);
 
             AtomicCounters edge_cursors(partition.components.size(), threads);
             parallel_ranges(partition.components.size(), threads,
@@ -1487,33 +1792,46 @@ namespace gfa_wide
                 {
                     const auto &range =
                         partition.components[as_size(component, "too many GFA components")];
+                    const std::size_t source_global =
+                        as_size(graph.edges.source[edge], "invalid GFA segment id");
+                    const std::size_t target_global =
+                        as_size(graph.edges.target[edge], "invalid GFA segment id");
+                    const std::uint64_t source = local_id(source_global);
+                    const std::uint64_t target = local_id(target_global);
                     if (range.uses_u32_local_ids)
                     {
-                        const std::uint32_t source = local_id_by_global[as_size(
-                            graph.edges.source[edge], "invalid GFA segment id")];
-                        const std::uint32_t target = local_id_by_global[as_size(
-                            graph.edges.target[edge], "invalid GFA segment id")];
-                        if (source == std::numeric_limits<std::uint32_t>::max() ||
-                            target == std::numeric_limits<std::uint32_t>::max())
+                        if (source >= std::numeric_limits<std::uint32_t>::max() ||
+                            target >= std::numeric_limits<std::uint32_t>::max())
                         {
                             throw std::runtime_error("inconsistent local GFA ids");
                         }
                         const std::size_t local_edge = as_size(position, "too many GFA links");
-                        partition.local_sources[local_edge] = source;
-                        partition.local_targets[local_edge] = target;
+                        partition.local_sources[local_edge] = static_cast<std::uint32_t>(source);
+                        partition.local_targets[local_edge] = static_cast<std::uint32_t>(target);
                         partition.local_orientations[local_edge] = graph.edges.orientation[edge];
                     }
                     else
                     {
                         const std::size_t wide_edge = as_size(position, "too many GFA links");
-                        partition.wide_edge_indices.source[wide_edge] = graph.edges.source[edge];
-                        partition.wide_edge_indices.target[wide_edge] = graph.edges.target[edge];
+                        if (source == std::numeric_limits<std::uint64_t>::max() ||
+                            target == std::numeric_limits<std::uint64_t>::max())
+                        {
+                            throw std::runtime_error("inconsistent local GFA ids");
+                        }
+                        partition.wide_edge_indices.source[wide_edge] = source;
+                        partition.wide_edge_indices.target[wide_edge] = target;
                         partition.wide_edge_indices.orientation[wide_edge] =
                             graph.edges.orientation[edge];
                     }
                 });
         }
 
+        if (releasing_graph != nullptr)
+        {
+            releasing_graph->edges.source.clear();
+            releasing_graph->edges.target.clear();
+            std::vector<std::uint8_t>().swap(releasing_graph->edges.orientation);
+        }
         return partition;
     }
 

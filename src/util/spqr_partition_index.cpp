@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "util/spqr_partition_index.hpp"
+#include "util/spqr_partition_views.hpp"
 
 // Writes and reads the partitioned SPQR index file and checks its sections.
 namespace spqr_partition_index
@@ -159,23 +160,6 @@ namespace spqr_partition_index
 #endif
         }
 
-        void write_identity_array(std::ostream &out, std::uint64_t count, const std::string &path)
-        {
-            constexpr std::size_t chunk_elements = 1u << 14;
-            std::array<std::uint64_t, chunk_elements> values{};
-            for (std::uint64_t begin = 0; begin < count;)
-            {
-                const std::uint64_t chunk = std::min<std::uint64_t>(
-                    count - begin, static_cast<std::uint64_t>(values.size()));
-                for (std::uint64_t i = 0; i < chunk; ++i)
-                {
-                    values[static_cast<std::size_t>(i)] = begin + i;
-                }
-                write_u64_array(out, values.data(), chunk, path);
-                begin += chunk;
-            }
-        }
-
         std::uint32_t read_u32(std::istream &in, const std::string &path, std::string_view what)
         {
             char bytes[4];
@@ -280,7 +264,7 @@ namespace spqr_partition_index
             write_u64(out, directory_offset, path);
         }
 
-        GlobalCounts read_header(std::istream &in, const std::string &path,
+        GlobalCounts read_header(std::istream &in, const std::string &path, std::uint32_t &version,
                                  std::uint64_t &shard_count, std::uint64_t &section_count,
                                  std::uint64_t &directory_offset)
         {
@@ -288,7 +272,8 @@ namespace spqr_partition_index
             read_bytes(in, magic.data(), magic.size(), path, "cannot read partition index header");
             if (magic != file_magic)
                 throw error(path, "not a partitioned .spqri file");
-            if (read_u32(in, path, "cannot read partition index version") != format_version)
+            version = read_u32(in, path, "cannot read partition index version");
+            if (version != 2 && version != 3 && version != format_version)
             {
                 throw error(path, "unsupported partition index version");
             }
@@ -308,11 +293,12 @@ namespace spqr_partition_index
             return counts;
         }
 
-        std::uint64_t shard_size(const ShardCounts &counts, std::uint64_t payload_size,
+        std::uint64_t shard_size(std::uint64_t mapping_count, std::uint64_t payload_size,
                                  const std::string &path)
         {
-            const std::uint64_t mapping_size = checked_mul(
-                counts.nodes, sizeof(std::uint64_t), path, "partition index mapping size overflow");
+            const std::uint64_t mapping_size =
+                checked_mul(mapping_count, sizeof(std::uint64_t), path,
+                            "partition index mapping size overflow");
             return checked_add(checked_add(shard_header_size, mapping_size, path,
                                            "partition index shard size overflow"),
                                payload_size, path, "partition index shard size overflow");
@@ -370,7 +356,7 @@ namespace spqr_partition_index
             }
         }
 
-        void read_directory_header(std::istream &in, const std::string &path,
+        void read_directory_header(std::istream &in, const std::string &path, std::uint32_t version,
                                    std::uint64_t expected_shard_count,
                                    std::uint64_t expected_section_count)
         {
@@ -379,8 +365,7 @@ namespace spqr_partition_index
                        "cannot read partition index directory");
             if (magic != directory_magic)
                 throw error(path, "invalid partition index directory");
-            if (read_u32(in, path, "cannot read partition index directory version") !=
-                format_version)
+            if (read_u32(in, path, "cannot read partition index directory version") != version)
             {
                 throw error(path, "unsupported partition index directory version");
             }
@@ -427,31 +412,22 @@ namespace spqr_partition_index
             return descriptor;
         }
 
-        void validate_descriptor(const ShardDescriptor &shard, std::uint64_t expected_offset,
-                                 std::uint64_t directory_offset, const std::string &path)
+        void validate_descriptor(const ShardDescriptor &shard, std::uint64_t directory_offset,
+                                 const std::string &path)
         {
-            if (shard.offset != expected_offset)
-            {
-                throw error(path, "partition index shards are not contiguous");
-            }
             const std::uint64_t end = checked_add(shard.offset, shard.size, path,
                                                   "partition index shard bounds overflow");
             if (end > directory_offset)
                 throw error(path, "partition index shard is outside payload area");
-            if (shard.size < shard_size(shard.counts, 0, path))
+            if (shard.size < shard_header_size)
             {
                 throw error(path, "partition index shard is too short");
             }
         }
 
         void validate_section_descriptor(const SectionDescriptor &section,
-                                         std::uint64_t expected_offset,
                                          std::uint64_t directory_offset, const std::string &path)
         {
-            if (section.offset != expected_offset)
-            {
-                throw error(path, "partition index sections are not contiguous");
-            }
             const std::uint64_t end = checked_add(section.offset, section.size, path,
                                                   "partition index section bounds overflow");
             if (end > directory_offset)
@@ -460,31 +436,41 @@ namespace spqr_partition_index
             }
         }
 
-        void validate_shard_header(std::istream &in, const ShardDescriptor &descriptor,
-                                   const std::string &path)
+        std::uint64_t validate_shard_header(std::istream &in, const ShardDescriptor &descriptor,
+                                            std::uint32_t version, const std::string &path)
         {
             seekg(in, descriptor.offset, path);
             const std::uint64_t mapping_count =
                 read_u64(in, path, "cannot read shard mapping count");
             const std::uint64_t payload_size = read_u64(in, path, "cannot read shard payload size");
-            if (mapping_count != descriptor.counts.nodes)
+            if (mapping_count != descriptor.counts.nodes && (version < 3 || mapping_count != 0))
             {
                 throw error(path, "partition index shard mapping count mismatch");
             }
-            if (descriptor.size != shard_size(descriptor.counts, payload_size, path))
+            if (descriptor.size != shard_size(mapping_count, payload_size, path))
             {
                 throw error(path, "partition index shard size mismatch");
             }
+            return mapping_count;
         }
 
         void validate_mapping(std::istream &in, const ShardDescriptor &descriptor,
-                              const GlobalCounts &global_counts, const std::string &path)
+                              std::uint64_t mapping_count, const GlobalCounts &global_counts,
+                              const std::string &path)
         {
+            if (mapping_count == 0)
+            {
+                if (descriptor.counts.nodes > global_counts.nodes)
+                {
+                    throw error(path, "identity shard is outside global node range");
+                }
+                return;
+            }
             seekg(in,
                   checked_add(descriptor.offset, shard_header_size, path,
                               "partition index mapping offset overflow"),
                   path);
-            for (std::uint64_t i = 0; i != descriptor.counts.nodes; ++i)
+            for (std::uint64_t i = 0; i != mapping_count; ++i)
             {
                 if (read_u64(in, path, "cannot read local-to-global mapping") >=
                     global_counts.nodes)
@@ -494,19 +480,21 @@ namespace spqr_partition_index
             }
         }
 
-        std::uint64_t payload_offset(const ShardDescriptor &descriptor, const std::string &path)
+        std::uint64_t payload_offset(const ShardDescriptor &descriptor, std::uint64_t mapping_count,
+                                     const std::string &path)
         {
             const std::uint64_t mapping_size =
-                checked_mul(descriptor.counts.nodes, sizeof(std::uint64_t), path,
+                checked_mul(mapping_count, sizeof(std::uint64_t), path,
                             "partition index mapping size overflow");
             return checked_add(checked_add(descriptor.offset, shard_header_size, path,
                                            "partition index payload offset overflow"),
                                mapping_size, path, "partition index payload offset overflow");
         }
 
-        std::uint64_t payload_size(const ShardDescriptor &descriptor, const std::string &path)
+        std::uint64_t payload_size(const ShardDescriptor &descriptor, std::uint64_t mapping_count,
+                                   const std::string &path)
         {
-            return descriptor.size - shard_size(descriptor.counts, 0, path);
+            return descriptor.size - shard_size(mapping_count, 0, path);
         }
 
     }
@@ -553,13 +541,11 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
-        if (sections_started_)
-            throw error(path_, "cannot add a shard after a section");
         check_mapping(local_to_global, counts, global_counts_, path_);
 
         ShardDescriptor descriptor;
         descriptor.offset = tellp(output_, path_);
-        descriptor.size = shard_size(counts, payload_size, path_);
+        descriptor.size = shard_size(counts.nodes, payload_size, path_);
         descriptor.counts = counts;
         if (checked_add(descriptor.offset, descriptor.size, path_,
                         "partition index output offset overflow") < descriptor.offset)
@@ -618,8 +604,6 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
-        if (sections_started_)
-            throw error(path_, "cannot add a shard after a section");
         if (mapping_count != counts.nodes || (mapping_count != 0 && local_to_global == nullptr))
         {
             throw error(path_, "local-to-global mapping does not match shard node count");
@@ -649,7 +633,7 @@ namespace spqr_partition_index
             throw error(path_, "shard payload writer moved before its payload");
         }
         const std::uint64_t payload_size = end - payload_begin;
-        descriptor.size = shard_size(counts, payload_size, path_);
+        descriptor.size = shard_size(mapping_count, payload_size, path_);
 
         seekp(output_, size_field, path_);
         write_u64(output_, payload_size, path_);
@@ -662,8 +646,6 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
-        if (sections_started_)
-            throw error(path_, "cannot add a shard after a section");
         if (counts.nodes > global_counts_.nodes)
         {
             throw error(path_, "identity shard is outside global node range");
@@ -672,10 +654,9 @@ namespace spqr_partition_index
         ShardDescriptor descriptor;
         descriptor.offset = tellp(output_, path_);
         descriptor.counts = counts;
-        write_u64(output_, counts.nodes, path_);
+        write_u64(output_, 0, path_);
         const std::uint64_t size_field = tellp(output_, path_);
         write_u64(output_, 0, path_);
-        write_identity_array(output_, counts.nodes, path_);
         const std::uint64_t payload_begin = tellp(output_, path_);
         write_payload(output_);
         if (!output_)
@@ -686,7 +667,7 @@ namespace spqr_partition_index
             throw error(path_, "shard payload writer moved before its payload");
         }
         const std::uint64_t payload_size = end - payload_begin;
-        descriptor.size = shard_size(counts, payload_size, path_);
+        descriptor.size = shard_size(0, payload_size, path_);
 
         seekp(output_, size_field, path_);
         write_u64(output_, payload_size, path_);
@@ -734,8 +715,6 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a section after finishing partition index");
-        sections_started_ = true;
-
         SectionDescriptor descriptor;
         descriptor.type = type;
         descriptor.offset = tellp(output_, path_);
@@ -753,6 +732,8 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot change counts after finishing partition index");
+        if (counts.nodes < global_counts_.nodes)
+            throw error(path_, "cannot shrink global node count");
         global_counts_ = counts;
     }
 
@@ -800,7 +781,8 @@ namespace spqr_partition_index
         std::uint64_t shard_count = 0;
         std::uint64_t section_count = 0;
         std::uint64_t directory_offset = 0;
-        global_counts_ = read_header(in, path_, shard_count, section_count, directory_offset);
+        global_counts_ =
+            read_header(in, path_, version_, shard_count, section_count, directory_offset);
         if (directory_offset < header_size || directory_offset > size)
         {
             throw error(path_, "partition index directory is outside file");
@@ -823,25 +805,38 @@ namespace spqr_partition_index
         }
 
         seekg(in, directory_offset, path_);
-        read_directory_header(in, path_, shard_count, section_count);
+        read_directory_header(in, path_, version_, shard_count, section_count);
         shards_.reserve(as_size(shard_count, path_, "too many shards"));
         sections_.reserve(as_size(section_count, path_, "too many sections"));
-        std::uint64_t expected_offset = header_size;
         for (std::uint64_t i = 0; i != shard_count; ++i)
         {
             ShardDescriptor descriptor = read_descriptor(in, path_);
-            validate_descriptor(descriptor, expected_offset, directory_offset, path_);
-            expected_offset = checked_add(descriptor.offset, descriptor.size, path_,
-                                          "partition index shard bounds overflow");
+            validate_descriptor(descriptor, directory_offset, path_);
             shards_.push_back(descriptor);
         }
         for (std::uint64_t i = 0; i != section_count; ++i)
         {
             SectionDescriptor descriptor = read_section_descriptor(in, path_);
-            validate_section_descriptor(descriptor, expected_offset, directory_offset, path_);
-            expected_offset = checked_add(descriptor.offset, descriptor.size, path_,
-                                          "partition index section bounds overflow");
+            validate_section_descriptor(descriptor, directory_offset, path_);
             sections_.push_back(descriptor);
+        }
+        std::uint64_t expected_offset = header_size;
+        std::size_t shard = 0, section = 0;
+        while (shard != shards_.size() || section != sections_.size())
+        {
+            const bool use_shard =
+                section == sections_.size() ||
+                (shard != shards_.size() && shards_[shard].offset < sections_[section].offset);
+            const std::uint64_t offset =
+                use_shard ? shards_[shard].offset : sections_[section].offset;
+            const std::uint64_t span_size =
+                use_shard ? shards_[shard++].size : sections_[section++].size;
+            if (offset != expected_offset)
+            {
+                throw error(path_, "partition index payload area is not contiguous");
+            }
+            expected_offset =
+                checked_add(offset, span_size, path_, "partition index payload bounds overflow");
         }
         if (expected_offset != directory_offset)
         {
@@ -850,7 +845,7 @@ namespace spqr_partition_index
 
         for (const ShardDescriptor &descriptor : shards_)
         {
-            validate_shard_header(in, descriptor, path_);
+            validate_shard_header(in, descriptor, version_, path_);
         }
     }
 
@@ -889,7 +884,7 @@ namespace spqr_partition_index
     {
         const ShardDescriptor &descriptor = shard_descriptor(shard_index);
         std::ifstream in = open_input(path_);
-        validate_shard_header(in, descriptor, path_);
+        const std::uint64_t mapping_count = validate_shard_header(in, descriptor, version_, path_);
         seekg(in,
               checked_add(descriptor.offset, shard_header_size, path_,
                           "partition index mapping offset overflow"),
@@ -897,18 +892,34 @@ namespace spqr_partition_index
 
         Shard shard;
         shard.counts = descriptor.counts;
-        shard.local_to_global.resize(
-            as_size(descriptor.counts.nodes, path_, "too many local nodes"));
-        for (std::uint64_t &global_node : shard.local_to_global)
+        shard.identity_mapping = mapping_count == 0;
+        if (shard.identity_mapping)
         {
-            global_node = read_u64(in, path_, "cannot read local-to-global mapping");
-            if (global_node >= global_counts_.nodes)
+            if (descriptor.counts.nodes > global_counts_.nodes)
             {
-                throw error(path_, "local-to-global mapping is outside global node range");
+                throw error(path_, "identity shard is outside global node range");
+            }
+            shard.local_to_global.resize(
+                as_size(descriptor.counts.nodes, path_, "too many local nodes"));
+            for (std::uint64_t node = 0; node < descriptor.counts.nodes; ++node)
+            {
+                shard.local_to_global[static_cast<std::size_t>(node)] = node;
+            }
+        }
+        else
+        {
+            shard.local_to_global.resize(as_size(mapping_count, path_, "too many local nodes"));
+            for (std::uint64_t &global_node : shard.local_to_global)
+            {
+                global_node = read_u64(in, path_, "cannot read local-to-global mapping");
+                if (global_node >= global_counts_.nodes)
+                {
+                    throw error(path_, "local-to-global mapping is outside global node range");
+                }
             }
         }
 
-        const std::uint64_t size = payload_size(descriptor, path_);
+        const std::uint64_t size = payload_size(descriptor, mapping_count, path_);
         shard.payload.resize(as_size(size, path_, "shard payload is too large"));
         if (!shard.payload.empty())
         {
@@ -939,12 +950,12 @@ namespace spqr_partition_index
     {
         const ShardDescriptor &descriptor = shard_descriptor(shard_index);
         std::ifstream in = open_input(path_);
-        validate_shard_header(in, descriptor, path_);
-        validate_mapping(in, descriptor, global_counts_, path_);
-        seekg(in, payload_offset(descriptor, path_), path_);
+        const std::uint64_t mapping_count = validate_shard_header(in, descriptor, version_, path_);
+        validate_mapping(in, descriptor, mapping_count, global_counts_, path_);
+        seekg(in, payload_offset(descriptor, mapping_count, path_), path_);
 
         std::array<char, copy_buffer_size> buffer{};
-        std::uint64_t remaining = payload_size(descriptor, path_);
+        std::uint64_t remaining = payload_size(descriptor, mapping_count, path_);
         while (remaining != 0)
         {
             const std::uint64_t chunk = std::min<std::uint64_t>(remaining, buffer.size());
@@ -976,17 +987,539 @@ namespace spqr_partition_index
         std::ifstream in = open_input(path_);
         for (const ShardDescriptor &descriptor : shards_)
         {
-            validate_shard_header(in, descriptor, path_);
-            validate_mapping(in, descriptor, global_counts_, path_);
+            const std::uint64_t mapping_count =
+                validate_shard_header(in, descriptor, version_, path_);
+            validate_mapping(in, descriptor, mapping_count, global_counts_, path_);
         }
+    }
+
+    // Writes and reads two index sections, the node names of the whole graph
+    // and the big components that need 64 bit ids.
+    namespace
+    {
+
+        constexpr std::array<char, 8> magic = {'B', 'F', 'N', 'A', 'M', 'E', 'S', '\0'};
+        constexpr std::array<char, 8> component_magic = {'B', 'F', 'W', 'C', 'O', 'M', 'P', '\0'};
+        constexpr std::uint32_t version = 2;
+        constexpr std::uint32_t component_version = 1;
+
+        void write_u8(std::ostream &out, std::uint8_t value)
+        {
+            out.put(static_cast<char>(value));
+        }
+
+        void names_write_u32(std::ostream &out, std::uint32_t value)
+        {
+            for (unsigned shift = 0; shift != 32; shift += 8)
+            {
+                out.put(static_cast<char>(value >> shift));
+            }
+        }
+
+        void names_write_u64(std::ostream &out, std::uint64_t value)
+        {
+            for (unsigned shift = 0; shift != 64; shift += 8)
+            {
+                out.put(static_cast<char>(value >> shift));
+            }
+        }
+
+        std::uint8_t read_u8(std::istream &in)
+        {
+            const int byte = in.get();
+            if (byte == std::char_traits<char>::eof())
+            {
+                throw std::runtime_error("truncated global node names");
+            }
+            return static_cast<std::uint8_t>(byte);
+        }
+
+        std::uint32_t names_read_u32(std::istream &in)
+        {
+            std::uint32_t value = 0;
+            for (unsigned shift = 0; shift != 32; shift += 8)
+            {
+                value |= static_cast<std::uint32_t>(read_u8(in)) << shift;
+            }
+            return value;
+        }
+
+        std::uint64_t names_read_u64(std::istream &in)
+        {
+            std::uint64_t value = 0;
+            for (unsigned shift = 0; shift != 64; shift += 8)
+            {
+                value |= static_cast<std::uint64_t>(read_u8(in)) << shift;
+            }
+            return value;
+        }
+
+        std::uint64_t names_checked_add(std::uint64_t left, std::uint64_t right)
+        {
+            if (right > std::numeric_limits<std::uint64_t>::max() - left)
+            {
+                throw std::runtime_error("wide graph component is too large");
+            }
+            return left + right;
+        }
+
+        std::uint64_t checked_multiply(std::uint64_t left, std::uint64_t right)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                throw std::runtime_error("wide graph component is too large");
+            }
+            return left * right;
+        }
+
+        std::size_t names_as_size(std::uint64_t value)
+        {
+            if (value > std::numeric_limits<std::size_t>::max())
+            {
+                throw std::runtime_error("global node names are too large");
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        void names_write_bytes(std::ostream &out, const char *data, std::uint64_t size)
+        {
+            constexpr std::uint64_t chunk_size = 1u << 20;
+            while (size != 0)
+            {
+                const std::uint64_t chunk = std::min(size, chunk_size);
+                out.write(data, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    throw std::runtime_error("cannot write global node names");
+                data += chunk;
+                size -= chunk;
+            }
+        }
+
+        void names_read_bytes(std::istream &in, char *data, std::uint64_t size)
+        {
+            constexpr std::uint64_t chunk_size = 1u << 20;
+            while (size != 0)
+            {
+                const std::uint64_t chunk = std::min(size, chunk_size);
+                in.read(data, static_cast<std::streamsize>(chunk));
+                if (!in)
+                    throw std::runtime_error("truncated global node names");
+                data += chunk;
+                size -= chunk;
+            }
+        }
+
+    }
+
+    void GlobalNodeNames::validate() const
+    {
+        if (mode != gfa_wide::NodeNameMode::stored &&
+            mode != gfa_wide::NodeNameMode::dense_zero_based &&
+            mode != gfa_wide::NodeNameMode::dense_one_based &&
+            mode != gfa_wide::NodeNameMode::dense_numeric)
+        {
+            throw std::runtime_error("invalid global node name mode");
+        }
+        if (trash_begin > count)
+            throw std::runtime_error("invalid global trash name range");
+        if (mode == gfa_wide::NodeNameMode::stored)
+        {
+            if (numeric_base != 0)
+                throw std::runtime_error("invalid stored global name base");
+            const std::size_t count_size = names_as_size(trash_begin);
+            if (count_size == std::numeric_limits<std::size_t>::max() ||
+                offsets.size() != count_size + 1 || offsets.front() != 0 ||
+                offsets.back() != bytes.size())
+            {
+                throw std::runtime_error("invalid global node name table");
+            }
+            for (std::size_t i = 1; i < offsets.size(); ++i)
+            {
+                if (offsets[i] < offsets[i - 1])
+                {
+                    throw std::runtime_error("invalid global node name offsets");
+                }
+            }
+        }
+        else
+        {
+            const std::uint64_t base = mode == gfa_wide::NodeNameMode::dense_one_based ? 1 : 0;
+            if ((mode != gfa_wide::NodeNameMode::dense_numeric && numeric_base != base) ||
+                (trash_begin != 0 &&
+                 numeric_base > std::numeric_limits<std::uint64_t>::max() - (trash_begin - 1)))
+            {
+                throw std::runtime_error("invalid dense global name range");
+            }
+            if (!offsets.empty() || !bytes.empty())
+            {
+                throw std::runtime_error("invalid dense global node name table");
+            }
+        }
+    }
+
+    std::string GlobalNodeNames::get(std::uint64_t node) const
+    {
+        if (node >= count)
+            throw std::out_of_range("global node name index");
+        if (node >= trash_begin)
+            return "_trash";
+        if (mode == gfa_wide::NodeNameMode::dense_zero_based)
+        {
+            return std::to_string(node);
+        }
+        if (mode == gfa_wide::NodeNameMode::dense_one_based)
+        {
+            if (node == std::numeric_limits<std::uint64_t>::max())
+            {
+                throw std::overflow_error("global node name index");
+            }
+            return std::to_string(node + 1);
+        }
+        if (mode == gfa_wide::NodeNameMode::dense_numeric)
+        {
+            if (node > std::numeric_limits<std::uint64_t>::max() - numeric_base)
+            {
+                throw std::overflow_error("global node name index");
+            }
+            return std::to_string(numeric_base + node);
+        }
+        const std::size_t begin = names_as_size(offsets[names_as_size(node)]);
+        const std::size_t end = names_as_size(offsets[names_as_size(node) + 1]);
+        return begin == end ? std::string() : std::string(bytes.data() + begin, end - begin);
+    }
+
+    GlobalNodeNames GlobalNodeNames::read(std::istream &in)
+    {
+        return read(in, detail::remaining_stream_size(in));
+    }
+
+    GlobalNodeNames GlobalNodeNames::read(std::istream &in, std::uint64_t size)
+    {
+        if (size < 28)
+            throw std::runtime_error("truncated global node names");
+        std::array<char, magic.size()> file_magic{};
+        in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
+        const std::uint32_t file_version = names_read_u32(in);
+        if (!in || file_magic != magic || (file_version != 1 && file_version != version))
+        {
+            throw std::runtime_error("unsupported global node names");
+        }
+        const std::uint64_t header = file_version == 1 ? 28 : 44;
+        if (size < header)
+            throw std::runtime_error("truncated global node names");
+        GlobalNodeNames names;
+        names.mode = static_cast<gfa_wide::NodeNameMode>(read_u8(in));
+        for (unsigned i = 0; i != 7; ++i)
+        {
+            if (read_u8(in) != 0)
+                throw std::runtime_error("invalid global node name flags");
+        }
+        names.count = names_read_u64(in);
+        names.trash_begin = file_version == 1 ? names.count : names_read_u64(in);
+        names.numeric_base = file_version == 1
+                                 ? (names.mode == gfa_wide::NodeNameMode::dense_one_based ? 1 : 0)
+                                 : names_read_u64(in);
+        if (names.mode == gfa_wide::NodeNameMode::stored)
+        {
+            if (names.trash_begin == std::numeric_limits<std::uint64_t>::max())
+            {
+                throw std::runtime_error("global node names are too large");
+            }
+            const std::uint64_t offset_count = names.trash_begin + 1;
+            if (size - header < 8 || offset_count > (size - header - 8) / 8)
+            {
+                throw std::runtime_error("invalid global node name size");
+            }
+            const std::uint64_t prefix = header + offset_count * 8 + 8;
+            if (prefix > size)
+                throw std::runtime_error("invalid global node name size");
+            names.offsets.resize(names_as_size(offset_count));
+            for (auto &offset : names.offsets)
+                offset = names_read_u64(in);
+            const std::uint64_t byte_count = names_read_u64(in);
+            if (byte_count != size - prefix)
+            {
+                throw std::runtime_error("invalid global node name size");
+            }
+            names.bytes.resize(names_as_size(byte_count));
+            names_read_bytes(in, names.bytes.data(), byte_count);
+        }
+        else if (names.mode != gfa_wide::NodeNameMode::dense_zero_based &&
+                 names.mode != gfa_wide::NodeNameMode::dense_one_based &&
+                 names.mode != gfa_wide::NodeNameMode::dense_numeric)
+        {
+            throw std::runtime_error("invalid global node name mode");
+        }
+        else if (size != header)
+        {
+            throw std::runtime_error("invalid global node name size");
+        }
+        names.validate();
+        return names;
+    }
+
+    void write_global_node_names(std::ostream &out, const gfa_wide::Graph &graph)
+    {
+        const std::uint64_t named = graph.named_node_count();
+        if (graph.has_numeric_node_names() && named != 0 &&
+            graph.numeric_name_base() > std::numeric_limits<std::uint64_t>::max() - (named - 1))
+        {
+            throw std::runtime_error("invalid dense global name range");
+        }
+        const bool legacy = named == graph.node_count() &&
+                            graph.node_name_mode != gfa_wide::NodeNameMode::dense_numeric;
+        out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+        names_write_u32(out, legacy ? 1 : version);
+        write_u8(out, static_cast<std::uint8_t>(graph.node_name_mode));
+        for (unsigned i = 0; i != 7; ++i)
+            write_u8(out, 0);
+        names_write_u64(out, graph.node_count());
+        if (!legacy)
+        {
+            names_write_u64(out, named);
+            names_write_u64(out, graph.has_numeric_node_names() ? graph.numeric_name_base() : 0);
+        }
+        if (graph.has_stored_node_names())
+        {
+            if (named > std::numeric_limits<std::size_t>::max() - 1)
+            {
+                throw std::runtime_error("global node names are too large");
+            }
+            if (graph.node_name_offsets.size() != static_cast<std::size_t>(named) + 1 ||
+                graph.node_name_offsets.front() != 0 ||
+                graph.node_name_offsets.back() != graph.node_name_bytes.size())
+            {
+                throw std::runtime_error("invalid global node name storage");
+            }
+            std::uint64_t previous = 0;
+            for (const std::uint64_t offset : graph.node_name_offsets)
+            {
+                if (offset < previous)
+                    throw std::runtime_error("invalid global node name storage");
+                names_write_u64(out, offset);
+                previous = offset;
+            }
+            names_write_u64(out, graph.node_name_bytes.size());
+            names_write_bytes(out, graph.node_name_bytes.data(), graph.node_name_bytes.size());
+        }
+        else
+        {
+            graph.numeric_name_base();
+        }
+        if (!out)
+            throw std::runtime_error("cannot write global node names");
+    }
+
+    void write_wide_graph_component(std::ostream &out, const gfa_wide::Partition &partition,
+                                    const gfa_wide::ComponentRange &component,
+                                    const std::uint64_t *cut_vertices, std::uint64_t cut_count)
+    {
+        if (component.node_count == 0 || component.edge_count == 0 ||
+            (component.root >= component.node_count && component.identity_mapping))
+        {
+            throw std::runtime_error("invalid wide graph component");
+        }
+        const std::size_t edge_begin = names_as_size(component.edge_begin);
+        const std::size_t edge_count = names_as_size(component.edge_count);
+        const bool u32 = component.uses_u32_local_ids;
+        if (u32)
+        {
+            if (edge_begin > partition.local_sources.size() ||
+                edge_count > partition.local_sources.size() - edge_begin ||
+                partition.local_targets.size() != partition.local_sources.size() ||
+                partition.local_orientations.size() != partition.local_sources.size())
+            {
+                throw std::runtime_error("invalid wide graph component edges");
+            }
+        }
+        else if (edge_begin > partition.wide_edge_indices.source.size() ||
+                 edge_count > partition.wide_edge_indices.source.size() - edge_begin ||
+                 partition.wide_edge_indices.target.size() !=
+                     partition.wide_edge_indices.source.size() ||
+                 partition.wide_edge_indices.orientation.size() !=
+                     partition.wide_edge_indices.source.size())
+        {
+            throw std::runtime_error("invalid wide graph component edges");
+        }
+        const std::uint64_t *mapping = nullptr;
+        if (!component.identity_mapping)
+        {
+            const std::size_t node_begin = names_as_size(component.node_begin);
+            const std::size_t node_count = names_as_size(component.node_count);
+            if (node_begin > partition.local_to_global_nodes.size() ||
+                node_count > partition.local_to_global_nodes.size() - node_begin)
+            {
+                throw std::runtime_error("invalid wide graph component mapping");
+            }
+            mapping = partition.local_to_global_nodes.data() + node_begin;
+        }
+        if (cut_count > component.node_count || (cut_count != 0 && cut_vertices == nullptr))
+        {
+            throw std::runtime_error("invalid wide graph component cut vertices");
+        }
+        std::uint64_t previous = 0;
+        for (std::uint64_t i = 0; i < cut_count; ++i)
+        {
+            if (cut_vertices[names_as_size(i)] >= component.node_count ||
+                (i != 0 && cut_vertices[names_as_size(i)] <= previous))
+            {
+                throw std::runtime_error("invalid wide graph component cut vertices");
+            }
+            previous = cut_vertices[names_as_size(i)];
+        }
+        out.write(component_magic.data(), component_magic.size());
+        names_write_u32(out, component_version);
+        names_write_u32(out, component.identity_mapping ? 1u : 0u);
+        names_write_u64(out, component.root);
+        names_write_u64(out, component.node_count);
+        names_write_u64(out, component.edge_count);
+        names_write_u64(out, cut_count);
+        if (mapping != nullptr)
+        {
+            bool has_root = false;
+            for (std::uint64_t node = 0; node < component.node_count; ++node)
+            {
+                const std::uint64_t global = mapping[names_as_size(node)];
+                has_root = has_root || global == component.root;
+                names_write_u64(out, global);
+            }
+            if (!has_root)
+                throw std::runtime_error("wide graph component root is not mapped");
+        }
+        for (std::uint64_t cut = 0; cut < cut_count; ++cut)
+        {
+            names_write_u64(out, cut_vertices[names_as_size(cut)]);
+        }
+        std::array<char, 17 * 4096> buffer{};
+        std::size_t used = 0;
+        for (std::size_t edge = 0; edge < edge_count; ++edge)
+        {
+            const std::size_t index = edge_begin + edge;
+            const std::uint64_t source =
+                u32 ? partition.local_sources[index] : partition.wide_edge_indices.source[index];
+            const std::uint64_t target =
+                u32 ? partition.local_targets[index] : partition.wide_edge_indices.target[index];
+            const std::uint8_t orientation = u32 ? partition.local_orientations[index]
+                                                 : partition.wide_edge_indices.orientation[index];
+            if (source >= component.node_count || target >= component.node_count || orientation > 3)
+            {
+                throw std::runtime_error("invalid wide graph component edge");
+            }
+            if (used + 17 > buffer.size())
+            {
+                out.write(buffer.data(), static_cast<std::streamsize>(used));
+                used = 0;
+            }
+            for (unsigned shift = 0; shift != 64; shift += 8)
+            {
+                buffer[used++] = static_cast<char>(source >> shift);
+            }
+            for (unsigned shift = 0; shift != 64; shift += 8)
+            {
+                buffer[used++] = static_cast<char>(target >> shift);
+            }
+            buffer[used++] = static_cast<char>(orientation);
+        }
+        out.write(buffer.data(), static_cast<std::streamsize>(used));
+        if (!out)
+            throw std::runtime_error("cannot write wide graph component");
+    }
+
+    void write_wide_graph_component(std::ostream &out, const gfa_wide::Partition &partition,
+                                    const gfa_wide::ComponentRange &component,
+                                    const std::vector<std::uint64_t> &cut_vertices)
+    {
+        write_wide_graph_component(out, partition, component, cut_vertices.data(),
+                                   cut_vertices.size());
+    }
+
+    WideGraphComponent read_wide_graph_component(std::istream &in, std::uint64_t size,
+                                                 std::uint64_t global_nodes)
+    {
+        if (size < 48)
+            throw std::runtime_error("truncated wide graph component");
+        std::array<char, component_magic.size()> file_magic{};
+        in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
+        if (!in || file_magic != component_magic || names_read_u32(in) != component_version)
+        {
+            throw std::runtime_error("unsupported wide graph component");
+        }
+        const std::uint32_t flags = names_read_u32(in);
+        if ((flags & ~1u) != 0)
+            throw std::runtime_error("invalid wide graph component flags");
+        WideGraphComponent component;
+        component.identity_mapping = (flags & 1u) != 0;
+        component.root = names_read_u64(in);
+        component.node_count = names_read_u64(in);
+        const std::uint64_t edge_count = names_read_u64(in);
+        const std::uint64_t cut_count = names_read_u64(in);
+        if (component.node_count == 0 || edge_count == 0 || cut_count > component.node_count ||
+            component.root >= global_nodes)
+        {
+            throw std::runtime_error("invalid wide graph component counts");
+        }
+        std::uint64_t expected = 48;
+        if (!component.identity_mapping)
+        {
+            expected = names_checked_add(expected, checked_multiply(component.node_count, 8));
+        }
+        else if (component.node_count > global_nodes || component.root >= component.node_count)
+        {
+            throw std::runtime_error("invalid identity wide graph component");
+        }
+        expected = names_checked_add(expected, checked_multiply(cut_count, 8));
+        expected = names_checked_add(expected, checked_multiply(edge_count, 17));
+        if (expected != size)
+            throw std::runtime_error("invalid wide graph component size");
+        if (!component.identity_mapping)
+        {
+            component.local_to_global.resize(names_as_size(component.node_count));
+            bool has_root = false;
+            for (auto &node : component.local_to_global)
+            {
+                node = names_read_u64(in);
+                if (node >= global_nodes)
+                    throw std::runtime_error("invalid wide graph component mapping");
+                has_root = has_root || node == component.root;
+            }
+            if (!has_root)
+                throw std::runtime_error("wide graph component root is not mapped");
+        }
+        component.cut_vertices.resize(names_as_size(cut_count));
+        std::uint64_t previous = 0;
+        for (std::size_t i = 0; i < component.cut_vertices.size(); ++i)
+        {
+            const std::uint64_t cut = names_read_u64(in);
+            if (cut >= component.node_count || (i != 0 && cut <= previous))
+            {
+                throw std::runtime_error("invalid wide graph component cut vertices");
+            }
+            component.cut_vertices[i] = cut;
+            previous = cut;
+        }
+        component.edges.resize(names_as_size(edge_count), component.node_count - 1);
+        for (std::size_t edge = 0; edge < component.edges.source.size(); ++edge)
+        {
+            const std::uint64_t source = names_read_u64(in);
+            const std::uint64_t target = names_read_u64(in);
+            const std::uint8_t orientation = read_u8(in);
+            if (source >= component.node_count || target >= component.node_count || orientation > 3)
+            {
+                throw std::runtime_error("invalid wide graph component edge");
+            }
+            component.edges.source[edge] = source;
+            component.edges.target[edge] = target;
+            component.edges.orientation[edge] = orientation;
+        }
+        return component;
     }
 
     // Writes and reads the block and cut vertex list of the graph in the index.
     namespace
     {
 
-        constexpr std::array<char, 8> magic = {'B', 'F', 'B', 'C', 'F', 'M', '\0', '\0'};
-        constexpr std::uint32_t version = 3;
+        constexpr std::array<char, 8> manifest_magic = {'B', 'F', 'B', 'C', 'F', 'M', '\0', '\0'};
+        constexpr std::uint32_t manifest_version = 3;
         constexpr std::size_t io_bytes = 1u << 20;
 
         static_assert(sizeof(BlockCutComponent) == 16);
@@ -1112,13 +1645,22 @@ namespace spqr_partition_index
             return value;
         }
 
-        std::size_t size_of(std::uint64_t value)
+        std::size_t size_of(std::uint64_t value, std::size_t width)
         {
-            if (value > std::numeric_limits<std::size_t>::max())
+            if (value > std::numeric_limits<std::size_t>::max() / width)
             {
                 throw std::runtime_error("block-cut manifest is too large");
             }
             return static_cast<std::size_t>(value);
+        }
+
+        std::uint64_t add_records(std::uint64_t size, std::uint64_t count, std::uint64_t width)
+        {
+            if (count > (std::numeric_limits<std::uint64_t>::max() - size) / width)
+            {
+                throw std::runtime_error("block-cut manifest is too large");
+            }
+            return size + count * width;
         }
 
     }
@@ -1129,7 +1671,8 @@ namespace spqr_partition_index
         std::uint64_t next_block = 0;
         for (const auto &component : components)
         {
-            if (component.first_block != next_block || next_block > blocks.size() ||
+            if (component.block_count == 0 || component.first_block != next_block ||
+                next_block > blocks.size() ||
                 component.block_count > blocks.size() - static_cast<std::size_t>(next_block))
             {
                 throw std::runtime_error("invalid block-cut component range");
@@ -1142,6 +1685,10 @@ namespace spqr_partition_index
         }
         for (const auto &block : blocks)
         {
+            if ((block.flags & ~block_cut_wide_spqr_flag) != 0)
+            {
+                throw std::runtime_error("invalid block-cut block flags");
+            }
             if (block.shard >= shard_nodes.size())
             {
                 throw std::runtime_error("block-cut block refers to an unknown shard");
@@ -1151,7 +1698,7 @@ namespace spqr_partition_index
         std::uint64_t next_incidence = 0;
         for (const auto &cut : cuts)
         {
-            if (cut.global_node >= global_nodes || cut.incidence_count < 2 ||
+            if (cut.global_node >= global_nodes || cut.incidence_count == 0 ||
                 cut.first_incidence != next_incidence || next_incidence > incidences.size() ||
                 cut.incidence_count > incidences.size() - static_cast<std::size_t>(next_incidence))
             {
@@ -1182,8 +1729,8 @@ namespace spqr_partition_index
                                          const std::vector<BlockCutBlock> &blocks,
                                          std::uint64_t cut_count, std::uint64_t incidence_count)
     {
-        out.write(magic.data(), magic.size());
-        manifest_write_u32(out, version);
+        out.write(manifest_magic.data(), manifest_magic.size());
+        manifest_write_u32(out, manifest_version);
         manifest_write_u32(out, 0);
         manifest_write_u64(out, components.size());
         manifest_write_u64(out, blocks.size());
@@ -1224,19 +1771,38 @@ namespace spqr_partition_index
 
     BlockCutManifest BlockCutManifest::read(std::istream &in)
     {
-        std::array<char, magic.size()> file_magic{};
+        return read(in, detail::remaining_stream_size(in));
+    }
+
+    BlockCutManifest BlockCutManifest::read(std::istream &in, std::uint64_t size)
+    {
+        if (size < 48)
+            throw std::runtime_error("truncated block-cut manifest");
+        std::array<char, manifest_magic.size()> file_magic{};
         in.read(file_magic.data(), file_magic.size());
-        if (file_magic != magic || manifest_read_u32(in) != version)
+        if (file_magic != manifest_magic || manifest_read_u32(in) != manifest_version)
         {
             throw std::runtime_error("unsupported block-cut manifest");
         }
-        manifest_read_u32(in);
+        if (manifest_read_u32(in) != 0)
+            throw std::runtime_error("invalid block-cut manifest flags");
+
+        const std::uint64_t component_count = manifest_read_u64(in);
+        const std::uint64_t block_count = manifest_read_u64(in);
+        const std::uint64_t cut_count = manifest_read_u64(in);
+        const std::uint64_t incidence_count = manifest_read_u64(in);
+        std::uint64_t expected = add_records(48, component_count, 16);
+        expected = add_records(expected, block_count, 16);
+        expected = add_records(expected, cut_count, 24);
+        expected = add_records(expected, incidence_count, 16);
+        if (expected != size)
+            throw std::runtime_error("invalid block-cut manifest size");
 
         BlockCutManifest manifest;
-        manifest.components.resize(size_of(manifest_read_u64(in)));
-        manifest.blocks.resize(size_of(manifest_read_u64(in)));
-        manifest.cuts.resize(size_of(manifest_read_u64(in)));
-        manifest.incidences.resize(size_of(manifest_read_u64(in)));
+        manifest.components.resize(size_of(component_count, sizeof(BlockCutComponent)));
+        manifest.blocks.resize(size_of(block_count, sizeof(BlockCutBlock)));
+        manifest.cuts.resize(size_of(cut_count, sizeof(BlockCutVertex)));
+        manifest.incidences.resize(size_of(incidence_count, sizeof(BlockCutIncidence)));
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         read_array(in, manifest.components);
         read_array(in, manifest.blocks);
@@ -1252,7 +1818,8 @@ namespace spqr_partition_index
         {
             block.shard = manifest_read_u64(in);
             block.flags = manifest_read_u32(in);
-            manifest_read_u32(in);
+            if (manifest_read_u32(in) != 0)
+                throw std::runtime_error("invalid block-cut block flags");
         }
         for (auto &cut : manifest.cuts)
         {

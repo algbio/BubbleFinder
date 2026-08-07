@@ -301,6 +301,21 @@ namespace detail
                s.substr(s.size() - suffix.size(), suffix.size()) == suffix;
     }
 
+    inline bool ends_with_case_insensitive(std::string_view value, std::string_view suffix)
+    {
+        if (value.size() < suffix.size())
+            return false;
+        value.remove_prefix(value.size() - suffix.size());
+        for (std::size_t i = 0; i < suffix.size(); ++i)
+        {
+            const auto left = static_cast<unsigned char>(value[i]);
+            const auto right = static_cast<unsigned char>(suffix[i]);
+            if (std::tolower(left) != std::tolower(right))
+                return false;
+        }
+        return true;
+    }
+
     inline std::string shell_escape(const std::string &s)
     {
         std::string out;
@@ -323,15 +338,15 @@ namespace detail
 
     inline std::string decompressor_command(const std::string &path)
     {
-        if (ends_with(path, ".gz") || ends_with(path, ".bgz"))
+        if (ends_with_case_insensitive(path, ".gz") || ends_with_case_insensitive(path, ".bgz"))
         {
             return "gzip -dc " + shell_escape(path);
         }
-        if (ends_with(path, ".bz2"))
+        if (ends_with_case_insensitive(path, ".bz2"))
         {
             return "bzip2 -dc " + shell_escape(path);
         }
-        if (ends_with(path, ".xz"))
+        if (ends_with_case_insensitive(path, ".xz"))
         {
             return "xz -dc " + shell_escape(path);
         }

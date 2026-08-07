@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <iosfwd>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,25 @@
 namespace spqr_partition_index
 {
 
-    inline constexpr std::uint32_t format_version = 2;
+    namespace detail
+    {
+        inline std::uint64_t remaining_stream_size(std::istream &in)
+        {
+            const auto begin = in.tellg();
+            if (begin == std::streampos(-1))
+                throw std::runtime_error("cannot size stream");
+            in.seekg(0, std::ios::end);
+            const auto end = in.tellg();
+            in.seekg(begin);
+            if (!in || end == std::streampos(-1) || end < begin)
+            {
+                throw std::runtime_error("cannot size stream");
+            }
+            return static_cast<std::uint64_t>(end - begin);
+        }
+    }
+
+    inline constexpr std::uint32_t format_version = 4;
 
     bool is_partitioned(const std::string &path);
 
@@ -56,6 +75,7 @@ namespace spqr_partition_index
         ShardCounts counts;
         std::vector<std::uint64_t> local_to_global;
         std::vector<std::uint8_t> payload;
+        bool identity_mapping = false;
     };
 
     struct Section
@@ -108,7 +128,6 @@ namespace spqr_partition_index
         GlobalCounts global_counts_;
         std::vector<ShardDescriptor> shards_;
         std::vector<SectionDescriptor> sections_;
-        bool sections_started_ = false;
         bool finished_ = false;
 
         std::ofstream output_;
@@ -134,6 +153,7 @@ namespace spqr_partition_index
         const SectionDescriptor &section_descriptor(std::uint64_t section_index) const;
 
         std::string path_;
+        std::uint32_t version_ = format_version;
         GlobalCounts global_counts_;
         std::vector<ShardDescriptor> shards_;
         std::vector<SectionDescriptor> sections_;
@@ -143,6 +163,8 @@ namespace spqr_partition_index
 
     inline constexpr std::array<char, 8> block_cut_section_type = {'B', 'L', 'O', 'C',
                                                                    'K', 'C', 'U', 'T'};
+    inline constexpr std::array<char, 8> block_cut_degrees_section_type = {'C', 'U', 'T', 'D',
+                                                                           'E', 'G', 'R', 'E'};
     inline constexpr std::uint32_t block_cut_wide_spqr_flag = 1;
 
     struct BlockCutComponent
@@ -181,6 +203,7 @@ namespace spqr_partition_index
                       const std::vector<std::uint64_t> &shard_nodes) const;
         void write(std::ostream &out) const;
         static BlockCutManifest read(std::istream &in);
+        static BlockCutManifest read(std::istream &in, std::uint64_t size);
     };
 
     void write_block_cut_manifest_prefix(std::ostream &out,
