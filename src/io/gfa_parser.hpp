@@ -1,6 +1,9 @@
 #pragma once
 
+#include "util/safe_files.hpp"
+
 #include <cstdint>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -177,6 +180,7 @@ struct NumericScan {
     uint32_t n_nodes = 0;
     std::vector<uint32_t> id_map;
     std::vector<SegmentRef> name_refs;
+    std::vector<std::uint8_t> declared;
     std::vector<size_t> link_offsets;
 };
 
@@ -208,6 +212,12 @@ inline bool ensure_numeric_name(NumericScan& scan,
                                 uint32_t name_len) {
     if (numeric_id == 0) return false;
     if (numeric_id == UINT32_MAX) return false;
+    // numeric names are used as array indexes, but sparse ids would need a huge array,
+    // so use the name parser instead
+    constexpr std::uint64_t initial_map_size = std::uint64_t{1} << 20;
+    const std::uint64_t density_limit =
+        initial_map_size + 4 * (static_cast<std::uint64_t>(scan.n_nodes) + 1);
+    if (static_cast<std::uint64_t>(numeric_id) > density_limit) return false;
     if (numeric_id >= scan.id_map.size()) {
         size_t next_size = std::max<size_t>(numeric_id + 1, scan.id_map.size() * 2);
         scan.id_map.resize(next_size, UINT32_MAX);
@@ -218,6 +228,7 @@ inline bool ensure_numeric_name(NumericScan& scan,
         if (scan.n_nodes == UINT32_MAX) return false;
         mapped = scan.n_nodes++;
         scan.name_refs.push_back({name, name_len});
+        scan.declared.push_back(0);
         return true;
     }
 
@@ -246,6 +257,12 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
+            const std::uint32_t mapped = scan.id_map[id];
+            if (scan.declared[mapped] != 0) {
+                scan.ok = false;
+                return scan;
+            }
+            scan.declared[mapped] = 1;
             p = skip_line(p, end);
         } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
             scan.link_offsets.push_back(static_cast<size_t>(line - data));
@@ -290,10 +307,27 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
+            ++p;
+            if (p >= end || *p != '\t') {
+                scan.ok = false;
+                return scan;
+            }
+            ++p;
+            const char* overlap = p;
+            p = next_tab(p, end);
+            if (p == overlap) {
+                scan.ok = false;
+                return scan;
+            }
             p = skip_line(p, end);
         } else {
             p = skip_line(p, end);
         }
+    }
+
+    if (std::find(scan.declared.begin(), scan.declared.end(), 0) !=
+        scan.declared.end()) {
+        scan.ok = false;
     }
 
     return scan;
@@ -320,7 +354,12 @@ inline bool parse_numeric_link_at(const char* base,
     if (!parse_u32_token(p, end, dst) || p >= end || *p != '\t') return false;
     ++p;
     if (p >= end || (*p != '+' && *p != '-')) return false;
-    char o2 = *p;
+    char o2 = *p++;
+    if (p >= end || *p != '\t') return false;
+    ++p;
+    const char* overlap = p;
+    p = next_tab(p, end);
+    if (p == overlap) return false;
 
     if (src >= id_map.size() || dst >= id_map.size()) return false;
     uint32_t src_id = id_map[src];
@@ -334,6 +373,7 @@ struct ParseState {
     NameMap  names;
     uint32_t next_id = 0;
     std::vector<BiLink> links;
+    std::vector<std::uint8_t> declared;
 
     ParseState() { names.init(1 << 20); }
 
@@ -346,31 +386,67 @@ struct ParseState {
                 p += 2;
                 const char* s = p;
                 p = next_tab(p, end);
-                if ((uint32_t)(p - s) > 0) {
-                    auto [id, nw] = names.get_or_insert({s, (uint32_t)(p-s)}, next_id);
-                    if (nw) next_id++;
+                if (p == s) {
+                    throw std::runtime_error("GFA segment record has an empty name");
                 }
+                auto [id, nw] = names.get_or_insert(
+                    {s, static_cast<std::uint32_t>(p - s)}, next_id);
+                if (nw) {
+                    ++next_id;
+                    declared.push_back(0);
+                }
+                if (declared[id] != 0) {
+                    throw std::runtime_error("duplicate GFA segment name");
+                }
+                declared[id] = 1;
                 p = skip_line(p, end);
             }
             else if (*p == 'L' && p+1 < end && p[1] == '\t') {
                 p += 2;
                 const char* fs = p; p = next_tab(p, end);
                 uint32_t fl = (uint32_t)(p - fs);
-                if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
+                if (fl == 0 || p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
                 p++;
+                if (p >= end || (*p != '+' && *p != '-')) {
+                    throw std::runtime_error("invalid GFA link orientation");
+                }
                 char o1 = *p; p++;
-                if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
+                if (p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
                 p++;
                 const char* ts = p; p = next_tab(p, end);
                 uint32_t tl = (uint32_t)(p - ts);
-                if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
+                if (tl == 0 || p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
                 p++;
-                char o2 = *p;
+                if (p >= end || (*p != '+' && *p != '-')) {
+                    throw std::runtime_error("invalid GFA link orientation");
+                }
+                char o2 = *p++;
+                if (p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
+                ++p;
+                const char* overlap = p;
+                p = next_tab(p, end);
+                if (p == overlap) {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
 
                 auto [uid, un] = names.get_or_insert({fs, fl}, next_id);
-                if (un) next_id++;
+                if (un) {
+                    ++next_id;
+                    declared.push_back(0);
+                }
                 auto [vid, vn] = names.get_or_insert({ts, tl}, next_id);
-                if (vn) next_id++;
+                if (vn) {
+                    ++next_id;
+                    declared.push_back(0);
+                }
 
                 require_more_gfa_links_fit_u32(links.size());
                 links.push_back({uid, vid, o1, o2});
@@ -383,6 +459,9 @@ struct ParseState {
     }
 
     BiGraph finish() {
+        if (std::find(declared.begin(), declared.end(), 0) != declared.end()) {
+            throw std::runtime_error("GFA link references an undefined segment");
+        }
         BiGraph bg;
         bg.n_nodes    = next_id;
         bg.node_names = names.to_names();
@@ -399,11 +478,24 @@ inline bool has_pigz() {
     return cached == 1;
 }
 
+inline std::string shell_quote(const std::string& value) {
+    std::string quoted;
+    quoted.reserve(value.size() + 2);
+    quoted.push_back('\'');
+    for (char c : value) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted.push_back(c);
+    }
+    quoted.push_back('\'');
+    return quoted;
+}
+
 inline std::string decompress_cmd(const std::string& path, int threads) {
     int decomp_threads = std::max(1, threads - 1);  // reserve 1 for parser
     if (decomp_threads > 1 && has_pigz())
-        return "pigz -dc -p " + std::to_string(decomp_threads) + " '" + path + "'";
-    return "gzip -dc '" + path + "'";
+        return "pigz -dc -p " + std::to_string(decomp_threads) + " -- " +
+               shell_quote(path);
+    return "gzip -dc -- " + shell_quote(path);
 }
 
 
@@ -460,7 +552,7 @@ private:
                 }
             }
         } else {
-            std::vector<std::thread> pool;
+            util::thread_group pool;
             pool.reserve(workers);
             for (size_t w = 0; w < workers; ++w) {
                 size_t begin = (scan.link_offsets.size() * w) / workers;
@@ -511,11 +603,16 @@ private:
         madvise(m, sz, MADV_SEQUENTIAL);
 
         const char* data = (const char*)m;
-        BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
-
-        munmap(m, sz);
-        close(fd);
-        return bg;
+        try {
+            BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
+            munmap(m, sz);
+            close(fd);
+            return bg;
+        } catch (...) {
+            munmap(m, sz);
+            close(fd);
+            throw;
+        }
     }
 
     static constexpr size_t CHUNK = 4 << 20;
@@ -532,39 +629,52 @@ private:
         std::vector<char> buf(CHUNK + (1 << 20));
         size_t leftover = 0;
 
-        while (true) {
-            size_t space = buf.size() - leftover;
-            if (space < CHUNK) {
-                buf.resize(leftover + CHUNK);
-                space = CHUNK;
-            }
+        try {
+            while (true) {
+                size_t space = buf.size() - leftover;
+                if (space < CHUNK) {
+                    buf.resize(leftover + CHUNK);
+                    space = CHUNK;
+                }
 
-            size_t nread = fread(buf.data() + leftover, 1, CHUNK, pipe);
-            size_t total = leftover + nread;
+                size_t nread = fread(buf.data() + leftover, 1, CHUNK, pipe);
+                size_t total = leftover + nread;
 
-            if (total == 0) break;
+                if (total == 0) {
+                    if (std::ferror(pipe)) {
+                        throw std::runtime_error("Cannot read decompressed GFA input");
+                    }
+                    break;
+                }
 
-            bool eof = (nread < CHUNK);
+                bool eof = (nread < CHUNK);
 
-            if (eof) {
-                state.feed(buf.data(), total);
-                leftover = 0;
-            } else {
-                size_t last_nl = total;
-                while (last_nl > 0 && buf[last_nl - 1] != '\n') --last_nl;
-
-                if (last_nl > 0) {
-                    state.feed(buf.data(), last_nl);
-                    leftover = total - last_nl;
-                    if (leftover > 0)
-                        memmove(buf.data(), buf.data() + last_nl, leftover);
+                if (eof) {
+                    state.feed(buf.data(), total);
+                    leftover = 0;
                 } else {
-                    leftover = total;
+                    size_t last_nl = total;
+                    while (last_nl > 0 && buf[last_nl - 1] != '\n') --last_nl;
+
+                    if (last_nl > 0) {
+                        state.feed(buf.data(), last_nl);
+                        leftover = total - last_nl;
+                        if (leftover > 0)
+                            memmove(buf.data(), buf.data() + last_nl, leftover);
+                    } else {
+                        leftover = total;
+                    }
                 }
             }
+        } catch (...) {
+            pclose(pipe);
+            throw;
         }
 
-        pclose(pipe);
+        const int status = pclose(pipe);
+        if (status != 0) {
+            throw std::runtime_error("Cannot decompress " + path);
+        }
         return state.finish();
     }
 };

@@ -13,7 +13,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <streambuf>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -25,6 +24,7 @@
 #include "util/spqr_index.hpp"
 #include "util/spqr64_bubbles.hpp"
 #include "util/spqr64_index_reader.hpp"
+#include "util/safe_files.hpp"
 
 // Builds the .spqri index from a GFA or GBZ graph.
 // Each part of the graph gets its blocks and SPQR trees, and big parts use 64 bit ids.
@@ -162,6 +162,15 @@ namespace spqr_index
             return left;
         }
 
+        std::uint64_t checked_multiply(std::uint64_t value, std::uint64_t factor, const char *what)
+        {
+            if (factor != 0 && value > std::numeric_limits<std::uint64_t>::max() / factor)
+            {
+                throw std::overflow_error(what);
+            }
+            return value * factor;
+        }
+
         template <class Function>
         void parallel_ranges(std::size_t count, std::uint32_t threads, Function &&function)
         {
@@ -169,7 +178,7 @@ namespace spqr_index
                 std::max<std::size_t>(1, std::min<std::size_t>(threads, count));
             std::exception_ptr error;
             std::mutex error_mutex;
-            std::vector<std::thread> pool;
+            util::thread_group pool;
             pool.reserve(workers);
             const std::size_t base = count / workers;
             const std::size_t extra = count % workers;
@@ -323,6 +332,267 @@ namespace spqr_index
             return order;
         }
 
+        void orient_node_names(gfa_wide::Graph &graph, std::uint64_t source_nodes)
+        {
+            if (graph.has_numeric_node_names())
+            {
+                const std::uint64_t base = graph.numeric_name_base();
+                if (source_nodes != 0)
+                {
+                    checked_add(
+                        checked_multiply(checked_add(base, source_nodes - 1,
+                                                     "oriented graph numeric name overflow"),
+                                         2, "oriented graph numeric name overflow"),
+                        1, "oriented graph numeric name overflow");
+                }
+                graph.set_dense_numeric_names(
+                    checked_multiply(base, 2, "oriented graph numeric name overflow"));
+                return;
+            }
+            const std::size_t source_count = checked_size(source_nodes, "too many oriented names");
+            if (graph.node_name_offsets.size() != source_count + 1 ||
+                graph.node_name_offsets.front() != 0 ||
+                graph.node_name_offsets.back() != graph.node_name_bytes.size())
+            {
+                throw std::runtime_error("invalid oriented graph name table");
+            }
+            auto old_offsets = std::move(graph.node_name_offsets);
+            auto old_bytes = std::move(graph.node_name_bytes);
+            const std::size_t output_count =
+                checked_size(checked_multiply(source_nodes, 2, "too many oriented names"),
+                             "too many oriented names");
+            graph.node_name_offsets.resize(output_count + 1);
+            graph.node_name_bytes.reserve(checked_size(
+                checked_add(checked_multiply(old_bytes.size(), 2, "oriented names are too large"),
+                            output_count, "oriented names are too large"),
+                "oriented names are too large"));
+            std::size_t output = 0;
+            for (std::size_t node = 0; node < source_count; ++node)
+            {
+                const std::size_t begin =
+                    checked_size(old_offsets[node], "invalid graph name offset");
+                const std::size_t end =
+                    checked_size(old_offsets[node + 1], "invalid graph name offset");
+                if (end < begin || end > old_bytes.size())
+                {
+                    throw std::runtime_error("invalid oriented graph name table");
+                }
+                for (char sign : {'+', '-'})
+                {
+                    graph.node_name_offsets[output++] = graph.node_name_bytes.size();
+                    graph.node_name_bytes.insert(graph.node_name_bytes.end(),
+                                                 old_bytes.begin() + begin,
+                                                 old_bytes.begin() + end);
+                    graph.node_name_bytes.push_back(sign);
+                }
+            }
+            graph.node_name_offsets[output] = graph.node_name_bytes.size();
+            graph.node_name_mode = gfa_wide::NodeNameMode::stored;
+            graph.trash_node_begin = std::numeric_limits<std::uint64_t>::max();
+        }
+
+        void transform_parallel_profile(gfa_wide::Graph &graph, std::uint32_t threads)
+        {
+            const std::size_t edge_count = checked_size(graph.edge_count(), "too many graph edges");
+            const auto pair_at = [&](std::uint64_t edge)
+            {
+                std::uint64_t source = graph.edges.source[static_cast<std::size_t>(edge)];
+                std::uint64_t target = graph.edges.target[static_cast<std::size_t>(edge)];
+                if (target < source)
+                    std::swap(source, target);
+                return NodePair{source, target};
+            };
+            constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
+            auto order =
+                sort_by_node_pair(edge_count, threads, graph.node_count() > packed_max, pair_at);
+            std::vector<std::uint8_t> multi(edge_count, 0);
+            for (std::size_t first = 0; first < order.size();)
+            {
+                std::size_t last = first + 1;
+                while (last < order.size() && pair_at(order[last]) == pair_at(order[first]))
+                    ++last;
+                if (last - first > 1)
+                {
+                    for (std::size_t i = first; i < last; ++i)
+                    {
+                        multi[static_cast<std::size_t>(order[i])] = 1;
+                    }
+                }
+                first = last;
+            }
+            std::vector<std::uint64_t>().swap(order);
+
+            const std::size_t workers =
+                std::max<std::size_t>(1, std::min<std::size_t>(threads, edge_count));
+            std::vector<std::size_t> bases(workers, 0);
+            std::size_t middle_count = 0;
+            for (std::size_t worker = 0; worker < workers; ++worker)
+            {
+                bases[worker] = middle_count;
+                const std::size_t begin = edge_count * worker / workers;
+                const std::size_t end = edge_count * (worker + 1) / workers;
+                middle_count += static_cast<std::size_t>(
+                    std::count(multi.begin() + begin, multi.begin() + end, std::uint8_t(1)));
+            }
+            const std::uint64_t source_nodes = graph.node_count();
+            const std::uint64_t output_nodes =
+                checked_add(source_nodes, middle_count, "too many parallel-subdivided graph nodes");
+            const std::size_t output_edges =
+                checked_size(checked_add(graph.edge_count(), middle_count,
+                                         "too many parallel-subdivided graph edges"),
+                             "too many parallel-subdivided graph edges");
+            gfa_wide::EdgeColumns edges;
+            edges.resize(output_edges, output_nodes == 0 ? 0 : output_nodes - 1);
+            parallel_ranges(
+                workers, static_cast<std::uint32_t>(workers),
+                [&](std::size_t worker_begin, std::size_t worker_end)
+                {
+                    for (std::size_t worker = worker_begin; worker < worker_end; ++worker)
+                    {
+                        const std::size_t begin = edge_count * worker / workers;
+                        const std::size_t end = edge_count * (worker + 1) / workers;
+                        std::size_t middle_offset = bases[worker];
+                        std::size_t output = begin + middle_offset;
+                        for (std::size_t edge = begin; edge < end; ++edge)
+                        {
+                            std::uint64_t source = graph.edges.source[edge];
+                            std::uint64_t target = graph.edges.target[edge];
+                            const std::uint8_t orientation = graph.edges.orientation[edge];
+                            if (source >= source_nodes || target >= source_nodes || orientation > 3)
+                            {
+                                throw std::runtime_error("invalid parallel-subdivided graph edge");
+                            }
+                            std::uint8_t source_sign = orientation & 1u;
+                            std::uint8_t target_sign = (orientation & 2u) == 0 ? 1u : 0u;
+                            if (target < source)
+                            {
+                                std::swap(source, target);
+                                std::swap(source_sign, target_sign);
+                            }
+                            if (!multi[edge])
+                            {
+                                edges.source[output] = source;
+                                edges.target[output] = target;
+                                edges.orientation[output++] = static_cast<std::uint8_t>(
+                                    source_sign | (target_sign == 0 ? 2u : 0u));
+                                continue;
+                            }
+                            const std::uint64_t middle = source_nodes + middle_offset++;
+                            edges.source[output] = source;
+                            edges.target[output] = middle;
+                            edges.orientation[output++] =
+                                static_cast<std::uint8_t>(source_sign | 2u);
+                            edges.source[output] = middle;
+                            edges.target[output] = target;
+                            edges.orientation[output++] =
+                                static_cast<std::uint8_t>(target_sign == 0 ? 2u : 0u);
+                        }
+                    }
+                });
+            graph.edges = std::move(edges);
+            graph.nodes = output_nodes;
+            if (middle_count != 0)
+                graph.trash_node_begin = source_nodes;
+        }
+
+        void transform_oriented_profile(gfa_wide::Graph &graph, bool directed,
+                                        std::uint32_t threads)
+        {
+            const std::uint64_t source_nodes = graph.node_count();
+            const std::uint64_t output_nodes =
+                checked_multiply(source_nodes, 2, "too many oriented graph nodes");
+            const std::size_t source_edges =
+                checked_size(graph.edge_count(), "too many graph edges");
+            if (graph.haplotype_steps.nodes.size() != graph.haplotype_steps.reverse.size())
+            {
+                throw std::runtime_error("invalid oriented graph haplotype steps");
+            }
+            const std::uint64_t copies = directed ? 1 : 2;
+            const std::size_t candidate_count = checked_size(
+                checked_multiply(graph.edge_count(), copies, "too many oriented graph edges"),
+                "too many oriented graph edges");
+            gfa_wide::EdgeColumns candidates;
+            candidates.resize(candidate_count, output_nodes == 0 ? 0 : output_nodes - 1);
+            parallel_ranges(source_edges, threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t edge = begin; edge < end; ++edge)
+                                {
+                                    const std::uint8_t orientation = graph.edges.orientation[edge];
+                                    const std::uint64_t source_node = graph.edges.source[edge];
+                                    const std::uint64_t target_node = graph.edges.target[edge];
+                                    if (source_node >= source_nodes ||
+                                        target_node >= source_nodes || orientation > 3)
+                                    {
+                                        throw std::runtime_error("invalid oriented graph edge");
+                                    }
+                                    const std::uint64_t source =
+                                        source_node * 2u + (orientation & 1u);
+                                    const std::uint64_t target =
+                                        target_node * 2u + ((orientation & 2u) != 0 ? 1u : 0u);
+                                    const std::size_t output =
+                                        edge * static_cast<std::size_t>(copies);
+                                    candidates.source[output] = source;
+                                    candidates.target[output] = target;
+                                    candidates.orientation[output] = 0;
+                                    if (!directed)
+                                    {
+                                        candidates.source[output + 1] = target ^ 1u;
+                                        candidates.target[output + 1] = source ^ 1u;
+                                        candidates.orientation[output + 1] = 0;
+                                    }
+                                }
+                            });
+            graph.edges.clear();
+            const auto pair_at = [&](std::uint64_t edge)
+            {
+                const std::size_t index = static_cast<std::size_t>(edge);
+                return NodePair{candidates.source[index], candidates.target[index]};
+            };
+            constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
+            auto order =
+                sort_by_node_pair(candidate_count, threads, output_nodes > packed_max, pair_at);
+            std::size_t unique_count = 0;
+            for (std::size_t i = 0; i < order.size(); ++i)
+            {
+                if (i == 0 || !(pair_at(order[i]) == pair_at(order[i - 1])))
+                    ++unique_count;
+            }
+            gfa_wide::EdgeColumns edges;
+            edges.resize(unique_count, output_nodes == 0 ? 0 : output_nodes - 1);
+            std::size_t output = 0;
+            for (std::size_t i = 0; i < order.size(); ++i)
+            {
+                if (i != 0 && pair_at(order[i]) == pair_at(order[i - 1]))
+                    continue;
+                const std::size_t edge = static_cast<std::size_t>(order[i]);
+                edges.source[output] = candidates.source[edge];
+                edges.target[output] = candidates.target[edge];
+                edges.orientation[output++] = 0;
+            }
+            orient_node_names(graph, source_nodes);
+            if (!graph.haplotype_steps.empty())
+            {
+                gfa_wide::PackedEdgeIndices nodes;
+                nodes.resize(graph.haplotype_steps.size(),
+                             output_nodes == 0 ? 0 : output_nodes - 1);
+                for (std::size_t step = 0; step < graph.haplotype_steps.size(); ++step)
+                {
+                    const std::uint64_t node = graph.haplotype_steps.nodes[step];
+                    if (node >= source_nodes || graph.haplotype_steps.reverse[step] > 1u)
+                    {
+                        throw std::runtime_error("invalid oriented graph haplotype step");
+                    }
+                    nodes[step] = node * 2u + graph.haplotype_steps.reverse[step];
+                    graph.haplotype_steps.reverse[step] = 0;
+                }
+                graph.haplotype_steps.nodes = std::move(nodes);
+            }
+            graph.edges = std::move(edges);
+            graph.nodes = output_nodes;
+            graph.trash_node_begin = std::numeric_limits<std::uint64_t>::max();
+        }
+
         const std::uint64_t *component_nodes(const gfa_wide::Partition &partition,
                                              const gfa_wide::ComponentRange &component)
         {
@@ -346,7 +616,7 @@ namespace spqr_index
             for (std::size_t component = 0; component < partition.components.size(); ++component)
             {
                 const auto &range = partition.components[component];
-                if (!range.uses_u32_local_ids || range.edge_count < range.node_count)
+                if (!range.uses_u32_local_ids || range.edge_count == 0)
                     continue;
                 new_begins[component] = total;
                 add_count(total, range.node_count, "too many pending component nodes");
@@ -580,11 +850,45 @@ namespace spqr_index
 
     }
 
+    void apply_wide_spqr_profile(gfa_wide::Graph &graph, std::string_view profile,
+                                 std::uint32_t threads)
+    {
+        const std::string view = canonical_graph_profile(profile);
+        if (!graph_profile_is_supported_spqr_tree_profile(view))
+        {
+            throw std::invalid_argument("unsupported wide SPQR graph profile");
+        }
+        if (graph_profile_is_raw(view))
+            return;
+        if (graph.edges.source.size() != graph.edges.target.size() ||
+            graph.edges.source.size() != graph.edges.orientation.size())
+        {
+            throw std::runtime_error("wide SPQR graph edge columns have different lengths");
+        }
+        if (graph.named_node_count() != graph.node_count())
+        {
+            throw std::runtime_error("wide SPQR graph profile cannot transform generated nodes");
+        }
+        if (graph_profile_is_parallel_subdivided(view))
+        {
+            transform_parallel_profile(graph, threads);
+        }
+        else
+        {
+            transform_oriented_profile(graph, graph_profile_is_oriented_directed(view), threads);
+        }
+    }
+
+    bool wide_block_needs_wide_payload(std::uint64_t nodes, std::uint64_t edges) noexcept
+    {
+        return gfa_wide::needs_wide_ids(nodes, edges);
+    }
+
     static std::unique_ptr<IndexedSpqrTree>
     build_local_index(const gfa_wide::Graph &graph, const std::uint64_t *local_to_global,
                       std::uint32_t node_count, const std::uint32_t *sources,
                       const std::uint32_t *targets, const std::uint8_t *orientations,
-                      std::uint32_t edge_count, std::uint32_t threads,
+                      std::uint32_t edge_count, std::uint32_t threads, std::string_view profile,
                       std::uint64_t *output_block_count)
     {
         if ((node_count != 0 && local_to_global == nullptr) ||
@@ -611,7 +915,7 @@ namespace spqr_index
         std::atomic<std::uint32_t> next{0};
         std::exception_ptr error;
         std::mutex error_mutex;
-        std::vector<std::thread> pool;
+        util::thread_group pool;
         pool.reserve(workers);
         for (std::size_t worker = 0; worker < workers; ++worker)
         {
@@ -645,7 +949,7 @@ namespace spqr_index
         auto index = std::make_unique<IndexedSpqrTree>();
         index->format_version = "v0.4";
         index->format_url = "https://github.com/sebschmi/SPQR-tree-file-format";
-        index->graph_view = std::string(graph_profile_raw);
+        index->graph_view = canonical_graph_profile(profile);
         index->compact_graph_node_count = node_count;
         if (graph.has_dense_numeric_names())
         {
@@ -656,13 +960,32 @@ namespace spqr_index
                 index->graph_node_numeric_names.push_back(local_to_global[node] + base);
             }
         }
+        else if (graph.has_numeric_node_names())
+        {
+            index->graph_node_numeric_names.resize(node_count);
+            index->graph_node_numeric_name_valid.resize(node_count, 0);
+            for (std::uint32_t node = 0; node < node_count; ++node)
+            {
+                const std::uint64_t global = local_to_global[node];
+                if (graph.node_has_numeric_name(global))
+                {
+                    index->graph_node_numeric_names[node] = graph.numeric_node_name(global);
+                    index->graph_node_numeric_name_valid[node] = 1;
+                }
+                else
+                {
+                    index->graph_node_string_names.emplace_back(node,
+                                                                graph.node_name_string(global));
+                }
+            }
+        }
         else
         {
             index->graph_node_string_names.reserve(node_count);
             for (std::uint32_t node = 0; node < node_count; ++node)
             {
                 index->graph_node_string_names.emplace_back(
-                    node, std::string(graph.node_name(local_to_global[node])));
+                    node, graph.node_name_string(local_to_global[node]));
             }
         }
         index->graph_edges.reserve(edge_count);
@@ -695,7 +1018,7 @@ namespace spqr_index
     static std::unique_ptr<IndexedSpqrTree>
     build_component_index(const gfa_wide::Graph &graph, const gfa_wide::Partition &partition,
                           std::size_t component_index, std::uint32_t threads,
-                          std::uint64_t *output_block_count)
+                          std::string_view profile, std::uint64_t *output_block_count)
     {
         if (component_index >= partition.components.size())
         {
@@ -725,7 +1048,7 @@ namespace spqr_index
                                  partition.local_sources.data() + edge_begin,
                                  partition.local_targets.data() + edge_begin,
                                  partition.local_orientations.data() + edge_begin, edge_count,
-                                 threads, output_block_count);
+                                 threads, profile, output_block_count);
     }
 
     static std::vector<std::uint8_t> serialize_index(std::unique_ptr<IndexedSpqrTree> index)
@@ -810,15 +1133,15 @@ namespace spqr_index
         void release_orientation() { std::vector<std::uint8_t>().swap(edges->orientation); }
     };
 
-    WideBlocks build_component_blocks(std::uint64_t nodes, const WideComponentInput &input,
-                                      bool compact)
+    WideBlocks build_component_blocks(std::uint64_t nodes, const WideComponentInput &input, bool)
     {
         if (input.uses_u64())
         {
-            return build_wide_blocks(nodes, input.source_u64(), input.target_u64(), input.size());
+            return build_wide_cyclic_blocks(nodes, input.source_u64(), input.target_u64(),
+                                            input.size());
         }
-        return build_wide_blocks(nodes, input.source_low(), input.source_high(), input.target_low(),
-                                 input.target_high(), input.size(), compact);
+        return build_wide_cyclic_blocks(nodes, input.source_low(), input.source_high(),
+                                        input.target_low(), input.target_high(), input.size());
     }
 
     class LocalNodeMap
@@ -1106,107 +1429,63 @@ namespace spqr_index
         std::vector<std::uint64_t> rank_;
     };
 
-    class PackedCutIds
+    std::vector<std::uint8_t> cut_degree_masks(const WideComponentInput &input,
+                                               const CutIndex &cuts, std::size_t cut_count,
+                                               std::uint32_t threads)
     {
-      public:
-        void push(std::size_t value)
-        {
-            constexpr std::uint64_t max_value = (std::uint64_t(1) << 40) - 1;
-            if (!wide_ && value > max_value)
-                promote();
-            if (wide_)
-                values_.push_back(value);
-            else
+        std::vector<std::uint8_t> degrees(cut_count, 0);
+        parallel_ranges(
+            input.size(), threads,
+            [&](std::size_t begin, std::size_t end)
             {
-                low_.push_back(static_cast<std::uint32_t>(value));
-                high_.push_back(static_cast<std::uint8_t>(value >> 32));
-            }
-        }
-
-        std::size_t get(std::size_t index) const noexcept
-        {
-            if (wide_)
-                return values_[index];
-            return static_cast<std::size_t>(low_[index]) |
-                   (static_cast<std::size_t>(high_[index]) << 32);
-        }
-
-        void swap_entries(std::size_t first, std::size_t second) noexcept
-        {
-            if (wide_)
-                std::swap(values_[first], values_[second]);
-            else
-            {
-                std::swap(low_[first], low_[second]);
-                std::swap(high_[first], high_[second]);
-            }
-        }
-
-        std::size_t size() const noexcept { return wide_ ? values_.size() : low_.size(); }
-
-        void clear() noexcept
-        {
-            std::vector<std::uint32_t>().swap(low_);
-            std::vector<std::uint8_t>().swap(high_);
-            std::vector<std::size_t>().swap(values_);
-            wide_ = false;
-        }
-
-      private:
-        void promote()
-        {
-            values_.resize(low_.size());
-            for (std::size_t i = 0; i < low_.size(); ++i)
-                values_[i] = get(i);
-            std::vector<std::uint32_t>().swap(low_);
-            std::vector<std::uint8_t>().swap(high_);
-            wide_ = true;
-        }
-
-        std::vector<std::uint32_t> low_;
-        std::vector<std::uint8_t> high_;
-        std::vector<std::size_t> values_;
-        bool wide_ = false;
-    };
+                for (std::size_t edge = begin; edge < end; ++edge)
+                {
+                    const std::uint8_t orientation = input.orientation(edge);
+                    const std::size_t source = cuts.find(input.source(edge));
+                    const std::size_t target = cuts.find(input.target(edge));
+                    if (source != CutIndex::npos)
+                    {
+                        __atomic_fetch_or(&degrees[source],
+                                          static_cast<std::uint8_t>(1u << (orientation & 1u)),
+                                          __ATOMIC_RELAXED);
+                    }
+                    if (target != CutIndex::npos)
+                    {
+                        __atomic_fetch_or(
+                            &degrees[target],
+                            static_cast<std::uint8_t>(1u << ((orientation & 2u) == 0 ? 1u : 0u)),
+                            __ATOMIC_RELAXED);
+                    }
+                }
+            });
+        return degrees;
+    }
 
     class CutIncidenceCollector
     {
       public:
         CutIncidenceCollector(spqr_partition_index::BlockCutManifest &manifest,
-                              const WideArray &cut_vertices, const std::uint64_t *mapping,
-                              bool identity_mapping)
-            : manifest_(manifest), first_cut_(manifest.cuts.size()),
-              first_incidence_(manifest.incidences.size()), count_(cut_vertices.size())
+                              std::vector<std::uint8_t> &manifest_degrees,
+                              const WideArray &cut_vertices,
+                              const std::vector<std::uint8_t> &cut_degrees,
+                              const std::uint64_t *mapping, bool identity_mapping)
+            : manifest_(manifest), manifest_degrees_(manifest_degrees), cut_vertices_(cut_vertices),
+              cut_degrees_(cut_degrees), mapping_(mapping), identity_mapping_(identity_mapping)
         {
-            if (count_ > std::numeric_limits<std::size_t>::max() - first_cut_)
+            if (cut_degrees_.size() != cut_vertices_.size() ||
+                (!identity_mapping_ && mapping_ == nullptr))
             {
-                throw std::overflow_error("too many wide BC-tree cut vertices");
-            }
-            if (!identity_mapping && mapping == nullptr)
-            {
-                throw std::runtime_error("missing wide component node mapping");
-            }
-            manifest_.cuts.resize(first_cut_ + count_);
-            for (std::size_t cut = 0; cut < count_; ++cut)
-            {
-                const std::uint64_t node = cut_vertices[cut];
-                const std::uint64_t global_node =
-                    identity_mapping ? node
-                                     : mapping[checked_size(node, "too many component nodes")];
-                manifest_.cuts[first_cut_ + cut].global_node = global_node;
+                throw std::runtime_error("invalid wide BC-tree cut metadata");
             }
         }
 
         void append(std::size_t cut, std::uint64_t block, std::uint64_t local_node)
         {
-            if (cut >= count_)
+            if (cut >= cut_vertices_.size())
             {
                 throw std::runtime_error("wide BC-tree has an invalid cut incidence");
             }
-            manifest_.incidences.push_back({block, local_node});
-            ids_.push(cut);
-            add_count(manifest_.cuts[first_cut_ + cut].incidence_count, 1,
-                      "too many cut incidences");
+            pending_.push_back({cut, {block, local_node}});
         }
 
         void append(std::uint64_t block, const std::vector<CutOccurrence> &occurrences)
@@ -1219,92 +1498,67 @@ namespace spqr_index
 
         void finish()
         {
-            if (ids_.size() !=
-                checked_size(static_cast<std::uint64_t>(manifest_.incidences.size()) -
-                                 first_incidence_,
-                             "too many cut incidences"))
+            std::sort(pending_.begin(), pending_.end(),
+                      [](const auto &left, const auto &right)
+                      {
+                          if (left.cut != right.cut)
+                              return left.cut < right.cut;
+                          if (left.incidence.block != right.incidence.block)
+                          {
+                              return left.incidence.block < right.incidence.block;
+                          }
+                          return left.incidence.local_node < right.incidence.local_node;
+                      });
+            for (std::size_t begin = 0; begin < pending_.size();)
             {
-                throw std::runtime_error("wide BC-tree cut incidence count changed");
-            }
-
-            std::uint64_t offset = 0;
-            for (std::size_t cut = 0; cut < count_; ++cut)
-            {
-                auto &vertex = manifest_.cuts[first_cut_ + cut];
-                if (vertex.incidence_count < 2)
+                std::size_t end = begin + 1;
+                while (end < pending_.size() && pending_[end].cut == pending_[begin].cut)
+                    ++end;
+                for (std::size_t i = begin + 1; i < end; ++i)
                 {
-                    throw std::runtime_error(
-                        "wide BC-tree cut vertex has too few block incidences");
+                    if (pending_[i - 1].incidence.block == pending_[i].incidence.block &&
+                        pending_[i - 1].incidence.local_node == pending_[i].incidence.local_node)
+                    {
+                        throw std::runtime_error("wide BC-tree repeats a cut incidence");
+                    }
                 }
-                vertex.first_incidence =
-                    checked_add(first_incidence_, offset, "too many cut incidences");
-                add_count(offset, vertex.incidence_count, "too many cut incidences");
-            }
-            if (checked_add(first_incidence_, offset, "too many cut incidences") !=
-                manifest_.incidences.size())
-            {
-                throw std::runtime_error("wide BC-tree cut incidence count changed");
-            }
-
-            const std::size_t first = checked_size(first_incidence_, "too many cut incidences");
-            std::size_t position = 0;
-            for (std::size_t cut = 0; cut < count_; ++cut)
-            {
-                const auto &vertex = manifest_.cuts[first_cut_ + cut];
-                const std::size_t count =
-                    checked_size(vertex.incidence_count, "too many cut incidences");
-                if (count > ids_.size() - position)
+                const std::size_t cut = pending_[begin].cut;
+                const std::uint64_t node = cut_vertices_[cut];
+                const std::uint64_t global =
+                    identity_mapping_ ? node
+                                      : mapping_[checked_size(node, "too many component nodes")];
+                manifest_.cuts.push_back({global,
+                                          static_cast<std::uint64_t>(manifest_.incidences.size()),
+                                          static_cast<std::uint64_t>(end - begin)});
+                const std::uint8_t degree = cut_degrees_[cut];
+                if (degree == 0 || degree > 3)
                 {
-                    throw std::runtime_error("wide BC-tree cut incidence count changed");
+                    throw std::runtime_error("invalid wide BC-tree cut degree");
                 }
-                const std::size_t end = position + count;
-                while (position < end)
+                manifest_degrees_.push_back(degree);
+                for (std::size_t i = begin; i < end; ++i)
                 {
-                    const std::size_t target_cut = ids_.get(position);
-                    if (target_cut == cut)
-                    {
-                        ++position;
-                        continue;
-                    }
-                    if (target_cut >= count_)
-                    {
-                        throw std::runtime_error("wide BC-tree has an invalid cut incidence");
-                    }
-                    auto &target = manifest_.cuts[first_cut_ + target_cut];
-                    if (target.first_incidence < first_incidence_)
-                    {
-                        throw std::runtime_error("wide BC-tree cut incidence is out of range");
-                    }
-                    const std::size_t target_position = checked_size(
-                        target.first_incidence - first_incidence_, "too many cut incidences");
-                    if (target_position < position || target_position >= ids_.size())
-                    {
-                        throw std::runtime_error("wide BC-tree cut incidence is out of range");
-                    }
-                    ids_.swap_entries(position, target_position);
-                    std::swap(manifest_.incidences[first + position],
-                              manifest_.incidences[first + target_position]);
-                    add_count(target.first_incidence, 1, "too many cut incidences");
+                    manifest_.incidences.push_back(pending_[i].incidence);
                 }
+                begin = end;
             }
-
-            offset = 0;
-            for (std::size_t cut = 0; cut < count_; ++cut)
-            {
-                auto &vertex = manifest_.cuts[first_cut_ + cut];
-                vertex.first_incidence =
-                    checked_add(first_incidence_, offset, "too many cut incidences");
-                add_count(offset, vertex.incidence_count, "too many cut incidences");
-            }
-            ids_.clear();
+            pending_.clear();
         }
 
       private:
+        struct Pending
+        {
+            std::size_t cut;
+            spqr_partition_index::BlockCutIncidence incidence;
+        };
+
         spqr_partition_index::BlockCutManifest &manifest_;
-        std::size_t first_cut_ = 0;
-        std::uint64_t first_incidence_ = 0;
-        std::size_t count_ = 0;
-        PackedCutIds ids_;
+        std::vector<std::uint8_t> &manifest_degrees_;
+        WideArray cut_vertices_;
+        const std::vector<std::uint8_t> &cut_degrees_;
+        const std::uint64_t *mapping_ = nullptr;
+        bool identity_mapping_ = false;
+        std::vector<Pending> pending_;
     };
 
     WideComponentInput prepare_wide_component_input(gfa_wide::Partition &partition,
@@ -1345,10 +1599,9 @@ namespace spqr_index
 
     bool block_needs_wide_payload(const WideBlocks &forest, std::size_t block)
     {
-        return forest.node_offsets[block + 1] - forest.node_offsets[block] >
-                   std::numeric_limits<std::uint32_t>::max() ||
-               forest.edge_offsets[block + 1] - forest.edge_offsets[block] >
-                   std::numeric_limits<std::uint32_t>::max();
+        return wide_block_needs_wide_payload(
+            forest.node_offsets[block + 1] - forest.node_offsets[block],
+            forest.edge_offsets[block + 1] - forest.edge_offsets[block]);
     }
 
     WideFragment prepare_wide_block_payload(
@@ -1614,8 +1867,8 @@ namespace spqr_index
         {
             if (use_u64)
             {
-                edges_u64[edge * 2] = source;
-                edges_u64[edge * 2 + 1] = target;
+                edges_u64[edge * 2] = target;
+                edges_u64[edge * 2 + 1] = source;
                 fragment.orientations[edge] = orientation;
                 return;
             }
@@ -1649,15 +1902,21 @@ namespace spqr_index
                         std::uint8_t source_sign = static_cast<std::uint8_t>(orientation & 1u);
                         std::uint8_t target_sign =
                             static_cast<std::uint8_t>((orientation & 2u) == 0 ? 1u : 0u);
-                        if (target < source)
+                        const bool reversed = target < source;
+                        if (reversed)
                         {
                             std::swap(source, target);
                             std::swap(source_sign, target_sign);
                         }
                         const std::uint64_t middle = node_count + middle_offset++;
-                        write_edge(output_edge++, source, middle,
-                                   static_cast<std::uint8_t>(source_sign | 2u));
-                        write_edge(output_edge++, middle, target, target_sign == 0 ? 2u : 0u);
+                        write_edge(output_edge++, reversed ? middle : source,
+                                   reversed ? target : middle,
+                                   static_cast<std::uint8_t>(reversed ? (target_sign == 0 ? 2u : 0u)
+                                                                      : source_sign | 2u));
+                        write_edge(output_edge++, reversed ? source : middle,
+                                   reversed ? middle : target,
+                                   static_cast<std::uint8_t>(
+                                       reversed ? source_sign | 2u : (target_sign == 0 ? 2u : 0u)));
                     }
                 }
             });
@@ -1760,7 +2019,7 @@ namespace spqr_index
                                        std::uint64_t component_node_count, bool identity_mapping,
                                        const WideComponentInput &input, const WideBlocks &forest,
                                        std::size_t block, const CutIndex *cut_index,
-                                       std::uint32_t threads)
+                                       std::uint32_t threads, std::string_view profile)
     {
         check_wide_block(forest, block);
         const std::uint64_t node_begin = forest.node_offsets[block];
@@ -1856,7 +2115,7 @@ namespace spqr_index
         auto index = build_local_index(
             graph, fragment.local_to_global.data(), checked_u32(node_count, "too many block nodes"),
             sources.data(), targets.data(), orientations.data(),
-            checked_u32(edge_count, "too many block edges"), threads, &fragment.blocks);
+            checked_u32(edge_count, "too many block edges"), threads, profile, &fragment.blocks);
         fragment.payload = serialize_index(std::move(index));
         return fragment;
     }
@@ -1866,7 +2125,9 @@ namespace spqr_index
                                std::uint32_t threads, spqr_partition_index::Writer &writer,
                                spqr_partition_index::GlobalCounts &global,
                                spqr_partition_index::BlockCutManifest &manifest,
-                               std::vector<std::uint64_t> &shard_nodes)
+                               std::vector<std::uint8_t> &manifest_degrees,
+                               std::vector<std::uint64_t> &shard_nodes,
+                               std::vector<std::uint8_t> &oriented_shards, std::string_view profile)
     {
         const auto &component = partition.components[component_index];
         const std::uint64_t *mapping =
@@ -1882,10 +2143,20 @@ namespace spqr_index
         {
             throw std::runtime_error("invalid wide BC-tree layout");
         }
+        writer.add_section(spqr_partition_index::wide_graph_component_section_type,
+                           [&](std::ostream &out)
+                           {
+                               spqr_partition_index::write_wide_graph_component(
+                                   out, partition, component, forest.cut_vertices.values,
+                                   forest.cut_vertices.length);
+                           });
 
         const std::size_t block_count = forest.node_offsets.size() - 1;
-        const std::uint64_t first_block = manifest.blocks.size();
-        manifest.components.push_back({first_block, static_cast<std::uint64_t>(block_count)});
+        if (block_count != 0)
+        {
+            manifest.components.push_back(
+                {manifest.blocks.size(), static_cast<std::uint64_t>(block_count)});
+        }
 
         std::size_t release_block = block_count;
         std::uint64_t release_edges = 0;
@@ -1909,13 +2180,27 @@ namespace spqr_index
         };
         std::unique_ptr<CutIndex> cut_index;
         std::unique_ptr<CutIncidenceCollector> cut_incidences;
+        std::vector<std::uint8_t> cut_degrees;
         if (!forest.cut_vertices.empty())
         {
             cut_index =
                 std::make_unique<CutIndex>(forest.cut_vertices, component.node_count, threads);
-            cut_incidences = std::make_unique<CutIncidenceCollector>(
-                manifest, forest.cut_vertices, mapping, component.identity_mapping);
+            cut_degrees = cut_degree_masks(input, *cut_index, forest.cut_vertices.size(), threads);
+            if (block_count != 0)
+            {
+                cut_incidences = std::make_unique<CutIncidenceCollector>(
+                    manifest, manifest_degrees, forest.cut_vertices, cut_degrees, mapping,
+                    component.identity_mapping);
+            }
         }
+        const auto finish_cuts = [&]()
+        {
+            if (cut_incidences)
+            {
+                cut_incidences->finish();
+                cut_incidences.reset();
+            }
+        };
 
         const std::size_t workers =
             std::max<std::size_t>(1, std::min<std::size_t>(threads, block_count));
@@ -1934,13 +2219,13 @@ namespace spqr_index
                     forest.node_offsets[block + 1] - node_begin, "too many block nodes");
                 const bool release_input_columns =
                     release_wide_input && block == release_block && input.owns_all_edges();
-                const std::uint64_t manifest_block = manifest.blocks.size();
                 WideFragment fragment = prepare_wide_block_payload(
                     mapping, component.node_count, component.identity_mapping, input, forest, block,
-                    cut_index.get(), cut_incidences.get(), manifest_block, threads,
+                    cut_index.get(), cut_incidences.get(), manifest.blocks.size(), threads,
                     release_input_columns);
                 if (block == release_block)
                 {
+                    finish_cuts();
                     forest = {};
                     if (release_wide_input)
                     {
@@ -1970,6 +2255,7 @@ namespace spqr_index
                     writer.add_shard(counts, fragment.local_to_global.data(), node_count,
                                      write_payload);
                 }
+                oriented_shards.push_back(static_cast<std::uint8_t>((component.root & 1u) == 0));
                 if (keep_component_nodes)
                 {
                     keep_pending_component_nodes(partition);
@@ -2003,7 +2289,7 @@ namespace spqr_index
                                                        graph, mapping, component.node_count,
                                                        component.identity_mapping, input, forest,
                                                        current_block, cut_index.get(),
-                                                       child_threads);
+                                                       child_threads, profile);
                                                }));
             }
             for (std::size_t current = position; current < batch_end; ++current)
@@ -2016,6 +2302,7 @@ namespace spqr_index
                 writer.add_shard({static_cast<std::uint64_t>(fragment.local_to_global.size()),
                                   edge_count, 1, fragment.blocks},
                                  fragment.local_to_global, fragment.payload);
+                oriented_shards.push_back(static_cast<std::uint8_t>((component.root & 1u) == 0));
                 shard_nodes.push_back(fragment.local_to_global.size());
                 if (cut_incidences)
                 {
@@ -2027,25 +2314,21 @@ namespace spqr_index
             position = batch_end;
         }
 
+        finish_cuts();
         if (release_wide_input)
         {
             partition.wide_edge_indices.clear();
             keep_pending_component_nodes(partition);
         }
-        cut_index.reset();
-        forest = {};
-        if (cut_incidences)
-            cut_incidences->finish();
     }
 
-    std::vector<std::uint8_t> build_component_fragment(const gfa_wide::Graph &graph,
-                                                       const gfa_wide::Partition &partition,
-                                                       std::size_t component_index,
-                                                       std::uint32_t threads,
-                                                       std::uint64_t *output_block_count)
+    std::vector<std::uint8_t>
+    build_component_fragment(const gfa_wide::Graph &graph, const gfa_wide::Partition &partition,
+                             std::size_t component_index, std::uint32_t threads,
+                             std::uint64_t *output_block_count, std::string_view profile)
     {
-        auto index =
-            build_component_index(graph, partition, component_index, threads, output_block_count);
+        auto index = build_component_index(graph, partition, component_index, threads, profile,
+                                           output_block_count);
         return serialize_index(std::move(index));
     }
 
@@ -2062,9 +2345,6 @@ namespace spqr_index
             throw std::out_of_range("GFA component index");
         }
         const auto &component = partition.components[component_index];
-        if (component.edge_count < component.node_count)
-            return {};
-
         const std::uint64_t *mapping =
             component.identity_mapping ? nullptr : component_nodes(partition, component);
         gfa_wide::EdgeColumns local_edges;
@@ -2080,7 +2360,15 @@ namespace spqr_index
         WideSnarlBlocks result;
         const std::size_t block_count = forest.node_offsets.size() - 1;
         result.blocks.reserve(block_count);
-        result.manifest.components.push_back({0, static_cast<std::uint64_t>(block_count)});
+        if (block_count != 0)
+        {
+            result.manifest.components.push_back({0, static_cast<std::uint64_t>(block_count)});
+        }
+        result.cut_vertices.resize(forest.cut_vertices.size());
+        for (std::size_t cut = 0; cut < result.cut_vertices.size(); ++cut)
+        {
+            result.cut_vertices[cut] = forest.cut_vertices[cut];
+        }
 
         std::unique_ptr<CutIndex> cut_index;
         std::unique_ptr<CutIncidenceCollector> cut_incidences;
@@ -2088,8 +2376,14 @@ namespace spqr_index
         {
             cut_index =
                 std::make_unique<CutIndex>(forest.cut_vertices, component.node_count, threads);
-            cut_incidences = std::make_unique<CutIncidenceCollector>(
-                result.manifest, forest.cut_vertices, mapping, component.identity_mapping);
+            result.cut_degrees =
+                cut_degree_masks(input, *cut_index, forest.cut_vertices.size(), threads);
+            if (block_count != 0)
+            {
+                cut_incidences = std::make_unique<CutIncidenceCollector>(
+                    result.manifest, result.manifest_degrees, forest.cut_vertices,
+                    result.cut_degrees, mapping, component.identity_mapping);
+            }
         }
 
         std::vector<std::uint64_t> shard_nodes;
@@ -2129,6 +2423,10 @@ namespace spqr_index
         }
         if (cut_incidences)
             cut_incidences->finish();
+        if (result.manifest_degrees.size() != result.manifest.cuts.size())
+        {
+            throw std::runtime_error("wide BC-tree cut degree count changed");
+        }
         result.manifest.validate(graph.node_count(), shard_nodes);
         return result;
     }
@@ -2155,8 +2453,18 @@ namespace spqr_index
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                  const std::string &output_path, std::uint32_t threads,
-                                 std::uint32_t max_component_workers)
+                                 std::uint32_t max_component_workers, std::string_view profile)
     {
+        const std::string view = canonical_graph_profile(profile);
+        if (!graph_profile_is_supported_spqr_tree_profile(view))
+        {
+            throw std::invalid_argument("unsupported wide SPQR graph profile");
+        }
+        if (graph.haplotype_paths.empty() != graph.haplotype_steps.empty())
+        {
+            throw std::runtime_error(
+                "partitioned SPQRI haplotype paths and steps must be present together");
+        }
         graph.edges.source.clear();
         graph.edges.target.clear();
         std::vector<std::uint8_t>().swap(graph.edges.orientation);
@@ -2167,24 +2475,30 @@ namespace spqr_index
         for (std::size_t index = 0; index < partition.components.size(); ++index)
         {
             const auto &component = partition.components[index];
-            if (component.edge_count > std::numeric_limits<std::uint64_t>::max() - graph_edges)
-            {
-                throw std::overflow_error("too many GFA edges");
-            }
-            graph_edges += component.edge_count;
+            add_count(graph_edges, component.edge_count, "too many GFA edges");
             largest_component_edges = std::max(largest_component_edges, component.edge_count);
-            if (!component.uses_u32_local_ids && component.edge_count >= component.node_count)
+            if (!component.uses_u32_local_ids && component.edge_count != 0)
             {
                 last_wide_component = index;
             }
         }
 
-        spqr_partition_index::GlobalCounts global{
-            graph.node_count(), graph_edges,
-            static_cast<std::uint64_t>(partition.components.size()), 0};
+        std::uint64_t component_count = partition.isolated_components;
+        add_count(component_count, static_cast<std::uint64_t>(partition.components.size()),
+                  "too many GFA components");
+        spqr_partition_index::GlobalCounts global{graph.node_count(), graph_edges, component_count,
+                                                  0};
         spqr_partition_index::Writer writer(output_path, global);
+        if (!graph_profile_is_raw(view))
+        {
+            writer.add_section(
+                spqr_partition_index::graph_profile_section_type, [&](std::ostream &out)
+                { out.write(view.data(), static_cast<std::streamsize>(view.size())); });
+        }
         spqr_partition_index::BlockCutManifest manifest;
+        std::vector<std::uint8_t> manifest_degrees;
         std::vector<std::uint64_t> shard_nodes;
+        std::vector<std::uint8_t> oriented_shards;
         bool has_wide_component = false;
         const bool one_component_dominates =
             largest_component_edges >= graph_edges / 2u + graph_edges % 2u;
@@ -2200,22 +2514,21 @@ namespace spqr_index
 
         for (std::size_t component = 0; component < partition.components.size(); ++component)
         {
-            if (partition.components[component].edge_count <
-                    partition.components[component].node_count ||
-                partition.components[component].uses_u32_local_ids)
+            if (partition.components[component].uses_u32_local_ids ||
+                partition.components[component].edge_count == 0)
             {
                 continue;
             }
             append_wide_component(graph, partition, component, component == last_wide_component,
-                                  threads, writer, global, manifest, shard_nodes);
+                                  threads, writer, global, manifest, manifest_degrees, shard_nodes,
+                                  oriented_shards, view);
             has_wide_component = true;
         }
 
         for (std::size_t component = 0; component < partition.components.size();)
         {
-            if (partition.components[component].edge_count <
-                    partition.components[component].node_count ||
-                !partition.components[component].uses_u32_local_ids)
+            if (!partition.components[component].uses_u32_local_ids ||
+                partition.components[component].edge_count == 0)
             {
                 ++component;
                 continue;
@@ -2225,8 +2538,7 @@ namespace spqr_index
             const std::size_t batch_limit =
                 std::min(partition.components.size(), batch_begin + workers);
             while (component < batch_limit && partition.components[component].uses_u32_local_ids &&
-                   partition.components[component].edge_count >=
-                       partition.components[component].node_count)
+                   partition.components[component].edge_count != 0)
             {
                 ++component;
             }
@@ -2241,7 +2553,7 @@ namespace spqr_index
                                                    Fragment fragment;
                                                    fragment.payload = build_component_fragment(
                                                        graph, partition, current, child_threads,
-                                                       &fragment.blocks);
+                                                       &fragment.blocks, view);
                                                    return fragment;
                                                }));
             }
@@ -2250,35 +2562,56 @@ namespace spqr_index
                 Fragment fragment = fragments[current - batch_begin].get();
                 const auto &range = partition.components[current];
                 add_count(global.blocks, fragment.blocks, "too many SPQR blocks");
-                manifest.components.push_back({manifest.blocks.size(), 0});
-                writer.add_shard({range.node_count, range.edge_count, 1, fragment.blocks},
-                                 component_nodes(partition, range), range.node_count,
-                                 [&](std::ostream &out)
-                                 {
-                                     out.write(
-                                         reinterpret_cast<const char *>(fragment.payload.data()),
-                                         static_cast<std::streamsize>(fragment.payload.size()));
-                                 });
+                const auto write_payload = [&](std::ostream &out)
+                {
+                    out.write(reinterpret_cast<const char *>(fragment.payload.data()),
+                              static_cast<std::streamsize>(fragment.payload.size()));
+                };
+                const spqr_partition_index::ShardCounts counts{range.node_count, range.edge_count,
+                                                               1, fragment.blocks};
+                if (range.identity_mapping)
+                {
+                    writer.add_identity_shard(counts, write_payload);
+                }
+                else
+                {
+                    writer.add_shard(counts, component_nodes(partition, range), range.node_count,
+                                     write_payload);
+                }
                 shard_nodes.push_back(range.node_count);
+                oriented_shards.push_back(static_cast<std::uint8_t>((range.root & 1u) == 0));
             }
         }
 
-        if (has_wide_component)
+        if (graph_profile_is_oriented_bidirected(view))
         {
+            if (oriented_shards.size() != writer.shards().size())
+            {
+                throw std::runtime_error("oriented shard selection count mismatch");
+            }
+            writer.add_section(spqr_partition_index::oriented_shards_section_type, oriented_shards);
+        }
+        if (!manifest.blocks.empty())
+        {
+            if (manifest_degrees.size() != manifest.cuts.size())
+            {
+                throw std::runtime_error("block-cut degree count mismatch");
+            }
             manifest.validate(graph.node_count(), shard_nodes);
             writer.add_section(spqr_partition_index::block_cut_section_type,
                                [&](std::ostream &out) { manifest.write(out); });
-            const bool has_wide_payload = std::any_of(
-                manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
-                { return (block.flags & spqr_partition_index::block_cut_wide_spqr_flag) != 0; });
-            if (has_wide_payload)
-            {
-                writer.add_section(spqr_partition_index::global_node_names_section_type,
-                                   [&](std::ostream &out)
-                                   { spqr_partition_index::write_global_node_names(out, graph); });
-            }
+            writer.add_section(spqr_partition_index::block_cut_degrees_section_type,
+                               manifest_degrees);
         }
-        if (!graph.haplotype_paths.empty() && !graph.haplotype_steps.empty())
+        const bool has_haplotype_evidence =
+            !graph.haplotype_paths.empty() && !graph.haplotype_steps.empty();
+        if (has_wide_component || !graph_profile_is_raw(view) || has_haplotype_evidence)
+        {
+            writer.add_section(spqr_partition_index::global_node_names_section_type,
+                               [&](std::ostream &out)
+                               { spqr_partition_index::write_global_node_names(out, graph); });
+        }
+        if (has_haplotype_evidence)
         {
             writer.add_section(spqr_partition_index::global_haplotypes_section_type,
                                [&](std::ostream &out)
@@ -2289,14 +2622,18 @@ namespace spqr_index
     }
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, const std::string &output_path,
-                                 std::uint32_t threads, std::uint32_t max_component_workers)
+                                 std::uint32_t threads, std::uint32_t max_component_workers,
+                                 std::string_view profile)
     {
+        apply_wide_spqr_profile(graph, profile, threads);
         auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
-        build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers);
+        build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers,
+                                profile);
     }
 
     void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
-                                 std::uint32_t threads, std::uint32_t max_component_workers)
+                                 std::uint32_t threads, std::uint32_t max_component_workers,
+                                 std::string_view profile)
     {
         using Clock = std::chrono::steady_clock;
         const auto started = Clock::now();
@@ -2305,6 +2642,7 @@ namespace spqr_index
 
         std::cerr << "[spqri] reading GFA with " << threads << " threads\n";
         auto graph = gfa_wide::read_mmap(gfa_path, threads);
+        apply_wide_spqr_profile(graph, profile, threads);
         auto phase = Clock::now();
         std::cerr << "[spqri] GFA read in " << seconds_since(started)
                   << " s; partitioning components\n";
@@ -2312,7 +2650,8 @@ namespace spqr_index
         std::cerr << "[spqri] components partitioned in " << seconds_since(phase)
                   << " s; building shards\n";
         phase = Clock::now();
-        build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers);
+        build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers,
+                                profile);
         std::cerr << "[spqri] shards written in " << seconds_since(phase) << " s; total "
                   << seconds_since(started) << " s\n";
     }

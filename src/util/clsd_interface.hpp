@@ -13,6 +13,15 @@ struct ClsdTree {
     int entrance = -1;
     int exit     = -1;
     std::vector<ClsdTree> children;
+
+    ClsdTree() = default;
+    ClsdTree(int first, int second) : entrance(first), exit(second) {}
+    ClsdTree(const ClsdTree& other);
+    ClsdTree(ClsdTree&& other) noexcept = default;
+    ClsdTree& operator=(ClsdTree other);
+    ~ClsdTree();
+
+    void swap(ClsdTree& other) noexcept;
 };
 
 std::vector<std::pair<int,int>>

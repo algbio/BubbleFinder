@@ -1031,22 +1031,44 @@ static IndexedSpqrTree load_text_compressed(const std::string &path)
         throw std::runtime_error("failed to run decompressor for: " + path);
     }
 
+    struct TextPipeGuard
+    {
+        FILE *pipe = nullptr;
+        char *raw = nullptr;
+
+        ~TextPipeGuard()
+        {
+            std::free(raw);
+            if (pipe != nullptr)
+                (void)::pclose(pipe);
+        }
+
+        int close_pipe() noexcept
+        {
+            if (pipe == nullptr)
+                return 0;
+            FILE *const current = pipe;
+            pipe = nullptr;
+            return ::pclose(current);
+        }
+    } guard{pipe, nullptr};
+
     IndexedSpqrTree idx;
-    char *raw = nullptr;
     std::size_t cap = 0;
     std::uint64_t line_no = 0;
     while (true)
     {
-        const ssize_t n = ::getline(&raw, &cap, pipe);
+        const ssize_t n = ::getline(&guard.raw, &cap, guard.pipe);
         if (n < 0)
             break;
         ++line_no;
-        std::string_view line(raw, static_cast<std::size_t>(n));
+        std::string_view line(guard.raw, static_cast<std::size_t>(n));
         idx.parse_text_line(line, path, line_no);
     }
-    std::free(raw);
+    std::free(guard.raw);
+    guard.raw = nullptr;
 
-    const int status = ::pclose(pipe);
+    const int status = guard.close_pipe();
     if (status != 0)
     {
         throw std::runtime_error("decompressor failed for: " + path);
@@ -1077,11 +1099,8 @@ static IndexedSpqrTree load_binary_compressed(const std::string &path,
         throw std::runtime_error("no decompressor configured for: " + path);
     }
 
-    const char *tmpdir_raw = std::getenv("TMPDIR");
-    std::string tmp_path = (tmpdir_raw != nullptr && *tmpdir_raw != '\0') ? tmpdir_raw : "/tmp";
-    if (!tmp_path.empty() && tmp_path.back() != '/')
-        tmp_path.push_back('/');
-    tmp_path += "bf_spqri_binary_XXXXXX";
+    std::string tmp_path =
+        secure_temp::path_pattern(secure_temp::temporary_directory(), "bf_spqri_binary_");
     std::vector<char> tmp_template(tmp_path.begin(), tmp_path.end());
     tmp_template.push_back('\0');
 
@@ -1092,6 +1111,15 @@ static IndexedSpqrTree load_binary_compressed(const std::string &path,
                                  path);
     }
     tmp_path.assign(tmp_template.data());
+    const int descriptor_flags = ::fcntl(fd, F_GETFD);
+    if (descriptor_flags < 0 || ::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) != 0)
+    {
+        const int error = errno;
+        ::close(fd);
+        std::remove(tmp_path.c_str());
+        throw std::runtime_error("failed to protect temporary decompressed .spqri file for: " +
+                                 path + ": " + std::strerror(error));
+    }
     struct TempFileGuard
     {
         std::string path;
@@ -1157,12 +1185,16 @@ static IndexedSpqrTree load_binary_compressed(const std::string &path,
 
 static IndexedSpqrTree load(const std::string &path, const LoadOptions &options = LoadOptions{})
 {
-    const bool compressed = detail::ends_with(path, ".gz") || detail::ends_with(path, ".bgz") ||
-                            detail::ends_with(path, ".bz2") || detail::ends_with(path, ".xz");
+    const bool compressed = detail::ends_with_case_insensitive(path, ".gz") ||
+                            detail::ends_with_case_insensitive(path, ".bgz") ||
+                            detail::ends_with_case_insensitive(path, ".bz2") ||
+                            detail::ends_with_case_insensitive(path, ".xz");
     if (compressed)
     {
-        if (detail::ends_with(path, ".spqri.gz") || detail::ends_with(path, ".spqri.bgz") ||
-            detail::ends_with(path, ".spqri.bz2") || detail::ends_with(path, ".spqri.xz"))
+        if (detail::ends_with_case_insensitive(path, ".spqri.gz") ||
+            detail::ends_with_case_insensitive(path, ".spqri.bgz") ||
+            detail::ends_with_case_insensitive(path, ".spqri.bz2") ||
+            detail::ends_with_case_insensitive(path, ".spqri.xz"))
         {
             return load_binary_compressed(path, options);
         }
@@ -1189,8 +1221,10 @@ static constexpr std::uint32_t current_binary_version = 34u;
 
 static bool is_current_binary_cache(const std::string &path)
 {
-    const bool compressed = detail::ends_with(path, ".gz") || detail::ends_with(path, ".bgz") ||
-                            detail::ends_with(path, ".bz2") || detail::ends_with(path, ".xz");
+    const bool compressed = detail::ends_with_case_insensitive(path, ".gz") ||
+                            detail::ends_with_case_insensitive(path, ".bgz") ||
+                            detail::ends_with_case_insensitive(path, ".bz2") ||
+                            detail::ends_with_case_insensitive(path, ".xz");
     if (compressed)
         return false;
 
@@ -1199,6 +1233,12 @@ static bool is_current_binary_cache(const std::string &path)
         std::ifstream in(path, std::ios::in | std::ios::binary);
         if (!in)
             return false;
+        in.seekg(0, std::ios::end);
+        const std::streampos end_position = in.tellg();
+        if (end_position < 0)
+            return false;
+        const std::uint64_t file_size = static_cast<std::uint64_t>(end_position);
+        in.seekg(0, std::ios::beg);
         char magic[8] = {};
         in.read(magic, sizeof(magic));
         if (!in || std::memcmp(magic, binary_magic, sizeof(magic)) != 0)
@@ -1206,7 +1246,137 @@ static bool is_current_binary_cache(const std::string &path)
             return false;
         }
         const std::uint32_t version = detail::read_scalar<std::uint32_t>(in, "version");
-        return version == current_binary_version;
+        if (version != current_binary_version)
+            return false;
+
+        const auto skip_string = [&](const char *what)
+        {
+            const std::uint64_t size = detail::read_scalar<std::uint64_t>(in, what);
+            const std::streampos position = in.tellg();
+            if (position < 0)
+                return false;
+            const std::uint64_t offset = static_cast<std::uint64_t>(position);
+            if (offset > file_size || size > file_size - offset ||
+                size > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            {
+                return false;
+            }
+            in.seekg(static_cast<std::streamoff>(size), std::ios::cur);
+            return static_cast<bool>(in);
+        };
+        if (!skip_string("format version") || !skip_string("format url") ||
+            !skip_string("graph view"))
+        {
+            return false;
+        }
+        const std::uint32_t runtime_magic =
+            detail::read_scalar<std::uint32_t>(in, "sectioned runtime magic");
+        const std::uint32_t runtime_version =
+            detail::read_scalar<std::uint32_t>(in, "sectioned runtime version");
+        (void)detail::read_scalar<std::uint64_t>(in, "sectioned runtime flags");
+        const std::uint64_t table_offset =
+            detail::read_scalar<std::uint64_t>(in, "section table offset");
+        const std::streampos header_position = in.tellg();
+        if (runtime_magic != sectioned_runtime_magic || runtime_version != 2u ||
+            header_position < 0)
+        {
+            return false;
+        }
+        const std::uint64_t header_end = static_cast<std::uint64_t>(header_position);
+        constexpr std::uint64_t table_header_size = 16u;
+        constexpr std::uint64_t section_entry_size = 40u;
+        if (table_offset < header_end || table_offset > file_size ||
+            file_size - table_offset < table_header_size ||
+            table_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+        {
+            return false;
+        }
+
+        in.seekg(static_cast<std::streamoff>(table_offset), std::ios::beg);
+        if (!in)
+            return false;
+        if (detail::read_scalar<std::uint32_t>(in, "section table magic") != section_table_magic ||
+            detail::read_scalar<std::uint32_t>(in, "section table version") != 1u)
+        {
+            return false;
+        }
+        const std::uint64_t section_count = detail::read_scalar<std::uint64_t>(in, "section count");
+        const std::uint64_t table_payload = file_size - table_offset - table_header_size;
+        if (section_count > table_payload / section_entry_size ||
+            section_count * section_entry_size != table_payload ||
+            section_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            return false;
+        }
+
+        std::vector<std::uint32_t> section_ids;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        SectionEntryDisk runtime_header;
+        bool have_runtime_header = false;
+        section_ids.reserve(static_cast<std::size_t>(section_count));
+        ranges.reserve(static_cast<std::size_t>(section_count));
+        for (std::uint64_t i = 0; i < section_count; ++i)
+        {
+            const SectionEntryDisk section = read_section_entry(in);
+            if (section.id == 0u ||
+                section.codec > static_cast<std::uint8_t>(SectionCodec::ZstdChunked) ||
+                section.offset < header_end || section.offset > table_offset ||
+                section.encoded_size > table_offset - section.offset ||
+                (section.codec == static_cast<std::uint8_t>(SectionCodec::Raw) &&
+                 section.encoded_size != section.decoded_size))
+            {
+                return false;
+            }
+            if (section.id == section_id_runtime_header)
+            {
+                runtime_header = section;
+                have_runtime_header = true;
+            }
+            section_ids.push_back(section.id);
+            ranges.emplace_back(section.offset, section.offset + section.encoded_size);
+        }
+        std::sort(section_ids.begin(), section_ids.end());
+        if (std::adjacent_find(section_ids.begin(), section_ids.end()) != section_ids.end())
+        {
+            return false;
+        }
+        std::sort(ranges.begin(), ranges.end());
+        for (std::size_t i = 1; i < ranges.size(); ++i)
+        {
+            if (ranges[i].first < ranges[i - 1].second)
+                return false;
+        }
+
+        // Check the fixed size header before the fast copy, because the section data has no checksum
+        if (!have_runtime_header)
+            return false;
+        read_section_payload_from_file(
+            path, runtime_header, "columnar SPQR runtime header", 1,
+            [&](std::istream &section_in)
+            {
+                read_column_payload_header(section_in, section_id_runtime_header, path);
+                const ColumnarRuntimeHeaderDisk header = read_runtime_header_payload(section_in);
+                (void)graph_index::require_spqr_count(header.original_string_count,
+                                                      "columnar SPQR original string count");
+                (void)graph_index::require_spqr_count(header.cut_count, "columnar SPQR cut count");
+                (void)graph_index::require_spqr_count(header.component_count,
+                                                      "columnar SPQR component count");
+                (void)graph_index::require_spqr_count(header.graph_node_count,
+                                                      "columnar SPQR graph node count");
+                (void)graph_index::require_spqr_count(header.block_count,
+                                                      "columnar SPQR block count");
+                (void)graph_index::require_spqr_count(header.tree_node_count,
+                                                      "columnar SPQR tree-node count");
+                (void)graph_index::require_spqr_count(header.virtual_edge_count,
+                                                      "columnar SPQR virtual-edge count");
+                (void)graph_index::require_spqr_count(header.real_edge_count,
+                                                      "columnar SPQR real-edge count");
+                (void)graph_index::require_spqr_count(header.graph_edge_count,
+                                                      "columnar SPQR graph-edge count");
+                (void)graph_index::require_spqr_count(header.bubble_edge_type_count,
+                                                      "columnar BubbleFinder edge type count");
+            });
+        return true;
     }
     catch (const std::exception &)
     {

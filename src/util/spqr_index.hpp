@@ -8,6 +8,7 @@
 #pragma once
 
 #include "util/graph_index.hpp"
+#include "util/safe_files.hpp"
 
 #include <algorithm>
 #include <atomic>

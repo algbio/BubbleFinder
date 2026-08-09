@@ -8,7 +8,6 @@
 #include <limits>
 #include <ostream>
 #include <stdexcept>
-#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -55,9 +54,7 @@ namespace spqr_partition_index
             {
                 const int byte = in.get();
                 if (byte == std::char_traits<char>::eof())
-                {
                     throw std::runtime_error("truncated wide SPQR payload");
-                }
                 value |= static_cast<T>(static_cast<unsigned char>(byte)) << shift;
             }
             return value;
@@ -176,38 +173,36 @@ namespace spqr_partition_index
             return values;
         }
 
-        void write_raw_edges(std::ostream &out, const WideSkeletonEdge *values, std::uint64_t count)
-        {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-            static_assert(sizeof(WideSkeletonEdge) == 6 * sizeof(std::uint64_t));
-            write_raw(out, values, count);
-#else
-            for (std::uint64_t i = 0; i < count; ++i)
-            {
-                write_number(out, values[i].src);
-                write_number(out, values[i].dst);
-                write_number(out, values[i].real_edge);
-                write_number(out, values[i].virtual_id);
-                write_number(out, values[i].twin_tree_node);
-                write_number(out, values[i].twin_edge);
-            }
+        static_assert(sizeof(WideSkeletonEdge) == 6 * sizeof(std::uint64_t));
+        static_assert(sizeof(SkeletonEdge64) == sizeof(WideSkeletonEdge));
+        static_assert(offsetof(SkeletonEdge64, src) == offsetof(WideSkeletonEdge, src));
+        static_assert(offsetof(SkeletonEdge64, dst) == offsetof(WideSkeletonEdge, dst));
+        static_assert(offsetof(SkeletonEdge64, real_edge) == offsetof(WideSkeletonEdge, real_edge));
+        static_assert(offsetof(SkeletonEdge64, virtual_id) ==
+                      offsetof(WideSkeletonEdge, virtual_id));
+        static_assert(offsetof(SkeletonEdge64, twin_tree_node) ==
+                      offsetof(WideSkeletonEdge, twin_tree_node));
+        static_assert(offsetof(SkeletonEdge64, twin_edge_idx) ==
+                      offsetof(WideSkeletonEdge, twin_edge));
 #endif
+
+        template <class Edge> std::uint64_t raw_twin_edge(const Edge &edge)
+        {
+            if constexpr (std::is_same_v<Edge, SkeletonEdge64>)
+            {
+                return edge.twin_edge_idx;
+            }
+            else
+            {
+                return edge.twin_edge;
+            }
         }
 
-        void write_raw_edges(std::ostream &out, const SkeletonEdge64 *values, std::uint64_t count)
+        template <class Edge>
+        void write_raw_edges(std::ostream &out, const Edge *values, std::uint64_t count)
         {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-            static_assert(sizeof(SkeletonEdge64) == sizeof(WideSkeletonEdge));
-            static_assert(offsetof(SkeletonEdge64, src) == offsetof(WideSkeletonEdge, src));
-            static_assert(offsetof(SkeletonEdge64, dst) == offsetof(WideSkeletonEdge, dst));
-            static_assert(offsetof(SkeletonEdge64, real_edge) ==
-                          offsetof(WideSkeletonEdge, real_edge));
-            static_assert(offsetof(SkeletonEdge64, virtual_id) ==
-                          offsetof(WideSkeletonEdge, virtual_id));
-            static_assert(offsetof(SkeletonEdge64, twin_tree_node) ==
-                          offsetof(WideSkeletonEdge, twin_tree_node));
-            static_assert(offsetof(SkeletonEdge64, twin_edge_idx) ==
-                          offsetof(WideSkeletonEdge, twin_edge));
             write_raw(out, values, count);
 #else
             for (std::uint64_t i = 0; i < count; ++i)
@@ -217,7 +212,7 @@ namespace spqr_partition_index
                 write_number(out, values[i].real_edge);
                 write_number(out, values[i].virtual_id);
                 write_number(out, values[i].twin_tree_node);
-                write_number(out, values[i].twin_edge_idx);
+                write_number(out, raw_twin_edge(values[i]));
             }
 #endif
         }
@@ -585,16 +580,8 @@ namespace spqr_partition_index
             }
         }
 
-        void write_skeleton_edges(std::ostream &out, const WideSkeletonEdge *edges,
-                                  std::uint64_t count)
-        {
-            write_number(out, count);
-            write_number(out, raw_skeleton);
-            write_raw_edges(out, edges, count);
-        }
-
-        void write_skeleton_edges(std::ostream &out, const SkeletonEdge64 *edges,
-                                  std::uint64_t count)
+        template <class Edge>
+        void write_skeleton_edges(std::ostream &out, const Edge *edges, std::uint64_t count)
         {
             write_number(out, count);
             write_number(out, raw_skeleton);
@@ -1110,6 +1097,7 @@ namespace spqr_partition_index
 
         SpqrPayloadTreeColumns64 columns{};
         if (!spqr_payload_tree_columns_u64(tree, &columns) ||
+            columns.tree_nodes == std::numeric_limits<std::uint64_t>::max() ||
             columns.tree_nodes > std::numeric_limits<std::size_t>::max() ||
             columns.children > std::numeric_limits<std::size_t>::max() ||
             columns.skeleton_edges > std::numeric_limits<std::size_t>::max() ||
@@ -1300,8 +1288,15 @@ namespace spqr_partition_index
             throw std::invalid_argument("invalid wide SPQR payload");
 
         SpqrPayloadTreeColumns64 columns{};
-        if (!spqr_payload_tree_columns_u64(tree, &columns) ||
-            (columns.tree_nodes != 0 &&
+        if (!spqr_payload_tree_columns_u64(tree, &columns))
+        {
+            throw std::runtime_error("wide SPQR payload columns are incomplete");
+        }
+        if (columns.tree_nodes == std::numeric_limits<std::uint64_t>::max())
+        {
+            throw std::overflow_error("wide SPQR payload has too many tree nodes");
+        }
+        if ((columns.tree_nodes != 0 &&
              (!columns.node_types || !columns.node_parents || !columns.children_offsets ||
               !columns.skeleton_offsets || !columns.node_mapping_offsets ||
               !columns.skeleton_num_nodes)) ||
@@ -1395,19 +1390,6 @@ namespace spqr_partition_index
                 }
             }
         }
-    }
-
-    void write_wide_spqr_payload_from_graph(std::ostream &out, const SpqrPayloadTree64 *tree,
-                                            const SpqrGraphFFI64 *graph,
-                                            std::uint64_t source_node_count,
-                                            std::uint64_t source_edge_count,
-                                            std::uint64_t node_count,
-                                            const std::vector<std::uint8_t> &orientations)
-    {
-        finish_wide_spqr_payload_from_graph(
-            out, tree,
-            write_wide_spqr_payload_prefix_from_graph(out, graph, source_node_count,
-                                                      source_edge_count, node_count, orientations));
     }
 
 }

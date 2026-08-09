@@ -1,260 +1,151 @@
 #include "fas.h"
 
+static std::pair<int, int> cyclic_components(
+    const spqr_compat::Graph& graph,
+    const spqr_compat::NodeArray<int>& comp,
+    int count
+) {
+    std::vector<uint8_t> cyclic(count, 0);
+    std::vector<uint32_t> size(count, 0);
+    for (spqr_compat::node v : graph.nodes) ++size[comp[v]];
+    for (int i = 0; i < count; ++i) cyclic[i] = size[i] > 1;
+    for (spqr_compat::edge e : graph.edges) {
+        if (graph.source(e) == graph.target(e)) cyclic[comp[graph.source(e)]] = 1;
+    }
+    int total = 0, index = -1;
+    for (int i = 0; i < count; ++i) if (cyclic[i]) { ++total; index = i; }
+    return {total, index};
+}
+
 void FeedbackArcSet::run_fas(const spqr_compat::Graph &graph,
                              std::vector<spqr_compat::edge> &result)
 {
-    spqr_compat::NodeArray<int>  disc(graph, 0), dfsNum(graph, 0);
+    if (graph.numberOfNodes() == 0) return;
+    spqr_compat::NodeArray<int> disc(graph, 0), dfsNum(graph, 0), discDfs(graph, 0), fin(graph, 0);
     spqr_compat::NodeArray<char> colour(graph, 0);
+    spqr_compat::NodeArray<spqr_compat::node> parent(graph, nullptr);
     spqr_compat::EdgeArray<EdgeType> etype(graph);
-    int discTimer = 0, dfsIndex = 0;
-    std::vector<spqr_compat::node> dfsNumInverse(graph.numberOfNodes(), nullptr);
+    int discTimer = 0, dfsIndex = 0, timeCounter = 0;
+    std::vector<spqr_compat::node> dfsNumInverse(graph.numberOfNodes(), nullptr), postorder;
+    postorder.reserve(graph.numberOfNodes());
     spqr_compat::edge singleBackEdge = nullptr;
-
-    std::function<void(spqr_compat::node)> dfs1 = [&](spqr_compat::node u)
-    {
+    struct Frame { spqr_compat::node u; uint32_t cursor; };
+    std::vector<Frame> stack;
+    stack.reserve(graph.numberOfNodes());
+    auto enter = [&](spqr_compat::node u) {
         colour[u] = 1;
         disc[u]  = ++discTimer;
-        if (dfsNum[u] == 0) {
+        discDfs[u] = ++timeCounter;
             dfsNum[u] = dfsIndex;
-            dfsNumInverse[dfsIndex] = u;
-            ++dfsIndex;
-        }
-        
-        graph.forEachAdj(u, [&](node v, edge e) {
-            if (graph.source(e) != u) return;
-            
+        dfsNumInverse[dfsIndex++] = u;
+        stack.push_back({u, graph.adjCursor(u)});
+    };
+    const spqr_compat::node root = graph.firstNode();
+    enter(root);
+    while (!stack.empty()) {
+        Frame& frame = stack.back();
+        spqr_compat::node v;
+        spqr_compat::edge e;
+        uint32_t next;
+        if (graph.adjNext(frame.cursor, v, e, next)) {
+            frame.cursor = next;
+            if (graph.source(e) != frame.u) continue;
             if (colour[v] == 0) {
                 etype[e] = TREE;
-                dfs1(v);
+                parent[v] = frame.u;
+                enter(v);
             } else if (colour[v] == 1) {
                 etype[e] = BACK;
             } else {
-                etype[e] = (disc[u] < disc[v]) ? FORWARD : CROSS;
+                etype[e] = disc[frame.u] < disc[v] ? FORWARD : CROSS;
             }
-        });
-        colour[u] = 2;
-    };
-    
-    spqr_compat::node root = graph.firstNode();
-    dfs1(root);
-    
-    spqr_compat::Graph T;
-    spqr_compat::NodeArray<spqr_compat::node> mapToTree(graph, nullptr);
-    spqr_compat::NodeArray<spqr_compat::node> mapToOriginal(T, nullptr);
-    for (spqr_compat::node v : graph.nodes) {
-        auto newNode = T.newNode();
-        mapToTree[v] = newNode;
-        mapToOriginal[newNode] = v;
+        } else {
+            colour[frame.u] = 2;
+            fin[frame.u] = ++timeCounter;
+            postorder.push_back(frame.u);
+            stack.pop_back();
+            }
     }
 
-    spqr_compat::NodeArray<int> backedgeTailSubtreeCount(T, 0);
-    int backEdgeCount = 0;
-
+    spqr_compat::NodeArray<uint64_t> backedgeTailSubtreeCount(graph, 0);
+    uint64_t backEdgeCount = 0;
     spqr_compat::node y = nullptr;
-
     for (spqr_compat::edge e : graph.edges) {
-        spqr_compat::node u = graph.source(e);
-        spqr_compat::node v = graph.target(e);
-        
-        if (etype[e] == TREE) {
-            T.newEdge(mapToTree[u], mapToTree[v]);
-        } else if (etype[e] == BACK) {
+        const spqr_compat::node u = graph.source(e);
+        const spqr_compat::node v = graph.target(e);
+        if (etype[e] == BACK) {
             singleBackEdge = e;
             ++backEdgeCount;
-            backedgeTailSubtreeCount[mapToTree[u]]++;
-            if (y == nullptr || dfsNum[v] > dfsNum[y]) {
-                y = v;
-            }
+            ++backedgeTailSubtreeCount[u];
+            if (y == nullptr || dfsNum[v] > dfsNum[y]) y = v;
         }
     }
+    if (backEdgeCount == 0 || y == nullptr) return;
+    if (backEdgeCount == 1) result.push_back(singleBackEdge);
 
-    if (backEdgeCount == 1) {
-        result.push_back(singleBackEdge);
+    for (size_t i = dfsNumInverse.size(); i-- > 1;) {
+        const spqr_compat::node u = dfsNumInverse[i];
+        backedgeTailSubtreeCount[parent[u]] += backedgeTailSubtreeCount[u];
     }
-
-    spqr_compat::node z = graph.firstNode();
-    {
-        std::function<void(spqr_compat::node, spqr_compat::node)> dfsSubtree =
-            [&](spqr_compat::node u, spqr_compat::node prev) {
-                T.forEachAdj(u, [&](node v, edge e) {
-                    if (T.source(e) != u) return;
-                    if (v == prev) return;
-                    dfsSubtree(v, u);
-                    backedgeTailSubtreeCount[u] += backedgeTailSubtreeCount[v];
-                });
-            };
-
-        dfsSubtree(mapToTree[root], nullptr);
-
-        std::function<void(spqr_compat::node, spqr_compat::node)> dfs2 =
-            [&](spqr_compat::node u, spqr_compat::node prev) {
-                int c = backedgeTailSubtreeCount[u];
-                if (c == backEdgeCount) {
-                    z = mapToOriginal[u];
-                }
-                T.forEachAdj(u, [&](node v, edge e) {
-                    if (T.source(e) != u) return;
-                    if (v == prev) return;
-                    dfs2(v, u);
-                });
-            };
-
-        dfs2(mapToTree[root], nullptr);
-
-        assert(z != nullptr);
+    spqr_compat::node z = root;
+    for (spqr_compat::node u : dfsNumInverse) {
+        if (backedgeTailSubtreeCount[u] == backEdgeCount) z = u;
     }
-
-    if (dfsNum[y] > dfsNum[z]) {
-        return;
-    }
+    if (dfsNum[y] > dfsNum[z]) return;
 
     {
-        std::function<bool(spqr_compat::node)> inInterval = [&](spqr_compat::node u) -> bool {
-            return dfsNum[y] <= dfsNum[u] && dfsNum[u] <= dfsNum[z];
-        };
-
         spqr_compat::Graph Gp;
         spqr_compat::NodeArray<spqr_compat::node> mapToGp(graph, nullptr);
-        for (spqr_compat::node v : graph.nodes)
-            mapToGp[v] = Gp.newNode();
-
+        for (spqr_compat::node v : graph.nodes) mapToGp[v] = Gp.newNode();
         for (spqr_compat::edge e : graph.edges) {
-            spqr_compat::node u = graph.source(e);
-            spqr_compat::node v = graph.target(e);
-            if (inInterval(u) && inInterval(v) && etype[e] == EdgeType::TREE)
-                continue;
+            const spqr_compat::node u = graph.source(e);
+            const spqr_compat::node v = graph.target(e);
+            const bool inU = dfsNum[y] <= dfsNum[u] && dfsNum[u] <= dfsNum[z];
+            const bool inV = dfsNum[y] <= dfsNum[v] && dfsNum[v] <= dfsNum[z];
+            if (inU && inV && etype[e] == TREE) continue;
             Gp.newEdge(mapToGp[u], mapToGp[v]);
         }
-
-        if (!isAcyclic(Gp)) {
-            return;
-        }
+        if (!isAcyclic(Gp)) return;
     }
 
     spqr_compat::NodeArray<bool> loop(graph, false);
     spqr_compat::NodeArray<int> maxi(graph, 0);
-    {
-        spqr_compat::NodeArray<int> discDfs(graph), fin(graph);
-        int timeCounter = 0;
-
-        std::function<bool(spqr_compat::node, spqr_compat::node)> isDescendant =
-            [&](spqr_compat::node ancestor, spqr_compat::node v) -> bool {
-                return ancestor != v &&
-                       discDfs[ancestor] < discDfs[v] &&
-                       fin[v] < fin[ancestor];
-            };
-
-        spqr_compat::NodeArray<bool> vis(graph, false);
-        std::function<void(spqr_compat::node)> dfsAssignTime =
-            [&](spqr_compat::node u) {
-                vis[u] = true;
-                discDfs[u] = ++timeCounter;
+    for (spqr_compat::node u : postorder) {
                 graph.forEachAdj(u, [&](node v, edge e) {
-                    if (graph.source(e) != u) return;
-                    if (vis[v]) return;
-                    dfsAssignTime(v);
+            if (graph.source(e) != u || etype[e] == BACK) return;
+            if (dfsNum[y] <= dfsNum[u] && dfsNum[u] < dfsNum[z] && dfsNum[u] + 1 == dfsNum[v]) return;
+            maxi[u] = std::max(maxi[u], dfsNum[v] <= dfsNum[z] ? dfsNum[v] : maxi[v]);
                 });
-                fin[u] = ++timeCounter;
-            };
-        
-        dfsAssignTime(root);
-
-        vis = spqr_compat::NodeArray<bool>(graph, false);
-
-        std::vector<spqr_compat::node> stk;
-        stk.reserve(graph.numberOfNodes());
-        std::function<void(spqr_compat::node)> dfsOrder =
-            [&](spqr_compat::node u) {
-                vis[u] = true;
-                graph.forEachAdj(u, [&](node v, edge e) {
-                    if (graph.source(e) != u) return;
-                    if (!vis[v]) dfsOrder(v);
-                });
-                stk.push_back(u);
-            };
-
-        dfsOrder(root);
-
-        std::reverse(stk.begin(), stk.end());
-        while (!stk.empty()) {
-            spqr_compat::node u = stk.back();
-            stk.pop_back();
-            
-            graph.forEachAdj(u, [&](node v, edge e) {
-                if (graph.source(e) != u) return;
-
-                if (etype[e] == EdgeType::BACK) {
-                    return;
-                }
-
-                if (dfsNum[y] <= dfsNum[u] &&
-                    dfsNum[u]   < dfsNum[z] &&
-                    dfsNum[u] + 1 == dfsNum[v]) {
-                    return;
-                }
-
-                if (dfsNum[v] <= dfsNum[z]) {
-                    maxi[u] = std::max(maxi[u], dfsNum[v]);
-                } else {
-                    maxi[u] = std::max(maxi[u], maxi[v]);
-                }
-            });
-
-            if (isDescendant(z, u)) {
+        if (z != u && discDfs[z] < discDfs[u] && fin[u] < fin[z]) {
                 loop[u] = true;
             } else {
                 graph.forEachAdj(u, [&](node v, edge e) {
-                    if (graph.source(e) != u) return;
-                    if (etype[e] != EdgeType::BACK) {
+                if (graph.source(e) == u && etype[e] != BACK)
                         loop[u] = loop[u] || (dfsNum[v] > dfsNum[z] && loop[v]);
-                    }
                 });
             }
         }
-    }
 
     spqr_compat::node v = y;
     int maxitest = -1;
-    for (int i = 0; i < dfsNum[y]; ++i) {
-        maxitest = std::max(maxitest, maxi[dfsNumInverse[i]]);
-    }
-
+    for (int i = 0; i < dfsNum[y]; ++i) maxitest = std::max(maxitest, maxi[dfsNumInverse[i]]);
     while (true) {
-        if (loop[v]) {
-            break;
-        }
-
+        if (loop[v]) break;
         maxitest = std::max(maxitest, maxi[v]);
-
         if (maxitest <= dfsNum[v]) {
             int        cntVnext   = 0;
             spqr_compat::edge edgeToAdd  = nullptr;
-
             graph.forEachAdj(v, [&](node v2, edge e) {
-                if (graph.source(e) != v) return;
-                
-                if (dfsNum[v] + 1 == dfsNum[v2]) {
-                    if (edgeToAdd != nullptr) {
-                        edgeToAdd = nullptr;
-                        return;
-                    }
-                    edgeToAdd = e;
+                if (graph.source(e) != v || dfsNum[v] + 1 != dfsNum[v2]) return;
+                if (edgeToAdd != nullptr) edgeToAdd = nullptr;
+                else edgeToAdd = e;
                     ++cntVnext;
-                }
             });
-            if (cntVnext == 1 && edgeToAdd != nullptr) {
-                result.push_back(edgeToAdd);
-            }
+            if (cntVnext == 1 && edgeToAdd != nullptr) result.push_back(edgeToAdd);
         }
-
-        if (dfsNum[v] < dfsNum[z] - 1) {
-            v = dfsNumInverse[dfsNum[v] + 1];
-        } else {
-            break;
-        }
+        if (dfsNum[v] < dfsNum[z] - 1) v = dfsNumInverse[dfsNum[v] + 1];
+        else break;
     }
-
-    return;
 }
 
 
@@ -298,18 +189,7 @@ std::vector<spqr_compat::edge> FeedbackArcSet::run() {
     spqr_compat::NodeArray<int> comp(this->G);
     int sccs = strongComponents(this->G, comp);
 
-    std::vector<int> size(sccs, 0);
-    for (spqr_compat::node v : this->G.nodes) ++size[comp[v]];
-
-    int nonTrivial = 0;
-    int ntIdx      = -1;
-
-    for (int i = 0; i < sccs; ++i) {
-        if (size[i] > 1) {
-            ++nonTrivial;
-            ntIdx = i;
-        }
-    }
+    auto [nonTrivial, ntIdx] = cyclic_components(this->G, comp, sccs);
 
     if (nonTrivial >= 2) {
         return {};
@@ -333,18 +213,7 @@ bool FeedbackArcSet::run_or_acyclic(std::vector<spqr_compat::edge> &out) {
     spqr_compat::NodeArray<int> comp(this->G);
     int sccs = strongComponents(this->G, comp);
 
-    std::vector<int> size(sccs, 0);
-    for (spqr_compat::node v : this->G.nodes) ++size[comp[v]];
-
-    int nonTrivial = 0;
-    int ntIdx      = -1;
-
-    for (int i = 0; i < sccs; ++i) {
-        if (size[i] > 1) {
-            ++nonTrivial;
-            ntIdx = i;
-        }
-    }
+    auto [nonTrivial, ntIdx] = cyclic_components(this->G, comp, sccs);
 
     if (nonTrivial >= 2) {
         out.clear();

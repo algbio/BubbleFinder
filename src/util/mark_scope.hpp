@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <string>
 #include <cstdio>
+#include <stdexcept>
 
+#include "util/safe_files.hpp"
 #include "util/logger.hpp"
 #include "util/mem_time.hpp"
 
@@ -142,42 +144,51 @@ inline void report_to_json(const std::string& path, std::size_t topN = 0) {
     });
     if (topN > 0 && v.size() > topN) v.resize(topN);
 
-    FILE* f = std::fopen(path.c_str(), "w");
-    if (!f) {
-        logger::info("mark::report_to_json: cannot open {}", path);
+    try {
+        atomic_output::write_file(
+            path, "metrics report",
+            [&](FILE* f) {
+                std::fprintf(f, "{\n  \"marks\": [\n");
+                for (size_t i = 0; i < v.size(); ++i) {
+                    Stat* s = v[i];
+                    const double secs =
+                        s->ns.load(std::memory_order_relaxed) / 1e9;
+                    const long long calls =
+                        s->calls.load(std::memory_order_relaxed);
+                    const long long mcalls =
+                        s->mem_calls.load(std::memory_order_relaxed);
+
+                    const long long rssSum =
+                        s->rss_delta_sum.load(std::memory_order_relaxed);
+                    const long long hwmSum =
+                        s->hwm_delta_sum.load(std::memory_order_relaxed);
+                    const unsigned long long rssMax =
+                        s->rss_max.load(std::memory_order_relaxed);
+                    const unsigned long long hwmMax =
+                        s->hwm_max.load(std::memory_order_relaxed);
+
+                    const char* name = (s->name ? s->name : "(null)");
+
+                    std::fprintf(
+                        f,
+                        "    {\"label\": \"%s\", "
+                        "\"seconds\": %.9f, "
+                        "\"calls\": %lld, "
+                        "\"mem_calls\": %lld, "
+                        "\"rss_delta_sum_bytes\": %lld, "
+                        "\"hwm_delta_sum_bytes\": %lld, "
+                        "\"rss_max_bytes\": %llu, "
+                        "\"hwm_max_bytes\": %llu}%s\n",
+                        name, secs, calls, mcalls,
+                        rssSum, hwmSum, rssMax, hwmMax,
+                        (i + 1 < v.size()) ? "," : "");
+                }
+                std::fprintf(f, "  ]\n}\n");
+            });
+    } catch (const std::exception& error) {
+        logger::info("mark::report_to_json: cannot write {}: {}", path, error.what());
         return;
     }
-
-    std::fprintf(f, "{\n  \"marks\": [\n");
-    for (size_t i = 0; i < v.size(); ++i) {
-        Stat* s = v[i];
-        const double secs      = s->ns.load(std::memory_order_relaxed) / 1e9;
-        const long long calls  = s->calls.load(std::memory_order_relaxed);
-        const long long mcalls = s->mem_calls.load(std::memory_order_relaxed);
-
-        const long long rssSum = s->rss_delta_sum.load(std::memory_order_relaxed);
-        const long long hwmSum = s->hwm_delta_sum.load(std::memory_order_relaxed);
-        const unsigned long long rssMax = s->rss_max.load(std::memory_order_relaxed);
-        const unsigned long long hwmMax = s->hwm_max.load(std::memory_order_relaxed);
-
-        const char* name = (s->name ? s->name : "(null)");
-
-        std::fprintf(
-            f,
-            "    {\"label\": \"%s\", "
-            "\"seconds\": %.9f, "
-            "\"calls\": %lld, "
-            "\"mem_calls\": %lld, "
-            "\"rss_delta_sum_bytes\": %lld, "
-            "\"hwm_delta_sum_bytes\": %lld, "
-            "\"rss_max_bytes\": %llu, "
-            "\"hwm_max_bytes\": %llu}%s\n",
-            name, secs, calls, mcalls,
-            rssSum, hwmSum, rssMax, hwmMax,
-            (i + 1 < v.size()) ? "," : "");
-    }
-    std::fprintf(f, "  ]\n}\n");
-    std::fclose(f);
     logger::info("Detailed time marks written to JSON {}", path);
 }
 

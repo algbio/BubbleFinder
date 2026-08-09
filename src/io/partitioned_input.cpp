@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "partitioned_input.hpp"
+#include "util/safe_files.hpp"
 
 // Reads a big GFA file in parallel and splits the graph into parts.
 // It also reads paths and names, and handles gzip files.
@@ -74,7 +75,7 @@ namespace gfa_wide
 
             std::exception_ptr error;
             std::mutex error_mutex;
-            std::vector<std::thread> threads;
+            util::thread_group threads;
             threads.reserve(workers);
             const std::size_t base = count / workers;
             const std::size_t extra = count % workers;
@@ -225,6 +226,7 @@ namespace gfa_wide
             Token source_orientation;
             Token target;
             Token target_orientation;
+            Token overlap;
         };
 
         LinkFields link_fields(const char *line, const char *end)
@@ -235,18 +237,27 @@ namespace gfa_wide
             }
             const char *current = line + 2;
             LinkFields fields{
-                next_field(current, end),
-                next_field(current, end),
-                next_field(current, end),
-                next_field(current, end),
+                next_field(current, end), next_field(current, end), next_field(current, end),
+                next_field(current, end), next_field(current, end),
             };
+            if (fields.source.size() == 0 || fields.source_orientation.size() == 0 ||
+                fields.target.size() == 0 || fields.target_orientation.size() == 0 ||
+                fields.overlap.size() == 0)
+            {
+                throw std::runtime_error("incomplete GFA link record");
+            }
+            const auto invalid_orientation = [](const Token &orientation)
+            {
+                return orientation.size() != 0 &&
+                       (orientation.size() != 1 ||
+                        (orientation.begin[0] != '+' && orientation.begin[0] != '-'));
+            };
+            if (invalid_orientation(fields.source_orientation) ||
+                invalid_orientation(fields.target_orientation))
+            {
+                throw std::runtime_error("invalid GFA link orientation");
+            }
             return fields;
-        }
-
-        bool is_padding_link(const LinkFields &fields)
-        {
-            return fields.source.size() == 0 || fields.source_orientation.size() == 0 ||
-                   fields.target.size() == 0 || fields.target_orientation.size() == 0;
         }
 
         struct ChunkCounts
@@ -309,8 +320,7 @@ namespace gfa_wide
                     }
                     else if (end - line >= 2 && line[1] == '\t' && line[0] == 'L')
                     {
-                        if (is_padding_link(link_fields(line, end)))
-                            return;
+                        (void)link_fields(line, end);
                         counts.edges = checked_add(counts.edges, 1, "too many GFA links");
                     }
                 });
@@ -343,7 +353,7 @@ namespace gfa_wide
 
         bool parse_u64(std::string_view token, std::uint64_t &value)
         {
-            if (token.empty())
+            if (token.empty() || (token.size() > 1 && token.front() == '0'))
                 return false;
             std::uint64_t result = 0;
             for (char current : token)
@@ -510,8 +520,9 @@ namespace gfa_wide
         class NameResolver
         {
           public:
-            NameResolver(const Graph &graph, NodeNameMode mode, std::uint32_t threads)
-                : graph_(graph), mode_(mode)
+            NameResolver(const Graph &graph, NodeNameMode mode, std::uint64_t numeric_base,
+                         std::uint32_t threads)
+                : graph_(graph), mode_(mode), numeric_base_(numeric_base)
             {
                 if (mode_ == NodeNameMode::stored)
                 {
@@ -521,10 +532,7 @@ namespace gfa_wide
 
             bool has_dense_numeric_names() const noexcept { return mode_ != NodeNameMode::stored; }
 
-            std::uint64_t numeric_name_base() const
-            {
-                return mode_ == NodeNameMode::dense_one_based ? 1 : 0;
-            }
+            std::uint64_t numeric_name_base() const { return numeric_base_; }
 
             std::uint64_t resolve(Token name) const
             {
@@ -547,6 +555,12 @@ namespace gfa_wide
                             unknown();
                         --value;
                     }
+                    else if (mode_ == NodeNameMode::dense_numeric)
+                    {
+                        if (value < numeric_base_)
+                            unknown();
+                        value -= numeric_base_;
+                    }
                     if (value >= graph_.node_count())
                     {
                         unknown();
@@ -563,6 +577,7 @@ namespace gfa_wide
           private:
             const Graph &graph_;
             NodeNameMode mode_ = NodeNameMode::stored;
+            std::uint64_t numeric_base_ = 0;
             std::unique_ptr<ParallelNameIndex> names_;
         };
 
@@ -764,10 +779,8 @@ namespace gfa_wide
                     }
                     else if (end - line >= 2 && line[0] == 'L' && line[1] == '\t')
                     {
-                        if (!is_padding_link(link_fields(line, end)))
-                        {
-                            counts.edges = checked_add(counts.edges, 1, "too many GFA links");
-                        }
+                        (void)link_fields(line, end);
+                        counts.edges = checked_add(counts.edges, 1, "too many GFA links");
                     }
                 });
             return counts;
@@ -784,7 +797,7 @@ namespace gfa_wide
                 return NodeNameMode::dense_zero_based;
             if (counts.first_numeric_name == 1)
                 return NodeNameMode::dense_one_based;
-            return NodeNameMode::stored;
+            return NodeNameMode::dense_numeric;
         }
 
         Graph read_gzip_from_scan(const std::string &path, std::uint32_t threads,
@@ -831,7 +844,7 @@ namespace gfa_wide
             graph.edges.resize(as_size(counts.edges, "too many GFA links"),
                                counts.nodes == 0 ? 0 : counts.nodes - 1);
 
-            const NameResolver resolver(graph, name_mode, threads);
+            const NameResolver resolver(graph, name_mode, counts.first_numeric_name, threads);
             if (resolver.has_dense_numeric_names())
             {
                 graph.set_dense_numeric_names(resolver.numeric_name_base());
@@ -843,8 +856,6 @@ namespace gfa_wide
                                    if (end - line < 2 || line[0] != 'L' || line[1] != '\t')
                                        return;
                                    const LinkFields fields = link_fields(line, end);
-                                   if (is_padding_link(fields))
-                                       return;
                                    const std::size_t index = as_size(edge, "too many GFA links");
                                    graph.edges.source[index] = resolver.resolve(fields.source);
                                    graph.edges.target[index] = resolver.resolve(fields.target);
@@ -1209,8 +1220,8 @@ namespace gfa_wide
 
     bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
     {
-        return nodes > std::numeric_limits<std::uint32_t>::max() ||
-               edges > std::numeric_limits<std::uint32_t>::max();
+        const std::uint64_t max = std::numeric_limits<std::uint32_t>::max() >> 1u;
+        return nodes > max || edges > (max - nodes) / 2u;
     }
 
     std::uint64_t Graph::node_count() const noexcept
@@ -1230,7 +1241,22 @@ namespace gfa_wide
 
     bool Graph::has_dense_numeric_names() const noexcept
     {
+        return has_numeric_node_names() && named_node_count() == nodes;
+    }
+
+    bool Graph::has_numeric_node_names() const noexcept
+    {
         return node_name_mode != NodeNameMode::stored;
+    }
+
+    bool Graph::node_has_numeric_name(std::uint64_t node) const noexcept
+    {
+        return has_numeric_node_names() && node < named_node_count();
+    }
+
+    std::uint64_t Graph::named_node_count() const noexcept
+    {
+        return std::min(nodes, trash_node_begin);
     }
 
     std::uint64_t Graph::numeric_name_base() const
@@ -1239,19 +1265,40 @@ namespace gfa_wide
             return 0;
         if (node_name_mode == NodeNameMode::dense_one_based)
             return 1;
+        if (node_name_mode == NodeNameMode::dense_numeric)
+            return dense_name_base;
         throw std::logic_error("GFA names are not dense numeric ids");
+    }
+
+    std::uint64_t Graph::numeric_node_name(std::uint64_t node) const
+    {
+        if (!node_has_numeric_name(node))
+        {
+            throw std::logic_error("GFA node does not have a numeric name");
+        }
+        const std::uint64_t base = numeric_name_base();
+        if (node > std::numeric_limits<std::uint64_t>::max() - base)
+        {
+            throw std::overflow_error("GFA numeric name overflow");
+        }
+        return base + node;
     }
 
     std::string_view Graph::node_name(std::uint64_t node) const
     {
         const std::size_t index = as_size(node, "invalid GFA segment id");
+        if (node >= nodes)
+            throw std::out_of_range("invalid GFA segment id");
+        if (node >= named_node_count())
+            return "_trash";
         if (!has_stored_node_names())
         {
             throw std::logic_error("GFA names are not stored");
         }
-        if (index >= as_size(nodes, "invalid GFA segment id") ||
+        if (index >= as_size(named_node_count(), "invalid GFA segment id") ||
             node_name_offsets.size() !=
-                as_size(checked_add(nodes, 1, "invalid GFA segment id"), "invalid GFA segment id"))
+                as_size(checked_add(named_node_count(), 1, "invalid GFA segment id"),
+                        "invalid GFA segment id"))
         {
             throw std::out_of_range("invalid GFA segment id");
         }
@@ -1262,6 +1309,23 @@ namespace gfa_wide
             throw std::runtime_error("invalid GFA name storage");
         }
         return {node_name_bytes.data() + begin, end - begin};
+    }
+
+    std::string Graph::node_name_string(std::uint64_t node) const
+    {
+        if (node_has_numeric_name(node))
+            return std::to_string(numeric_node_name(node));
+        return std::string(node_name(node));
+    }
+
+    std::string Graph::oriented_node_name_string(std::uint64_t node) const
+    {
+        if (!node_has_numeric_name(node))
+            return node_name_string(node);
+        const std::uint64_t encoded = numeric_node_name(node);
+        std::string name = std::to_string(encoded >> 1u);
+        name.push_back((encoded & 1u) == 0 ? '+' : '-');
+        return name;
     }
 
     void Graph::set_dense_numeric_names(std::uint64_t base)
@@ -1276,8 +1340,10 @@ namespace gfa_wide
         }
         else
         {
-            throw std::invalid_argument("dense GFA names must start at zero or one");
+            node_name_mode = NodeNameMode::dense_numeric;
         }
+        dense_name_base = base;
+        trash_node_begin = std::numeric_limits<std::uint64_t>::max();
         std::vector<std::uint64_t>().swap(node_name_offsets);
         std::vector<char>().swap(node_name_bytes);
     }
@@ -1318,8 +1384,9 @@ namespace gfa_wide
                 checked_add(name_bytes, counts[range].name_bytes, "GFA names are too large");
         }
 
-        bool dense_zero_based = node_count != 0;
-        bool dense_one_based = node_count != 0;
+        bool dense_numeric = node_count != 0;
+        std::uint64_t dense_name_base = 0;
+        bool have_dense_name_base = false;
         for (std::size_t range = 0; range < ranges.size(); ++range)
         {
             if (counts[range].nodes == 0)
@@ -1328,22 +1395,35 @@ namespace gfa_wide
             if (!count.all_names_numeric || !count.numeric_names_are_consecutive ||
                 count.numeric_names != count.nodes)
             {
-                dense_zero_based = false;
-                dense_one_based = false;
+                dense_numeric = false;
                 break;
             }
             const std::uint64_t node_begin = node_starts[range];
-            dense_zero_based = dense_zero_based && count.first_numeric_name == node_begin;
-            dense_one_based = dense_one_based &&
-                              node_begin != std::numeric_limits<std::uint64_t>::max() &&
-                              count.first_numeric_name == node_begin + 1;
+            if (!have_dense_name_base)
+            {
+                if (count.first_numeric_name < node_begin)
+                {
+                    dense_numeric = false;
+                    break;
+                }
+                dense_name_base = count.first_numeric_name - node_begin;
+                have_dense_name_base = true;
+            }
+            else if (dense_name_base > std::numeric_limits<std::uint64_t>::max() - node_begin ||
+                     count.first_numeric_name != dense_name_base + node_begin)
+            {
+                dense_numeric = false;
+                break;
+            }
         }
 
         Graph graph;
         graph.nodes = node_count;
-        const NodeNameMode detected_name_mode = dense_zero_based  ? NodeNameMode::dense_zero_based
-                                                : dense_one_based ? NodeNameMode::dense_one_based
-                                                                  : NodeNameMode::stored;
+        const NodeNameMode detected_name_mode =
+            !dense_numeric         ? NodeNameMode::stored
+            : dense_name_base == 0 ? NodeNameMode::dense_zero_based
+            : dense_name_base == 1 ? NodeNameMode::dense_one_based
+                                   : NodeNameMode::dense_numeric;
         if (detected_name_mode == NodeNameMode::stored)
         {
             graph.node_name_offsets.resize(as_size(
@@ -1398,7 +1478,7 @@ namespace gfa_wide
             graph.node_name_offsets.back() = name_bytes;
         }
 
-        const NameResolver resolver(graph, detected_name_mode, threads);
+        const NameResolver resolver(graph, detected_name_mode, dense_name_base, threads);
         if (resolver.has_dense_numeric_names())
         {
             graph.set_dense_numeric_names(resolver.numeric_name_base());
@@ -1417,8 +1497,6 @@ namespace gfa_wide
                             if (line_end - line >= 2 && line[0] == 'L' && line[1] == '\t')
                             {
                                 const LinkFields fields = link_fields(line, line_end);
-                                if (is_padding_link(fields))
-                                    return;
                                 const std::size_t index = as_size(edge, "too many GFA links");
                                 graph.edges.source[index] = resolver.resolve(fields.source);
                                 graph.edges.target[index] = resolver.resolve(fields.target);
@@ -1459,7 +1537,7 @@ namespace gfa_wide
 
     std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads)
     {
-        constexpr std::uint64_t smallest_wide_gfa = ((std::uint64_t(1) << 32) * 4) - 1;
+        constexpr std::uint64_t smallest_wide_gfa = ((std::uint64_t(1) << 31) * 4) - 1;
 
         struct stat status
         {
@@ -1495,7 +1573,6 @@ namespace gfa_wide
     {
         validate_edge_columns(graph);
         const std::uint64_t nodes = graph.node_count();
-        const std::size_t node_size = as_size(nodes, "too many GFA segments");
         if (nodes == 0)
             return {};
 
@@ -1512,6 +1589,79 @@ namespace gfa_wide
                 }
             });
 
+        const std::size_t edge_size = graph.edges.source.size();
+        if (needs_wide_ids(nodes, graph.edge_count()) && graph.edge_count() <= nodes / 2u &&
+            edge_size <= std::numeric_limits<std::size_t>::max() / 2u)
+        {
+            std::vector<std::uint64_t> touched;
+            touched.reserve(edge_size * 2u);
+            for (std::size_t edge = 0; edge < edge_size; ++edge)
+            {
+                touched.push_back(graph.edges.source[edge]);
+                touched.push_back(graph.edges.target[edge]);
+            }
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            if (static_cast<std::uint64_t>(touched.size()) < nodes)
+            {
+                Graph compact;
+                compact.nodes = static_cast<std::uint64_t>(touched.size());
+                compact.edges.resize(edge_size, touched.empty() ? 0 : compact.nodes - 1);
+                parallel_ranges(
+                    edge_size, threads,
+                    [&](std::size_t begin, std::size_t end)
+                    {
+                        for (std::size_t edge = begin; edge < end; ++edge)
+                        {
+                            const auto source = std::lower_bound(touched.begin(), touched.end(),
+                                                                 graph.edges.source[edge]);
+                            const auto target = std::lower_bound(touched.begin(), touched.end(),
+                                                                 graph.edges.target[edge]);
+                            if (source == touched.end() || target == touched.end() ||
+                                *source != graph.edges.source[edge] ||
+                                *target != graph.edges.target[edge])
+                            {
+                                throw std::runtime_error("inconsistent sparse GFA mapping");
+                            }
+                            compact.edges.source[edge] =
+                                static_cast<std::uint64_t>(source - touched.begin());
+                            compact.edges.target[edge] =
+                                static_cast<std::uint64_t>(target - touched.begin());
+                            compact.edges.orientation[edge] = graph.edges.orientation[edge];
+                        }
+                    });
+                if (releasing_graph != nullptr)
+                    releasing_graph->edges.clear();
+                Partition partition = partition_connected_impl(compact, &compact, threads);
+                partition.isolated_components = nodes - static_cast<std::uint64_t>(touched.size());
+                for (auto &component : partition.components)
+                {
+                    component.root = touched[as_size(component.root, "invalid sparse GFA root")];
+                    component.identity_mapping = false;
+                }
+                if (partition.local_to_global_nodes.empty() && !touched.empty())
+                {
+                    partition.local_to_global_nodes = std::move(touched);
+                }
+                else
+                {
+                    parallel_ranges(
+                        partition.local_to_global_nodes.size(), threads,
+                        [&](std::size_t begin, std::size_t end)
+                        {
+                            for (std::size_t node = begin; node < end; ++node)
+                            {
+                                partition.local_to_global_nodes[node] =
+                                    touched[as_size(partition.local_to_global_nodes[node],
+                                                    "invalid sparse GFA node")];
+                            }
+                        });
+                }
+                return partition;
+            }
+        }
+
+        const std::size_t node_size = as_size(nodes, "too many GFA segments");
         ConcurrentDisjointSet sets(nodes, threads);
         parallel_ranges(graph.edges.source.size(), threads,
                         [&](std::size_t begin, std::size_t end)
@@ -1558,9 +1708,7 @@ namespace gfa_wide
             component.node_count = nodes;
             component.edge_begin = 0;
             component.edge_count = graph.edge_count();
-            component.uses_u32_local_ids =
-                nodes <= std::numeric_limits<std::uint32_t>::max() &&
-                graph.edge_count() <= std::numeric_limits<std::uint32_t>::max();
+            component.uses_u32_local_ids = !needs_wide_ids(nodes, graph.edge_count());
             component.identity_mapping = true;
             sets.clear();
             std::vector<std::uint64_t>().swap(component_by_root);
@@ -1719,20 +1867,19 @@ namespace gfa_wide
             count_by_component(graph.edges.source.size(), threads, edge_counts, component_for_edge);
 
             std::vector<std::uint64_t> edge_offsets(partition.components.size());
-            parallel_ranges(
-                partition.components.size(), threads,
-                [&](std::size_t begin, std::size_t end)
-                {
-                    for (std::size_t component = begin; component < end; ++component)
-                    {
-                        auto &range = partition.components[component];
-                        range.edge_count = edge_counts.load(component);
-                        range.uses_u32_local_ids =
-                            range.uses_u32_local_ids &&
-                            range.edge_count <= std::numeric_limits<std::uint32_t>::max();
-                        edge_offsets[component] = range.uses_u32_local_ids ? range.edge_count : 0;
-                    }
-                });
+            parallel_ranges(partition.components.size(), threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t component = begin; component < end; ++component)
+                                {
+                                    auto &range = partition.components[component];
+                                    range.edge_count = edge_counts.load(component);
+                                    range.uses_u32_local_ids =
+                                        !needs_wide_ids(range.node_count, range.edge_count);
+                                    edge_offsets[component] =
+                                        range.uses_u32_local_ids ? range.edge_count : 0;
+                                }
+                            });
             const std::uint64_t local_edges = parallel_exclusive_prefix(edge_offsets, threads);
             parallel_ranges(partition.components.size(), threads,
                             [&](std::size_t begin, std::size_t end)

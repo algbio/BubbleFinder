@@ -309,7 +309,8 @@ bool useCompactSnarlNameTables(const Context &C)
 {
     return C.bubbleType == Context::BubbleType::SNARL &&
            C.includeTrivial &&
-           C.spCompressMode == Context::SpCompressMode::MacroDirect;
+           C.spCompressMode == Context::SpCompressMode::MacroDirect &&
+           !C.blockShardContext;
 }
 
 bool useCompactSuperbubbleNameTables(const Context &C,
@@ -318,7 +319,8 @@ bool useCompactSuperbubbleNameTables(const Context &C,
 {
     if (C.bubbleType != Context::BubbleType::SPQR_TREE_ONLY ||
         C.outputPath.empty() ||
-        !spqr_index::detail::ends_with(C.outputPath, ".spqri")) {
+        !spqr_index::detail::ends_with_case_insensitive(
+            C.outputPath, ".spqri")) {
         return false;
     }
     if (!spqr_index::graph_profile_matches_oriented_double(C.spqrTreeView,
@@ -1739,15 +1741,6 @@ void readSpqrIndexGraph()
             "this index uses profile '" + view +
             "'. Use the original graph with --spqr-index, or rebuild the cache with a compatible --spqr-profile.");
     }
-    if (spqr_index::graph_profile_is_parallel_subdivided(view) &&
-        C.bubbleType == Context::BubbleType::SNARL &&
-        C.spCompressMode != Context::SpCompressMode::MacroDirect &&
-        C.spCompressMode != Context::SpCompressMode::Off) {
-        throw std::runtime_error(
-            ".spqr/.spqri endpoint-typed parallel-subdivided direct input is currently supported only by "
-            "the default snarls macro-direct mode or --sp-compress off.");
-    }
-
     const bool dropInputIndex =
         C.spqrIndex == nullptr &&
         loadOptions.graph_only;
@@ -1852,66 +1845,54 @@ void readSpqrIndexGraph()
 
 namespace {
 
-BiGraph parse_graph_input(const std::string& path, int threads) {
-    if (spqr_index::detail::ends_with(path, ".gbz")) {
+std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
+                                                 int threads,
+                                                 BiGraph& bg,
+                                                 bool is_gbz,
+                                                 Context::Compression compression) {
+    if (is_gbz) {
         const auto &C = ctx();
         const bool load_haplotypes =
             C.spqrHaplotypes &&
             C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
-            spqr_index::detail::ends_with(C.outputPath, ".spqri");
+            spqr_index::detail::ends_with_case_insensitive(
+                C.outputPath, ".spqri");
         logger::info("GBZ parser: reading '{}'", path);
         auto bg = GBZParser::parse_file(path, threads, load_haplotypes);
         logger::info("GBZ parser: {} segments, {} links", bg.n_nodes, bg.links.size());
-        return bg;
+        return std::nullopt;
     }
 
     logger::info("GFA parser: reading '{}'", path);
-    auto bg = GFAParser::parse_file(path, threads);
+    if (compression == Context::Compression::None) {
+        if (auto wide = gfa_wide::read_mmap_if_wide(path, threads)) {
+            logger::info("GFA parser: {} segments, {} links",
+                         wide->node_count(), wide->edge_count());
+            return wide;
+        }
+    } else if (compression == Context::Compression::Gzip) {
+        if (auto wide = gfa_wide::read_gzip_if_wide(path, threads)) {
+            logger::info("GFA parser: {} segments, {} links",
+                         wide->node_count(), wide->edge_count());
+            return wide;
+        }
+    }
+    bg = GFAParser::parse_file(path, threads);
     logger::info("GFA parser: {} segments, {} links", bg.n_nodes, bg.links.size());
-    return bg;
+    return std::nullopt;
 }
 
 }
 
-void readGFA()
+void buildGfaGraph(BiGraph& bg)
 {
     auto &C = ctx();
-    if (C.graphPath.empty())
-        throw std::runtime_error("GFA input needs -g <file>");
-
-    auto bg = parse_graph_input(C.graphPath, (int)C.threads);
-    C.inputHaplotypePaths.clear();
-    C.inputHaplotypeSteps.clear();
-    if (bg.n_nodes == 0) { logger::info("Empty graph"); return; }
-    if (!bg.haplotype_paths.empty()) {
-        C.inputHaplotypePaths.reserve(bg.haplotype_paths.size());
-        for (auto &path_rec : bg.haplotype_paths) {
-            InputHaplotypePath rec;
-            rec.name = std::move(path_rec.name);
-            rec.sample = std::move(path_rec.sample);
-            rec.locus = std::move(path_rec.locus);
-            rec.haplotype = path_rec.haplotype;
-            rec.phase_block = path_rec.phase_block;
-            rec.sense = path_rec.sense;
-            rec.step_begin = path_rec.step_begin;
-            rec.step_end = path_rec.step_end;
-            C.inputHaplotypePaths.push_back(std::move(rec));
-        }
-        C.inputHaplotypeSteps.reserve(bg.haplotype_steps.size());
-        for (const auto &step : bg.haplotype_steps) {
-            C.inputHaplotypeSteps.push_back({step.node, step.is_reverse});
-        }
-        std::vector<BiHaplotypePath>().swap(bg.haplotype_paths);
-        std::vector<BiHaplotypeStep>().swap(bg.haplotype_steps);
-    }
-
     switch (C.bubbleType) {
         case Context::BubbleType::ULTRABUBBLE:
             if (C.doubledUltrabubbles) {
                 buildSuperbubbleGraph(bg, false);
             } else {
                 buildUltrabubbleLightGraph(bg);
-                return;
             }
             break;
         case Context::BubbleType::SNARL:
@@ -1934,8 +1915,96 @@ void readGFA()
         default:
             break;
     }
+}
 
-    logger::info("spqr-rust graph built: {} nodes, {} edges", C.G.numberOfNodes(), C.G.numberOfEdges());
+void initializeGraphState()
+{
+    auto& C = ctx();
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
+        return;
+    }
+
+    C.isEntry = NodeArray<bool>(C.G, false);
+    C.isExit = NodeArray<bool>(C.G, false);
+    C.inDeg = NodeArray<int>(C.G, 0);
+    C.outDeg = NodeArray<int>(C.G, 0);
+    for (edge e : C.G.edges) {
+        C.outDeg[C.G.source(e)]++;
+        C.inDeg[C.G.target(e)]++;
+    }
+}
+
+static std::optional<gfa_wide::Graph> readGfaDynamic()
+{
+    auto &C = ctx();
+    if (C.graphPath.empty())
+        throw std::runtime_error("GFA input needs -g <file>");
+
+    C.inputHaplotypePaths.clear();
+    C.inputHaplotypeSteps.clear();
+    BiGraph bg;
+    const bool is_gbz =
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.gz") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.bgz") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.bz2") ||
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz.xz");
+    const bool materialize =
+        C.compression == Context::Compression::Bzip2 ||
+        C.compression == Context::Compression::Xz ||
+        (is_gbz && C.compression != Context::Compression::None);
+    std::string temporary_path;
+    const std::string* input_path = &C.graphPath;
+    Context::Compression compression = C.compression;
+    if (materialize) {
+        temporary_path = decompressInputToTempFile(C.graphPath, C.compression);
+        input_path = &temporary_path;
+        compression = Context::Compression::None;
+    }
+    struct RemoveTemporaryInput {
+        std::string* path;
+        ~RemoveTemporaryInput() { if (path != nullptr) std::remove(path->c_str()); }
+    } remove_temporary{temporary_path.empty() ? nullptr : &temporary_path};
+    if (auto wide = parse_graph_input(
+            *input_path, (int)C.threads, bg, is_gbz, compression)) {
+        return wide;
+    }
+    if (bg.n_nodes == 0) { logger::info("Empty graph"); return std::nullopt; }
+    if (!bg.haplotype_paths.empty()) {
+        C.inputHaplotypePaths.reserve(bg.haplotype_paths.size());
+        for (auto &path_rec : bg.haplotype_paths) {
+            InputHaplotypePath rec;
+            rec.name = std::move(path_rec.name);
+            rec.sample = std::move(path_rec.sample);
+            rec.locus = std::move(path_rec.locus);
+            rec.haplotype = path_rec.haplotype;
+            rec.phase_block = path_rec.phase_block;
+            rec.sense = path_rec.sense;
+            rec.step_begin = path_rec.step_begin;
+            rec.step_end = path_rec.step_end;
+            C.inputHaplotypePaths.push_back(std::move(rec));
+        }
+        C.inputHaplotypeSteps.reserve(bg.haplotype_steps.size());
+        for (const auto &step : bg.haplotype_steps) {
+            C.inputHaplotypeSteps.push_back({step.node, step.is_reverse});
+        }
+        std::vector<BiHaplotypePath>().swap(bg.haplotype_paths);
+        std::vector<BiHaplotypeStep>().swap(bg.haplotype_steps);
+    }
+
+    buildGfaGraph(bg);
+
+    if (C.bubbleType != Context::BubbleType::ULTRABUBBLE || C.doubledUltrabubbles) {
+        logger::info("spqr-rust graph built: {} nodes, {} edges", C.G.numberOfNodes(), C.G.numberOfEdges());
+    }
+    return std::nullopt;
+}
+
+void readGFA()
+{
+    if (readGfaDynamic()) {
+        throw std::runtime_error("wide graph input needs dynamic graph reading");
+    }
 }
 
 namespace {
@@ -1958,14 +2027,21 @@ namespace {
     std::string decompressToTempFile(const std::string &path,
                                      Context::Compression comp)
     {
-        char tmpl[] = "/tmp/bubblefinder_XXXXXX";
-        int fd = mkstemp(tmpl);
+        const char* configured_tmp = std::getenv("TMPDIR");
+        std::string pattern =
+            configured_tmp != nullptr && *configured_tmp != '\0'
+                ? configured_tmp : "/tmp";
+        if (!pattern.empty() && pattern.back() != '/') pattern.push_back('/');
+        pattern += "bubblefinder_XXXXXX";
+        std::vector<char> tmpl(pattern.begin(), pattern.end());
+        tmpl.push_back('\0');
+        int fd = mkstemp(tmpl.data());
         if (fd == -1) {
             throw std::runtime_error("mkstemp failed when creating temp file for decompression");
         }
         ::close(fd);
 
-        std::string tmpPath = tmpl;
+        std::string tmpPath = tmpl.data();
 
         std::string prog;
         switch (comp) {
@@ -2000,10 +2076,12 @@ namespace {
         }
 
         char buffer[1 << 16];
+        bool write_failed = false;
         while (true) {
             std::size_t n = std::fread(buffer, 1, sizeof(buffer), pipe);
-            if (n > 0) {
+            if (n > 0 && !write_failed) {
                 out.write(buffer, static_cast<std::streamsize>(n));
+                write_failed = !out;
             }
             if (std::ferror(pipe)) {
                 ::pclose(pipe);
@@ -2018,14 +2096,26 @@ namespace {
 
         int status = ::pclose(pipe);
         out.close();
+        write_failed = write_failed || !out;
         if (status != 0) {
             std::remove(tmpPath.c_str());
             throw std::runtime_error("Decompression command failed: " + cmd);
+        }
+        if (write_failed) {
+            std::remove(tmpPath.c_str());
+            throw std::runtime_error(
+                "Failed while writing temp file for decompression: " + tmpPath);
         }
 
         return tmpPath;
     }
 
+}
+
+std::string decompressInputToTempFile(const std::string& path,
+                                      Context::Compression compression)
+{
+    return decompressToTempFile(path, compression);
 }
 
 static bool tryLoadGraphDegreesFromSpqrIndex(
@@ -2156,7 +2246,7 @@ static bool tryLoadGraphDegreesFromSpqrIndex(
     return true;
 }
 
-void readGraph() {
+std::optional<gfa_wide::Graph> readGraphDynamic() {
     auto &C = ctx();
     TIME_BLOCK("Graph read");
 
@@ -2166,7 +2256,9 @@ void readGraph() {
     {
         readSpqrIndexGraph();
 
-        if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) return;
+        if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
+            return std::nullopt;
+        }
 
         C.isEntry = NodeArray<bool>(C.G, false);
         C.isExit= NodeArray<bool>(C.G, false);
@@ -2304,30 +2396,23 @@ void readGraph() {
             }
         }
 
-        return;
+        return std::nullopt;
     }
 
     if (C.inputFormat == Context::InputFormat::Gfa ||
         C.inputFormat == Context::InputFormat::GfaDirected)
     {
-        readGFA();
+        if (auto wide = readGfaDynamic()) return wide;
 
         if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
             logger::info("Graph read");
-            return;
+            return std::nullopt;
         }
 
-        C.isEntry = NodeArray<bool>(C.G, false);
-        C.isExit= NodeArray<bool>(C.G, false);
-        C.inDeg = NodeArray<int>(C.G, 0);
-        C.outDeg= NodeArray<int>(C.G, 0);
-        for (edge e : C.G.edges) {
-            C.outDeg[C.G.source(e)]++;
-            C.inDeg [C.G.target(e)]++;
-        }
+        initializeGraphState();
 
         logger::info("Graph read");
-        return;
+        return std::nullopt;
     }
 
     std::string originalPath = C.graphPath;
@@ -2358,15 +2443,16 @@ void readGraph() {
 
     if (usingTempFile) { C.graphPath = originalPath; std::remove(tempPath.c_str()); }
 
-    C.isEntry = NodeArray<bool>(C.G, false);
-    C.isExit= NodeArray<bool>(C.G, false);
-    C.inDeg = NodeArray<int>(C.G, 0);
-    C.outDeg= NodeArray<int>(C.G, 0);
-    for (edge e : C.G.edges) {
-        C.outDeg[C.G.source(e)]++;
-        C.inDeg [C.G.target(e)]++;
-    }
+    initializeGraphState();
     logger::info("Graph read");
+    return std::nullopt;
+}
+
+void readGraph()
+{
+    if (readGraphDynamic()) {
+        throw std::runtime_error("wide graph input needs dynamic graph reading");
+    }
 }
 
 
@@ -3331,6 +3417,12 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
 
 }
 
+std::vector<std::pair<std::string, std::string>> compactBubbleOutputChains(
+    std::vector<std::pair<std::string, std::string>> records)
+{
+    return compactStringPairChains(std::move(records));
+}
+
 std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
 {
     auto direct = C.node2name.find(v);
@@ -3601,13 +3693,16 @@ void appendUltrabubbleEndpoint(std::string &out,
 void writeUltrabubblesBuffered(
     std::ostream &out,
     const Context &C,
-    const std::vector<std::pair<std::uint32_t, std::uint32_t>> &pairs)
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> &pairs,
+    bool write_count)
 {
-    std::string header;
-    header.reserve(32);
-    appendUInt64Decimal(header, static_cast<std::uint64_t>(pairs.size()));
-    header.push_back('\n');
-    flushStringBuf(out, header);
+    if (write_count) {
+        std::string header;
+        header.reserve(32);
+        appendUInt64Decimal(header, static_cast<std::uint64_t>(pairs.size()));
+        header.push_back('\n');
+        flushStringBuf(out, header);
+    }
 
 #if defined(_OPENMP)
     const bool use_parallel_format = C.threads > 1 && pairs.size() > 100000;
@@ -3661,7 +3756,64 @@ void writeUltrabubblesBuffered(
     flushStringBuf(out, buf);
 }
 
-void writeSuperbubbles()
+class BidirectedBubblePairs
+{
+public:
+    using Pair = std::pair<std::string, std::string>;
+
+    void reserve(std::size_t count)
+    {
+        pairs_.reserve(count);
+        seen_.reserve(count);
+    }
+
+    void add(std::string first, std::string second)
+    {
+        Pair direct{first, second};
+        Pair mirror{flip(second), flip(first)};
+        Pair chosen = mirror < direct ? std::move(mirror) : std::move(direct);
+        chosen.first = flip(std::move(chosen.first));
+        if (chosen.second < chosen.first) std::swap(chosen.first, chosen.second);
+        strip(chosen.first);
+        strip(chosen.second);
+        if (chosen.first != chosen.second && seen_.insert(chosen).second) {
+            pairs_.push_back(std::move(chosen));
+        }
+    }
+
+    std::vector<Pair> take() { return std::move(pairs_); }
+
+private:
+    struct Hash {
+        std::size_t operator()(const Pair& value) const
+        {
+            const std::size_t first = std::hash<std::string>{}(value.first);
+            const std::size_t second = std::hash<std::string>{}(value.second);
+            return first ^ (second + 0x9e3779b97f4a7c15ull +
+                            (first << 6u) + (first >> 2u));
+        }
+    };
+
+    static std::string flip(std::string value)
+    {
+        if (!value.empty() && (value.back() == '+' || value.back() == '-')) {
+            value.back() = value.back() == '+' ? '-' : '+';
+        }
+        return value;
+    }
+
+    static void strip(std::string& value)
+    {
+        if (!value.empty() && (value.back() == '+' || value.back() == '-')) {
+            value.pop_back();
+        }
+    }
+
+    std::vector<Pair> pairs_;
+    std::unordered_set<Pair, Hash> seen_;
+};
+
+static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 {
     auto &C = ctx();
 
@@ -3672,53 +3824,20 @@ void writeSuperbubbles()
 
     if (C.bubbleType == Context::BubbleType::SNARL)
     {
+        if (!write_count) {
+            throw std::runtime_error("cannot append snarl records without their count");
+        }
         if (C.fastSnarlPairsEnabled)
         {
-            if (C.outputPath.empty())
-            {
-                writeFastSnarlPairs(std::cout, C);
-                if (!std::cout) {
-                    throw std::runtime_error("Error while writing snarls to standard output");
-                }
-            }
-            else
-            {
-                std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-                if (!out) {
-                    throw std::runtime_error("Failed to open output file '" +
-                                             C.outputPath + "' for writing");
-                }
-                writeFastSnarlPairs(out, C);
-                if (!out) {
-                    throw std::runtime_error("Error while writing snarls to output file '" +
-                                             C.outputPath + "'");
-                }
-            }
-            return;
+            writeFastSnarlPairs(out, C);
+            if (!out) throw std::runtime_error("Error while writing snarls");
+            return 0;
         }
 
         if (C.includeTrivial)
         {
-            if (C.outputPath.empty())
-            {
-                writeAllSnarls_buffered(std::cout, C.snarls);
-                if (!std::cout) {
-                    throw std::runtime_error("Error while writing snarls to standard output");
-                }
-            }
-            else
-            {
-                std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-                if (!out) {
-                    throw std::runtime_error("Failed to open output file '" +
-                                             C.outputPath + "' for writing");
-                }
-                writeAllSnarls_buffered(out, C.snarls);
-                if (!out) {
-                    throw std::runtime_error("Error while writing snarls to output file '" +
-                                             C.outputPath + "'");
-                }
-            }
+            writeAllSnarls_buffered(out, C.snarls);
+            if (!out) throw std::runtime_error("Error while writing snarls");
         }
         else
         {
@@ -3912,28 +4031,10 @@ void writeSuperbubbles()
                 }
             };
 
-            if (C.outputPath.empty())
-            {
-                writeStreamedOutput(std::cout);
-                if (!std::cout) {
-                    throw std::runtime_error("Error while writing snarls to standard output");
-                }
-            }
-            else
-            {
-                std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-                if (!out) {
-                    throw std::runtime_error("Failed to open output file '" +
-                                             C.outputPath + "' for writing");
-                }
-                writeStreamedOutput(out);
-                if (!out) {
-                    throw std::runtime_error("Error while writing snarls to output file '" +
-                                             C.outputPath + "'");
-                }
-            }
+            writeStreamedOutput(out);
+            if (!out) throw std::runtime_error("Error while writing snarls");
         }
-        return;
+        return 0;
     }
 
     if (C.bubbleType == Context::BubbleType::ULTRABUBBLE)
@@ -3946,60 +4047,15 @@ void writeSuperbubbles()
         const auto &output_pairs =
             C.compactOutputChains ? compact_pairs : C.ultrabubbleIncPacked;
 
-        if (C.outputPath.empty())
-        {
-            writeUltrabubblesBuffered(std::cout, C, output_pairs);
-            if (!std::cout)
-            {
-                throw std::runtime_error("Error while writing ultrabubbles to standard output");
-            }
-        }
-        else
-        {
-            std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-            if (!out)
-            {
-                throw std::runtime_error("Failed to open output file '" +
-                                         C.outputPath + "' for writing");
-            }
-            writeUltrabubblesBuffered(out, C, output_pairs);
-            if (!out)
-            {
-                throw std::runtime_error("Error while writing ultrabubbles to output file '" +
-                                         C.outputPath + "'");
-            }
-        }
-        return;
+        writeUltrabubblesBuffered(out, C, output_pairs, write_count);
+        if (!out) throw std::runtime_error("Error while writing ultrabubbles");
+        return static_cast<std::uint64_t>(output_pairs.size());
     }
 
-    if (C.outputPath.empty())
+    if (write_count && tryWriteDirectIndexedNumericSuperbubbles(out, C))
     {
-        if (tryWriteDirectIndexedNumericSuperbubbles(std::cout, C))
-        {
-            if (!std::cout)
-            {
-                throw std::runtime_error("Error while writing superbubbles to standard output");
-            }
-            return;
-        }
-    }
-    else
-    {
-        std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-        if (!out)
-        {
-            throw std::runtime_error("Failed to open output file '" +
-                                     C.outputPath + "' for writing");
-        }
-        if (tryWriteDirectIndexedNumericSuperbubbles(out, C))
-        {
-            if (!out)
-            {
-                throw std::runtime_error("Error while writing superbubbles to output file '" +
-                                         C.outputPath + "'");
-            }
-            return;
-        }
+        if (!out) throw std::runtime_error("Error while writing superbubbles");
+        return 0;
     }
 
     std::vector<std::pair<std::string, std::string>> res;
@@ -4016,71 +4072,13 @@ void writeSuperbubbles()
          orientedSuperbubbleSpqrInput) &&
         !C.directedSuperbubbles)
     {
-        auto has_orient = [](const std::string &s)
-        {
-            return !s.empty() && (s.back() == '+' || s.back() == '-');
-        };
-        auto flip_char = [](char c)
-        { return c == '+' ? '-' : (c == '-') ? '+' : c; };
-        auto invert = [&](std::string s)
-        {
-            if (has_orient(s))
-                s.back() = flip_char(s.back());
-            return s;
-        };
-        auto strip = [&](std::string s)
-        {
-            if (has_orient(s))
-                s.pop_back();
-            return s;
-        };
-
-        auto canonical_mirror_rep = [&](const std::string &x, const std::string &y)
-        {
-            std::string xA = x, yA = y;
-            std::string xB = invert(y), yB = invert(x);
-            if (std::tie(xB, yB) < std::tie(xA, yA))
-                return std::pair<std::string, std::string>{xB, yB};
-            return std::pair<std::string, std::string>{xA, yA};
-        };
-
-        auto transform_and_unorder = [&](const std::pair<std::string, std::string> &p)
-        {
-            std::string a = invert(p.first);
-            std::string b = p.second;
-            if (b < a)
-                std::swap(a, b);
-            return std::pair<std::string, std::string>{std::move(a), std::move(b)};
-        };
-
-        auto pair_hash2 = [](const std::pair<std::string, std::string> &pr) -> std::size_t
-        {
-            std::size_t h1 = std::hash<std::string>{}(pr.first);
-            std::size_t h2 = std::hash<std::string>{}(pr.second);
-            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-        };
-        std::unordered_set<std::pair<std::string, std::string>, decltype(pair_hash2)>
-            seen2(0, pair_hash2);
-
+        BidirectedBubblePairs pairs;
         for (auto &w : C.superbubbles)
         {
-            const std::string s = contextGraphNodeName(C, w.first);
-            const std::string t = contextGraphNodeName(C, w.second);
-
-            auto rep = canonical_mirror_rep(s, t);
-            auto fin = transform_and_unorder(rep);
-
-            fin.first = strip(fin.first);
-            fin.second = strip(fin.second);
-
-            if (fin.first != fin.second)
-            {
-                if (seen2.insert(fin).second)
-                {
-                    res.emplace_back(std::move(fin));
-                }
-            }
+            pairs.add(contextGraphNodeName(C, w.first),
+                      contextGraphNodeName(C, w.second));
         }
+        res = pairs.take();
     }
     else
     {
@@ -4093,36 +4091,92 @@ void writeSuperbubbles()
 
     if (C.compactOutputChains) res = compactStringPairChains(std::move(res));
 
-    if (C.outputPath.empty())
+    if (write_count) out << res.size() << "\n";
+    for (auto &p : res)
     {
-        std::cout << res.size() << "\n";
-        for (auto &p : res)
-        {
-            std::cout << p.first << " " << p.second << "\n";
+        out << p.first << " " << p.second << "\n";
+    }
+    if (!out) throw std::runtime_error("Error while writing superbubbles");
+    return static_cast<std::uint64_t>(res.size());
+}
+
+void writeSuperbubbles(std::ostream &out)
+{
+    writeSuperbubbles(out, true);
+}
+
+std::uint64_t writeBubbleRecords(std::ostream &out)
+{
+    return writeSuperbubbles(out, false);
+}
+
+std::uint64_t writeWideBubbleRecords(std::ostream &out,
+                                     const gfa_wide::Graph &graph,
+                                     std::vector<WideBubbleRecord> records,
+                                     WideBubbleOutput output_kind)
+{
+    auto endpoint_name = [&](WideBubbleEndpoint endpoint, bool with_sign) {
+        if (endpoint.node >= graph.node_count()) {
+            throw std::runtime_error("wide bubble endpoint is out of range");
         }
-        if (!std::cout)
-        {
-            throw std::runtime_error("Error while writing superbubbles to standard output");
+        const bool oriented = output_kind == WideBubbleOutput::OrientedDirected ||
+                              output_kind == WideBubbleOutput::OrientedBidirected;
+        std::string name = oriented
+            ? graph.oriented_node_name_string(endpoint.node)
+            : graph.node_name_string(endpoint.node);
+        if (with_sign) name.push_back(endpoint.plus ? '+' : '-');
+        return name;
+    };
+
+    std::vector<std::pair<std::string, std::string>> result;
+    const bool oriented = output_kind == WideBubbleOutput::OrientedDirected ||
+                          output_kind == WideBubbleOutput::OrientedBidirected;
+    if (output_kind == WideBubbleOutput::Bidirected ||
+        output_kind == WideBubbleOutput::OrientedBidirected) {
+        BidirectedBubblePairs pairs;
+        pairs.reserve(records.size());
+        for (const auto &record : records) {
+            pairs.add(endpoint_name(record.first, !oriented),
+                      endpoint_name(record.second, !oriented));
+        }
+        result = pairs.take();
+    } else {
+        result.reserve(records.size());
+        for (const auto &record : records) {
+            result.emplace_back(endpoint_name(record.first, !oriented),
+                                endpoint_name(record.second, !oriented));
         }
     }
-    else
-    {
-        std::ofstream out(C.outputPath);
-        if (!out)
-        {
-            throw std::runtime_error("Failed to open output file '" +
-                                     C.outputPath + "' for writing");
-        }
-        out << res.size() << "\n";
-        for (auto &p : res)
-        {
-            out << p.first << " " << p.second << "\n";
-        }
-        if (!out)
-        {
-            throw std::runtime_error("Error while writing superbubbles to output file '" +
-                                     C.outputPath + "'");
-        }
+
+    if (ctx().compactOutputChains) {
+        result = compactStringPairChains(std::move(result));
+    }
+
+    for (const auto &record : result) {
+        out << record.first << ' ' << record.second << '\n';
+    }
+    if (!out) throw std::runtime_error("Error while writing wide bubbles");
+    return static_cast<std::uint64_t>(result.size());
+}
+
+void writeSuperbubbles()
+{
+    auto &C = ctx();
+    if (C.outputPath.empty()) {
+        writeSuperbubbles(std::cout);
+        return;
+    }
+
+    std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
+    if (!out) {
+        throw std::runtime_error("Failed to open output file '" +
+                                 C.outputPath + "' for writing");
+    }
+    writeSuperbubbles(out);
+    out.close();
+    if (!out) {
+        throw std::runtime_error("Failed to finish output file '" +
+                                 C.outputPath + "'");
     }
 }
 

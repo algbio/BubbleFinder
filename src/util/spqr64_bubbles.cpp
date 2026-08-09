@@ -2,8 +2,10 @@
 // needs. Same search as spqr_bubbles.cpp, kept apart so that normal blocks keep their smaller 32 bit ids.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <iterator>
 #include <limits>
@@ -19,8 +21,1893 @@
 #include <utility>
 #include <vector>
 
-#include "spqr64_bubbles.hpp"
-#include "util/thread_group.hpp"
+#include "sp_compress.h"
+#include "spqr_tree.h"
+#include "util/spqr64_bubbles.hpp"
+#include "util/safe_files.hpp"
+
+// Keeps a Rust SPQR tree with 64 bit ids alive and gives direct access to its columns
+namespace spqr_index
+{
+
+    class WideSpCompressView
+    {
+        struct HandleDeleter
+        {
+            void operator()(SpCompressHandle *handle) const noexcept { sp_compress_free(handle); }
+        };
+
+        using Handle = std::unique_ptr<SpCompressHandle, HandleDeleter>;
+
+      public:
+        struct CoreColumns
+        {
+            std::uint64_t root = SPQR_INVALID_U64;
+            std::uint64_t tree_nodes = 0;
+            std::uint64_t children = 0;
+            std::uint64_t skeleton_edges = 0;
+            std::uint64_t node_mapping = 0;
+            const std::uint8_t *node_types = nullptr;
+            const std::uint64_t *node_parents = nullptr;
+            const std::uint64_t *children_offsets = nullptr;
+            const std::uint64_t *child_nodes = nullptr;
+            const std::uint64_t *skeleton_offsets = nullptr;
+            const SkeletonEdge64 *skeleton = nullptr;
+            const std::uint64_t *node_mapping_offsets = nullptr;
+            const std::uint64_t *node_mapping_values = nullptr;
+            const std::uint64_t *skeleton_num_nodes = nullptr;
+        };
+
+        explicit WideSpCompressView(SpCompressHandle *handle) : handle_(handle)
+        {
+            if (!handle_)
+                throw std::invalid_argument("missing wide SP-compression handle");
+            if (sp_compress_success(handle_.get()) == 0)
+            {
+                throw std::runtime_error("wide SP-compression failed");
+            }
+
+            view_ = sp_compress_get_tree_u64(handle_.get());
+            validate_view();
+            core_tree_ = sp_compress_get_core_spqr_u64(handle_.get());
+            core_node_inv_ = sp_compress_core_node_inv_u64(handle_.get(), &core_node_inv_size_);
+
+            if (core_tree_ == nullptr)
+            {
+                if ((view_.core_edges_len != 0 && view_.stats.fully_sp_reducible == 0) ||
+                    core_node_inv_size_ != 0)
+                {
+                    throw std::runtime_error("missing wide core SPQR tree");
+                }
+                return;
+            }
+            if (core_node_inv_size_ != view_.core_nodes_len ||
+                missing(core_node_inv_, core_node_inv_size_))
+            {
+                throw std::runtime_error("invalid wide core node mapping");
+            }
+            load_core_columns();
+        }
+
+        WideSpCompressView(WideSpCompressView &&) noexcept = default;
+        WideSpCompressView &operator=(WideSpCompressView &&) noexcept = default;
+        WideSpCompressView(const WideSpCompressView &) = delete;
+        WideSpCompressView &operator=(const WideSpCompressView &) = delete;
+
+        const SpCompressTreeView64 &view() const noexcept { return view_; }
+        const SpqrTree64 *core_tree() const noexcept { return core_tree_; }
+        const std::uint64_t *core_node_inv() const noexcept { return core_node_inv_; }
+        std::uint64_t core_node_inv_size() const noexcept { return core_node_inv_size_; }
+        const CoreColumns &core_columns() const noexcept { return core_; }
+
+      private:
+        static bool missing(const void *data, std::uint64_t size) noexcept
+        {
+            return size != 0 && data == nullptr;
+        }
+
+        void validate_view() const
+        {
+            if (missing(view_.macros_ptr, view_.macros_len) ||
+                missing(view_.children_ptr, view_.children_len) ||
+                missing(view_.core_edges_ptr, view_.core_edges_len) ||
+                missing(view_.core_nodes_ptr, view_.core_nodes_len) ||
+                missing(view_.input_endpoints_ptr, view_.input_endpoints_len) ||
+                view_.stats.macro_count != view_.macros_len ||
+                view_.stats.core_nodes != view_.core_nodes_len ||
+                view_.stats.core_edges_count != view_.core_edges_len)
+            {
+                throw std::runtime_error("invalid wide SP-compression view");
+            }
+        }
+
+        void load_core_columns()
+        {
+            spqr_tree_get_sizes_u64(core_tree_, &core_.tree_nodes, &core_.children,
+                                    &core_.skeleton_edges);
+            core_.root = spqr_tree_root_u64(core_tree_);
+            core_.node_types = spqr_tree_node_types_raw_u64(core_tree_);
+            core_.node_parents = spqr_tree_node_parents_raw_u64(core_tree_);
+            core_.children_offsets = spqr_tree_children_offsets_raw_u64(core_tree_);
+
+            std::uint64_t children = 0;
+            core_.child_nodes = spqr_tree_children_raw_u64(core_tree_, &children);
+            core_.skeleton_offsets = spqr_tree_skeleton_offsets_raw_u64(core_tree_);
+            std::uint64_t skeleton_edges = 0;
+            core_.skeleton = spqr_tree_skeleton_edges_raw_u64(core_tree_, &skeleton_edges);
+            spqr_tree_node_mapping_raw_u64(core_tree_, &core_.node_mapping_offsets,
+                                           &core_.node_mapping_values, &core_.node_mapping);
+            core_.skeleton_num_nodes = spqr_tree_skeleton_num_nodes_raw_u64(core_tree_);
+
+            if (children != core_.children || skeleton_edges != core_.skeleton_edges)
+            {
+                throw std::runtime_error("invalid wide core SPQR column lengths");
+            }
+            validate_core_columns();
+        }
+
+        void validate_core_columns() const
+        {
+            if (core_.tree_nodes == std::numeric_limits<std::uint64_t>::max() ||
+                core_.children_offsets == nullptr || core_.skeleton_offsets == nullptr ||
+                core_.node_mapping_offsets == nullptr ||
+                missing(core_.node_types, core_.tree_nodes) ||
+                missing(core_.node_parents, core_.tree_nodes) ||
+                missing(core_.skeleton_num_nodes, core_.tree_nodes) ||
+                missing(core_.child_nodes, core_.children) ||
+                missing(core_.skeleton, core_.skeleton_edges) ||
+                missing(core_.node_mapping_values, core_.node_mapping))
+            {
+                throw std::runtime_error("incomplete wide core SPQR columns");
+            }
+
+            if ((core_.tree_nodes == 0 && core_.root != SPQR_INVALID_U64) ||
+                (core_.tree_nodes != 0 && (core_.root >= core_.tree_nodes ||
+                                           core_.node_parents[core_.root] != SPQR_INVALID_U64 ||
+                                           core_.node_types[core_.root] > SPQR_NODE_TYPE_R)))
+            {
+                throw std::runtime_error("invalid wide core SPQR root");
+            }
+
+            if (core_.children_offsets[0] != 0 ||
+                core_.children_offsets[core_.tree_nodes] != core_.children ||
+                core_.skeleton_offsets[0] != 0 ||
+                core_.skeleton_offsets[core_.tree_nodes] != core_.skeleton_edges ||
+                core_.node_mapping_offsets[0] != 0 ||
+                core_.node_mapping_offsets[core_.tree_nodes] != core_.node_mapping)
+            {
+                throw std::runtime_error("invalid wide core SPQR column bounds");
+            }
+        }
+
+        Handle handle_{nullptr};
+        SpCompressTreeView64 view_{};
+        const SpqrTree64 *core_tree_ = nullptr;
+        const std::uint64_t *core_node_inv_ = nullptr;
+        std::uint64_t core_node_inv_size_ = 0;
+        CoreColumns core_{};
+    };
+
+}
+
+// Weak superbubble solver for graphs with 64 bit ids. The normal 32 bit solver is in main.cpp
+namespace wide_weak_superbubbles
+{
+
+    DegreeTable::DegreeTable(std::size_t nodes) : values_(nodes, 0) {}
+
+    void DegreeTable::add(std::uint64_t node)
+    {
+        if (node >= values_.size())
+        {
+            throw std::out_of_range("wide degree node");
+        }
+        auto &value = values_[static_cast<std::size_t>(node)];
+        if (value != std::numeric_limits<std::uint8_t>::max())
+        {
+            ++value;
+        }
+        else
+        {
+            ++overflow_[node];
+        }
+    }
+
+    std::uint64_t DegreeTable::get(std::uint64_t node) const
+    {
+        if (node >= values_.size())
+        {
+            throw std::out_of_range("wide degree node");
+        }
+        const auto value = values_[static_cast<std::size_t>(node)];
+        if (value != std::numeric_limits<std::uint8_t>::max())
+        {
+            return value;
+        }
+        const auto found = overflow_.find(node);
+        return static_cast<std::uint64_t>(value) + (found == overflow_.end() ? 0 : found->second);
+    }
+
+    std::uint64_t Input::selected_node_count() const noexcept
+    {
+        return block_nodes == nullptr ? node_count : block_node_end - block_node_begin;
+    }
+
+    std::uint64_t Input::node_id(std::uint64_t position) const noexcept
+    {
+        return block_nodes == nullptr
+                   ? position
+                   : (*block_nodes)[static_cast<std::size_t>(block_node_begin + position)];
+    }
+
+    std::uint64_t Input::edge_count() const noexcept
+    {
+        return block_edges == nullptr ? (source == nullptr ? 0 : source->size())
+                                      : block_edge_end - block_edge_begin;
+    }
+
+    std::uint64_t Input::edge_id(std::uint64_t position) const noexcept
+    {
+        return block_edges == nullptr
+                   ? position
+                   : (*block_edges)[static_cast<std::size_t>(block_edge_begin + position)];
+    }
+
+    std::uint64_t Input::source_at(std::uint64_t edge) const noexcept
+    {
+        return (*source)[static_cast<std::size_t>(edge)];
+    }
+
+    std::uint64_t Input::target_at(std::uint64_t edge) const noexcept
+    {
+        return (*target)[static_cast<std::size_t>(edge)];
+    }
+
+    namespace
+    {
+
+        using Id = std::uint64_t;
+        using Count = std::uint32_t;
+
+        constexpr Id invalid = std::numeric_limits<Id>::max();
+        constexpr Count max_count = static_cast<Count>(std::numeric_limits<int>::max());
+
+        std::size_t checked_size(Id value, const char *what)
+        {
+            if (value > std::numeric_limits<std::size_t>::max())
+            {
+                throw std::overflow_error(what);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        Count clamp_count(std::uint64_t value) noexcept
+        {
+            return value >= max_count ? max_count : static_cast<Count>(value);
+        }
+
+        Count add_count(Count left, Count right) noexcept
+        {
+            return max_count - left < right ? max_count : static_cast<Count>(left + right);
+        }
+
+        Count subtract_count(Count left, Count right) noexcept
+        {
+            return left < right ? 0 : static_cast<Count>(left - right);
+        }
+
+        struct State
+        {
+            Id source = invalid;
+            Id sink = invalid;
+            Count local_out_source = 0;
+            Count local_in_sink = 0;
+            Count local_out_sink = 0;
+            Count local_in_source = 0;
+            bool global_source_sink = false;
+            bool direct_forward = false;
+            bool direct_reverse = false;
+            bool leakage = false;
+            bool acyclic = true;
+
+            int direction() const noexcept
+            {
+                if (acyclic && !global_source_sink && local_out_source != 0 && local_in_sink != 0)
+                {
+                    return 1;
+                }
+                if (acyclic && !global_source_sink && local_out_sink != 0 && local_in_source != 0)
+                {
+                    return -1;
+                }
+                return 0;
+            }
+        };
+
+        struct EndpointDegree
+        {
+            Id first = invalid;
+            Id second = invalid;
+            Count out_first = 0;
+            Count in_first = 0;
+            Count out_second = 0;
+            Count in_second = 0;
+        };
+
+        class Kernel
+        {
+          public:
+            explicit Kernel(const Input &input) : input_(input) {}
+
+            Result run()
+            {
+                validate_input();
+                build_compression();
+                compute_macro_states();
+                if (view_->core_tree() == nullptr || view_->core_columns().tree_nodes == 0)
+                {
+                    collect_macro_candidates();
+                    return std::move(result_);
+                }
+                build_core_context();
+                compute_core_states();
+                collect_core_candidates();
+                return std::move(result_);
+            }
+
+          private:
+            struct CoreContext
+            {
+                const spqr_index::WideSpCompressView::CoreColumns *columns = nullptr;
+                const Id *inverse = nullptr;
+                Id inverse_size = 0;
+                std::vector<Id> postorder;
+            };
+
+            struct NodeState
+            {
+                Id last_cycle = invalid;
+                Id last_source_sink = invalid;
+                Id last_leakage = invalid;
+                std::uint8_t cycles = 0;
+                std::uint8_t source_sinks = 0;
+                std::uint8_t leakages = 0;
+            };
+
+            struct Branch
+            {
+                enum class Kind : std::uint8_t
+                {
+                    none,
+                    tree,
+                    macro
+                };
+                Kind kind = Kind::none;
+                Id id = invalid;
+            };
+
+            struct CoreRef
+            {
+                Id other = invalid;
+                State *update = nullptr;
+                const State *opposite = nullptr;
+                Id source = invalid;
+                Id sink = invalid;
+                Id forward_edge = invalid;
+            };
+
+            struct FlatGraph
+            {
+                Id nodes = 0;
+                std::vector<Id> source;
+                std::vector<Id> target;
+                std::vector<Id> next;
+                std::vector<Id> head;
+                std::vector<Id> indegree;
+                std::vector<Id> queue;
+
+                void reset(Id node_count, Id edge_reserve)
+                {
+                    nodes = node_count;
+                    source.clear();
+                    target.clear();
+                    const std::size_t edges = checked_size(edge_reserve, "wide core edge count");
+                    if (source.capacity() < edges)
+                        source.reserve(edges);
+                    if (target.capacity() < edges)
+                        target.reserve(edges);
+                    const std::size_t n = checked_size(nodes, "wide core node count");
+                    if (head.size() < n)
+                        head.resize(n);
+                    if (indegree.size() < n)
+                        indegree.resize(n);
+                    if (queue.size() < n)
+                        queue.resize(n);
+                }
+
+                Id add_edge(Id from, Id to)
+                {
+                    const Id edge = source.size();
+                    source.push_back(from);
+                    target.push_back(to);
+                    return edge;
+                }
+
+                bool is_acyclic(Id skipped = invalid)
+                {
+                    const std::size_t n = checked_size(nodes, "wide core node count");
+                    const std::size_t edges = source.size();
+                    if (next.size() < edges)
+                        next.resize(edges);
+                    std::fill_n(head.begin(), n, invalid);
+                    std::fill_n(indegree.begin(), n, 0);
+                    for (std::size_t i = 0; i < edges; ++i)
+                    {
+                        if (i == skipped)
+                            continue;
+                        const std::size_t from = checked_size(source[i], "wide core edge source");
+                        const std::size_t to = checked_size(target[i], "wide core edge target");
+                        next[i] = head[from];
+                        head[from] = i;
+                        ++indegree[to];
+                    }
+                    std::size_t first = 0;
+                    std::size_t last = 0;
+                    for (std::size_t node = 0; node < n; ++node)
+                    {
+                        if (indegree[node] == 0)
+                            queue[last++] = node;
+                    }
+                    while (first < last)
+                    {
+                        const Id node = queue[first++];
+                        for (Id edge = head[checked_size(node, "wide core node")]; edge != invalid;
+                             edge = next[checked_size(edge, "wide core edge")])
+                        {
+                            Id &degree =
+                                indegree[checked_size(target[checked_size(edge, "wide core edge")],
+                                                      "wide core edge target")];
+                            if (--degree == 0)
+                                queue[last++] = target[checked_size(edge, "wide core edge")];
+                        }
+                    }
+                    return last == n;
+                }
+            };
+
+            void validate_input() const
+            {
+                if (input_.node_count == 0 || input_.source == nullptr ||
+                    input_.target == nullptr || input_.global_in == nullptr ||
+                    input_.global_out == nullptr)
+                {
+                    throw std::invalid_argument("incomplete wide weak-SPQR input");
+                }
+                if (input_.source->size() != input_.target->size())
+                {
+                    throw std::invalid_argument("wide weak-SPQR edge columns differ in size");
+                }
+                if (input_.block_edges != nullptr &&
+                    (input_.block_edge_end < input_.block_edge_begin ||
+                     input_.block_edge_end > input_.block_edges->length))
+                {
+                    throw std::invalid_argument("invalid wide weak-SPQR edge selection");
+                }
+                if (input_.block_nodes != nullptr &&
+                    (input_.block_node_end < input_.block_node_begin ||
+                     input_.block_node_end > input_.block_nodes->length))
+                {
+                    throw std::invalid_argument("invalid wide weak-SPQR node selection");
+                }
+                checked_size(input_.node_count, "too many wide weak-SPQR nodes");
+                checked_size(input_.selected_node_count(), "too many wide weak-SPQR block nodes");
+                checked_size(input_.edge_count(), "too many wide weak-SPQR edges");
+            }
+
+            void add_local_degree(Id node, unsigned direction)
+            {
+                const std::size_t index = checked_size(node, "wide weak-SPQR edge endpoint");
+                std::uint8_t &packed = degree_bytes_[index];
+                const unsigned shift = direction * 4;
+                const std::uint8_t value = static_cast<std::uint8_t>((packed >> shift) & 15u);
+                if (value != 15)
+                {
+                    packed = static_cast<std::uint8_t>(packed + (1u << shift));
+                }
+                else
+                {
+                    ++degree_overflow_[node][direction];
+                }
+            }
+
+            Id local_degree(Id node, unsigned direction) const
+            {
+                const std::uint8_t packed =
+                    degree_bytes_[checked_size(node, "wide weak-SPQR degree node")];
+                Id value = (packed >> (direction * 4)) & 15u;
+                if (value == 15)
+                {
+                    const auto found = degree_overflow_.find(node);
+                    if (found != degree_overflow_.end())
+                        value += found->second[direction];
+                }
+                return value;
+            }
+
+            Id global_degree(Id node, unsigned direction) const
+            {
+                return direction == 0 ? input_.global_in->get(node) : input_.global_out->get(node);
+            }
+
+            bool whole_block_candidate(Id source, Id sink, Id back_count, Id unbalanced)
+            {
+                if (source == invalid || sink == invalid || source == sink)
+                    return false;
+                const bool source_balanced = local_degree(source, 0) == global_degree(source, 0) &&
+                                             local_degree(source, 1) == global_degree(source, 1);
+                const bool sink_balanced = local_degree(sink, 0) == global_degree(sink, 0) &&
+                                           local_degree(sink, 1) == global_degree(sink, 1);
+                if (unbalanced !=
+                    static_cast<Id>(!source_balanced) + static_cast<Id>(!sink_balanced))
+                {
+                    return false;
+                }
+                if (local_degree(source, 0) != back_count ||
+                    local_degree(source, 1) != global_degree(source, 1) ||
+                    local_degree(sink, 1) != back_count ||
+                    local_degree(sink, 0) != global_degree(sink, 0))
+                {
+                    return false;
+                }
+                result_.bubbles.emplace_back(source, sink);
+                result_.risky.emplace_back(source, sink);
+                return true;
+            }
+
+            void collect_whole_block_candidate()
+            {
+                Id source = invalid;
+                Id sink = invalid;
+                Id unbalanced = 0;
+                for (Id position = 0; position < input_.selected_node_count(); ++position)
+                {
+                    const Id node = input_.node_id(position);
+                    if (node >= input_.node_count)
+                    {
+                        throw std::runtime_error("wide weak-SPQR block node is out of range");
+                    }
+                    const Id local_in = local_degree(node, 0);
+                    const Id local_out = local_degree(node, 1);
+                    if (local_in == 0 && local_out == 0)
+                        continue;
+                    const Id global_in_value = global_degree(node, 0);
+                    const Id global_out_value = global_degree(node, 1);
+                    if (local_in != global_in_value || local_out != global_out_value)
+                        ++unbalanced;
+                    const bool is_source = local_in == 0 && local_out == global_out_value;
+                    const bool is_sink = local_out == 0 && local_in == global_in_value;
+                    if (is_source != is_sink)
+                    {
+                        Id &endpoint = is_source ? source : sink;
+                        if (endpoint != invalid)
+                            endpoint = input_.node_count;
+                        else
+                            endpoint = node;
+                    }
+                }
+                if (source < input_.node_count && sink < input_.node_count &&
+                    whole_block_candidate(source, sink, 0, unbalanced))
+                {
+                    return;
+                }
+                for (Id position = 0; position < input_.edge_count(); ++position)
+                {
+                    const Id edge = input_.edge_id(position);
+                    const Id reverse_source = edge_target(edge);
+                    const Id reverse_sink = edge_source(edge);
+                    if (local_degree(reverse_source, 0) == 1 &&
+                        local_degree(reverse_sink, 1) == 1 &&
+                        whole_block_candidate(reverse_source, reverse_sink, 1, unbalanced))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            void build_compression()
+            {
+                const std::size_t nodes =
+                    checked_size(input_.node_count, "too many wide weak-SPQR nodes");
+                degree_bytes_.reset(static_cast<std::uint8_t *>(std::calloc(nodes, 1)));
+                if (degree_bytes_ == nullptr)
+                    throw std::bad_alloc();
+                for (Id position = 0; position < input_.edge_count(); ++position)
+                {
+                    const Id edge = input_.edge_id(position);
+                    if (edge >= input_.source->size())
+                    {
+                        throw std::runtime_error("wide weak-SPQR edge is out of range");
+                    }
+                    const Id source = edge_source(edge);
+                    const Id target = edge_target(edge);
+                    if (source >= input_.node_count || target >= input_.node_count)
+                    {
+                        throw std::runtime_error("wide weak-SPQR endpoint is out of range");
+                    }
+                    add_local_degree(source, 1);
+                    add_local_degree(target, 0);
+                    if (source == target)
+                        forced_anchors_.push_back(source);
+                }
+                collect_whole_block_candidate();
+
+                bool has_anchor = false;
+                for (Id position = 0; position < input_.selected_node_count(); ++position)
+                {
+                    const Id node = input_.node_id(position);
+                    const Id degree = local_degree(node, 0) + local_degree(node, 1);
+                    degree_bytes_[static_cast<std::size_t>(node)] = degree == 2 ? 1 : 0;
+                    if (degree != 0 && degree != 2)
+                        has_anchor = true;
+                }
+                for (const Id node : forced_anchors_)
+                {
+                    degree_bytes_[checked_size(node, "wide weak-SPQR loop node")] = 0;
+                    has_anchor = true;
+                }
+                std::vector<Id>().swap(forced_anchors_);
+                if (!has_anchor && input_.edge_count() != 0)
+                {
+                    degree_bytes_[checked_size(edge_source(input_.edge_id(0)),
+                                               "wide weak-SPQR anchor")] = 0;
+                }
+                std::unordered_map<Id, std::array<Id, 2>>().swap(degree_overflow_);
+
+                SpCompressHandle *handle = nullptr;
+                const Id edges = input_.edge_count();
+                SpCompressEdgeSelection selection{};
+                if (input_.block_edges != nullptr)
+                {
+                    selection.packed_u40_low_ptr = input_.block_edges->low;
+                    selection.packed_u40_high_ptr = input_.block_edges->high;
+                    selection.packed_u64_ptr = input_.block_edges->values;
+                    selection.identity_prefix_len = input_.block_edges->identity_prefix;
+                    selection.total_len = input_.block_edges->length;
+                    selection.begin = input_.block_edge_begin;
+                    selection.count = edges;
+                }
+                if (input_.source->uses_u64())
+                {
+                    handle = input_.block_edges == nullptr
+                                 ? sp_compress_indexed_ffi_u64(
+                                       input_.node_count, input_.source->u64_data(),
+                                       input_.target->u64_data(), edges, degree_bytes_.get(),
+                                       input_.node_count, 1)
+                                 : sp_compress_indexed_subset_ffi_u64(
+                                       input_.node_count, input_.source->u64_data(),
+                                       input_.target->u64_data(), input_.source->size(), &selection,
+                                       degree_bytes_.get(), input_.node_count, 1);
+                }
+                else
+                {
+                    handle = input_.block_edges == nullptr
+                                 ? sp_compress_indexed_ffi_u40(
+                                       input_.node_count, input_.source->low_data(),
+                                       input_.target->low_data(), input_.source->high_data(),
+                                       input_.target->high_data(), edges, degree_bytes_.get(),
+                                       input_.node_count, 1)
+                                 : sp_compress_indexed_subset_ffi_u40(
+                                       input_.node_count, input_.source->low_data(),
+                                       input_.target->low_data(), input_.source->high_data(),
+                                       input_.target->high_data(), input_.source->size(),
+                                       &selection, degree_bytes_.get(), input_.node_count, 1);
+                }
+                view_.emplace(handle);
+                degree_bytes_.reset();
+            }
+
+            Count global_in(Id node) const { return clamp_count(input_.global_in->get(node)); }
+
+            Count global_out(Id node) const { return clamp_count(input_.global_out->get(node)); }
+
+            Id edge_source(Id edge) const noexcept { return input_.source_at(edge); }
+            Id edge_target(Id edge) const noexcept { return input_.target_at(edge); }
+
+            static bool is_macro(Id child) noexcept { return SP_COMPRESS_CHILD_IS_MACRO64(child); }
+
+            static Id macro_id(Id child) noexcept { return SP_COMPRESS_CHILD_AS_MACRO64(child); }
+
+            static Id edge_id(Id child) noexcept { return SP_COMPRESS_CHILD_AS_EDGE64(child); }
+
+            static void reset_state(State &state, Id source, Id sink)
+            {
+                state = State{};
+                state.source = source;
+                state.sink = sink;
+            }
+
+            static void merge_state(State &state, const State &sub)
+            {
+                if (sub.source == state.source)
+                {
+                    state.local_out_source =
+                        add_count(state.local_out_source, sub.local_out_source);
+                    state.local_in_source = add_count(state.local_in_source, sub.local_in_source);
+                }
+                else if (sub.sink == state.source)
+                {
+                    state.local_out_source = add_count(state.local_out_source, sub.local_out_sink);
+                    state.local_in_source = add_count(state.local_in_source, sub.local_in_sink);
+                }
+                if (sub.source == state.sink)
+                {
+                    state.local_out_sink = add_count(state.local_out_sink, sub.local_out_source);
+                    state.local_in_sink = add_count(state.local_in_sink, sub.local_in_source);
+                }
+                else if (sub.sink == state.sink)
+                {
+                    state.local_out_sink = add_count(state.local_out_sink, sub.local_out_sink);
+                    state.local_in_sink = add_count(state.local_in_sink, sub.local_in_sink);
+                }
+                if (sub.source == state.source && sub.sink == state.sink)
+                {
+                    state.direct_forward = state.direct_forward || sub.direct_forward;
+                    state.direct_reverse = state.direct_reverse || sub.direct_reverse;
+                }
+                else if (sub.source == state.sink && sub.sink == state.source)
+                {
+                    state.direct_forward = state.direct_forward || sub.direct_reverse;
+                    state.direct_reverse = state.direct_reverse || sub.direct_forward;
+                }
+                state.acyclic = state.acyclic && sub.acyclic;
+                state.global_source_sink = state.global_source_sink || sub.global_source_sink;
+                state.leakage = state.leakage || sub.leakage;
+            }
+
+            void add_edge_to_state(State &state, Id edge) const
+            {
+                const Id source = edge_source(edge);
+                const Id sink = edge_target(edge);
+                if (source == state.source)
+                    state.local_out_source = add_count(state.local_out_source, 1);
+                if (sink == state.source)
+                    state.local_in_source = add_count(state.local_in_source, 1);
+                if (source == state.sink)
+                    state.local_out_sink = add_count(state.local_out_sink, 1);
+                if (sink == state.sink)
+                    state.local_in_sink = add_count(state.local_in_sink, 1);
+                if (source == state.source && sink == state.sink)
+                    state.direct_forward = true;
+                if (source == state.sink && sink == state.source)
+                    state.direct_reverse = true;
+            }
+
+            EndpointDegree endpoint_degree(Id child) const
+            {
+                EndpointDegree out;
+                if (!is_macro(child))
+                {
+                    const Id edge = edge_id(child);
+                    out.first = edge_source(edge);
+                    out.second = edge_target(edge);
+                    out.out_first = 1;
+                    out.in_second = 1;
+                    return out;
+                }
+                const State &state =
+                    macro_states_.at(checked_size(macro_id(child), "wide macro id"));
+                out.first = state.source;
+                out.second = state.sink;
+                out.out_first = state.local_out_source;
+                out.in_first = state.local_in_source;
+                out.out_second = state.local_out_sink;
+                out.in_second = state.local_in_sink;
+                return out;
+            }
+
+            bool series_leakage_path(const SpCompressNode64 &macro, State &state) const
+            {
+                if (macro.children_count == 0)
+                    return true;
+
+                Id current = macro.left;
+                Count pending_out = 0;
+                Count pending_in = 0;
+                const auto check_internal = [&](Id node, Count out, Count in)
+                {
+                    if (node == macro.left || node == macro.right)
+                        return;
+                    if (global_in(node) != in || global_out(node) != out)
+                        state.leakage = true;
+                    if (global_in(node) == 0 || global_out(node) == 0)
+                        state.global_source_sink = true;
+                };
+
+                for (Id index = 0; index < macro.children_count; ++index)
+                {
+                    const Id child = macro_view().children_ptr[macro.children_offset + index];
+                    const EndpointDegree degree = endpoint_degree(child);
+                    Id next = invalid;
+                    Count entry_out = 0;
+                    Count entry_in = 0;
+                    Count exit_out = 0;
+                    Count exit_in = 0;
+                    if (degree.first == current)
+                    {
+                        next = degree.second;
+                        entry_out = degree.out_first;
+                        entry_in = degree.in_first;
+                        exit_out = degree.out_second;
+                        exit_in = degree.in_second;
+                    }
+                    else if (degree.second == current)
+                    {
+                        next = degree.first;
+                        entry_out = degree.out_second;
+                        entry_in = degree.in_second;
+                        exit_out = degree.out_first;
+                        exit_in = degree.in_first;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                    pending_out = add_count(pending_out, entry_out);
+                    pending_in = add_count(pending_in, entry_in);
+                    check_internal(current, pending_out, pending_in);
+                    current = next;
+                    pending_out = exit_out;
+                    pending_in = exit_in;
+                }
+                return current == macro.right;
+            }
+
+            void series_leakage_fallback(const SpCompressNode64 &macro, State &state)
+            {
+                series_degrees_.clear();
+                const std::size_t children =
+                    checked_size(macro.children_count, "wide macro children");
+                if (children > std::numeric_limits<std::size_t>::max() / 2)
+                {
+                    throw std::overflow_error("too many wide macro endpoints");
+                }
+                series_degrees_.reserve(children * 2);
+                for (Id index = 0; index < macro.children_count; ++index)
+                {
+                    const Id child = macro_view().children_ptr[macro.children_offset + index];
+                    if (!is_macro(child))
+                    {
+                        const Id edge = edge_id(child);
+                        series_degrees_.emplace_back(edge_source(edge), 1, 0);
+                        series_degrees_.emplace_back(edge_target(edge), 0, 1);
+                        continue;
+                    }
+                    const State &sub =
+                        macro_states_.at(checked_size(macro_id(child), "wide macro id"));
+                    series_degrees_.emplace_back(sub.source, sub.local_out_source,
+                                                 sub.local_in_source);
+                    series_degrees_.emplace_back(sub.sink, sub.local_out_sink, sub.local_in_sink);
+                }
+                std::sort(series_degrees_.begin(), series_degrees_.end(),
+                          [](const auto &left, const auto &right)
+                          { return std::get<0>(left) < std::get<0>(right); });
+                for (std::size_t index = 0; index < series_degrees_.size();)
+                {
+                    const Id node = std::get<0>(series_degrees_[index]);
+                    Count out = 0;
+                    Count in = 0;
+                    while (index < series_degrees_.size() &&
+                           std::get<0>(series_degrees_[index]) == node)
+                    {
+                        out = add_count(out, std::get<1>(series_degrees_[index]));
+                        in = add_count(in, std::get<2>(series_degrees_[index]));
+                        ++index;
+                    }
+                    if (node == macro.left || node == macro.right)
+                        continue;
+                    if (global_in(node) != in || global_out(node) != out)
+                        state.leakage = true;
+                    if (global_in(node) == 0 || global_out(node) == 0)
+                        state.global_source_sink = true;
+                }
+            }
+
+            void compute_macro_states()
+            {
+                const auto &view = macro_view();
+                macro_states_.resize(checked_size(view.macros_len, "too many wide macros"));
+                for (Id macro_id_value = 0; macro_id_value < view.macros_len; ++macro_id_value)
+                {
+                    const SpCompressNode64 &macro = view.macros_ptr[macro_id_value];
+                    State &state = macro_states_[checked_size(macro_id_value, "wide macro id")];
+                    reset_state(state, macro.left, macro.right);
+                    bool parallel_forward = false;
+                    bool parallel_reverse = false;
+                    for (Id index = 0; index < macro.children_count; ++index)
+                    {
+                        const Id child = view.children_ptr[macro.children_offset + index];
+                        if (!is_macro(child))
+                        {
+                            const Id edge = edge_id(child);
+                            add_edge_to_state(state, edge);
+                            const Id source = edge_source(edge);
+                            const Id sink = edge_target(edge);
+                            if (source == state.source && sink == state.sink)
+                                parallel_forward = true;
+                            if (source == state.sink && sink == state.source)
+                                parallel_reverse = true;
+                            continue;
+                        }
+                        const Id child_id = macro_id(child);
+                        if (child_id >= macro_id_value)
+                        {
+                            throw std::runtime_error("wide macro tree is not bottom-up");
+                        }
+                        const State &sub = macro_states_[checked_size(child_id, "wide macro id")];
+                        merge_state(state, sub);
+                        int direction = sub.direction();
+                        if (sub.source == state.sink && sub.sink == state.source)
+                            direction = -direction;
+                        if (direction > 0)
+                            parallel_forward = true;
+                        if (direction < 0)
+                            parallel_reverse = true;
+                    }
+                    if (macro.kind == SP_COMPRESS_KIND_PARALLEL && parallel_forward &&
+                        parallel_reverse)
+                    {
+                        state.acyclic = false;
+                    }
+                    if (macro.kind == SP_COMPRESS_KIND_SERIES && !series_leakage_path(macro, state))
+                    {
+                        series_leakage_fallback(macro, state);
+                    }
+                }
+            }
+
+            const spqr_index::WideSpCompressView::CoreColumns &core_columns() const
+            {
+                return *core_.columns;
+            }
+
+            Id core_node(Id tree, Id local) const
+            {
+                const auto &core = core_columns();
+                const Id begin = core.node_mapping_offsets[tree];
+                const Id end = core.node_mapping_offsets[tree + 1];
+                if (local >= end - begin)
+                    throw std::runtime_error("wide core local node is out of range");
+                const Id mapped = core.node_mapping_values[begin + local];
+                if (mapped >= core_.inverse_size)
+                {
+                    throw std::runtime_error("wide core node mapping is out of range");
+                }
+                return core_.inverse[mapped];
+            }
+
+            bool core_child(const SkeletonEdge64 &edge, Id &child) const
+            {
+                const auto &view = macro_view();
+                if (edge.real_edge == SPQR_INVALID_U64 || edge.real_edge >= view.core_edges_len)
+                {
+                    return false;
+                }
+                child = view.core_edges_ptr[edge.real_edge].child;
+                return true;
+            }
+
+            bool core_twin(const SkeletonEdge64 &edge, Id &other) const
+            {
+                if (edge.real_edge != SPQR_INVALID_U64 ||
+                    edge.twin_tree_node >= core_columns().tree_nodes)
+                {
+                    return false;
+                }
+                other = edge.twin_tree_node;
+                return true;
+            }
+
+            Id local_endpoint(Id tree, const SkeletonEdge64 &edge, Id block_node) const
+            {
+                if (core_node(tree, edge.src) == block_node)
+                    return edge.src;
+                if (core_node(tree, edge.dst) == block_node)
+                    return edge.dst;
+                return invalid;
+            }
+
+            void add_child_state(State &state, Id child) const
+            {
+                if (is_macro(child))
+                {
+                    merge_state(state,
+                                macro_states_[checked_size(macro_id(child), "wide macro id")]);
+                }
+                else
+                {
+                    add_edge_to_state(state, edge_id(child));
+                }
+            }
+
+            static void add_state_degrees(const State &state, Id source, Id sink,
+                                          std::vector<Count> &in, std::vector<Count> &out)
+            {
+                out[checked_size(source, "wide skeleton node")] = add_count(
+                    out[checked_size(source, "wide skeleton node")], state.local_out_source);
+                in[checked_size(source, "wide skeleton node")] = add_count(
+                    in[checked_size(source, "wide skeleton node")], state.local_in_source);
+                out[checked_size(sink, "wide skeleton node")] =
+                    add_count(out[checked_size(sink, "wide skeleton node")], state.local_out_sink);
+                in[checked_size(sink, "wide skeleton node")] =
+                    add_count(in[checked_size(sink, "wide skeleton node")], state.local_in_sink);
+            }
+
+            Id add_state_graph(const State &state, Id tree, const SkeletonEdge64 &edge,
+                               FlatGraph &graph, std::vector<Count> &in, std::vector<Count> &out,
+                               bool zero_forward) const
+            {
+                const Id source = local_endpoint(tree, edge, state.source);
+                const Id sink = local_endpoint(tree, edge, state.sink);
+                if (source == invalid || sink == invalid)
+                    return invalid;
+                Id forward = invalid;
+                const int direction = state.direction();
+                if (direction == 1 || (direction == 0 && zero_forward))
+                {
+                    forward = graph.add_edge(source, sink);
+                }
+                else if (direction == -1)
+                {
+                    graph.add_edge(sink, source);
+                }
+                add_state_degrees(state, source, sink, in, out);
+                return forward;
+            }
+
+            Id add_child_graph(Id child, Id tree, const SkeletonEdge64 &skeleton, FlatGraph &graph,
+                               std::vector<Count> &in, std::vector<Count> &out,
+                               bool zero_forward) const
+            {
+                if (is_macro(child))
+                {
+                    return add_state_graph(
+                        macro_states_[checked_size(macro_id(child), "wide macro id")], tree,
+                        skeleton, graph, in, out, zero_forward);
+                }
+                const Id edge = edge_id(child);
+                const Id source = local_endpoint(tree, skeleton, edge_source(edge));
+                const Id sink = local_endpoint(tree, skeleton, edge_target(edge));
+                if (source == invalid || sink == invalid)
+                    return invalid;
+                out[checked_size(source, "wide skeleton node")] =
+                    add_count(out[checked_size(source, "wide skeleton node")], 1);
+                in[checked_size(sink, "wide skeleton node")] =
+                    add_count(in[checked_size(sink, "wide skeleton node")], 1);
+                return graph.add_edge(source, sink);
+            }
+
+            static void bump(std::uint8_t &count, Id &last, Id node)
+            {
+                if (count != std::numeric_limits<std::uint8_t>::max())
+                    ++count;
+                last = node;
+            }
+
+            void try_bubble(const State &current, const State &back, bool swap,
+                            bool additional_check)
+            {
+                if (current.source == invalid || current.sink == invalid ||
+                    back.source == invalid || back.sink == invalid)
+                {
+                    return;
+                }
+                const Id source = swap ? current.sink : current.source;
+                const Id sink = swap ? current.source : current.sink;
+                Count out_source = swap ? current.local_out_sink : current.local_out_source;
+                Count out_sink = swap ? current.local_out_source : current.local_out_sink;
+                Count in_source = swap ? current.local_in_sink : current.local_in_source;
+                Count in_sink = swap ? current.local_in_source : current.local_in_sink;
+
+                if (back.direct_forward && !swap)
+                {
+                    out_source = add_count(out_source, 1);
+                    in_sink = add_count(in_sink, 1);
+                }
+                if (back.direct_reverse && swap)
+                {
+                    out_source = add_count(out_source, 1);
+                    in_sink = add_count(in_sink, 1);
+                }
+
+                const bool pass = current.acyclic && !current.global_source_sink &&
+                                  !current.leakage && out_source != 0 && in_sink != 0 &&
+                                  in_source == 0 && out_sink == 0 &&
+                                  global_out(source) == out_source && global_in(sink) == in_sink;
+                if (!pass)
+                    return;
+
+                if (!additional_check)
+                {
+                    if (back.global_source_sink && back.acyclic && !back.leakage)
+                    {
+                        result_.risky.emplace_back(source, sink);
+                    }
+                    result_.bubbles.emplace_back(source, sink);
+                }
+                else if ((!swap && back.direct_forward) || (swap && back.direct_reverse))
+                {
+                    result_.bubbles.emplace_back(source, sink);
+                }
+            }
+
+            void try_macro_parallel(Id macro_id_value)
+            {
+                const auto &view = macro_view();
+                const SpCompressNode64 &macro = view.macros_ptr[macro_id_value];
+                if (macro.kind != SP_COMPRESS_KIND_PARALLEL)
+                    return;
+
+                Id source = macro.left;
+                Id sink = macro.right;
+                const State &whole = macro_states_[checked_size(macro_id_value, "wide macro id")];
+                const bool first_possible = whole.local_out_source == global_out(source) &&
+                                            whole.local_in_sink == global_in(sink);
+                const bool second_possible = whole.local_out_sink == global_out(sink) &&
+                                             whole.local_in_source == global_in(source);
+                if (!first_possible && !second_possible)
+                    return;
+
+                Count direct_forward = 0;
+                Count direct_reverse = 0;
+                for (Id index = 0; index < macro.children_count; ++index)
+                {
+                    const Id child = view.children_ptr[macro.children_offset + index];
+                    if (is_macro(child))
+                        continue;
+                    const Id edge = edge_id(child);
+                    if (edge_source(edge) == source && edge_target(edge) == sink)
+                    {
+                        direct_forward = add_count(direct_forward, 1);
+                    }
+                    else
+                    {
+                        direct_reverse = add_count(direct_reverse, 1);
+                    }
+                }
+
+                for (unsigned pass = 0; pass < 2; ++pass)
+                {
+                    if ((pass == 0 && !first_possible) || (pass == 1 && !second_possible))
+                    {
+                        std::swap(direct_forward, direct_reverse);
+                        std::swap(source, sink);
+                        continue;
+                    }
+                    Count good_source_count = 0;
+                    Id single_good = invalid;
+                    Count out_sum = direct_forward;
+                    Count in_sum = direct_forward;
+                    bool good = true;
+                    bool same_set = true;
+                    Count bad_source_pole_without_back = 0;
+                    Count bad_sink_pole_without_back = 0;
+                    Count bad_acyclic_without_back = 0;
+                    Count bad_global_source_sink = 0;
+                    Count bad_leakage = 0;
+
+                    for (Id index = 0; index < macro.children_count; ++index)
+                    {
+                        const Id child = view.children_ptr[macro.children_offset + index];
+                        if (!is_macro(child))
+                            continue;
+                        const State &state =
+                            macro_states_[checked_size(macro_id(child), "wide macro id")];
+                        const Count local_out =
+                            state.source == source ? state.local_out_source : state.local_out_sink;
+                        const Count local_in =
+                            state.sink == sink ? state.local_in_sink : state.local_in_source;
+                        out_sum = add_count(out_sum, local_out);
+                        in_sum = add_count(in_sum, local_in);
+                        const Count reverse_in =
+                            state.source == source ? state.local_in_source : state.local_in_sink;
+                        const Count reverse_out =
+                            state.sink == sink ? state.local_out_sink : state.local_out_source;
+                        const bool weak_back = local_out == 0 && local_in == 0 && reverse_in != 0 &&
+                                               reverse_out != 0 && state.acyclic &&
+                                               !state.global_source_sink && !state.leakage;
+                        if (weak_back)
+                            continue;
+                        const bool has_source = local_out != 0;
+                        const bool has_sink = local_in != 0;
+                        same_set = same_set && has_source == has_sink;
+                        if (has_source)
+                        {
+                            good_source_count = add_count(good_source_count, 1);
+                            single_good = index;
+                        }
+                        if ((state.source == source && state.local_in_source != 0) ||
+                            (state.source == sink && state.local_in_sink != 0))
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_source_pole_without_back =
+                                    add_count(bad_source_pole_without_back, 1);
+                            }
+                        }
+                        if ((state.sink == sink && state.local_out_sink != 0) ||
+                            (state.sink == source && state.local_out_source != 0))
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_sink_pole_without_back =
+                                    add_count(bad_sink_pole_without_back, 1);
+                            }
+                        }
+                        if (!state.acyclic)
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_acyclic_without_back = add_count(bad_acyclic_without_back, 1);
+                            }
+                        }
+                        if (state.global_source_sink)
+                        {
+                            good = false;
+                            bad_global_source_sink = add_count(bad_global_source_sink, 1);
+                        }
+                        if (state.leakage)
+                        {
+                            good = false;
+                            bad_leakage = add_count(bad_leakage, 1);
+                        }
+                    }
+                    const bool non_empty = good_source_count != 0 || direct_forward > 1;
+                    bool singleton = true;
+                    if (good_source_count == 1 && single_good != invalid)
+                    {
+                        const Id child = view.children_ptr[macro.children_offset + single_good];
+                        if (is_macro(child))
+                        {
+                            singleton =
+                                view.macros_ptr[macro_id(child)].kind != SP_COMPRESS_KIND_SERIES ||
+                                direct_forward != 0;
+                        }
+                    }
+                    const bool counts_good =
+                        out_sum == global_out(source) && in_sum == global_in(sink);
+                    good = good && same_set && non_empty && singleton && counts_good;
+                    const bool only_weak_back_failures =
+                        bad_global_source_sink == 0 && bad_leakage == 0 &&
+                        bad_acyclic_without_back == 0 && bad_source_pole_without_back == 0 &&
+                        bad_sink_pole_without_back == 0;
+                    if (!good && counts_good && same_set && non_empty && singleton &&
+                        good_source_count > 1 && only_weak_back_failures)
+                    {
+                        good = true;
+                    }
+                    if (good)
+                        result_.bubbles.emplace_back(source, sink);
+                    std::swap(direct_forward, direct_reverse);
+                    std::swap(source, sink);
+                }
+            }
+
+            void collect_macro_candidates()
+            {
+                for (Id macro = 0; macro < macro_view().macros_len; ++macro)
+                {
+                    try_macro_parallel(macro);
+                }
+            }
+
+            const SpCompressTreeView64 &macro_view() const noexcept { return view_->view(); }
+
+            void build_core_context()
+            {
+                core_.columns = &view_->core_columns();
+                core_.inverse = view_->core_node_inv();
+                core_.inverse_size = view_->core_node_inv_size();
+                const auto &core = core_columns();
+                if (core.tree_nodes == 0 || core.root >= core.tree_nodes)
+                {
+                    throw std::runtime_error("empty wide core SPQR tree");
+                }
+                const std::size_t trees = checked_size(core.tree_nodes, "too many wide core trees");
+                std::vector<std::uint8_t> entered(trees, 0);
+                std::vector<Id> stack;
+                stack.reserve(trees);
+                core_.postorder.clear();
+                core_.postorder.reserve(trees);
+                stack.push_back(core.root);
+                while (!stack.empty())
+                {
+                    const Id tree = stack.back();
+                    const std::size_t index = checked_size(tree, "wide core tree node");
+                    if (!entered[index])
+                    {
+                        entered[index] = 1;
+                        for (Id child = core.children_offsets[tree];
+                             child < core.children_offsets[tree + 1]; ++child)
+                        {
+                            const Id next = core.child_nodes[child];
+                            if (next >= core.tree_nodes)
+                            {
+                                throw std::runtime_error("wide core child is out of range");
+                            }
+                            stack.push_back(next);
+                        }
+                    }
+                    else
+                    {
+                        stack.pop_back();
+                        core_.postorder.push_back(tree);
+                    }
+                }
+                if (core_.postorder.size() != trees)
+                {
+                    throw std::runtime_error("wide core SPQR tree is disconnected");
+                }
+            }
+
+            void compute_core_down()
+            {
+                const auto &core = core_columns();
+                const std::size_t trees = checked_size(core.tree_nodes, "too many wide core trees");
+                down_.assign(trees, State{});
+                up_.assign(trees, State{});
+                node_states_.assign(trees, NodeState{});
+
+                for (const Id tree : core_.postorder)
+                {
+                    if (tree == core.root)
+                        continue;
+                    const Id parent = core.node_parents[tree];
+                    const Id begin = core.skeleton_offsets[tree];
+                    const Id end = core.skeleton_offsets[tree + 1];
+                    Id parent_edge = invalid;
+                    for (Id edge = begin; edge < end; ++edge)
+                    {
+                        Id other = invalid;
+                        if (core_twin(core.skeleton[edge], other) && other == parent)
+                        {
+                            parent_edge = edge;
+                            break;
+                        }
+                    }
+                    if (parent_edge == invalid)
+                    {
+                        throw std::runtime_error("wide core tree edge has no skeleton twin");
+                    }
+
+                    const SkeletonEdge64 &pole = core.skeleton[parent_edge];
+                    State &state = down_[checked_size(tree, "wide core tree node")];
+                    reset_state(state, core_node(tree, pole.dst), core_node(tree, pole.src));
+                    const Id local_nodes =
+                        core.node_mapping_offsets[tree + 1] - core.node_mapping_offsets[tree];
+                    const std::size_t local_size =
+                        checked_size(local_nodes, "wide core skeleton nodes");
+                    in_.assign(local_size, 0);
+                    out_.assign(local_size, 0);
+                    graph_.reset(local_nodes, end - begin);
+
+                    for (Id edge = begin; edge < end; ++edge)
+                    {
+                        if (edge == parent_edge)
+                            continue;
+                        const SkeletonEdge64 &skeleton = core.skeleton[edge];
+                        Id child = invalid;
+                        if (core_child(skeleton, child))
+                        {
+                            add_child_state(state, child);
+                            add_child_graph(child, tree, skeleton, graph_, in_, out_, true);
+                            if (core.node_types[tree] == SPQR_NODE_TYPE_P && !is_macro(child))
+                            {
+                                const Id real = edge_id(child);
+                                const Id source = edge_source(real);
+                                const Id sink = edge_target(real);
+                                if (source == state.source && sink == state.sink)
+                                {
+                                    state.direct_forward = true;
+                                }
+                                if (source == state.sink && sink == state.source)
+                                {
+                                    state.direct_reverse = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Id subtree = invalid;
+                            if (!core_twin(skeleton, subtree))
+                                continue;
+                            const State &child_state =
+                                down_[checked_size(subtree, "wide core child")];
+                            merge_state(state, child_state);
+                            add_state_graph(child_state, tree, skeleton, graph_, in_, out_, false);
+                        }
+                    }
+
+                    state.local_out_source = out_[checked_size(pole.dst, "wide core pole")];
+                    state.local_in_source = in_[checked_size(pole.dst, "wide core pole")];
+                    state.local_out_sink = out_[checked_size(pole.src, "wide core pole")];
+                    state.local_in_sink = in_[checked_size(pole.src, "wide core pole")];
+                    for (Id local = 0; local < local_nodes; ++local)
+                    {
+                        const Id node = core_node(tree, local);
+                        if (node == state.source || node == state.sink)
+                            continue;
+                        if (global_in(node) != in_[static_cast<std::size_t>(local)] ||
+                            global_out(node) != out_[static_cast<std::size_t>(local)])
+                        {
+                            state.leakage = true;
+                        }
+                        if (global_in(node) == 0 || global_out(node) == 0)
+                        {
+                            state.global_source_sink = true;
+                        }
+                    }
+                    if (state.acyclic)
+                        state.acyclic = graph_.is_acyclic();
+
+                    NodeState &parent_state =
+                        node_states_[checked_size(parent, "wide core parent")];
+                    if (!state.acyclic)
+                        bump(parent_state.cycles, parent_state.last_cycle, tree);
+                    if (state.global_source_sink)
+                    {
+                        bump(parent_state.source_sinks, parent_state.last_source_sink, tree);
+                    }
+                    if (state.leakage)
+                        bump(parent_state.leakages, parent_state.last_leakage, tree);
+                }
+            }
+
+            void mark_parent_problem(CoreRef &ref, Id tree, std::uint8_t NodeState::*count,
+                                     Id NodeState::*last, bool State::*flag)
+            {
+                NodeState &state = node_states_[checked_size(ref.other, "wide core neighbor")];
+                if (!(ref.update->*flag))
+                    bump(state.*count, state.*last, tree);
+                ref.update->*flag = true;
+            }
+
+            void compute_core_up()
+            {
+                const auto &core = core_columns();
+                for (auto order = core_.postorder.rbegin(); order != core_.postorder.rend();
+                     ++order)
+                {
+                    const Id tree = *order;
+                    const Id local_nodes =
+                        core.node_mapping_offsets[tree + 1] - core.node_mapping_offsets[tree];
+                    const std::size_t local_size =
+                        checked_size(local_nodes, "wide core skeleton nodes");
+                    const Id begin = core.skeleton_offsets[tree];
+                    const Id end = core.skeleton_offsets[tree + 1];
+                    in_.assign(local_size, 0);
+                    out_.assign(local_size, 0);
+                    source_sink_.assign(local_size, 0);
+                    leaking_.assign(local_size, 0);
+                    graph_.reset(local_nodes, end - begin);
+                    refs_.clear();
+
+                    for (Id edge = begin; edge < end; ++edge)
+                    {
+                        const SkeletonEdge64 &skeleton = core.skeleton[edge];
+                        Id child = invalid;
+                        if (core_child(skeleton, child))
+                        {
+                            add_child_graph(child, tree, skeleton, graph_, in_, out_, true);
+                            continue;
+                        }
+                        Id other = invalid;
+                        if (!core_twin(skeleton, other))
+                            continue;
+                        const bool parent_branch = other == core.node_parents[tree];
+                        const State *opposite =
+                            parent_branch ? &up_[checked_size(tree, "wide core tree")]
+                                          : &down_[checked_size(other, "wide core child")];
+                        State *update = parent_branch
+                                            ? &down_[checked_size(tree, "wide core tree")]
+                                            : &up_[checked_size(other, "wide core child")];
+                        if (!parent_branch)
+                        {
+                            reset_state(*update,
+                                        down_[checked_size(other, "wide core child")].source,
+                                        down_[checked_size(other, "wide core child")].sink);
+                        }
+                        const Id source = local_endpoint(tree, skeleton, opposite->source);
+                        const Id sink = local_endpoint(tree, skeleton, opposite->sink);
+                        const Id forward =
+                            add_state_graph(*opposite, tree, skeleton, graph_, in_, out_, true);
+                        if (source != invalid && sink != invalid)
+                        {
+                            refs_.push_back({other, update, opposite, source, sink, forward});
+                        }
+                    }
+                    if (refs_.empty())
+                        continue;
+
+                    Id local_source_sinks = 0;
+                    Id local_leakages = 0;
+                    for (Id local = 0; local < local_nodes; ++local)
+                    {
+                        const Id node = core_node(tree, local);
+                        if (global_in(node) == 0 || global_out(node) == 0)
+                        {
+                            source_sink_[static_cast<std::size_t>(local)] = 1;
+                            ++local_source_sinks;
+                        }
+                        if (global_in(node) != in_[static_cast<std::size_t>(local)] ||
+                            global_out(node) != out_[static_cast<std::size_t>(local)])
+                        {
+                            leaking_[static_cast<std::size_t>(local)] = 1;
+                            ++local_leakages;
+                        }
+                    }
+
+                    if (core.node_types[tree] == SPQR_NODE_TYPE_P && local_nodes >= 2)
+                    {
+                        const Id pole0 = core_node(tree, 0);
+                        const Id pole1 = core_node(tree, 1);
+                        Count forward = 0;
+                        Count reverse = 0;
+                        for (Id edge = begin; edge < end; ++edge)
+                        {
+                            Id child = invalid;
+                            if (!core_child(core.skeleton[edge], child) || is_macro(child))
+                                continue;
+                            const Id real = edge_id(child);
+                            if (edge_source(real) == pole0 && edge_target(real) == pole1)
+                            {
+                                forward = add_count(forward, 1);
+                            }
+                            else if (edge_source(real) == pole1 && edge_target(real) == pole0)
+                            {
+                                reverse = add_count(reverse, 1);
+                            }
+                        }
+                        for (CoreRef &ref : refs_)
+                        {
+                            if (ref.update->source == pole0 && ref.update->sink == pole1)
+                            {
+                                ref.update->direct_forward |= forward != 0;
+                                ref.update->direct_reverse |= reverse != 0;
+                            }
+                            else if (ref.update->source == pole1 && ref.update->sink == pole0)
+                            {
+                                ref.update->direct_forward |= reverse != 0;
+                                ref.update->direct_reverse |= forward != 0;
+                            }
+                        }
+                    }
+
+                    const NodeState current = node_states_[checked_size(tree, "wide core tree")];
+                    if (current.cycles >= 2)
+                    {
+                        for (CoreRef &ref : refs_)
+                        {
+                            if (ref.update->acyclic)
+                            {
+                                NodeState &neighbor =
+                                    node_states_[checked_size(ref.other, "wide core neighbor")];
+                                bump(neighbor.cycles, neighbor.last_cycle, tree);
+                            }
+                            ref.update->acyclic = false;
+                        }
+                    }
+                    else if (current.cycles == 1)
+                    {
+                        for (CoreRef &ref : refs_)
+                        {
+                            const bool acyclic = ref.other == current.last_cycle &&
+                                                 graph_.is_acyclic(ref.forward_edge);
+                            if (ref.update->acyclic && !acyclic)
+                            {
+                                NodeState &neighbor =
+                                    node_states_[checked_size(ref.other, "wide core neighbor")];
+                                bump(neighbor.cycles, neighbor.last_cycle, tree);
+                            }
+                            ref.update->acyclic = ref.update->acyclic && acyclic;
+                        }
+                    }
+                    else if (!graph_.is_acyclic())
+                    {
+                        for (CoreRef &ref : refs_)
+                        {
+                            const bool acyclic =
+                                ref.forward_edge != invalid && graph_.is_acyclic(ref.forward_edge);
+                            if (ref.update->acyclic && !acyclic)
+                            {
+                                NodeState &neighbor =
+                                    node_states_[checked_size(ref.other, "wide core neighbor")];
+                                bump(neighbor.cycles, neighbor.last_cycle, tree);
+                            }
+                            ref.update->acyclic = ref.update->acyclic && acyclic;
+                        }
+                    }
+
+                    for (CoreRef &ref : refs_)
+                    {
+                        if (current.source_sinks >= 2 ||
+                            (current.source_sinks == 1 && ref.other != current.last_source_sink) ||
+                            static_cast<Id>(
+                                source_sink_[checked_size(ref.source, "wide core node")]) +
+                                    source_sink_[checked_size(ref.sink, "wide core node")] <
+                                local_source_sinks)
+                        {
+                            mark_parent_problem(ref, tree, &NodeState::source_sinks,
+                                                &NodeState::last_source_sink,
+                                                &State::global_source_sink);
+                        }
+                        if (current.leakages >= 2 ||
+                            (current.leakages == 1 && ref.other != current.last_leakage) ||
+                            static_cast<Id>(leaking_[checked_size(ref.source, "wide core node")]) +
+                                    leaking_[checked_size(ref.sink, "wide core node")] <
+                                local_leakages)
+                        {
+                            mark_parent_problem(ref, tree, &NodeState::leakages,
+                                                &NodeState::last_leakage, &State::leakage);
+                        }
+                        ref.update->local_in_source =
+                            subtract_count(in_[checked_size(ref.source, "wide core node")],
+                                           ref.opposite->local_in_source);
+                        ref.update->local_out_source =
+                            subtract_count(out_[checked_size(ref.source, "wide core node")],
+                                           ref.opposite->local_out_source);
+                        ref.update->local_in_sink =
+                            subtract_count(in_[checked_size(ref.sink, "wide core node")],
+                                           ref.opposite->local_in_sink);
+                        ref.update->local_out_sink =
+                            subtract_count(out_[checked_size(ref.sink, "wide core node")],
+                                           ref.opposite->local_out_sink);
+                    }
+                }
+            }
+
+            void compute_core_states()
+            {
+                compute_core_down();
+                compute_core_up();
+            }
+
+            void try_core_parallel(Id tree)
+            {
+                const auto &core = core_columns();
+                if (core.node_types[tree] != SPQR_NODE_TYPE_P ||
+                    core.node_mapping_offsets[tree + 1] - core.node_mapping_offsets[tree] < 2)
+                {
+                    return;
+                }
+                Id source = core_node(tree, 0);
+                Id sink = core_node(tree, 1);
+                const Id begin = core.skeleton_offsets[tree];
+                const Id end = core.skeleton_offsets[tree + 1];
+                Count direct_forward = 0;
+                Count direct_reverse = 0;
+                for (Id edge = begin; edge < end; ++edge)
+                {
+                    Id child = invalid;
+                    if (!core_child(core.skeleton[edge], child) || is_macro(child))
+                        continue;
+                    const Id real = edge_id(child);
+                    if (edge_source(real) == source && edge_target(real) == sink)
+                    {
+                        direct_forward = add_count(direct_forward, 1);
+                    }
+                    else if (edge_source(real) == sink && edge_target(real) == source)
+                    {
+                        direct_reverse = add_count(direct_reverse, 1);
+                    }
+                }
+
+                for (unsigned pass = 0; pass < 2; ++pass)
+                {
+                    Count good_sources = 0;
+                    Count out_sum = direct_forward;
+                    Count in_sum = direct_forward;
+                    bool good = true;
+                    bool same_set = true;
+                    bool bad_global = false;
+                    bool bad_leakage = false;
+                    Count bad_source_without_back = 0;
+                    Count bad_sink_without_back = 0;
+                    Count bad_cycle_without_back = 0;
+                    Branch single;
+
+                    const auto add_branch = [&](const State &state, Branch branch)
+                    {
+                        const Count local_out =
+                            state.source == source ? state.local_out_source : state.local_out_sink;
+                        const Count local_in =
+                            state.sink == sink ? state.local_in_sink : state.local_in_source;
+                        out_sum = add_count(out_sum, local_out);
+                        in_sum = add_count(in_sum, local_in);
+                        const Count reverse_in =
+                            state.source == source ? state.local_in_source : state.local_in_sink;
+                        const Count reverse_out =
+                            state.sink == sink ? state.local_out_sink : state.local_out_source;
+                        if (local_out == 0 && local_in == 0 && reverse_in != 0 &&
+                            reverse_out != 0 && state.acyclic && !state.global_source_sink &&
+                            !state.leakage)
+                        {
+                            return;
+                        }
+                        const bool has_source = local_out != 0;
+                        const bool has_sink = local_in != 0;
+                        same_set = same_set && has_source == has_sink;
+                        if (has_source)
+                        {
+                            good_sources = add_count(good_sources, 1);
+                            single = branch;
+                            if (reverse_in != 0)
+                            {
+                                good = false;
+                                if (!state.direct_forward && !state.direct_reverse)
+                                {
+                                    bad_source_without_back = add_count(bad_source_without_back, 1);
+                                }
+                            }
+                        }
+                        if (has_sink && reverse_out != 0)
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_sink_without_back = add_count(bad_sink_without_back, 1);
+                            }
+                        }
+                        if ((has_source || has_sink) && !state.acyclic)
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_cycle_without_back = add_count(bad_cycle_without_back, 1);
+                            }
+                        }
+                        if (has_source || has_sink)
+                        {
+                            bad_global = bad_global || state.global_source_sink;
+                            bad_leakage = bad_leakage || state.leakage;
+                            good = good && !state.global_source_sink && !state.leakage;
+                        }
+                    };
+
+                    for (Id edge = begin; edge < end; ++edge)
+                    {
+                        const SkeletonEdge64 &skeleton = core.skeleton[edge];
+                        Id child = invalid;
+                        if (core_child(skeleton, child))
+                        {
+                            if (!is_macro(child))
+                                continue;
+                            const Id macro = macro_id(child);
+                            add_branch(macro_states_[checked_size(macro, "wide macro id")],
+                                       {Branch::Kind::macro, macro});
+                            continue;
+                        }
+                        Id other = invalid;
+                        if (!core_twin(skeleton, other))
+                            continue;
+                        const State &state = core.node_parents[other] == tree
+                                                 ? down_[checked_size(other, "wide core child")]
+                                                 : up_[checked_size(tree, "wide core tree")];
+                        add_branch(state, {Branch::Kind::tree, other});
+                    }
+
+                    const bool non_empty = good_sources != 0 || direct_forward > 1;
+                    bool singleton = true;
+                    if (good_sources == 1 && single.kind == Branch::Kind::tree)
+                    {
+                        singleton =
+                            single.id < core.tree_nodes &&
+                            (core.node_types[single.id] != SPQR_NODE_TYPE_S || direct_forward != 0);
+                    }
+                    else if (good_sources == 1 && single.kind == Branch::Kind::macro)
+                    {
+                        singleton =
+                            single.id < macro_view().macros_len &&
+                            (macro_view().macros_ptr[single.id].kind != SP_COMPRESS_KIND_SERIES ||
+                             direct_forward != 0);
+                    }
+                    const bool counts_good =
+                        out_sum == global_out(source) && in_sum == global_in(sink);
+                    good = good && same_set && non_empty && singleton && counts_good;
+                    const bool only_back_failures =
+                        !bad_global && !bad_leakage && bad_cycle_without_back == 0 &&
+                        bad_source_without_back == 0 && bad_sink_without_back == 0;
+                    if (!good && counts_good && same_set && non_empty && singleton &&
+                        good_sources > 1 && only_back_failures)
+                    {
+                        good = true;
+                    }
+                    if (good)
+                        result_.bubbles.emplace_back(source, sink);
+                    std::swap(source, sink);
+                    std::swap(direct_forward, direct_reverse);
+                }
+            }
+
+            void collect_core_candidates()
+            {
+                const auto &core = core_columns();
+                for (Id child = 0; child < core.tree_nodes; ++child)
+                {
+                    if (child == core.root)
+                        continue;
+                    const Id parent = core.node_parents[child];
+                    if (parent >= core.tree_nodes)
+                        continue;
+                    const State &down = down_[checked_size(child, "wide core child")];
+                    const State &up = up_[checked_size(child, "wide core child")];
+                    const std::uint8_t child_type = core.node_types[child];
+                    const std::uint8_t parent_type = core.node_types[parent];
+                    if ((child_type == SPQR_NODE_TYPE_R && parent_type != SPQR_NODE_TYPE_P) ||
+                        (child_type == SPQR_NODE_TYPE_P && parent_type == SPQR_NODE_TYPE_S))
+                    {
+                        const bool check = child_type == SPQR_NODE_TYPE_P;
+                        try_bubble(down, up, false, check);
+                        try_bubble(down, up, true, check);
+                    }
+                    if (child_type == SPQR_NODE_TYPE_S && parent_type == SPQR_NODE_TYPE_P)
+                    {
+                        try_bubble(down, up, false, true);
+                        try_bubble(down, up, true, true);
+                    }
+                    if ((parent_type == SPQR_NODE_TYPE_R && child_type != SPQR_NODE_TYPE_P) ||
+                        (parent_type == SPQR_NODE_TYPE_P && child_type == SPQR_NODE_TYPE_S))
+                    {
+                        const bool check = parent_type == SPQR_NODE_TYPE_P;
+                        try_bubble(up, down, false, check);
+                        try_bubble(up, down, true, check);
+                    }
+                    if (parent_type == SPQR_NODE_TYPE_S && child_type == SPQR_NODE_TYPE_P)
+                    {
+                        try_bubble(up, down, false, true);
+                        try_bubble(up, down, true, true);
+                    }
+                }
+                for (Id tree = 0; tree < core.tree_nodes; ++tree)
+                    try_core_parallel(tree);
+                collect_macro_candidates();
+            }
+
+            const Input &input_;
+            struct FreeBytes
+            {
+                void operator()(std::uint8_t *value) const noexcept { std::free(value); }
+            };
+
+            std::unique_ptr<std::uint8_t[], FreeBytes> degree_bytes_;
+            std::unordered_map<Id, std::array<Id, 2>> degree_overflow_;
+            std::vector<Id> forced_anchors_;
+            std::optional<spqr_index::WideSpCompressView> view_;
+            std::vector<State> macro_states_;
+            std::vector<std::tuple<Id, Count, Count>> series_degrees_;
+            CoreContext core_;
+            std::vector<State> down_;
+            std::vector<State> up_;
+            std::vector<NodeState> node_states_;
+            std::vector<Count> in_;
+            std::vector<Count> out_;
+            std::vector<std::uint8_t> source_sink_;
+            std::vector<std::uint8_t> leaking_;
+            std::vector<CoreRef> refs_;
+            FlatGraph graph_;
+            Result result_;
+        };
+
+    }
+
+    Result solve(const Input &input)
+    {
+        return Kernel(input).run();
+    }
+
+}
 
 // Finds superbubbles in a directed graph with 64 bit node ids, using several threads.
 namespace wide_clsd

@@ -4,7 +4,6 @@
 // tree from a chosen root.
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <iosfwd>
 #include <limits>
