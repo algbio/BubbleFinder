@@ -2,7 +2,6 @@
 // Queries can read the parts they need without copying the whole index.
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <iosfwd>
 #include <limits>

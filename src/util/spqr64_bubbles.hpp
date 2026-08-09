@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -351,6 +352,55 @@ namespace spqr_index
             spqr_wide_bc_tree_from_arrays_ordered_u64(node_count, sources, targets, edge_count),
             false);
     }
+
+}
+
+// Finds weak superbubbles with SPQR trees, for blocks whose local ids need more than 32 bits
+namespace wide_weak_superbubbles
+{
+
+    class DegreeTable
+    {
+      public:
+        explicit DegreeTable(std::size_t nodes);
+
+        void add(std::uint64_t node);
+        std::uint64_t get(std::uint64_t node) const;
+
+      private:
+        std::vector<std::uint8_t> values_;
+        std::unordered_map<std::uint64_t, std::uint64_t> overflow_;
+    };
+
+    struct Input
+    {
+        std::uint64_t node_count = 0;
+        const gfa_wide::PackedEdgeIndices *source = nullptr;
+        const gfa_wide::PackedEdgeIndices *target = nullptr;
+        const spqr_index::WideArray *block_nodes = nullptr;
+        std::uint64_t block_node_begin = 0;
+        std::uint64_t block_node_end = 0;
+        const spqr_index::WideArray *block_edges = nullptr;
+        std::uint64_t block_edge_begin = 0;
+        std::uint64_t block_edge_end = 0;
+        const DegreeTable *global_in = nullptr;
+        const DegreeTable *global_out = nullptr;
+
+        std::uint64_t selected_node_count() const noexcept;
+        std::uint64_t node_id(std::uint64_t position) const noexcept;
+        std::uint64_t edge_count() const noexcept;
+        std::uint64_t edge_id(std::uint64_t position) const noexcept;
+        std::uint64_t source_at(std::uint64_t edge) const noexcept;
+        std::uint64_t target_at(std::uint64_t edge) const noexcept;
+    };
+
+    struct Result
+    {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> bubbles;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> risky;
+    };
+
+    Result solve(const Input &input);
 
 }
 

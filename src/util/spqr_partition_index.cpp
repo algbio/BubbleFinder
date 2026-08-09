@@ -36,6 +36,122 @@ namespace spqr_partition_index
             return std::runtime_error(std::string(what) + ": " + path);
         }
 
+        class MappingUniqueness
+        {
+          public:
+            MappingUniqueness(std::uint64_t count, std::uint64_t global_node_count,
+                              const char *duplicate_error)
+                : duplicate_error_(duplicate_error)
+            {
+                const std::size_t count_size = static_cast<std::size_t>(count);
+                if (static_cast<std::uint64_t>(count_size) != count)
+                {
+                    throw std::runtime_error("local-to-global mapping is too large");
+                }
+                const std::size_t capacity = table_capacity(count_size);
+
+                // use a bitmap (one bit per node) when it is not bigger than the hash table
+                if (global_node_count != 0)
+                {
+                    const std::uint64_t word_count_u64 =
+                        global_node_count / 64u + (global_node_count % 64u != 0);
+                    const std::size_t word_count = static_cast<std::size_t>(word_count_u64);
+                    if (static_cast<std::uint64_t>(word_count) == word_count_u64 &&
+                        word_count <= capacity && word_count <= bitmap_.max_size())
+                    {
+                        bitmap_.assign(word_count, 0);
+                        bitmap_node_count_ = global_node_count;
+                        return;
+                    }
+                }
+                if (capacity > table_.max_size())
+                {
+                    throw std::runtime_error("local-to-global mapping is too large");
+                }
+                table_.assign(capacity, empty_slot);
+            }
+
+            void add(std::uint64_t value)
+            {
+                if (!bitmap_.empty())
+                {
+                    if (value >= bitmap_node_count_)
+                    {
+                        throw std::runtime_error(
+                            "local-to-global mapping is outside global node range");
+                    }
+                    const std::size_t word = static_cast<std::size_t>(value >> 6u);
+                    const std::uint64_t bit = std::uint64_t{1} << (value & 63u);
+                    if ((bitmap_[word] & bit) != 0)
+                        throw std::runtime_error(duplicate_error_);
+                    bitmap_[word] |= bit;
+                    return;
+                }
+
+                if (value == empty_slot)
+                {
+                    if (has_empty_slot_value_)
+                        throw std::runtime_error(duplicate_error_);
+                    has_empty_slot_value_ = true;
+                    return;
+                }
+
+                const std::size_t mask = table_.size() - 1;
+                std::size_t slot = static_cast<std::size_t>(mix(value)) & mask;
+                for (;;)
+                {
+                    std::uint64_t &current = table_[slot];
+                    if (current == empty_slot)
+                    {
+                        current = value;
+                        return;
+                    }
+                    if (current == value)
+                        throw std::runtime_error(duplicate_error_);
+                    slot = (slot + 1) & mask;
+                }
+            }
+
+          private:
+            static constexpr std::uint64_t empty_slot = std::numeric_limits<std::uint64_t>::max();
+
+            static std::uint64_t mix(std::uint64_t value) noexcept
+            {
+                value += 0x9e3779b97f4a7c15ull;
+                value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ull;
+                value = (value ^ (value >> 27u)) * 0x94d049bb133111ebull;
+                return value ^ (value >> 31u);
+            }
+
+            static std::size_t table_capacity(std::size_t count)
+            {
+                if (count == 0)
+                    return 0;
+                const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+                if (count > maximum - count / 2 - 1)
+                {
+                    throw std::runtime_error("local-to-global mapping is too large");
+                }
+                const std::size_t required = count + count / 2 + 1;
+                std::size_t capacity = 8;
+                while (capacity < required)
+                {
+                    if (capacity > maximum / 2)
+                    {
+                        throw std::runtime_error("local-to-global mapping is too large");
+                    }
+                    capacity *= 2;
+                }
+                return capacity;
+            }
+
+            const char *duplicate_error_;
+            std::vector<std::uint64_t> bitmap_;
+            std::vector<std::uint64_t> table_;
+            std::uint64_t bitmap_node_count_ = 0;
+            bool has_empty_slot_value_ = false;
+        };
+
         std::string temporary_path(const std::string &path)
         {
             std::string pattern = path + ".tmp.XXXXXX";
@@ -122,25 +238,20 @@ namespace spqr_partition_index
             }
         }
 
-        void write_u32(std::ostream &out, std::uint32_t value, const std::string &path)
-        {
-            char bytes[4];
-            for (std::size_t i = 0; i != sizeof(bytes); ++i)
-            {
-                bytes[i] = static_cast<char>((value >> (i * 8)) & 0xffu);
-            }
-            write_bytes(out, bytes, sizeof(bytes), path, "cannot write partition index");
-        }
+#define BF_WRITE_NUMBER(name, type, width)                                                         \
+    void name(std::ostream &out, type value, const std::string &path)                              \
+    {                                                                                              \
+        char bytes[width];                                                                         \
+        for (std::size_t i = 0; i != sizeof(bytes); ++i)                                           \
+        {                                                                                          \
+            bytes[i] = static_cast<char>((value >> (i * 8)) & 0xffu);                              \
+        }                                                                                          \
+        write_bytes(out, bytes, sizeof(bytes), path, "cannot write partition index");              \
+    }
 
-        void write_u64(std::ostream &out, std::uint64_t value, const std::string &path)
-        {
-            char bytes[8];
-            for (std::size_t i = 0; i != sizeof(bytes); ++i)
-            {
-                bytes[i] = static_cast<char>((value >> (i * 8)) & 0xffu);
-            }
-            write_bytes(out, bytes, sizeof(bytes), path, "cannot write partition index");
-        }
+        BF_WRITE_NUMBER(write_u32, std::uint32_t, 4)
+        BF_WRITE_NUMBER(write_u64, std::uint64_t, 8)
+#undef BF_WRITE_NUMBER
 
         void write_u64_array(std::ostream &out, const std::uint64_t *values, std::uint64_t count,
                              const std::string &path)
@@ -160,31 +271,22 @@ namespace spqr_partition_index
 #endif
         }
 
-        std::uint32_t read_u32(std::istream &in, const std::string &path, std::string_view what)
-        {
-            char bytes[4];
-            read_bytes(in, bytes, sizeof(bytes), path, what);
-            std::uint32_t value = 0;
-            for (std::size_t i = 0; i != sizeof(bytes); ++i)
-            {
-                value |= static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[i]))
-                         << (i * 8);
-            }
-            return value;
-        }
+#define BF_READ_NUMBER(name, type, width)                                                          \
+    type name(std::istream &in, const std::string &path, std::string_view what)                    \
+    {                                                                                              \
+        char bytes[width];                                                                         \
+        read_bytes(in, bytes, sizeof(bytes), path, what);                                          \
+        type value = 0;                                                                            \
+        for (std::size_t i = 0; i != sizeof(bytes); ++i)                                           \
+        {                                                                                          \
+            value |= static_cast<type>(static_cast<unsigned char>(bytes[i])) << (i * 8);           \
+        }                                                                                          \
+        return value;                                                                              \
+    }
 
-        std::uint64_t read_u64(std::istream &in, const std::string &path, std::string_view what)
-        {
-            char bytes[8];
-            read_bytes(in, bytes, sizeof(bytes), path, what);
-            std::uint64_t value = 0;
-            for (std::size_t i = 0; i != sizeof(bytes); ++i)
-            {
-                value |= static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i]))
-                         << (i * 8);
-            }
-            return value;
-        }
+        BF_READ_NUMBER(read_u32, std::uint32_t, 4)
+        BF_READ_NUMBER(read_u64, std::uint64_t, 8)
+#undef BF_READ_NUMBER
 
         std::uint64_t tellp(std::ostream &out, const std::string &path)
         {
@@ -319,6 +421,9 @@ namespace spqr_partition_index
                     throw error(path, "local-to-global mapping is outside global node range");
                 }
             }
+            detail::require_injective_mapping(local_to_global.data(), counts.nodes,
+                                              "duplicate local-to-global mapping",
+                                              global_counts.nodes);
         }
 
         std::ifstream open_input(const std::string &path)
@@ -470,13 +575,17 @@ namespace spqr_partition_index
                   checked_add(descriptor.offset, shard_header_size, path,
                               "partition index mapping offset overflow"),
                   path);
+            MappingUniqueness values(mapping_count, global_counts.nodes,
+                                     "duplicate local-to-global mapping");
             for (std::uint64_t i = 0; i != mapping_count; ++i)
             {
-                if (read_u64(in, path, "cannot read local-to-global mapping") >=
-                    global_counts.nodes)
+                const std::uint64_t global_node =
+                    read_u64(in, path, "cannot read local-to-global mapping");
+                if (global_node >= global_counts.nodes)
                 {
                     throw error(path, "local-to-global mapping is outside global node range");
                 }
+                values.add(global_node);
             }
         }
 
@@ -497,6 +606,21 @@ namespace spqr_partition_index
             return descriptor.size - shard_size(mapping_count, 0, path);
         }
 
+    }
+
+    void detail::require_injective_mapping(const std::uint64_t *values, std::uint64_t count,
+                                           const char *duplicate_error,
+                                           std::uint64_t global_node_count)
+    {
+        if (count != 0 && values == nullptr)
+        {
+            throw std::runtime_error(duplicate_error);
+        }
+        MappingUniqueness seen(count, global_node_count, duplicate_error);
+        for (std::uint64_t i = 0; i != count; ++i)
+        {
+            seen.add(values[static_cast<std::size_t>(i)]);
+        }
     }
 
     bool is_partitioned(const std::string &path)
@@ -615,6 +739,9 @@ namespace spqr_partition_index
                 throw error(path_, "local-to-global mapping is outside global node range");
             }
         }
+        detail::require_injective_mapping(local_to_global, mapping_count,
+                                          "duplicate local-to-global mapping",
+                                          global_counts_.nodes);
 
         ShardDescriptor descriptor;
         descriptor.offset = tellp(output_, path_);
@@ -917,6 +1044,9 @@ namespace spqr_partition_index
                     throw error(path_, "local-to-global mapping is outside global node range");
                 }
             }
+            detail::require_injective_mapping(shard.local_to_global.data(), mapping_count,
+                                              "duplicate local-to-global mapping",
+                                              global_counts_.nodes);
         }
 
         const std::uint64_t size = payload_size(descriptor, mapping_count, path_);
@@ -1003,22 +1133,9 @@ namespace spqr_partition_index
         constexpr std::uint32_t version = 2;
         constexpr std::uint32_t component_version = 1;
 
-        void write_u8(std::ostream &out, std::uint8_t value)
+        template <class T> void write_number(std::ostream &out, T value)
         {
-            out.put(static_cast<char>(value));
-        }
-
-        void names_write_u32(std::ostream &out, std::uint32_t value)
-        {
-            for (unsigned shift = 0; shift != 32; shift += 8)
-            {
-                out.put(static_cast<char>(value >> shift));
-            }
-        }
-
-        void names_write_u64(std::ostream &out, std::uint64_t value)
-        {
-            for (unsigned shift = 0; shift != 64; shift += 8)
+            for (unsigned shift = 0; shift != sizeof(T) * 8; shift += 8)
             {
                 out.put(static_cast<char>(value >> shift));
             }
@@ -1026,30 +1143,19 @@ namespace spqr_partition_index
 
         std::uint8_t read_u8(std::istream &in)
         {
-            const int byte = in.get();
-            if (byte == std::char_traits<char>::eof())
+            if (const int byte = in.get(); byte != std::char_traits<char>::eof())
             {
-                throw std::runtime_error("truncated global node names");
+                return static_cast<std::uint8_t>(byte);
             }
-            return static_cast<std::uint8_t>(byte);
+            throw std::runtime_error("truncated global node names");
         }
 
-        std::uint32_t names_read_u32(std::istream &in)
+        template <class T> T read_number(std::istream &in)
         {
-            std::uint32_t value = 0;
-            for (unsigned shift = 0; shift != 32; shift += 8)
+            T value = 0;
+            for (unsigned shift = 0; shift != sizeof(T) * 8; shift += 8)
             {
-                value |= static_cast<std::uint32_t>(read_u8(in)) << shift;
-            }
-            return value;
-        }
-
-        std::uint64_t names_read_u64(std::istream &in)
-        {
-            std::uint64_t value = 0;
-            for (unsigned shift = 0; shift != 64; shift += 8)
-            {
-                value |= static_cast<std::uint64_t>(read_u8(in)) << shift;
+                value |= static_cast<T>(read_u8(in)) << shift;
             }
             return value;
         }
@@ -1199,7 +1305,7 @@ namespace spqr_partition_index
             throw std::runtime_error("truncated global node names");
         std::array<char, magic.size()> file_magic{};
         in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
-        const std::uint32_t file_version = names_read_u32(in);
+        const std::uint32_t file_version = read_number<std::uint32_t>(in);
         if (!in || file_magic != magic || (file_version != 1 && file_version != version))
         {
             throw std::runtime_error("unsupported global node names");
@@ -1214,11 +1320,11 @@ namespace spqr_partition_index
             if (read_u8(in) != 0)
                 throw std::runtime_error("invalid global node name flags");
         }
-        names.count = names_read_u64(in);
-        names.trash_begin = file_version == 1 ? names.count : names_read_u64(in);
+        names.count = read_number<std::uint64_t>(in);
+        names.trash_begin = file_version == 1 ? names.count : read_number<std::uint64_t>(in);
         names.numeric_base = file_version == 1
                                  ? (names.mode == gfa_wide::NodeNameMode::dense_one_based ? 1 : 0)
-                                 : names_read_u64(in);
+                                 : read_number<std::uint64_t>(in);
         if (names.mode == gfa_wide::NodeNameMode::stored)
         {
             if (names.trash_begin == std::numeric_limits<std::uint64_t>::max())
@@ -1235,8 +1341,8 @@ namespace spqr_partition_index
                 throw std::runtime_error("invalid global node name size");
             names.offsets.resize(names_as_size(offset_count));
             for (auto &offset : names.offsets)
-                offset = names_read_u64(in);
-            const std::uint64_t byte_count = names_read_u64(in);
+                offset = read_number<std::uint64_t>(in);
+            const std::uint64_t byte_count = read_number<std::uint64_t>(in);
             if (byte_count != size - prefix)
             {
                 throw std::runtime_error("invalid global node name size");
@@ -1269,15 +1375,16 @@ namespace spqr_partition_index
         const bool legacy = named == graph.node_count() &&
                             graph.node_name_mode != gfa_wide::NodeNameMode::dense_numeric;
         out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
-        names_write_u32(out, legacy ? 1 : version);
-        write_u8(out, static_cast<std::uint8_t>(graph.node_name_mode));
+        write_number<std::uint32_t>(out, legacy ? 1 : version);
+        out.put(static_cast<char>(static_cast<std::uint8_t>(graph.node_name_mode)));
         for (unsigned i = 0; i != 7; ++i)
-            write_u8(out, 0);
-        names_write_u64(out, graph.node_count());
+            out.put(0);
+        write_number<std::uint64_t>(out, graph.node_count());
         if (!legacy)
         {
-            names_write_u64(out, named);
-            names_write_u64(out, graph.has_numeric_node_names() ? graph.numeric_name_base() : 0);
+            write_number<std::uint64_t>(out, named);
+            write_number<std::uint64_t>(
+                out, graph.has_numeric_node_names() ? graph.numeric_name_base() : 0);
         }
         if (graph.has_stored_node_names())
         {
@@ -1296,10 +1403,10 @@ namespace spqr_partition_index
             {
                 if (offset < previous)
                     throw std::runtime_error("invalid global node name storage");
-                names_write_u64(out, offset);
+                write_number<std::uint64_t>(out, offset);
                 previous = offset;
             }
-            names_write_u64(out, graph.node_name_bytes.size());
+            write_number<std::uint64_t>(out, graph.node_name_bytes.size());
             names_write_bytes(out, graph.node_name_bytes.data(), graph.node_name_bytes.size());
         }
         else
@@ -1352,6 +1459,8 @@ namespace spqr_partition_index
                 throw std::runtime_error("invalid wide graph component mapping");
             }
             mapping = partition.local_to_global_nodes.data() + node_begin;
+            detail::require_injective_mapping(mapping, component.node_count,
+                                              "duplicate wide graph component mapping");
         }
         if (cut_count > component.node_count || (cut_count != 0 && cut_vertices == nullptr))
         {
@@ -1368,12 +1477,12 @@ namespace spqr_partition_index
             previous = cut_vertices[names_as_size(i)];
         }
         out.write(component_magic.data(), component_magic.size());
-        names_write_u32(out, component_version);
-        names_write_u32(out, component.identity_mapping ? 1u : 0u);
-        names_write_u64(out, component.root);
-        names_write_u64(out, component.node_count);
-        names_write_u64(out, component.edge_count);
-        names_write_u64(out, cut_count);
+        write_number<std::uint32_t>(out, component_version);
+        write_number<std::uint32_t>(out, component.identity_mapping ? 1u : 0u);
+        write_number<std::uint64_t>(out, component.root);
+        write_number<std::uint64_t>(out, component.node_count);
+        write_number<std::uint64_t>(out, component.edge_count);
+        write_number<std::uint64_t>(out, cut_count);
         if (mapping != nullptr)
         {
             bool has_root = false;
@@ -1381,14 +1490,14 @@ namespace spqr_partition_index
             {
                 const std::uint64_t global = mapping[names_as_size(node)];
                 has_root = has_root || global == component.root;
-                names_write_u64(out, global);
+                write_number<std::uint64_t>(out, global);
             }
             if (!has_root)
                 throw std::runtime_error("wide graph component root is not mapped");
         }
         for (std::uint64_t cut = 0; cut < cut_count; ++cut)
         {
-            names_write_u64(out, cut_vertices[names_as_size(cut)]);
+            write_number<std::uint64_t>(out, cut_vertices[names_as_size(cut)]);
         }
         std::array<char, 17 * 4096> buffer{};
         std::size_t used = 0;
@@ -1440,19 +1549,20 @@ namespace spqr_partition_index
             throw std::runtime_error("truncated wide graph component");
         std::array<char, component_magic.size()> file_magic{};
         in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
-        if (!in || file_magic != component_magic || names_read_u32(in) != component_version)
+        if (!in || file_magic != component_magic ||
+            read_number<std::uint32_t>(in) != component_version)
         {
             throw std::runtime_error("unsupported wide graph component");
         }
-        const std::uint32_t flags = names_read_u32(in);
+        const std::uint32_t flags = read_number<std::uint32_t>(in);
         if ((flags & ~1u) != 0)
             throw std::runtime_error("invalid wide graph component flags");
         WideGraphComponent component;
         component.identity_mapping = (flags & 1u) != 0;
-        component.root = names_read_u64(in);
-        component.node_count = names_read_u64(in);
-        const std::uint64_t edge_count = names_read_u64(in);
-        const std::uint64_t cut_count = names_read_u64(in);
+        component.root = read_number<std::uint64_t>(in);
+        component.node_count = read_number<std::uint64_t>(in);
+        const std::uint64_t edge_count = read_number<std::uint64_t>(in);
+        const std::uint64_t cut_count = read_number<std::uint64_t>(in);
         if (component.node_count == 0 || edge_count == 0 || cut_count > component.node_count ||
             component.root >= global_nodes)
         {
@@ -1477,11 +1587,14 @@ namespace spqr_partition_index
             bool has_root = false;
             for (auto &node : component.local_to_global)
             {
-                node = names_read_u64(in);
+                node = read_number<std::uint64_t>(in);
                 if (node >= global_nodes)
                     throw std::runtime_error("invalid wide graph component mapping");
                 has_root = has_root || node == component.root;
             }
+            detail::require_injective_mapping(
+                component.local_to_global.data(), component.node_count,
+                "duplicate wide graph component mapping", global_nodes);
             if (!has_root)
                 throw std::runtime_error("wide graph component root is not mapped");
         }
@@ -1489,7 +1602,7 @@ namespace spqr_partition_index
         std::uint64_t previous = 0;
         for (std::size_t i = 0; i < component.cut_vertices.size(); ++i)
         {
-            const std::uint64_t cut = names_read_u64(in);
+            const std::uint64_t cut = read_number<std::uint64_t>(in);
             if (cut >= component.node_count || (i != 0 && cut <= previous))
             {
                 throw std::runtime_error("invalid wide graph component cut vertices");
@@ -1500,8 +1613,8 @@ namespace spqr_partition_index
         component.edges.resize(names_as_size(edge_count), component.node_count - 1);
         for (std::size_t edge = 0; edge < component.edges.source.size(); ++edge)
         {
-            const std::uint64_t source = names_read_u64(in);
-            const std::uint64_t target = names_read_u64(in);
+            const std::uint64_t source = read_number<std::uint64_t>(in);
+            const std::uint64_t target = read_number<std::uint64_t>(in);
             const std::uint8_t orientation = read_u8(in);
             if (source >= component.node_count || target >= component.node_count || orientation > 3)
             {
@@ -1558,22 +1671,10 @@ namespace spqr_partition_index
             }
         }
 
-        void manifest_write_u32(std::ostream &out, std::uint32_t value)
+        template <class T> void manifest_write_number(std::ostream &out, T value)
         {
-            std::array<char, 4> bytes{};
-            for (unsigned shift = 0; shift != 32; shift += 8)
-            {
-                bytes[shift / 8] = static_cast<char>(value >> shift);
-            }
-            out.write(bytes.data(), bytes.size());
-            if (!out)
-                throw std::runtime_error("cannot write block-cut manifest");
-        }
-
-        void manifest_write_u64(std::ostream &out, std::uint64_t value)
-        {
-            std::array<char, 8> bytes{};
-            for (unsigned shift = 0; shift != 64; shift += 8)
+            std::array<char, sizeof(T)> bytes{};
+            for (unsigned shift = 0; shift != sizeof(T) * 8; shift += 8)
             {
                 bytes[shift / 8] = static_cast<char>(value >> shift);
             }
@@ -1608,39 +1709,22 @@ namespace spqr_partition_index
 #else
             for (const auto &block : blocks)
             {
-                manifest_write_u64(out, block.shard);
-                manifest_write_u32(out, block.flags);
-                manifest_write_u32(out, 0);
+                manifest_write_number<std::uint64_t>(out, block.shard);
+                manifest_write_number<std::uint32_t>(out, block.flags);
+                manifest_write_number<std::uint32_t>(out, 0);
             }
 #endif
         }
 
-        std::uint32_t manifest_read_u32(std::istream &in)
+        template <class T> T manifest_read_number(std::istream &in)
         {
-            std::uint32_t value = 0;
-            for (unsigned shift = 0; shift != 32; shift += 8)
+            T value = 0;
+            for (unsigned shift = 0; shift != sizeof(T) * 8; shift += 8)
             {
                 const int byte = in.get();
                 if (byte == std::char_traits<char>::eof())
-                {
                     throw std::runtime_error("truncated block-cut manifest");
-                }
-                value |= static_cast<std::uint32_t>(byte) << shift;
-            }
-            return value;
-        }
-
-        std::uint64_t manifest_read_u64(std::istream &in)
-        {
-            std::uint64_t value = 0;
-            for (unsigned shift = 0; shift != 64; shift += 8)
-            {
-                const int byte = in.get();
-                if (byte == std::char_traits<char>::eof())
-                {
-                    throw std::runtime_error("truncated block-cut manifest");
-                }
-                value |= static_cast<std::uint64_t>(byte) << shift;
+                value |= static_cast<T>(byte) << shift;
             }
             return value;
         }
@@ -1730,19 +1814,19 @@ namespace spqr_partition_index
                                          std::uint64_t cut_count, std::uint64_t incidence_count)
     {
         out.write(manifest_magic.data(), manifest_magic.size());
-        manifest_write_u32(out, manifest_version);
-        manifest_write_u32(out, 0);
-        manifest_write_u64(out, components.size());
-        manifest_write_u64(out, blocks.size());
-        manifest_write_u64(out, cut_count);
-        manifest_write_u64(out, incidence_count);
+        manifest_write_number<std::uint32_t>(out, manifest_version);
+        manifest_write_number<std::uint32_t>(out, 0);
+        manifest_write_number<std::uint64_t>(out, components.size());
+        manifest_write_number<std::uint64_t>(out, blocks.size());
+        manifest_write_number<std::uint64_t>(out, cut_count);
+        manifest_write_number<std::uint64_t>(out, incidence_count);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         write_array(out, components);
 #else
         for (const auto &component : components)
         {
-            manifest_write_u64(out, component.first_block);
-            manifest_write_u64(out, component.block_count);
+            manifest_write_number<std::uint64_t>(out, component.first_block);
+            manifest_write_number<std::uint64_t>(out, component.block_count);
         }
 #endif
         write_blocks(out, blocks);
@@ -1757,14 +1841,14 @@ namespace spqr_partition_index
 #else
         for (const auto &cut : cuts)
         {
-            manifest_write_u64(out, cut.global_node);
-            manifest_write_u64(out, cut.first_incidence);
-            manifest_write_u64(out, cut.incidence_count);
+            manifest_write_number<std::uint64_t>(out, cut.global_node);
+            manifest_write_number<std::uint64_t>(out, cut.first_incidence);
+            manifest_write_number<std::uint64_t>(out, cut.incidence_count);
         }
         for (const auto &incidence : incidences)
         {
-            manifest_write_u64(out, incidence.block);
-            manifest_write_u64(out, incidence.local_node);
+            manifest_write_number<std::uint64_t>(out, incidence.block);
+            manifest_write_number<std::uint64_t>(out, incidence.local_node);
         }
 #endif
     }
@@ -1780,17 +1864,18 @@ namespace spqr_partition_index
             throw std::runtime_error("truncated block-cut manifest");
         std::array<char, manifest_magic.size()> file_magic{};
         in.read(file_magic.data(), file_magic.size());
-        if (file_magic != manifest_magic || manifest_read_u32(in) != manifest_version)
+        if (file_magic != manifest_magic ||
+            manifest_read_number<std::uint32_t>(in) != manifest_version)
         {
             throw std::runtime_error("unsupported block-cut manifest");
         }
-        if (manifest_read_u32(in) != 0)
+        if (manifest_read_number<std::uint32_t>(in) != 0)
             throw std::runtime_error("invalid block-cut manifest flags");
 
-        const std::uint64_t component_count = manifest_read_u64(in);
-        const std::uint64_t block_count = manifest_read_u64(in);
-        const std::uint64_t cut_count = manifest_read_u64(in);
-        const std::uint64_t incidence_count = manifest_read_u64(in);
+        const std::uint64_t component_count = manifest_read_number<std::uint64_t>(in);
+        const std::uint64_t block_count = manifest_read_number<std::uint64_t>(in);
+        const std::uint64_t cut_count = manifest_read_number<std::uint64_t>(in);
+        const std::uint64_t incidence_count = manifest_read_number<std::uint64_t>(in);
         std::uint64_t expected = add_records(48, component_count, 16);
         expected = add_records(expected, block_count, 16);
         expected = add_records(expected, cut_count, 24);
@@ -1811,26 +1896,26 @@ namespace spqr_partition_index
 #else
         for (auto &component : manifest.components)
         {
-            component.first_block = manifest_read_u64(in);
-            component.block_count = manifest_read_u64(in);
+            component.first_block = manifest_read_number<std::uint64_t>(in);
+            component.block_count = manifest_read_number<std::uint64_t>(in);
         }
         for (auto &block : manifest.blocks)
         {
-            block.shard = manifest_read_u64(in);
-            block.flags = manifest_read_u32(in);
-            if (manifest_read_u32(in) != 0)
+            block.shard = manifest_read_number<std::uint64_t>(in);
+            block.flags = manifest_read_number<std::uint32_t>(in);
+            if (manifest_read_number<std::uint32_t>(in) != 0)
                 throw std::runtime_error("invalid block-cut block flags");
         }
         for (auto &cut : manifest.cuts)
         {
-            cut.global_node = manifest_read_u64(in);
-            cut.first_incidence = manifest_read_u64(in);
-            cut.incidence_count = manifest_read_u64(in);
+            cut.global_node = manifest_read_number<std::uint64_t>(in);
+            cut.first_incidence = manifest_read_number<std::uint64_t>(in);
+            cut.incidence_count = manifest_read_number<std::uint64_t>(in);
         }
         for (auto &incidence : manifest.incidences)
         {
-            incidence.block = manifest_read_u64(in);
-            incidence.local_node = manifest_read_u64(in);
+            incidence.block = manifest_read_number<std::uint64_t>(in);
+            incidence.local_node = manifest_read_number<std::uint64_t>(in);
         }
 #endif
         return manifest;

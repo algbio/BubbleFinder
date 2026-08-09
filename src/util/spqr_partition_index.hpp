@@ -32,6 +32,11 @@ namespace spqr_partition_index
             }
             return static_cast<std::uint64_t>(end - begin);
         }
+
+        // Local ids must not repeat in one part of the index. Different parts may share global nodes
+        void require_injective_mapping(const std::uint64_t *values, std::uint64_t count,
+                                       const char *duplicate_error,
+                                       std::uint64_t global_node_count = 0);
     }
 
     inline constexpr std::uint32_t format_version = 4;

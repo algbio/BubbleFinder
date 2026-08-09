@@ -1973,7 +1973,10 @@ class ZstdChunkedInputBuf : public std::streambuf
         const std::uint64_t table_offset =
             detail::read_scalar<std::uint64_t>(meta, "zstd chunk table offset");
 
-        if (table_offset < section.offset || table_offset >= section_end)
+        constexpr std::uint64_t chunk_table_header_size = 16u;
+        constexpr std::uint64_t chunk_table_entry_size = 32u;
+        if (table_offset < section.offset || table_offset > section_end ||
+            section_end - table_offset < chunk_table_header_size)
         {
             throw std::runtime_error("zstd-chunked SPQR section has invalid table offset in " +
                                      path);
@@ -1996,6 +1999,11 @@ class ZstdChunkedInputBuf : public std::streambuf
         if (table_count != chunk_count)
         {
             throw std::runtime_error("zstd chunk table count mismatch in " + path);
+        }
+        const std::uint64_t table_payload = section_end - table_offset - chunk_table_header_size;
+        if (chunk_count > table_payload / chunk_table_entry_size)
+        {
+            throw std::runtime_error("zstd chunk table exceeds its section bounds in " + path);
         }
         const std::uint32_t count =
             graph_index::require_spqr_count(chunk_count, "zstd chunk count");

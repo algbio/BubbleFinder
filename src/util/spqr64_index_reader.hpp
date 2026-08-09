@@ -27,6 +27,8 @@ namespace spqr_partition_index
 
     struct WideSpqrPayload
     {
+        std::uint64_t source_node_count = 0;
+        std::uint64_t source_edge_count = 0;
         std::uint64_t node_count = 0;
         std::uint64_t root = 0;
         std::vector<std::uint64_t> sources;
@@ -47,10 +49,29 @@ namespace spqr_partition_index
         static WideSpqrPayload read(std::istream &in);
     };
 
+    struct WideSpqrGraph
+    {
+        std::uint64_t source_node_count = 0;
+        std::uint64_t source_edge_count = 0;
+        std::uint64_t node_count = 0;
+        std::vector<std::uint64_t> sources;
+        std::vector<std::uint64_t> targets;
+        std::vector<std::uint8_t> orientations;
+    };
+
+    bool is_wide_spqr_payload(std::istream &in);
+    WideSpqrGraph read_wide_spqr_graph(std::istream &in);
+
     WideSpqrPayload make_wide_spqr_payload(const SpqrTree64 *tree, std::uint64_t node_count,
                                            std::vector<std::uint64_t> sources,
                                            std::vector<std::uint64_t> targets,
                                            std::vector<std::uint8_t> orientations);
+
+    WideSpqrPayload make_wide_spqr_payload_from_payload_tree(
+        const SpqrPayloadTree64 *tree, std::uint64_t source_node_count,
+        std::uint64_t source_edge_count, std::uint64_t node_count,
+        std::vector<std::uint64_t> sources, std::vector<std::uint64_t> targets,
+        std::vector<std::uint8_t> orientations);
 
     void write_wide_spqr_payload(std::ostream &out, const SpqrTree64 *tree,
                                  std::uint64_t node_count,
@@ -58,14 +79,10 @@ namespace spqr_partition_index
                                  const std::vector<std::uint64_t> &targets,
                                  const std::vector<std::uint8_t> &orientations);
 
-    void write_wide_spqr_payload_from_graph(std::ostream &out, const SpqrPayloadTree64 *tree,
-                                            const SpqrGraphFFI64 *graph, std::uint64_t node_count,
-                                            const std::vector<std::uint8_t> &orientations);
-
-    std::streampos
-    write_wide_spqr_payload_prefix_from_graph(std::ostream &out, const SpqrGraphFFI64 *graph,
-                                              std::uint64_t node_count,
-                                              const std::vector<std::uint8_t> &orientations);
+    std::streampos write_wide_spqr_payload_prefix_from_graph(
+        std::ostream &out, const SpqrGraphFFI64 *graph, std::uint64_t source_node_count,
+        std::uint64_t source_edge_count, std::uint64_t node_count,
+        const std::vector<std::uint8_t> &orientations);
 
     void finish_wide_spqr_payload_from_graph(std::ostream &out, const SpqrPayloadTree64 *tree,
                                              std::streampos root_position);
