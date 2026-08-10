@@ -10,6 +10,52 @@
 namespace nested_tree
 {
 
+    template <class Tree> inline void copy_children(const Tree &source, Tree &target)
+    {
+        struct Frame
+        {
+            const Tree *source;
+            Tree *target;
+        };
+        std::vector<Frame> stack{{&source, &target}};
+        while (!stack.empty())
+        {
+            const Frame frame = stack.back();
+            stack.pop_back();
+            frame.target->children.reserve(frame.source->children.size());
+            for (const Tree &child : frame.source->children)
+            {
+                frame.target->children.emplace_back(child.entrance, child.exit);
+            }
+            for (std::size_t index = 0; index != frame.source->children.size(); ++index)
+            {
+                stack.push_back({&frame.source->children[index], &frame.target->children[index]});
+            }
+        }
+    }
+
+    template <class Tree> inline void clear_children(Tree &tree)
+    {
+        std::vector<Tree> pending;
+        pending.swap(tree.children);
+        while (!pending.empty())
+        {
+            Tree node = std::move(pending.back());
+            pending.pop_back();
+            for (Tree &child : node.children)
+                pending.push_back(std::move(child));
+            node.children.clear();
+        }
+    }
+
+    template <class Tree> inline void swap_members(Tree &left, Tree &right) noexcept
+    {
+        using std::swap;
+        swap(left.entrance, right.entrance);
+        swap(left.exit, right.exit);
+        left.children.swap(right.children);
+    }
+
     template <class Trees, class Function> void visit(Trees &trees, Function function)
     {
         using Tree = typename Trees::value_type;

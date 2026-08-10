@@ -113,20 +113,30 @@ namespace gfa_wide
             if (size == 0)
                 return {};
 
+#ifdef BUBBLEFINDER_GFA_TEST_CHUNK_BYTES
+            constexpr std::size_t range_bytes = BUBBLEFINDER_GFA_TEST_CHUNK_BYTES;
+#else
             constexpr std::size_t range_bytes = 64u << 20;
+#endif
             const std::size_t chunks = 1 + (size - 1) / range_bytes;
 
             std::vector<std::size_t> bounds;
             bounds.reserve(chunks + 1);
             bounds.push_back(0);
+            // Keep the scan moving forward. One line can cross many chunk bounds
+            std::size_t scan_position = 0;
             for (std::size_t chunk = 1; chunk < chunks; ++chunk)
             {
                 std::size_t position = chunk * range_bytes;
-                while (position < size && data[position - 1] != '\n')
-                    ++position;
-                if (position != bounds.back() && position != size)
+                if (scan_position < position)
+                    scan_position = position;
+                while (scan_position < size && data[scan_position - 1] != '\n')
                 {
-                    bounds.push_back(position);
+                    ++scan_position;
+                }
+                if (scan_position != bounds.back() && scan_position != size)
+                {
+                    bounds.push_back(scan_position);
                 }
             }
             bounds.push_back(size);
@@ -192,6 +202,45 @@ namespace gfa_wide
             std::string_view view() const noexcept { return {begin, size()}; }
         };
 
+        bool is_ascii_horizontal_space(char value) noexcept
+        {
+            return value == ' ' || value == '\t';
+        }
+
+        bool is_ascii_control(char value) noexcept
+        {
+            const unsigned char byte = static_cast<unsigned char>(value);
+            return byte < 0x20u || byte == 0x7fu;
+        }
+
+        bool valid_segment_name(Token name) noexcept
+        {
+            if (name.size() == 0)
+                return false;
+            for (const char *current = name.begin; current != name.end; ++current)
+            {
+                if (is_ascii_horizontal_space(*current) || is_ascii_control(*current))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool looks_like_relaxed_endpoint_field(Token token) noexcept
+        {
+            if (token.size() < 3 || (token.end[-1] != '+' && token.end[-1] != '-'))
+            {
+                return false;
+            }
+            const char *name_end = token.end - 1;
+            while (name_end != token.begin && is_ascii_horizontal_space(name_end[-1]))
+            {
+                --name_end;
+            }
+            return name_end != token.end - 1 && valid_segment_name({token.begin, name_end});
+        }
+
         Token next_field(const char *&current, const char *end)
         {
             const char *begin = current;
@@ -203,6 +252,15 @@ namespace gfa_wide
             return token;
         }
 
+        void require_supported_record_delimiter(const char *line, const char *end)
+        {
+            if (line < end && (line[0] == 'S' || line[0] == 'L') &&
+                (end - line < 2 || line[1] != '\t'))
+            {
+                throw std::runtime_error("invalid GFA record delimiter");
+            }
+        }
+
         Token segment_name(const char *line, const char *end)
         {
             if (end - line < 3 || line[0] != 'S' || line[1] != '\t')
@@ -211,7 +269,7 @@ namespace gfa_wide
             }
             const char *current = line + 2;
             Token name = next_field(current, end);
-            if (name.size() == 0)
+            if (!valid_segment_name(name))
             {
                 throw std::runtime_error("GFA segment record has an empty name");
             }
@@ -233,26 +291,98 @@ namespace gfa_wide
             {
                 throw std::runtime_error("invalid GFA link record");
             }
+            const auto relaxed_fields = [&]()
+            {
+                const char *current = line + 2;
+                Token tokens[5];
+                std::uint32_t tab_count = 1;
+                for (std::uint32_t token_index = 0; token_index < 5; ++token_index)
+                {
+                    std::uint32_t separators = 0;
+                    while (current < end && is_ascii_horizontal_space(*current))
+                    {
+                        separators += *current == '\t';
+                        ++current;
+                    }
+                    if ((token_index == 0 && separators != 0) || separators > 1)
+                    {
+                        throw std::runtime_error("invalid GFA link record");
+                    }
+                    tab_count += separators;
+                    const char *begin = current;
+                    while (current < end && !is_ascii_horizontal_space(*current))
+                    {
+                        if (is_ascii_control(*current))
+                        {
+                            throw std::runtime_error("invalid GFA link record");
+                        }
+                        ++current;
+                    }
+                    tokens[token_index] = {begin, current};
+                    if (tokens[token_index].size() == 0)
+                    {
+                        throw std::runtime_error("incomplete GFA link record");
+                    }
+                }
+                if (tab_count < 4 || (current < end && *current != '\t'))
+                {
+                    throw std::runtime_error("invalid GFA link record");
+                }
+                if (!valid_segment_name(tokens[0]) || !valid_segment_name(tokens[2]))
+                {
+                    throw std::runtime_error("invalid GFA segment name");
+                }
+                if (tokens[1].size() != 1 ||
+                    (tokens[1].begin[0] != '+' && tokens[1].begin[0] != '-') ||
+                    tokens[3].size() != 1 ||
+                    (tokens[3].begin[0] != '+' && tokens[3].begin[0] != '-'))
+                {
+                    throw std::runtime_error("invalid GFA link orientation");
+                }
+                return LinkFields{tokens[0], tokens[1], tokens[2], tokens[3], tokens[4]};
+            };
+
             const char *current = line + 2;
             LinkFields fields{
                 next_field(current, end), next_field(current, end), next_field(current, end),
                 next_field(current, end), next_field(current, end),
             };
-            if (fields.source.size() == 0 || fields.source_orientation.size() == 0 ||
-                fields.target.size() == 0 || fields.target_orientation.size() == 0 ||
-                fields.overlap.size() == 0)
-            {
-                throw std::runtime_error("incomplete GFA link record");
-            }
             const auto invalid_orientation = [](const Token &orientation)
             {
                 return orientation.size() != 0 &&
                        (orientation.size() != 1 ||
                         (orientation.begin[0] != '+' && orientation.begin[0] != '-'));
             };
+            if (fields.source.size() == 0 || fields.source_orientation.size() == 0 ||
+                fields.target.size() == 0 || fields.target_orientation.size() == 0 ||
+                fields.overlap.size() == 0)
+            {
+                if ((looks_like_relaxed_endpoint_field(fields.source) ||
+                     looks_like_relaxed_endpoint_field(fields.target)) &&
+                    (fields.overlap.size() == 0 || invalid_orientation(fields.source_orientation) ||
+                     invalid_orientation(fields.target_orientation)))
+                {
+                    return relaxed_fields();
+                }
+                throw std::runtime_error("incomplete GFA link record");
+            }
+            if (!valid_segment_name(fields.source) || !valid_segment_name(fields.target))
+            {
+                if (looks_like_relaxed_endpoint_field(fields.source) ||
+                    looks_like_relaxed_endpoint_field(fields.target))
+                {
+                    return relaxed_fields();
+                }
+                throw std::runtime_error("invalid GFA segment name");
+            }
             if (invalid_orientation(fields.source_orientation) ||
                 invalid_orientation(fields.target_orientation))
             {
+                if (looks_like_relaxed_endpoint_field(fields.source) ||
+                    looks_like_relaxed_endpoint_field(fields.target))
+                {
+                    return relaxed_fields();
+                }
                 throw std::runtime_error("invalid GFA link orientation");
             }
             return fields;
@@ -286,6 +416,7 @@ namespace gfa_wide
                 data, range,
                 [&](const char *line, const char *end)
                 {
+                    require_supported_record_delimiter(line, end);
                     if (end - line >= 2 && line[1] == '\t' && line[0] == 'S')
                     {
                         const Token name = segment_name(line, end);
@@ -745,6 +876,7 @@ namespace gfa_wide
                 path, threads,
                 [&](const char *line, const char *end)
                 {
+                    require_supported_record_delimiter(line, end);
                     if (end - line >= 2 && line[0] == 'S' && line[1] == '\t')
                     {
                         const Token name = segment_name(line, end);
@@ -1113,10 +1245,6 @@ namespace gfa_wide
             {
                 return bucket_for_item_[index];
             }
-            std::uint32_t bucket_for_item(std::size_t index) const noexcept
-            {
-                return bucket_for_item_[index];
-            }
 
           private:
             struct Slot
@@ -1214,12 +1342,6 @@ namespace gfa_wide
     std::uint64_t EdgeColumns::size() const noexcept
     {
         return static_cast<std::uint64_t>(source.size());
-    }
-
-    bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
-    {
-        const std::uint64_t max = std::numeric_limits<std::uint32_t>::max() >> 1u;
-        return nodes > max || edges > (max - nodes) / 2u;
     }
 
     std::uint64_t Graph::node_count() const noexcept
@@ -1533,7 +1655,8 @@ namespace gfa_wide
         return read_gzip_from_scan(path, threads, counts);
     }
 
-    std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads)
+    std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads,
+                                           bool direct_u32_only)
     {
         constexpr std::uint64_t smallest_wide_gfa = ((std::uint64_t(1) << 31) * 4) - 1;
 
@@ -1555,15 +1678,13 @@ namespace gfa_wide
         BufferScan scan = scan_buffer(file.data(), file.size(), threads, true);
         if (!needs_wide_ids(scan.nodes, scan.edges))
             return std::nullopt;
+        if (direct_u32_only)
+        {
+            throw std::runtime_error(
+                "isobubbles, allobubbles and all require a direct u32 GFA input; the wide GFA "
+                "backend is disabled for their worst-case linear route");
+        }
         return parse_buffer_impl(file.data(), file.size(), threads, true, &scan);
-    }
-
-    std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads)
-    {
-        const ChunkCounts counts = scan_gzip(path, threads);
-        if (!needs_wide_ids(counts.nodes, counts.edges))
-            return std::nullopt;
-        return read_gzip_from_scan(path, threads, counts);
     }
 
     Partition partition_connected_impl(const Graph &graph, Graph *releasing_graph,

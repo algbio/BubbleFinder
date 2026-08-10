@@ -5,6 +5,7 @@
 #include "util/spqr_index.hpp"
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -177,8 +178,28 @@ struct Context
     std::vector<std::string> nodeNamesByIndex;
     std::vector<std::uint64_t> nodeNumericNamesByIndex;
     std::vector<std::uint8_t> nodeNumericNameValidByIndex;
-    std::unordered_map<std::uint32_t, std::string> sparseNodeNamesByIndex;
+    static constexpr std::uint32_t noSparseNodeName =
+        std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> sparseNodeNameOrdinalByIndex;
+    std::vector<std::string> sparseNodeNames;
     std::vector<std::uint8_t> isTrashNodeByIndex;
+
+    std::once_flag mixedSelfLoopIndexOnce;
+    std::vector<std::uint8_t> mixedSelfLoopByNodeIndex;
+    std::once_flag mixedSelfLoopAdjacencyOnce;
+    std::vector<std::size_t> mixedSelfLoopAdjacencyOffsets;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>>
+        mixedSelfLoopAdjacency;
+
+    const std::string* sparseNodeNameAt(std::uint32_t idx) const noexcept
+    {
+        if (idx >= sparseNodeNameOrdinalByIndex.size()) return nullptr;
+        const std::uint32_t ordinal = sparseNodeNameOrdinalByIndex[idx];
+        if (ordinal == noSparseNodeName || ordinal >= sparseNodeNames.size()) {
+            return nullptr;
+        }
+        return &sparseNodeNames[ordinal];
+    }
 
     std::vector<std::pair<spqr_compat::node, spqr_compat::node>> superbubbles;
 

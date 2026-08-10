@@ -287,9 +287,13 @@ namespace gfa_wide
     Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads = 1);
     Graph read_mmap(const std::string &path, std::uint32_t threads = 1);
     Graph read_gzip(const std::string &path, std::uint32_t threads = 1);
-    bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept;
-    std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads = 1);
-    std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads = 1);
+    inline bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
+    {
+        const std::uint64_t max = std::numeric_limits<std::uint32_t>::max() >> 1u;
+        return nodes > max || edges > (max - nodes) / 2u;
+    }
+    std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads = 1,
+                                           bool direct_u32_only = false);
     Partition partition_connected(const Graph &graph, std::uint32_t threads = 1);
     Partition partition_connected_releasing_edges(Graph &graph, std::uint32_t threads = 1);
 

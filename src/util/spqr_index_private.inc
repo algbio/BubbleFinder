@@ -2695,6 +2695,47 @@ static SectionEntryDisk require_section(const std::vector<SectionEntryDisk> &sec
     return *section;
 }
 
+static bool is_current_strict_linear_section_id(std::uint32_t id) noexcept
+{
+    switch (id)
+    {
+    case section_id_graph_edge_tables:
+    case section_id_zstd_chunk_directory:
+    case section_id_runtime_header:
+    case section_id_graph_node_names:
+    case section_id_graph_node_degrees:
+    case section_id_block_nodes:
+    case section_id_blocks:
+    case section_id_tree_node_original_nodes:
+    case section_id_tree_node_types:
+    case section_id_virtual_edges:
+    case section_id_real_edges:
+    case section_id_block_to_tree_nodes:
+    case section_id_tree_node_real_edges:
+    case section_id_tree_node_virtual_edges:
+    case section_id_real_edge_types:
+    case section_id_block_hashes:
+    case section_id_graph_node_numeric_lookup:
+    case section_id_tree_node_node_begins:
+    case section_id_tree_node_real_edge_begins:
+    case section_id_tree_node_virtual_edge_begins:
+    case section_id_tree_node_node_counts:
+    case section_id_tree_node_real_edge_counts:
+    case section_id_tree_node_virtual_edge_counts:
+    case section_id_macro_tree_cache:
+    case section_id_graph_components:
+    case section_id_block_input_edges:
+    case section_id_block_input_edge_orientations:
+    case section_id_block_input_edge_local_endpoints:
+    case section_id_haplotypes:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static constexpr std::uint64_t current_strict_linear_section_count = 29u;
+
 template <typename Fn>
 static auto schedule_section_task(Fn &&fn) -> std::future<std::invoke_result_t<Fn>>
 {
@@ -3018,8 +3059,26 @@ static void preload_zstd_chunk_directory(const std::string &path,
             }
             (void)detail::read_scalar<std::uint64_t>(in, "zstd chunk directory flags");
             const std::uint32_t record_count = read_count(in, "zstd chunk directory records");
+            constexpr std::uint64_t directory_header_size = 24u;
+            constexpr std::uint64_t directory_record_prefix_size = 48u;
+            constexpr std::uint64_t directory_chunk_entry_size = 32u;
+            if (directory->decoded_size < directory_header_size ||
+                static_cast<std::uint64_t>(record_count) >
+                    (directory->decoded_size - directory_header_size) /
+                        directory_record_prefix_size)
+            {
+                throw std::runtime_error(
+                    "zstd chunk directory record table exceeds its section bounds in " + path);
+            }
+            std::uint64_t directory_consumed = directory_header_size;
             for (std::uint32_t i = 0; i < record_count; ++i)
             {
+                if (directory_consumed > directory->decoded_size ||
+                    directory->decoded_size - directory_consumed < directory_record_prefix_size)
+                {
+                    throw std::runtime_error(
+                        "zstd chunk directory record exceeds its section bounds in " + path);
+                }
                 SectionEntryDisk section;
                 section.id =
                     detail::read_scalar<std::uint32_t>(in, "zstd chunk directory section id");
@@ -3041,6 +3100,13 @@ static void preload_zstd_chunk_directory(const std::string &path,
                 table.target_chunk_bytes = detail::read_scalar<std::uint64_t>(
                     in, "zstd chunk directory target chunk bytes");
                 const std::uint32_t chunk_count = read_count(in, "zstd chunk directory chunks");
+                directory_consumed += directory_record_prefix_size;
+                if (static_cast<std::uint64_t>(chunk_count) >
+                    (directory->decoded_size - directory_consumed) / directory_chunk_entry_size)
+                {
+                    throw std::runtime_error(
+                        "zstd chunk directory chunks exceed its section bounds in " + path);
+                }
                 table.chunks.reserve(chunk_count);
 
                 std::uint64_t decoded_offset = 0;
@@ -3080,6 +3146,7 @@ static void preload_zstd_chunk_directory(const std::string &path,
                     }
                     decoded_offset += chunk.decoded_size;
                     table.chunks.push_back(chunk);
+                    directory_consumed += directory_chunk_entry_size;
                 }
                 if (decoded_offset != section.decoded_size)
                 {
@@ -3138,6 +3205,32 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
     const std::uint64_t table_offset =
         detail::read_scalar<std::uint64_t>(in, "section table offset");
 
+    const std::streampos header_position = in.tellg();
+    if (header_position < 0)
+    {
+        throw std::runtime_error("cannot determine section table position while reading " + path);
+    }
+    in.seekg(0, std::ios::end);
+    const std::streampos end_position = in.tellg();
+    if (end_position < 0)
+    {
+        throw std::runtime_error("cannot determine binary SPQR index size while reading " + path);
+    }
+    const std::uint64_t file_size = static_cast<std::uint64_t>(end_position);
+    in.seekg(header_position, std::ios::beg);
+    if (!in)
+    {
+        throw std::runtime_error("cannot restore section table position while reading " + path);
+    }
+    constexpr std::uint64_t table_header_size = 16u;
+    constexpr std::uint64_t section_entry_size = 40u;
+    if (table_offset < static_cast<std::uint64_t>(header_position) || table_offset > file_size ||
+        file_size - table_offset < table_header_size ||
+        table_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+    {
+        throw std::runtime_error("invalid binary SPQR section table bounds in " + path);
+    }
+
     seekg_u64(in, table_offset, "section table");
     const std::uint32_t table_magic = detail::read_scalar<std::uint32_t>(in, "section table magic");
     if (table_magic != section_table_magic)
@@ -3151,13 +3244,59 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
         throw std::runtime_error("unsupported binary SPQR section table version in " + path);
     }
     const std::uint64_t section_count64 = detail::read_scalar<std::uint64_t>(in, "section count");
+    const std::uint64_t table_payload = file_size - table_offset - table_header_size;
+    if (section_count64 > table_payload / section_entry_size)
+    {
+        throw std::runtime_error("binary SPQR section table exceeds the input file in " + path);
+    }
+    if (options.strict_linear_direct && section_count64 > current_strict_linear_section_count)
+    {
+        throw std::runtime_error("strict direct SPQR input has too many section-table entries in " +
+                                 path);
+    }
+    if (options.strict_linear_direct && section_count64 * section_entry_size != table_payload)
+    {
+        throw std::runtime_error("strict direct SPQR section table has trailing data in " + path);
+    }
     const std::uint32_t section_count =
         graph_index::require_spqr_count(section_count64, "binary SPQR section count");
     std::vector<SectionEntryDisk> sections;
     sections.reserve(section_count);
     for (std::uint32_t i = 0; i < section_count; ++i)
     {
-        sections.push_back(read_section_entry(in));
+        SectionEntryDisk section = read_section_entry(in);
+        if (section.offset > file_size || section.encoded_size > file_size - section.offset)
+        {
+            throw std::runtime_error("binary SPQR section lies outside the input file in " + path);
+        }
+        if (options.strict_linear_direct)
+        {
+            if (!is_current_strict_linear_section_id(section.id))
+            {
+                throw std::runtime_error("strict direct SPQR input has an unknown section id in " +
+                                         path);
+            }
+            if (section.offset < static_cast<std::uint64_t>(header_position) ||
+                section.offset > table_offset ||
+                section.encoded_size > table_offset - section.offset)
+            {
+                throw std::runtime_error(
+                    "strict direct SPQR section overlaps the header or table in " + path);
+            }
+            const std::uint64_t section_end = section.offset + section.encoded_size;
+            for (const SectionEntryDisk &previous : sections)
+            {
+                const std::uint64_t previous_end = previous.offset + previous.encoded_size;
+                if (previous.id == section.id ||
+                    (section.offset < previous_end && previous.offset < section_end))
+                {
+                    throw std::runtime_error("strict direct SPQR section table has duplicate or "
+                                             "overlapping entries in " +
+                                             path);
+                }
+            }
+        }
+        sections.push_back(section);
     }
 
     read_columnar_runtime_binary(path, sections, options);
@@ -4375,7 +4514,8 @@ void write_haplotypes_binary(std::ostream &out, const NodeRemapTable &node_remap
     }
 }
 
-void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint32_t expected_nodes)
+void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint32_t expected_nodes,
+                            bool preserve_local_string_ids = false)
 {
     const std::uint32_t magic = detail::read_scalar<std::uint32_t>(in, "haplotype section magic");
     if (magic != haplotypes_magic)
@@ -4403,10 +4543,25 @@ void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint
 
     const std::uint32_t local_string_count = read_count(in, "haplotype local string count");
     std::vector<std::uint32_t> local_to_global;
-    local_to_global.reserve(local_string_count);
+    if (preserve_local_string_ids)
+    {
+        strings.reserve(local_string_count);
+    }
+    else
+    {
+        local_to_global.reserve(local_string_count);
+    }
     for (std::uint32_t i = 0; i < local_string_count; ++i)
     {
-        local_to_global.push_back(intern(detail::read_string(in, "haplotype metadata string")));
+        std::string value = detail::read_string(in, "haplotype metadata string");
+        if (preserve_local_string_ids)
+        {
+            strings.push_back(std::move(value));
+        }
+        else
+        {
+            local_to_global.push_back(intern(value));
+        }
     }
 
     read_trivial_vector64(in, haplotype_paths, "haplotype path records");
@@ -4418,11 +4573,11 @@ void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint
     {
         if (local == invalid_id)
             return invalid_id;
-        if (local >= local_to_global.size())
+        if (local >= local_string_count)
         {
             throw std::runtime_error("binary SPQR haplotype string id out of range in " + path);
         }
-        return local_to_global[local];
+        return preserve_local_string_ids ? local : local_to_global[local];
     };
     for (auto &path_rec : haplotype_paths)
     {
@@ -4452,14 +4607,15 @@ void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint
 
 static IndexedSpqrTree load_haplotypes_section_from_file(const std::string &path,
                                                          const SectionEntryDisk &section,
-                                                         std::uint32_t expected_nodes)
+                                                         std::uint32_t expected_nodes,
+                                                         bool preserve_local_string_ids = false)
 {
     IndexedSpqrTree tmp;
-    read_section_payload_from_file(path, section, "columnar SPQR haplotype path section",
-                                   selected_zstd_chunk_prefetch(4),
-                                   [&](std::istream &section_in) {
-                                       tmp.read_haplotypes_binary(section_in, path, expected_nodes);
-                                   });
+    read_section_payload_from_file(
+        path, section, "columnar SPQR haplotype path section", selected_zstd_chunk_prefetch(4),
+        [&](std::istream &section_in) {
+            tmp.read_haplotypes_binary(section_in, path, expected_nodes, preserve_local_string_ids);
+        });
     return tmp;
 }
 
@@ -6020,8 +6176,12 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *haplotypes_section;
         haplotypes_future = schedule_section_task(
-            [path, section, expected_graph_nodes]()
-            { return load_haplotypes_section_from_file(path, section, expected_graph_nodes); });
+            [path, section, expected_graph_nodes,
+             preserve_local_string_ids = options.strict_linear_direct]()
+            {
+                return load_haplotypes_section_from_file(path, section, expected_graph_nodes,
+                                                         preserve_local_string_ids);
+            });
     }
 
     auto load_requested_graph_view = [&]()
@@ -6056,20 +6216,44 @@ void read_columnar_runtime_binary(const std::string &path,
         if (!haplotypes_future.valid())
             return;
         IndexedSpqrTree haplotypes_tmp = haplotypes_future.get();
-        std::vector<std::uint32_t> string_remap;
-        string_remap.reserve(haplotypes_tmp.strings.size());
-        for (const std::string &value : haplotypes_tmp.strings)
+        const std::size_t local_string_count = haplotypes_tmp.strings.size();
+        const std::size_t string_base = strings.size();
+        if (options.strict_linear_direct)
         {
-            string_remap.push_back(intern(value));
+            if (string_base > static_cast<std::size_t>(invalid_id) ||
+                local_string_count > static_cast<std::size_t>(invalid_id) - string_base)
+            {
+                throw std::runtime_error("columnar SPQR haplotype metadata string table exceeds "
+                                         "the 32-bit index range in " +
+                                         path);
+            }
+            strings.reserve(string_base + local_string_count);
+            for (std::string &value : haplotypes_tmp.strings)
+            {
+                strings.push_back(std::move(value));
+            }
+        }
+        std::vector<std::uint32_t> string_remap;
+        if (!options.strict_linear_direct)
+        {
+            string_remap.reserve(local_string_count);
+            for (const std::string &value : haplotypes_tmp.strings)
+            {
+                string_remap.push_back(intern(value));
+            }
         }
         auto remap_string = [&](std::uint32_t old) -> std::uint32_t
         {
             if (old == invalid_id)
                 return invalid_id;
-            if (old >= string_remap.size())
+            if (old >= local_string_count)
             {
                 throw std::runtime_error(
                     "columnar SPQR haplotype metadata string out of range in " + path);
+            }
+            if (options.strict_linear_direct)
+            {
+                return static_cast<std::uint32_t>(string_base + static_cast<std::size_t>(old));
             }
             return string_remap[old];
         };

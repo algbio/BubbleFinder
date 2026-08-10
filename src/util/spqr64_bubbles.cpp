@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -24,7 +23,9 @@
 #include "sp_compress.h"
 #include "spqr_tree.h"
 #include "util/spqr64_bubbles.hpp"
+#include "nested_tree.hpp"
 #include "util/safe_files.hpp"
+#include "util/nested_tree.hpp"
 
 // Keeps a Rust SPQR tree with 64 bit ids alive and gives direct access to its columns
 namespace spqr_index
@@ -1966,6 +1967,27 @@ namespace wide_clsd
 
     }
 
+    Tree::Tree(const Tree &other) : entrance(other.entrance), exit(other.exit)
+    {
+        nested_tree::copy_children(other, *this);
+    }
+
+    Tree &Tree::operator=(Tree other)
+    {
+        swap(other);
+        return *this;
+    }
+
+    Tree::~Tree()
+    {
+        nested_tree::clear_children(*this);
+    }
+
+    void Tree::swap(Tree &other) noexcept
+    {
+        nested_tree::swap_members(*this, other);
+    }
+
     IdColumn::IdColumn(std::vector<Vertex> values)
     {
         assign(std::move(values));
@@ -2212,7 +2234,7 @@ namespace wide_clsd
 
             std::exception_ptr error;
             std::mutex error_mutex;
-            std::vector<std::thread> threads;
+            util::thread_group threads;
             threads.reserve(workers);
             const Vertex block = count / workers;
             const Vertex remainder = count % workers;
@@ -2268,7 +2290,7 @@ namespace wide_clsd
 
             std::exception_ptr error;
             std::mutex error_mutex;
-            std::vector<std::thread> threads;
+            util::thread_group threads;
             threads.reserve(ranges.size());
             for (const EdgeRange range : ranges)
             {
@@ -2502,7 +2524,8 @@ namespace wide_clsd
                 {
                     if (degree > static_cast<Vertex>(seen.bucket_count()))
                     {
-                        seen.reserve(as_size(degree, "wide CLSD degree overflows size_t"));
+                        seen.reserve(as_size(std::min<Vertex>(degree, 1u << 20),
+                                             "wide CLSD degree overflows size_t"));
                     }
                     seen.clear();
                     for (Vertex edge = raw_begin; edge < raw_end; ++edge)
@@ -2717,19 +2740,35 @@ namespace wide_clsd
                     }
                 }
 
-                auto copy = [&](auto &&self, std::size_t node) -> Tree
+                struct CopyFrame
                 {
-                    Tree tree{nodes[node].entrance, nodes[node].exit, {}};
-                    tree.children.reserve(nodes[node].children.size());
-                    for (const std::size_t child : nodes[node].children)
-                    {
-                        tree.children.push_back(self(self, child));
-                    }
-                    return tree;
+                    std::size_t node, child;
+                    Tree *output;
                 };
                 trees_->reserve(roots.size());
+                std::vector<CopyFrame> copy;
+                copy.reserve(nodes.size());
                 for (const std::size_t root : roots)
-                    trees_->push_back(copy(copy, root));
+                {
+                    trees_->emplace_back(nodes[root].entrance, nodes[root].exit);
+                    trees_->back().children.reserve(nodes[root].children.size());
+                    copy.push_back({root, 0, &trees_->back()});
+                    while (!copy.empty())
+                    {
+                        CopyFrame &frame = copy.back();
+                        if (frame.child == nodes[frame.node].children.size())
+                        {
+                            copy.pop_back();
+                            continue;
+                        }
+                        const std::size_t child = nodes[frame.node].children[frame.child++];
+                        frame.output->children.emplace_back(nodes[child].entrance,
+                                                            nodes[child].exit);
+                        Tree *output = &frame.output->children.back();
+                        output->children.reserve(nodes[child].children.size());
+                        copy.push_back({child, 0, output});
+                    }
+                }
             }
 
             void create_postorder(Vertex current, Vertex &start)
@@ -3643,11 +3682,6 @@ namespace wide_bubbles
             return static_cast<std::uint8_t>((orientation & 2u) == 0 ? 1u : 0u);
         }
 
-        wide_clsd::Options clsd_options(bool weak, bool trivial, std::size_t threads)
-        {
-            return {weak, trivial, threads};
-        }
-
         template <class Mapper>
         void map_clsd_trees(const std::vector<wide_clsd::Tree> &source, std::vector<Tree> &target,
                             Mapper mapper)
@@ -3693,6 +3727,7 @@ namespace wide_bubbles
             }
         }
 
+        template <bool release_input>
         std::vector<Bubble> oriented_double(ComponentEdges &input, bool directed, bool weak,
                                             bool include_trivial, std::size_t threads,
                                             std::vector<Tree> *trees)
@@ -3732,12 +3767,13 @@ namespace wide_bubbles
                                     }
                                 }
                             });
-            input.release_if_owned();
+            if constexpr (release_input)
+                input.release_if_owned();
 
             std::vector<wide_clsd::Tree> clsd_trees;
-            auto result = wide_clsd::detect(std::move(edges),
-                                            clsd_options(weak, !weak || include_trivial, threads),
-                                            trees == nullptr ? nullptr : &clsd_trees);
+            auto result = wide_clsd::detect(
+                std::move(edges), wide_clsd::Options{weak, !weak || include_trivial, threads},
+                trees == nullptr ? nullptr : &clsd_trees);
             std::vector<Bubble> bubbles;
             bubbles.reserve(result.size());
             for (const auto &pair : result)
@@ -3790,8 +3826,9 @@ namespace wide_bubbles
                 });
             input.release_if_owned();
             std::vector<wide_clsd::Tree> clsd_trees;
-            auto result = wide_clsd::detect(std::move(edges), clsd_options(false, true, threads),
-                                            trees == nullptr ? nullptr : &clsd_trees);
+            auto result =
+                wide_clsd::detect(std::move(edges), wide_clsd::Options{false, true, threads},
+                                  trees == nullptr ? nullptr : &clsd_trees);
             std::vector<Bubble> bubbles;
             bubbles.reserve(result.size());
             for (const auto &pair : result)
@@ -4648,7 +4685,7 @@ namespace wide_bubbles
             directed.edges.node_count = directed.next_node;
             std::vector<wide_clsd::Tree> clsd_trees;
             auto result = wide_clsd::detect(std::move(directed.edges),
-                                            clsd_options(true, include_trivial, threads),
+                                            wide_clsd::Options{true, include_trivial, threads},
                                             trees == nullptr ? nullptr : &clsd_trees);
             std::vector<Bubble> bubbles;
             bubbles.reserve(result.size());
@@ -4690,26 +4727,7 @@ namespace wide_bubbles
 
     Tree::Tree(const Tree &other) : entrance(other.entrance), exit(other.exit)
     {
-        struct Frame
-        {
-            const Tree *source;
-            Tree *target;
-        };
-        std::vector<Frame> stack{{&other, this}};
-        while (!stack.empty())
-        {
-            const Frame frame = stack.back();
-            stack.pop_back();
-            frame.target->children.reserve(frame.source->children.size());
-            for (const Tree &child : frame.source->children)
-            {
-                frame.target->children.emplace_back(child.entrance, child.exit);
-            }
-            for (std::size_t index = 0; index != frame.source->children.size(); ++index)
-            {
-                stack.push_back({&frame.source->children[index], &frame.target->children[index]});
-            }
-        }
+        nested_tree::copy_children(other, *this);
     }
 
     Tree &Tree::operator=(Tree other)
@@ -4720,24 +4738,12 @@ namespace wide_bubbles
 
     Tree::~Tree()
     {
-        std::vector<Tree> pending;
-        pending.swap(children);
-        while (!pending.empty())
-        {
-            Tree node = std::move(pending.back());
-            pending.pop_back();
-            for (Tree &child : node.children)
-                pending.push_back(std::move(child));
-            node.children.clear();
-        }
+        nested_tree::clear_children(*this);
     }
 
     void Tree::swap(Tree &other) noexcept
     {
-        using std::swap;
-        swap(entrance, other.entrance);
-        swap(exit, other.exit);
-        children.swap(other.children);
+        nested_tree::swap_members(*this, other);
     }
 
     Bubble canonicalize_ultrabubble(Bubble bubble)
@@ -5265,15 +5271,22 @@ namespace wide_bubbles
         case Mode::oriented_superbubbles:
             return oriented_graph(input, threads, trees);
         case Mode::directed_superbubbles:
-            return oriented_double(input, true, false, include_trivial, threads, trees);
+            return oriented_double<true>(input, true, false, include_trivial, threads, trees);
         case Mode::bidirected_superbubbles:
-            return oriented_double(input, false, false, include_trivial, threads, trees);
+            return oriented_double<true>(input, false, false, include_trivial, threads, trees);
         case Mode::doubled_ultrabubbles:
-            return oriented_double(input, false, true, include_trivial, threads, trees);
+            return oriented_double<true>(input, false, true, include_trivial, threads, trees);
         case Mode::ultrabubbles:
             return light_ultrabubbles(input, include_trivial, threads, trees);
         }
         throw std::runtime_error("unknown wide bubble mode");
+    }
+
+    std::vector<Bubble> find_preserving_input(gfa_wide::Partition &partition, std::size_t component,
+                                              bool include_trivial, std::size_t threads)
+    {
+        ComponentEdges input(partition, component);
+        return oriented_double<false>(input, false, false, include_trivial, threads, nullptr);
     }
 
 }
