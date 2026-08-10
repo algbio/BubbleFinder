@@ -286,6 +286,8 @@ struct LoadOptions
     bool load_graph_components = false;
     bool load_haplotypes = false;
     bool skip_macro_tree_cache = false;
+    // Load only the fixed set of sections and build no hash lookup tables
+    bool strict_linear_direct = false;
     bool eager_graph_node_name_lookup = false;
     bool eager_block_hash_lookup = false;
     bool prefer_precomputed_graph_node_numeric_lookup = false;
@@ -340,15 +342,15 @@ namespace detail
     {
         if (ends_with_case_insensitive(path, ".gz") || ends_with_case_insensitive(path, ".bgz"))
         {
-            return "gzip -dc " + shell_escape(path);
+            return "gzip -dc -- " + shell_escape(path);
         }
         if (ends_with_case_insensitive(path, ".bz2"))
         {
-            return "bzip2 -dc " + shell_escape(path);
+            return "bzip2 -dc -- " + shell_escape(path);
         }
         if (ends_with_case_insensitive(path, ".xz"))
         {
-            return "xz -dc " + shell_escape(path);
+            return "xz -dc -- " + shell_escape(path);
         }
         return {};
     }

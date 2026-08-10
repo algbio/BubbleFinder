@@ -1,4 +1,5 @@
 #include "graph_io.hpp"
+#include "util/safe_files.hpp"
 #include "util/context.hpp"
 #include "util/graph_index.hpp"
 #include "util/timer.hpp"
@@ -9,6 +10,7 @@
 #include "gbz_parser.hpp"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <limits>
 #include <unordered_set>
@@ -21,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <charconv>
+#include <fcntl.h>
 #include <unistd.h>
 #include <atomic>
 #include <iostream>
@@ -32,6 +35,89 @@
 using namespace spqr_compat;
 
 namespace GraphIO {
+
+namespace {
+
+struct IndexedU64
+{
+    std::uint64_t key = 0;
+    std::size_t input_index = 0;
+};
+
+// Keep the input position with each key, so no binary search per edge later
+bool markRepeatedU64Keys(std::vector<IndexedU64>& values,
+                         std::vector<std::uint8_t>& repeated,
+                         std::uint32_t requested_threads)
+{
+    repeated.assign(values.size(), 0);
+    if (values.size() < 2) return false;
+
+    constexpr std::size_t radix_size = 256;
+    using Counts = std::array<std::size_t, radix_size>;
+
+    const std::size_t workers =
+        requested_threads > 1 && values.size() > 100000
+            ? std::min<std::size_t>(requested_threads, values.size())
+            : 1;
+    std::vector<IndexedU64> scratch(values.size());
+    std::vector<Counts> counts(workers);
+    std::vector<Counts> offsets(workers);
+
+    for (unsigned shift = 0; shift != 64; shift += 8) {
+        std::fill(counts.begin(), counts.end(), Counts{});
+
+        #pragma omp parallel for schedule(static) if(workers > 1)
+        for (std::int64_t worker_i = 0;
+             worker_i < static_cast<std::int64_t>(workers); ++worker_i) {
+            const std::size_t worker = static_cast<std::size_t>(worker_i);
+            const std::size_t begin = values.size() * worker / workers;
+            const std::size_t end = values.size() * (worker + 1) / workers;
+            Counts& local = counts[worker];
+            for (std::size_t i = begin; i < end; ++i) {
+                ++local[(values[i].key >> shift) & 0xffu];
+            }
+        }
+
+        std::size_t next = 0;
+        for (std::size_t digit = 0; digit < radix_size; ++digit) {
+            for (std::size_t worker = 0; worker < workers; ++worker) {
+                offsets[worker][digit] = next;
+                next += counts[worker][digit];
+            }
+        }
+
+        #pragma omp parallel for schedule(static) if(workers > 1)
+        for (std::int64_t worker_i = 0;
+             worker_i < static_cast<std::int64_t>(workers); ++worker_i) {
+            const std::size_t worker = static_cast<std::size_t>(worker_i);
+            const std::size_t begin = values.size() * worker / workers;
+            const std::size_t end = values.size() * (worker + 1) / workers;
+            Counts positions = offsets[worker];
+            for (std::size_t i = begin; i < end; ++i) {
+                const std::size_t digit = (values[i].key >> shift) & 0xffu;
+                scratch[positions[digit]++] = values[i];
+            }
+        }
+        values.swap(scratch);
+    }
+
+    bool any = false;
+    for (std::size_t begin = 0; begin < values.size();) {
+        std::size_t end = begin + 1;
+        while (end < values.size() && values[end].key == values[begin].key) ++end;
+        if (end - begin > 1) {
+            any = true;
+            for (std::size_t i = begin; i < end; ++i) {
+                repeated[values[i].input_index] = 1;
+            }
+        }
+        begin = end;
+    }
+    if (!any) repeated.clear();
+    return any;
+}
+
+}
 
 void readStandard()
 {
@@ -209,7 +295,8 @@ void clearCompactNodeNameTables(Context &C)
     C.nodeNamesByIndex.clear();
     C.nodeNumericNamesByIndex.clear();
     C.nodeNumericNameValidByIndex.clear();
-    C.sparseNodeNamesByIndex.clear();
+    C.sparseNodeNameOrdinalByIndex.clear();
+    C.sparseNodeNames.clear();
     C.isTrashNodeByIndex.clear();
 }
 
@@ -246,7 +333,6 @@ void ensureStringNodeNames(BiGraph& bg)
     std::vector<std::pair<uint32_t, std::string>>().swap(bg.string_node_names);
 }
 
-bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal);
 std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
                                    std::uint32_t ordinal);
 bool spqrIndexHasIdentityGraphOrdinals(const spqr_index::IndexedSpqrTree &index);
@@ -275,42 +361,17 @@ std::string biGraphNodeName(const BiGraph& bg, uint32_t i)
             return item.first < value;
         });
     if (it != bg.string_node_names.end() && it->first == i) {
-        if (isGeneratedSpqrTrashName(it->second, i)) return "_trash";
+        if (spqr_generated_name::is_trash_name(it->second, i)) return "_trash";
         return it->second;
     }
     return std::to_string(i);
-}
-
-bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal)
-{
-    if (name.rfind("__BF__", 0) != 0) return false;
-    const std::string suffix = "N" + std::to_string(graphOrdinal);
-    if (name.size() >= suffix.size() &&
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        return true;
-    }
-
-    std::size_t n_pos = std::string::npos;
-    for (std::size_t i = 6; i < name.size(); ++i) {
-        if (name[i] == 'N') {
-            n_pos = i;
-            break;
-        }
-        if (name[i] != '_') return false;
-    }
-    if (n_pos == std::string::npos || n_pos + 1 == name.size()) return false;
-    for (std::size_t i = n_pos + 1; i < name.size(); ++i) {
-        if (name[i] < '0' || name[i] > '9') return false;
-    }
-    return true;
 }
 
 bool useCompactSnarlNameTables(const Context &C)
 {
     return C.bubbleType == Context::BubbleType::SNARL &&
            C.includeTrivial &&
-           C.spCompressMode == Context::SpCompressMode::MacroDirect &&
-           !C.blockShardContext;
+           C.spCompressMode == Context::SpCompressMode::MacroDirect;
 }
 
 bool useCompactSuperbubbleNameTables(const Context &C,
@@ -355,9 +416,31 @@ void ensureCompactNodeSlot(Context &C, spqr_compat::node v)
     if (!C.nodeNumericNameValidByIndex.empty() && idx >= C.nodeNumericNameValidByIndex.size()) {
         C.nodeNumericNameValidByIndex.resize(idx + 1, 0);
     }
+    if (!C.sparseNodeNameOrdinalByIndex.empty() &&
+        idx >= C.sparseNodeNameOrdinalByIndex.size()) {
+        C.sparseNodeNameOrdinalByIndex.resize(idx + 1, Context::noSparseNodeName);
+    }
     if (idx >= C.isTrashNodeByIndex.size()) {
         C.isTrashNodeByIndex.resize(idx + 1, 0);
     }
+}
+
+void setCompactSparseNodeName(Context &C, spqr_compat::node v, std::string name)
+{
+    ensureCompactNodeSlot(C, v);
+    const size_t idx = static_cast<size_t>(v.idx);
+    if (idx >= C.sparseNodeNameOrdinalByIndex.size()) {
+        C.sparseNodeNameOrdinalByIndex.resize(idx + 1, Context::noSparseNodeName);
+    }
+    std::uint32_t &ordinal = C.sparseNodeNameOrdinalByIndex[idx];
+    if (ordinal != Context::noSparseNodeName) return;
+    ordinal = graph_index::require_spqr_count_size(
+        C.sparseNodeNames.size(), "compact sparse node name count");
+    C.sparseNodeNames.emplace_back(std::move(name));
+    if (idx < C.nodeNumericNameValidByIndex.size()) {
+        C.nodeNumericNameValidByIndex[idx] = 0;
+    }
+    C.isTrashNodeByIndex[idx] = 0;
 }
 
 void setCompactNodeName(Context &C, spqr_compat::node v, std::string name)
@@ -427,6 +510,7 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
         bg.numeric_node_names.size() == bg.n_nodes &&
         bg.numeric_node_name_valid.size() == bg.n_nodes;
     const bool build_name_index =
+        !compact_names &&
         !(C.bubbleType == Context::BubbleType::SNARL && C.includeTrivial);
     if (build_name_index) {
         C.name2node.reserve(bg.n_nodes);
@@ -436,7 +520,9 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
         if (bg_has_numeric_names) {
             C.nodeNumericNamesByIndex.resize(node_storage_size);
             C.nodeNumericNameValidByIndex.resize(node_storage_size, 0);
-            C.sparseNodeNamesByIndex.reserve(bg.string_node_names.size());
+            C.sparseNodeNameOrdinalByIndex.assign(
+                node_storage_size, Context::noSparseNodeName);
+            C.sparseNodeNames.reserve(bg.string_node_names.size());
         } else {
             C.nodeNamesByIndex.resize(node_storage_size);
         }
@@ -470,11 +556,10 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
         for (auto &item : bg.string_node_names) {
             spqr_compat::node v(first.index() + item.first);
             if (item.second == "_trash" ||
-                isGeneratedSpqrTrashName(item.second, item.first)) {
+                spqr_generated_name::is_trash_name(item.second, item.first)) {
                 setCompactTrashNode(C, v);
             } else {
-                C.sparseNodeNamesByIndex.emplace(static_cast<uint32_t>(v.idx),
-                                                 std::move(item.second));
+                setCompactSparseNodeName(C, v, std::move(item.second));
             }
         }
     }
@@ -493,8 +578,7 @@ void buildSnarlGraph(BiGraph& bg) {
     };
     const size_t link_count = bg.links.size();
 
-    std::vector<uint64_t> pair_keys;
-    pair_keys.resize(link_count);
+    std::vector<IndexedU64> pair_keys(link_count);
     #pragma omp parallel for schedule(static) if(pair_keys.size() > 100000)
     for (int64_t i = 0; i < static_cast<int64_t>(link_count); ++i) {
         const size_t idx = static_cast<size_t>(i);
@@ -502,40 +586,23 @@ void buildSnarlGraph(BiGraph& bg) {
         const uint32_t src = lk.src;
         const uint32_t dst = lk.dst;
         uint32_t a = std::min(src, dst), b = std::max(src, dst);
-        pair_keys[static_cast<size_t>(i)] = encodePair(a, b);
+        pair_keys[idx] = {encodePair(a, b), idx};
     }
 
-#if defined(_OPENMP) && defined(__GLIBCXX__)
-    __gnu_parallel::sort(pair_keys.begin(), pair_keys.end());
-#else
-    std::sort(pair_keys.begin(), pair_keys.end());
-#endif
-    std::vector<uint64_t> multis;
-    for (size_t i = 1; i < pair_keys.size(); ++i) {
-        if (pair_keys[i] == pair_keys[i - 1] &&
-            (multis.empty() || multis.back() != pair_keys[i])) {
-            multis.push_back(pair_keys[i]);
-        }
-    }
-    std::vector<uint64_t>().swap(pair_keys);
-
-    auto is_multi = [&](uint32_t a, uint32_t b) -> bool {
-        uint32_t lo = std::min(a, b), hi = std::max(a, b);
-        return std::binary_search(multis.begin(), multis.end(), encodePair(lo, hi));
-    };
+    std::vector<uint8_t> link_is_multi;
+    markRepeatedU64Keys(pair_keys, link_is_multi, C.threads);
+    std::vector<IndexedU64>().swap(pair_keys);
 
     const size_t worker_count =
         (C.threads > 1 && link_count > 100000)
             ? std::min<size_t>(static_cast<size_t>(C.threads), link_count)
             : 1;
 
-    std::vector<uint8_t> link_is_multi;
     std::vector<size_t> chunk_multi(worker_count, 0);
     std::vector<size_t> chunk_out_base(worker_count, 0);
     std::vector<size_t> chunk_mid_base(worker_count, 0);
 
-    if (!multis.empty()) {
-        link_is_multi.resize(link_count, 0);
+    if (!link_is_multi.empty()) {
         #pragma omp parallel for schedule(static) if(worker_count > 1)
         for (int64_t tid_i = 0; tid_i < static_cast<int64_t>(worker_count); ++tid_i) {
             const size_t tid = static_cast<size_t>(tid_i);
@@ -543,12 +610,7 @@ void buildSnarlGraph(BiGraph& bg) {
             const size_t end = (link_count * (tid + 1)) / worker_count;
             size_t local_multi = 0;
             for (size_t i = begin; i < end; ++i) {
-                const auto& lk = bg.links[i];
-                const uint32_t src = lk.src;
-                const uint32_t dst = lk.dst;
-                const bool multi = is_multi(src, dst);
-                link_is_multi[i] = static_cast<uint8_t>(multi);
-                local_multi += multi ? 1u : 0u;
+                local_multi += link_is_multi[i] != 0 ? 1u : 0u;
             }
             chunk_multi[tid] = local_multi;
         }
@@ -1010,7 +1072,9 @@ spqr_compat::node createSnarlNodesFromIdentitySpqrIndex(
     clearCompactNodeNameTables(C);
     C.nodeNumericNamesByIndex.assign(node_storage_size, 0);
     C.nodeNumericNameValidByIndex.assign(node_storage_size, 0);
-    C.sparseNodeNamesByIndex.reserve(index.graph_node_string_names.size());
+    C.sparseNodeNameOrdinalByIndex.assign(
+        node_storage_size, Context::noSparseNodeName);
+    C.sparseNodeNames.reserve(index.graph_node_string_names.size());
     C.isTrashNodeByIndex.assign(node_storage_size, 0);
 
     spqr_compat::node first = C.G.newNodes(n);
@@ -1061,11 +1125,11 @@ spqr_compat::node createSnarlNodesFromIdentitySpqrIndex(
         }
         C.nodeNumericNameValidByIndex[dst] = 0;
         if (item.second == "_trash" ||
-            isGeneratedSpqrTrashName(item.second, item.first)) {
+            spqr_generated_name::is_trash_name(item.second, item.first)) {
             C.isTrashNodeByIndex[dst] = 1;
         } else {
-            C.sparseNodeNamesByIndex.emplace(static_cast<std::uint32_t>(dst),
-                                             item.second);
+            setCompactSparseNodeName(
+                C, spqr_compat::node(static_cast<std::uint32_t>(dst)), item.second);
         }
     }
 
@@ -1226,7 +1290,7 @@ std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
 
     if (index.node_names.size() == n) {
         std::string name = index.name(index.node_names[ordinal]);
-        if (isGeneratedSpqrTrashName(name, ordinal)) return "_trash";
+        if (spqr_generated_name::is_trash_name(name, ordinal)) return "_trash";
         return name;
     }
 
@@ -1257,7 +1321,7 @@ std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
             return std::to_string(numeric);
         }
         if (has_sparse_string) {
-            if (isGeneratedSpqrTrashName(sparse_string->second, ordinal)) return "_trash";
+            if (spqr_generated_name::is_trash_name(sparse_string->second, ordinal)) return "_trash";
             return sparse_string->second;
         }
     }
@@ -1379,7 +1443,7 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
     const bool use_multi_flags =
         use_graph_edges &&
         index.graph_edge_multi_flags.size() == link_count;
-    std::vector<std::uint64_t> pair_keys;
+    std::vector<IndexedU64> pair_keys;
     if (!use_multi_flags) pair_keys.resize(link_count);
     #pragma omp parallel for schedule(static) if(C.threads > 1 && link_count > 100000)
     for (int64_t i_i = 0; i_i < static_cast<int64_t>(link_count); ++i_i) {
@@ -1393,41 +1457,23 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
         }
         const std::uint32_t a = std::min(src, dst);
         const std::uint32_t b = std::max(src, dst);
-        if (!use_multi_flags) pair_keys[i] = encodePair(a, b);
+        if (!use_multi_flags) pair_keys[i] = {encodePair(a, b), i};
     }
     if (invalid_edge.load(std::memory_order_relaxed)) {
         throw std::runtime_error("SPQR index real edge references a missing graph node");
     }
 
-    std::vector<std::uint64_t> multis;
+    std::vector<std::uint8_t> link_is_multi;
     if (!use_multi_flags) {
-#if defined(_OPENMP) && defined(__GLIBCXX__)
-        __gnu_parallel::sort(pair_keys.begin(), pair_keys.end());
-#else
-        std::sort(pair_keys.begin(), pair_keys.end());
-#endif
-
-        for (std::size_t i = 1; i < pair_keys.size(); ++i) {
-            if (pair_keys[i] == pair_keys[i - 1] &&
-                (multis.empty() || multis.back() != pair_keys[i])) {
-                multis.push_back(pair_keys[i]);
-            }
-        }
-        std::vector<std::uint64_t>().swap(pair_keys);
+        markRepeatedU64Keys(pair_keys, link_is_multi, C.threads);
+        std::vector<IndexedU64>().swap(pair_keys);
     }
-
-    auto is_multi = [&](std::uint32_t a, std::uint32_t b) -> bool {
-        const std::uint32_t lo = std::min(a, b);
-        const std::uint32_t hi = std::max(a, b);
-        return std::binary_search(multis.begin(), multis.end(), encodePair(lo, hi));
-    };
 
     const std::size_t worker_count =
         (C.threads > 1 && link_count > 100000)
             ? std::min<std::size_t>(static_cast<std::size_t>(C.threads), link_count)
             : 1;
 
-    std::vector<std::uint8_t> link_is_multi;
     std::vector<std::size_t> chunk_multi(worker_count, 0);
     std::vector<std::size_t> chunk_out_base(worker_count, 0);
     std::vector<std::size_t> chunk_mid_base(worker_count, 0);
@@ -1444,8 +1490,7 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
             }
             chunk_multi[tid] = local_multi;
         }
-    } else if (!multis.empty()) {
-        link_is_multi.resize(link_count, 0);
+    } else if (!link_is_multi.empty()) {
         #pragma omp parallel for schedule(static) if(worker_count > 1)
         for (int64_t tid_i = 0; tid_i < static_cast<int64_t>(worker_count); ++tid_i) {
             const std::size_t tid = static_cast<std::size_t>(tid_i);
@@ -1453,10 +1498,7 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
             const std::size_t end = (link_count * (tid + 1)) / worker_count;
             std::size_t local_multi = 0;
             for (std::size_t i = begin; i < end; ++i) {
-                const auto edge = edge_at(i);
-                const bool multi = is_multi(edge.src, edge.dst);
-                link_is_multi[i] = static_cast<std::uint8_t>(multi);
-                local_multi += multi ? 1u : 0u;
+                local_multi += link_is_multi[i] != 0 ? 1u : 0u;
             }
             chunk_multi[tid] = local_multi;
         }
@@ -1620,11 +1662,15 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
         throw std::runtime_error("SPQR index graph node table is incomplete");
     }
 
-    std::unordered_map<std::uint32_t, std::uint32_t> ordinal_by_name;
+    std::vector<std::uint32_t> ordinal_by_name;
     if (!identity_node_names) {
-        ordinal_by_name.reserve(index.node_names.size());
+        ordinal_by_name.assign(index.strings.size(), spqr_index::invalid_id);
         for (std::uint32_t i = 0; i < index.node_names.size(); ++i) {
-            ordinal_by_name[index.node_names[i]] = i;
+            const std::uint32_t name_id = index.node_names[i];
+            if (name_id >= ordinal_by_name.size()) {
+                throw std::runtime_error("SPQR index graph node name id is out of range");
+            }
+            ordinal_by_name[name_id] = i;
         }
     }
 
@@ -1640,13 +1686,14 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
             src = edge.src;
             dst = edge.dst;
         } else {
-            const auto src_it = ordinal_by_name.find(edge.src);
-            const auto dst_it = ordinal_by_name.find(edge.dst);
-            if (src_it == ordinal_by_name.end() || dst_it == ordinal_by_name.end()) {
+            if (edge.src >= ordinal_by_name.size() ||
+                edge.dst >= ordinal_by_name.size() ||
+                ordinal_by_name[edge.src] == spqr_index::invalid_id ||
+                ordinal_by_name[edge.dst] == spqr_index::invalid_id) {
                 throw std::runtime_error("SPQR index real edge references a missing graph node");
             }
-            src = src_it->second;
-            dst = dst_it->second;
+            src = ordinal_by_name[edge.src];
+            dst = ordinal_by_name[edge.dst];
         }
 
         char src_orient = '+';
@@ -1707,8 +1754,7 @@ void readSpqrIndexGraph()
     auto loaded = std::make_unique<spqr_index::IndexedSpqrTree>(
         spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
     C.spqrIndexInputLoaded = true;
-    C.spqrIndexInputGraphView =
-        spqr_index::canonical_graph_profile(loaded->graph_view);
+    C.spqrIndexInputGraphView = loadedProfile;
 
     const std::string view = C.spqrIndexInputGraphView;
     const std::uint64_t indexedGraphEdges =
@@ -1864,20 +1910,7 @@ std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
     }
 
     logger::info("GFA parser: reading '{}'", path);
-    if (compression == Context::Compression::None) {
-        if (auto wide = gfa_wide::read_mmap_if_wide(path, threads)) {
-            logger::info("GFA parser: {} segments, {} links",
-                         wide->node_count(), wide->edge_count());
-            return wide;
-        }
-    } else if (compression == Context::Compression::Gzip) {
-        if (auto wide = gfa_wide::read_gzip_if_wide(path, threads)) {
-            logger::info("GFA parser: {} segments, {} links",
-                         wide->node_count(), wide->edge_count());
-            return wide;
-        }
-    }
-    bg = GFAParser::parse_file(path, threads);
+    auto bg = GFAParser::parse_file(path, threads);
     logger::info("GFA parser: {} segments, {} links", bg.n_nodes, bg.links.size());
     return std::nullopt;
 }
@@ -1995,7 +2028,7 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
     buildGfaGraph(bg);
 
     if (C.bubbleType != Context::BubbleType::ULTRABUBBLE || C.doubledUltrabubbles) {
-        logger::info("spqr-rust graph built: {} nodes, {} edges", C.G.numberOfNodes(), C.G.numberOfEdges());
+    logger::info("spqr-rust graph built: {} nodes, {} edges", C.G.numberOfNodes(), C.G.numberOfEdges());
     }
     return std::nullopt;
 }
@@ -2027,22 +2060,6 @@ namespace {
     std::string decompressToTempFile(const std::string &path,
                                      Context::Compression comp)
     {
-        const char* configured_tmp = std::getenv("TMPDIR");
-        std::string pattern =
-            configured_tmp != nullptr && *configured_tmp != '\0'
-                ? configured_tmp : "/tmp";
-        if (!pattern.empty() && pattern.back() != '/') pattern.push_back('/');
-        pattern += "bubblefinder_XXXXXX";
-        std::vector<char> tmpl(pattern.begin(), pattern.end());
-        tmpl.push_back('\0');
-        int fd = mkstemp(tmpl.data());
-        if (fd == -1) {
-            throw std::runtime_error("mkstemp failed when creating temp file for decompression");
-        }
-        ::close(fd);
-
-        std::string tmpPath = tmpl.data();
-
         std::string prog;
         switch (comp) {
             case Context::Compression::Gzip:
@@ -2056,23 +2073,46 @@ namespace {
                 break;
             case Context::Compression::None:
             default:
-                std::remove(tmpPath.c_str());
-                throw std::runtime_error("decompressToTempFile called with Compression::None");
+                throw std::runtime_error(
+                    "decompressToTempFile called with Compression::None");
         }
 
-        std::string cmd = prog + shellEscape(path);
+        const std::string pattern = secure_temp::path_pattern(
+            secure_temp::temporary_directory(), "bubblefinder_");
+        std::vector<char> tmpl(pattern.begin(), pattern.end());
+        tmpl.push_back('\0');
+        int fd = mkstemp(tmpl.data());
+        if (fd == -1) {
+            throw std::runtime_error("mkstemp failed when creating temp file for decompression");
+        }
+        std::string tmpPath = tmpl.data();
+        const int descriptor_flags = ::fcntl(fd, F_GETFD);
+        if (descriptor_flags < 0 ||
+            ::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) != 0) {
+            const int error = errno;
+            ::close(fd);
+            std::remove(tmpPath.c_str());
+            throw std::runtime_error(
+                "cannot protect temporary decompression file: " +
+                std::string(std::strerror(error)));
+        }
+        FILE *out = ::fdopen(fd, "wb");
+        if (out == nullptr) {
+            const int error = errno;
+            ::close(fd);
+                std::remove(tmpPath.c_str());
+            throw std::runtime_error(
+                "Failed to open temp file for decompression: " + tmpPath +
+                ": " + std::strerror(error));
+        }
+
+        std::string cmd = prog + "-- " + shellEscape(path);
 
         FILE *pipe = ::popen(cmd.c_str(), "r");
         if (!pipe) {
+            ::fclose(out);
             std::remove(tmpPath.c_str());
             throw std::runtime_error("Failed to run decompression command: " + prog);
-        }
-
-        std::ofstream out(tmpPath, std::ios::binary);
-        if (!out) {
-            ::pclose(pipe);
-            std::remove(tmpPath.c_str());
-            throw std::runtime_error("Failed to open temp file for decompression: " + tmpPath);
         }
 
         char buffer[1 << 16];
@@ -2080,12 +2120,11 @@ namespace {
         while (true) {
             std::size_t n = std::fread(buffer, 1, sizeof(buffer), pipe);
             if (n > 0 && !write_failed) {
-                out.write(buffer, static_cast<std::streamsize>(n));
-                write_failed = !out;
+                write_failed = std::fwrite(buffer, 1, n, out) != n;
             }
             if (std::ferror(pipe)) {
                 ::pclose(pipe);
-                out.close();
+                ::fclose(out);
                 std::remove(tmpPath.c_str());
                 throw std::runtime_error("Error reading from decompression pipe");
             }
@@ -2095,8 +2134,8 @@ namespace {
         }
 
         int status = ::pclose(pipe);
-        out.close();
-        write_failed = write_failed || !out;
+        const int close_status = ::fclose(out);
+        write_failed = write_failed || close_status != 0;
         if (status != 0) {
             std::remove(tmpPath.c_str());
             throw std::runtime_error("Decompression command failed: " + cmd);
@@ -2114,9 +2153,7 @@ namespace {
 
 std::string decompressInputToTempFile(const std::string& path,
                                       Context::Compression compression)
-{
-    return decompressToTempFile(path, compression);
-}
+{ return decompressToTempFile(path, compression); }
 
 static bool tryLoadGraphDegreesFromSpqrIndex(
     Context &C,
@@ -2390,7 +2427,7 @@ std::optional<gfa_wide::Graph> readGraphDynamic() {
             const bool keep_for_stored_spqr =
                 C.spCompressMode == Context::SpCompressMode::Off &&
                 spqr_index::graph_profile_is_raw_or_parallel_subdivided(
-                    C.spqrIndexInputGraphView);
+                    C.spqrIndexInputGraphView));
             if (!keep_for_stored_spqr) {
                 C.spqrIndex.reset();
             }
@@ -2735,7 +2772,8 @@ struct FastSnarlOutputTables {
     const std::vector<std::string>* compact_node_names = nullptr;
     const std::vector<uint64_t>* compact_numeric_node_names = nullptr;
     const std::vector<uint8_t>* compact_numeric_name_valid = nullptr;
-    const std::unordered_map<uint32_t, std::string>* sparse_node_names = nullptr;
+    const std::vector<std::uint32_t>* sparse_node_name_ordinals = nullptr;
+    const std::vector<std::string>* sparse_node_names = nullptr;
     const std::vector<uint8_t>* compact_is_trash = nullptr;
     std::vector<const std::string*> node_names;
     std::vector<uint8_t> is_trash;
@@ -2765,10 +2803,13 @@ inline const std::string* tableStringName(const FastSnarlOutputTables &t, uint32
         !(*(t.compact_node_names))[idx].empty()) {
         return &(*(t.compact_node_names))[idx];
     }
-    if (t.sparse_node_names != nullptr) {
-        auto it = t.sparse_node_names->find(idx);
-        if (it != t.sparse_node_names->end()) {
-            return &it->second;
+    if (t.sparse_node_name_ordinals != nullptr &&
+        t.sparse_node_names != nullptr &&
+        idx < t.sparse_node_name_ordinals->size()) {
+        const std::uint32_t ordinal = (*(t.sparse_node_name_ordinals))[idx];
+        if (ordinal != Context::noSparseNodeName &&
+            ordinal < t.sparse_node_names->size()) {
+            return &(*(t.sparse_node_names))[ordinal];
         }
     }
     return nullptr;
@@ -2913,8 +2954,9 @@ FastSnarlOutputTables buildFastSnarlOutputTables(Context &C, bool need_trivial_f
     if (!C.nodeNumericNameValidByIndex.empty()) {
         t.compact_numeric_name_valid = &C.nodeNumericNameValidByIndex;
     }
-    if (!C.sparseNodeNamesByIndex.empty()) {
-        t.sparse_node_names = &C.sparseNodeNamesByIndex;
+    if (!C.sparseNodeNameOrdinalByIndex.empty()) {
+        t.sparse_node_name_ordinals = &C.sparseNodeNameOrdinalByIndex;
+        t.sparse_node_names = &C.sparseNodeNames;
     }
     if (!C.isTrashNodeByIndex.empty()) {
         t.compact_is_trash = &C.isTrashNodeByIndex;
@@ -3419,9 +3461,7 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
 
 std::vector<std::pair<std::string, std::string>> compactBubbleOutputChains(
     std::vector<std::pair<std::string, std::string>> records)
-{
-    return compactStringPairChains(std::move(records));
-}
+{ return compactStringPairChains(std::move(records)); }
 
 std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
 {
@@ -3441,8 +3481,8 @@ std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
         return C.nodeNamesByIndex[idx];
     }
 
-    auto sparse = C.sparseNodeNamesByIndex.find(idx);
-    const bool hasSparse = sparse != C.sparseNodeNamesByIndex.end();
+    const std::string* sparse = C.sparseNodeNameAt(idx);
+    const bool hasSparse = sparse != nullptr;
     const bool numericAvailable =
         idx < C.nodeNumericNamesByIndex.size() &&
         (C.nodeNumericNameValidByIndex.empty() ||
@@ -3457,7 +3497,7 @@ std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
     }
 
     if (hasSparse) {
-        return sparse->second;
+        return *sparse;
     }
 
     return std::to_string(idx);
@@ -3697,11 +3737,11 @@ void writeUltrabubblesBuffered(
     bool write_count)
 {
     if (write_count) {
-        std::string header;
-        header.reserve(32);
-        appendUInt64Decimal(header, static_cast<std::uint64_t>(pairs.size()));
-        header.push_back('\n');
-        flushStringBuf(out, header);
+    std::string header;
+    header.reserve(32);
+    appendUInt64Decimal(header, static_cast<std::uint64_t>(pairs.size()));
+    header.push_back('\n');
+    flushStringBuf(out, header);
     }
 
 #if defined(_OPENMP)
@@ -3768,7 +3808,7 @@ public:
     }
 
     void add(std::string first, std::string second)
-    {
+            {
         Pair direct{first, second};
         Pair mirror{flip(second), flip(first)};
         Pair chosen = mirror < direct ? std::move(mirror) : std::move(direct);
@@ -3778,36 +3818,36 @@ public:
         strip(chosen.second);
         if (chosen.first != chosen.second && seen_.insert(chosen).second) {
             pairs_.push_back(std::move(chosen));
-        }
-    }
+                }
+            }
 
     std::vector<Pair> take() { return std::move(pairs_); }
 
 private:
     struct Hash {
         std::size_t operator()(const Pair& value) const
-        {
+            {
             const std::size_t first = std::hash<std::string>{}(value.first);
             const std::size_t second = std::hash<std::string>{}(value.second);
             return first ^ (second + 0x9e3779b97f4a7c15ull +
                             (first << 6u) + (first >> 2u));
-        }
+                }
     };
 
     static std::string flip(std::string value)
     {
         if (!value.empty() && (value.back() == '+' || value.back() == '-')) {
             value.back() = value.back() == '+' ? '-' : '+';
-        }
+            }
         return value;
-    }
+        }
 
     static void strip(std::string& value)
-    {
+        {
         if (!value.empty() && (value.back() == '+' || value.back() == '-')) {
             value.pop_back();
-        }
-    }
+                }
+            }
 
     std::vector<Pair> pairs_;
     std::unordered_set<Pair, Hash> seen_;
@@ -3818,21 +3858,21 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
     auto &C = ctx();
 
     if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY)
-    {
+            {
         throw std::runtime_error("Cannot write superbubbles when bubbleType is SPQR_TREE_ONLY");
-    }
+                }
 
     if (C.bubbleType == Context::BubbleType::SNARL)
     {
         if (!write_count) {
             throw std::runtime_error("cannot append snarl records without their count");
-        }
+                }
         if (C.fastSnarlPairsEnabled)
         {
             writeFastSnarlPairs(out, C);
             if (!out) throw std::runtime_error("Error while writing snarls");
             return 0;
-        }
+            }
 
         if (C.includeTrivial)
         {
@@ -4031,9 +4071,9 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
                 }
             };
 
-            writeStreamedOutput(out);
+                writeStreamedOutput(out);
             if (!out) throw std::runtime_error("Error while writing snarls");
-        }
+            }
         return 0;
     }
 
@@ -4053,7 +4093,7 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
     }
 
     if (write_count && tryWriteDirectIndexedNumericSuperbubbles(out, C))
-    {
+        {
         if (!out) throw std::runtime_error("Error while writing superbubbles");
         return 0;
     }
@@ -4092,23 +4132,17 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
     if (C.compactOutputChains) res = compactStringPairChains(std::move(res));
 
     if (write_count) out << res.size() << "\n";
-    for (auto &p : res)
-    {
+        for (auto &p : res)
+        {
         out << p.first << " " << p.second << "\n";
-    }
+        }
     if (!out) throw std::runtime_error("Error while writing superbubbles");
     return static_cast<std::uint64_t>(res.size());
 }
 
-void writeSuperbubbles(std::ostream &out)
-{
-    writeSuperbubbles(out, true);
-}
+void writeSuperbubbles(std::ostream &out) { writeSuperbubbles(out, true); }
 
-std::uint64_t writeBubbleRecords(std::ostream &out)
-{
-    return writeSuperbubbles(out, false);
-}
+std::uint64_t writeBubbleRecords(std::ostream &out) { return writeSuperbubbles(out, false); }
 
 std::uint64_t writeWideBubbleRecords(std::ostream &out,
                                      const gfa_wide::Graph &graph,
@@ -4167,17 +4201,9 @@ void writeSuperbubbles()
         return;
     }
 
-    std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-    if (!out) {
-        throw std::runtime_error("Failed to open output file '" +
-                                 C.outputPath + "' for writing");
-    }
-    writeSuperbubbles(out);
-    out.close();
-    if (!out) {
-        throw std::runtime_error("Failed to finish output file '" +
-                                 C.outputPath + "'");
-    }
+    atomic_output::write_stream(
+        C.outputPath, "output file",
+        [&](std::ostream& out) { writeSuperbubbles(out); });
 }
 
 }

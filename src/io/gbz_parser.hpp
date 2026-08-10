@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gfa_parser.hpp"
-#include "partitioned_input.hpp"
 
 #include <gbwtgraph/gbz.h>
 #include <gbwtgraph/gbwtgraph.h>
@@ -31,8 +30,6 @@
 
 class GBZParser {
 public:
-    using ParsedGraph = std::variant<BiGraph, gfa_wide::Graph>;
-
     static gbwtgraph::GBZ load_topology_file(const std::string& path,
                                              int threads = 1,
                                              bool load_haplotypes = false) {
@@ -42,7 +39,8 @@ public:
         if (load_haplotypes) {
             gbz.simple_sds_load(in);
         } else {
-            load_gbz_topology_only(gbz, in, threads);
+            load_gbz_topology_only(
+                gbz, in, threads, retain_graph_sequences);
         }
         return gbz;
     }
@@ -54,7 +52,8 @@ public:
 
         auto& graph = gbz.graph;
         const std::uint64_t nodes = static_cast<std::uint64_t>(graph.get_node_count());
-        const std::uint64_t edges = static_cast<std::uint64_t>(graph.get_edge_count());
+        const std::size_t edge_count = graph.get_edge_count();
+        const std::uint64_t edges = static_cast<std::uint64_t>(edge_count);
         if (nodes == 0) return BiGraph{};
         const auto min_node = graph.min_node_id();
         const auto max_node = graph.max_node_id();
@@ -77,10 +76,15 @@ public:
             map_entries = wide_size(output_nodes, "GBZ has too many segments");
         }
         if (needs_wide()) {
+            if (direct_u32_only) {
+                throw std::runtime_error(
+                    "GBZ strict bubble mode requires a dense 32-bit graph; "
+                    "this GBZ would use the wide/sparse backend");
+            }
             if (graph.has_segment_names()) {
                 return build_wide_from_segments(graph, map_entries, load_haplotypes);
             }
-            return build_wide_from_nodes(graph, load_haplotypes);
+            return build_wide_from_nodes(graph, edge_count, load_haplotypes);
         }
         BiGraph bg;
 
@@ -92,8 +96,6 @@ public:
 
         return bg;
     }
-
-private:
 
     static size_t checked_size_mul(size_t left, size_t right, const char* what) {
         if (left != 0 && right > std::numeric_limits<size_t>::max() / left) {
@@ -116,9 +118,9 @@ private:
                 const size_t chunk = std::min<size_t>(
                     bytes, static_cast<size_t>(std::numeric_limits<std::streamoff>::max()));
                 in.seekg(static_cast<std::streamoff>(chunk), std::ios_base::cur);
-                if (!in) {
-                    throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to seek over data");
-                }
+            if (!in) {
+                throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to seek over data");
+            }
                 bytes -= chunk;
             }
             return;
@@ -127,9 +129,9 @@ private:
             const size_t chunk = std::min<size_t>(
                 bytes, static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
             in.ignore(static_cast<std::streamsize>(chunk));
-            if (!in) {
-                throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to skip data");
-            }
+        if (!in) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: failed to skip data");
+        }
             bytes -= chunk;
         }
     }
@@ -234,7 +236,8 @@ private:
     static void load_gbz_graph_topology_only(gbwtgraph::GBWTGraph& graph,
                                              const gbwt::GBWT& index,
                                              std::istream& in,
-                                             int threads) {
+                                             int threads,
+                                             bool retain_sequences) {
         graph.set_gbwt_address(index);
 
         gbwtgraph::GBWTGraph::Header h =
@@ -262,7 +265,7 @@ private:
                 };
 
                 try {
-                    if (use_zstd) {
+                    if (use_zstd && !retain_sequences) {
                         const size_t sequence_count = skip_zstd_even_string_array(in);
                         if (sequence_count == std::numeric_limits<size_t>::max()) {
                             throw sdsl::simple_sds::InvalidData(
@@ -270,6 +273,9 @@ private:
                         }
                         graph.sequences.index = sdsl::int_vector<>(sequence_count + 1, 0, 1);
                         graph.sequences.strings.clear();
+                    } else if (use_zstd) {
+                        graph.sequences.simple_sds_decompress_duplicate(
+                            in, gbwtgraph::reverse_complement);
                     } else {
                         graph.sequences.simple_sds_load_duplicate(in, gbwtgraph::reverse_complement);
                     }
@@ -281,7 +287,7 @@ private:
                 }
                 join_real_nodes();
             } else {
-                if (use_zstd) {
+                if (use_zstd && !retain_sequences) {
                     const size_t sequence_count = skip_zstd_even_string_array(in);
                     if (sequence_count == std::numeric_limits<size_t>::max()) {
                         throw sdsl::simple_sds::InvalidData(
@@ -289,6 +295,9 @@ private:
                     }
                     graph.sequences.index = sdsl::int_vector<>(sequence_count + 1, 0, 1);
                     graph.sequences.strings.clear();
+                } else if (use_zstd) {
+                    graph.sequences.simple_sds_decompress_duplicate(
+                        in, gbwtgraph::reverse_complement);
                 } else {
                     graph.sequences.simple_sds_load_duplicate(in, gbwtgraph::reverse_complement);
                 }
@@ -352,14 +361,16 @@ private:
         index.clearMetadata();
     }
 
-    static void load_gbz_topology_only(gbwtgraph::GBZ& gbz, std::istream& in, int threads) {
+    static void load_gbz_topology_only(gbwtgraph::GBZ& gbz, std::istream& in,
+                                       int threads, bool retain_sequences) {
         gbz.header = sdsl::simple_sds::load_value<gbwtgraph::GBZ::Header>(in);
         gbz.header.check();
         gbz.header.set_version();
 
         gbz.tags.simple_sds_load(in);
         load_gbwt_topology_only(gbz.index, in);
-        load_gbz_graph_topology_only(gbz.graph, gbz.index, in, threads);
+        load_gbz_graph_topology_only(
+            gbz.graph, gbz.index, in, threads, retain_sequences);
     }
 
     static void set_worker_count(int threads) {
@@ -457,6 +468,7 @@ private:
     static void build_from_segments(gbwtgraph::GBWTGraph& graph,
                                     BiGraph& bg,
                                     std::size_t segment_count,
+                                    std::size_t edge_count,
                                     int threads,
                                     bool load_haplotypes) {
         using nid_t = handlegraph::nid_t;
@@ -500,11 +512,11 @@ private:
             seg_ranges.push_back(nodes);
             for (nid_t n = nodes.first; n < nodes.second; n++) {
                 nid_to_seg[node_offset(n)] = id;
-            }
+        }
         });
 
         const uint32_t seg_total = seg_count;
-        if (seg_total != segment_count) {
+        if (seg_total > segment_count) {
             throw std::runtime_error("GBZ segment count changed while reading");
         }
         if (threads > 1) {
@@ -522,7 +534,7 @@ private:
         };
 
         if (threads <= 1) {
-            bg.links.reserve(graph.get_edge_count());
+            bg.links.reserve(edge_count);
             gbwt::CachedGBWT cache = graph.get_single_cache();
 
             auto emit = [&](const handlegraph::handle_t& from,
@@ -655,6 +667,7 @@ private:
 
     static void build_from_nodes(gbwtgraph::GBWTGraph& graph,
                                  BiGraph& bg,
+                                 std::size_t edge_count,
                                  int threads,
                                  bool load_haplotypes) {
         using nid_t = handlegraph::nid_t;
@@ -840,7 +853,7 @@ private:
         };
 
         if (threads <= 1) {
-            bg.links.reserve(graph.get_edge_count());
+            bg.links.reserve(edge_count);
             graph.for_each_edge([&](const handlegraph::edge_t& edge) {
                 append_edge(edge.first, edge.second, bg.links);
                 return true;
@@ -889,28 +902,11 @@ private:
                 }
             };
 
-            auto move_chunks_to_graph = [&](std::vector<std::vector<BiLink>>& chunks) {
-                std::vector<size_t> chunk_offsets(chunks.size() + 1, 0);
-                for (size_t ci = 0; ci < chunks.size(); ++ci) {
-                    chunk_offsets[ci + 1] = checked_size_add(
-                        chunk_offsets[ci], chunks[ci].size(), "GBZ has too many links");
-                }
-                bg.links.resize(chunk_offsets[chunks.size()]);
-
-                #pragma omp parallel for schedule(static) if(threads > 1 && chunks.size() > 1)
-                for (int64_t ci_i = 0; ci_i < static_cast<int64_t>(chunks.size()); ++ci_i) {
-                    const size_t ci = static_cast<size_t>(ci_i);
-                    std::copy(chunks[ci].begin(), chunks[ci].end(),
-                              bg.links.begin() + static_cast<std::ptrdiff_t>(chunk_offsets[ci]));
-                }
-            };
-
             const size_t chunk_nodes = 1 << 20;
             const size_t node_span = range;
             const size_t chunk_count = node_span / chunk_nodes + (node_span % chunk_nodes != 0);
-            const size_t graph_edges = graph.get_edge_count();
             const size_t chunk_reserve = std::min(
-                chunk_nodes, graph_edges / chunk_count + (graph_edges % chunk_count != 0));
+                chunk_nodes, edge_count / chunk_count + (edge_count % chunk_count != 0));
             std::vector<std::vector<BiLink>> chunks(chunk_count);
 
             #pragma omp parallel for schedule(dynamic, 1) if(threads > 1 && chunk_count > 1)
@@ -926,6 +922,21 @@ private:
                 append_edges_for_node_range(begin, end, local, cache, nullptr);
             }
 
+            auto move_chunks_to_graph = [&](std::vector<std::vector<BiLink>>& chunks) {
+                std::vector<size_t> chunk_offsets(chunks.size() + 1, 0);
+                for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                    chunk_offsets[ci + 1] = checked_size_add(
+                        chunk_offsets[ci], chunks[ci].size(), "GBZ has too many links");
+                }
+                bg.links.resize(chunk_offsets[chunks.size()]);
+
+                #pragma omp parallel for schedule(static) if(threads > 1 && chunks.size() > 1)
+                for (int64_t ci_i = 0; ci_i < static_cast<int64_t>(chunks.size()); ++ci_i) {
+                    const size_t ci = static_cast<size_t>(ci_i);
+                    std::copy(chunks[ci].begin(), chunks[ci].end(),
+                              bg.links.begin() + static_cast<std::ptrdiff_t>(chunk_offsets[ci]));
+                }
+            };
             move_chunks_to_graph(chunks);
         }
 
