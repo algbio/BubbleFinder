@@ -67,6 +67,9 @@
 #include "io/graph_io.hpp"
 #include "util/graph_index.hpp"
 #include "util/spqr_index.hpp"
+#include "util/spqr_partition_index.hpp"
+#include "util/index_haplotypes.hpp"
+#include "util/spqr_partition_views.hpp"
 #include "util/timer.hpp"
 #include "util/logger.hpp"
 #include "util/profiling.hpp"
@@ -741,6 +744,7 @@ void readArgs(int argc, char **argv)
         {
             g_block_shard_context_path =
                 nextArgOrDie(args, i, "--internal-block-shard-context");
+            C.blockShardContext = true;
         }
         else if (s == "-j")
         {
@@ -20526,7 +20530,8 @@ static void runSpqrIndexCommand()
 
     spqr_index::LoadOptions loadOptions;
     loadOptions.load_graph_components = true;
-    loadOptions.load_haplotypes = C.spqrHaplotypes;
+    // always load haplotypes, so reindexing keeps them without --spqr-haplotypes
+    loadOptions.load_haplotypes = true;
     auto index = std::make_unique<spqr_index::IndexedSpqrTree>(
         spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
     if (C.spqrTreeViewExplicit)
@@ -20596,6 +20601,447 @@ std::uint64_t readLittleU64(std::istream& in, const char* what)
         value |= static_cast<std::uint64_t>(static_cast<unsigned char>(byte)) << shift;
     }
     return value;
+}
+
+void writeLittleU64(std::ostream& out, std::uint64_t value)
+{
+    for (unsigned shift = 0; shift != 64; shift += 8) {
+        out.put(static_cast<char>(value >> shift));
+    }
+    if (!out) throw std::runtime_error("cannot write wide shard output");
+}
+
+void validatePartitionedIndexDeep(
+    const spqr_partition_index::Reader& reader,
+    const std::string& path,
+    const std::string& scratchPath)
+{
+    // validate() only checks the file layout. Each section is checked as it is read
+    const std::string graphProfile = readGraphProfile(reader);
+    const auto globalNames = readGlobalNodeNames(reader, path);
+    const auto cutDegrees = readBlockCutDegrees(reader);
+    const auto orientedShards = readOrientedShards(reader);
+    if (orientedShards &&
+        !spqr_index::graph_profile_is_oriented_bidirected(graphProfile)) {
+        throw std::runtime_error(
+            "oriented shard selection requires the oriented-bidirected profile");
+    }
+    const auto wideSections = wideGraphComponentSections(reader);
+    if (!wideSections.empty() && !globalNames) {
+        throw std::runtime_error(
+            "wide graph components need a global node name table");
+    }
+    if (!spqr_index::graph_profile_is_raw(graphProfile) && !globalNames) {
+        throw std::runtime_error(
+            "non-raw partitioned graph profile needs global node names");
+    }
+    const auto manifest = readBlockCutManifest(reader, path);
+    std::vector<std::size_t> blockByShard(reader.shards().size(), no_id);
+    std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>>
+        expectedCutsByShard(reader.shards().size());
+    std::unordered_map<std::uint64_t, std::size_t> articulationIndex;
+    std::vector<std::uint8_t> observedCutDegrees;
+    std::vector<std::uint8_t> manifestedWideCutsSeen;
+    if (manifest) {
+        std::vector<std::uint64_t> shardNodes;
+        shardNodes.reserve(reader.shards().size());
+        for (const auto& shard : reader.shards()) {
+            shardNodes.push_back(shard.counts.nodes);
+        }
+        manifest->validate(reader.global_counts().nodes, shardNodes);
+        if (manifest->blocks.empty()) {
+            throw std::runtime_error("block-cut manifest has no block shards");
+        }
+        if (cutDegrees && cutDegrees->size() != manifest->cuts.size()) {
+            throw std::runtime_error("block-cut degree count mismatch");
+        }
+
+        std::vector<std::size_t> blockComponent(manifest->blocks.size(), no_id);
+        for (std::size_t component = 0;
+             component < manifest->components.size();
+             ++component) {
+            const auto& range = manifest->components[component];
+            for (std::uint64_t offset = 0; offset < range.block_count; ++offset) {
+                blockComponent[static_cast<std::size_t>(
+                    range.first_block + offset)] = component;
+            }
+        }
+        const bool hasWideBlocks = std::any_of(
+            manifest->blocks.begin(), manifest->blocks.end(), [](const auto& block) {
+                return (block.flags &
+                        spqr_partition_index::block_cut_wide_spqr_flag) != 0;
+            });
+        if (hasWideBlocks && !globalNames) {
+            throw std::runtime_error(
+                "wide partitioned shards need a global node name table");
+        }
+        for (std::size_t block = 0; block < manifest->blocks.size(); ++block) {
+            const std::size_t shard = static_cast<std::size_t>(
+                manifest->blocks[block].shard);
+            if (blockByShard[shard] != no_id) {
+                throw std::runtime_error("block-cut manifest reuses a shard");
+            }
+            if (reader.shards()[shard].counts.blocks != 1) {
+                throw std::runtime_error(
+                    "block-cut recomposition needs one BC block in each block shard");
+            }
+            blockByShard[shard] = block;
+        }
+
+        articulationIndex.reserve(manifest->cuts.size());
+        observedCutDegrees.assign(manifest->cuts.size(), 0);
+        manifestedWideCutsSeen.assign(manifest->cuts.size(), 0);
+        for (std::size_t cutNumber = 0;
+             cutNumber < manifest->cuts.size();
+             ++cutNumber) {
+            const auto& cut = manifest->cuts[cutNumber];
+            if (!articulationIndex.emplace(cut.global_node, cutNumber).second) {
+                throw std::runtime_error(
+                    "block-cut manifest repeats an articulation node");
+            }
+            std::size_t component = no_id;
+            for (std::uint64_t offset = 0; offset < cut.incidence_count; ++offset) {
+                const auto& incidence = manifest->incidences[
+                    static_cast<std::size_t>(cut.first_incidence + offset)];
+                const std::size_t block = static_cast<std::size_t>(incidence.block);
+                if (component == no_id) component = blockComponent[block];
+                if (component == no_id || blockComponent[block] != component) {
+                    throw std::runtime_error(
+                        "block-cut articulation spans disconnected components");
+                }
+                const std::size_t shard = static_cast<std::size_t>(
+                    manifest->blocks[block].shard);
+                expectedCutsByShard[shard].emplace_back(
+                    incidence.local_node, cut.global_node);
+            }
+        }
+        for (auto& expected : expectedCutsByShard) {
+            std::sort(expected.begin(), expected.end());
+            if (std::adjacent_find(
+                    expected.begin(), expected.end(),
+                    [](const auto& left, const auto& right) {
+                        return left.first == right.first;
+                    }) != expected.end()) {
+                throw std::runtime_error(
+                    "block-cut manifest repeats an articulation incidence");
+            }
+        }
+    }
+    const auto observeCutEndpoint = [&](std::uint64_t node, std::uint8_t sign) {
+        const auto found = articulationIndex.find(node);
+        if (found != articulationIndex.end()) {
+            observedCutDegrees[found->second] |=
+                static_cast<std::uint8_t>(1u << sign);
+        }
+    };
+    std::uint64_t wideComponentEdges = 0;
+    for (const std::size_t section : wideSections) {
+        auto component = readWideGraphComponent(reader, path, section);
+        const auto globalNode = [&](std::uint64_t local) {
+            return component.identity_mapping
+                ? local
+                : component.local_to_global.at(static_cast<std::size_t>(local));
+        };
+        if (manifest) {
+            for (const std::uint64_t local : component.cut_vertices) {
+                const auto found = articulationIndex.find(globalNode(local));
+                if (found != articulationIndex.end()) {
+                    if (manifestedWideCutsSeen[found->second] != 0) {
+                        throw std::runtime_error(
+                            "wide graph components repeat a manifested articulation");
+                    }
+                    manifestedWideCutsSeen[found->second] = 1;
+                }
+            }
+        }
+        for (std::size_t edge = 0; edge < component.edges.size(); ++edge) {
+            const std::uint8_t orientation = component.edges.orientation[edge];
+            observeCutEndpoint(
+                globalNode(component.edges.source[edge]), orientation & 1u);
+            observeCutEndpoint(
+                globalNode(component.edges.target[edge]),
+                static_cast<std::uint8_t>(((orientation >> 1u) & 1u) ^ 1u));
+        }
+        if (!component.identity_mapping) {
+            std::sort(
+                component.local_to_global.begin(), component.local_to_global.end());
+            if (std::adjacent_find(
+                    component.local_to_global.begin(),
+                    component.local_to_global.end()) !=
+                component.local_to_global.end()) {
+                throw std::runtime_error(
+                    "wide graph component maps multiple nodes to one global node");
+            }
+        }
+        const std::uint64_t edges = component.edges.size();
+        if (edges > std::numeric_limits<std::uint64_t>::max() -
+                        wideComponentEdges) {
+            throw std::runtime_error("wide component edge count overflow");
+        }
+        wideComponentEdges += edges;
+    }
+    if (manifest && !wideSections.empty() &&
+        std::find(manifestedWideCutsSeen.begin(),
+                  manifestedWideCutsSeen.end(),
+                  std::uint8_t{0}) != manifestedWideCutsSeen.end()) {
+        throw std::runtime_error(
+            "block-cut manifest articulation is absent from wide components");
+    }
+
+    bool sawHaplotypes = false;
+    bool sawResidualEdges = false;
+    std::uint64_t residualEdgeCount = 0;
+    for (const auto& section : reader.sections()) {
+        if (section.type == spqr_partition_index::global_haplotypes_section_type) {
+            if (sawHaplotypes) {
+                throw std::runtime_error("duplicate global haplotype table");
+            }
+            sawHaplotypes = true;
+            if (section.offset >
+                static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                throw std::runtime_error("global haplotype table is too large");
+            }
+            std::ifstream input(path, std::ios::binary);
+            if (!input) throw std::runtime_error("cannot open global haplotype table");
+            input.seekg(static_cast<std::streamoff>(section.offset), std::ios::beg);
+            if (!input) throw std::runtime_error("cannot seek global haplotype table");
+            const auto haplotypes =
+                spqr_partition_index::GlobalHaplotypes::read(input, section.size);
+            if (haplotypes.graph_nodes != reader.global_counts().nodes) {
+                throw std::runtime_error("global haplotype node count mismatch");
+            }
+            const auto end = input.tellg();
+            if (end == std::streampos(-1) ||
+                static_cast<std::uint64_t>(end) != section.offset + section.size) {
+                throw std::runtime_error("global haplotype table has trailing data");
+            }
+        } else if (section.type ==
+                   spqr_partition_index::residual_graph_edges_section_type) {
+            if (sawResidualEdges) {
+                throw std::runtime_error("duplicate residual graph edge table");
+            }
+            sawResidualEdges = true;
+            if (section.offset >
+                static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                throw std::runtime_error("residual graph edge table is too large");
+            }
+            std::ifstream input(path, std::ios::binary);
+            if (!input) throw std::runtime_error("cannot open residual graph edge table");
+            input.seekg(static_cast<std::streamoff>(section.offset), std::ios::beg);
+            if (!input) throw std::runtime_error("cannot seek residual graph edge table");
+            const std::uint64_t count =
+                readLittleU64(input, "residual graph edge count");
+            if (count > (section.size < 8 ? 0 : (section.size - 8) / 17) ||
+                section.size != 8 + count * 17) {
+                throw std::runtime_error("invalid residual graph edge table size");
+            }
+            residualEdgeCount = count;
+            for (std::uint64_t edge = 0; edge < count; ++edge) {
+                const std::uint64_t source =
+                    readLittleU64(input, "residual graph edge source");
+                const std::uint64_t target =
+                    readLittleU64(input, "residual graph edge target");
+                const int orientation = input.get();
+                if (source >= reader.global_counts().nodes ||
+                    target >= reader.global_counts().nodes ||
+                    orientation < 0 || orientation > 3) {
+                    throw std::runtime_error("invalid residual graph edge");
+                }
+                observeCutEndpoint(
+                    source, static_cast<std::uint8_t>(orientation & 1));
+                observeCutEndpoint(
+                    target,
+                    static_cast<std::uint8_t>(((orientation >> 1) & 1) ^ 1));
+            }
+            if (!input) throw std::runtime_error("truncated residual graph edge table");
+        }
+    }
+    if (sawResidualEdges && !globalNames) {
+        throw std::runtime_error(
+            "residual graph edges need a global node name table");
+    }
+    if (sawResidualEdges && !manifest &&
+        spqr_index::graph_profile_is_raw(graphProfile)) {
+        throw std::runtime_error(
+            "raw residual graph edges need a block-cut manifest");
+    }
+
+    std::uint64_t describedEdges = residualEdgeCount;
+    if (wideComponentEdges >
+        std::numeric_limits<std::uint64_t>::max() - describedEdges) {
+        throw std::runtime_error("partitioned global edge count overflow");
+    }
+    describedEdges += wideComponentEdges;
+    std::uint64_t describedBlocks = 0;
+    for (std::size_t shardNumber = 0;
+         shardNumber < reader.shards().size();
+         ++shardNumber) {
+        const auto& shard = reader.shards()[shardNumber];
+        const bool duplicatedByWideComponent =
+            !wideSections.empty() && blockByShard[shardNumber] != no_id;
+        if (!duplicatedByWideComponent) {
+            if (shard.counts.edges >
+                std::numeric_limits<std::uint64_t>::max() - describedEdges) {
+                throw std::runtime_error("partitioned global edge count overflow");
+            }
+            describedEdges += shard.counts.edges;
+        }
+        if (shard.counts.blocks >
+            std::numeric_limits<std::uint64_t>::max() - describedBlocks) {
+            throw std::runtime_error("partitioned global block count overflow");
+        }
+        describedBlocks += shard.counts.blocks;
+    }
+    if (describedEdges != reader.global_counts().edges) {
+        throw std::runtime_error("partitioned global edge count mismatch");
+    }
+    if (describedBlocks != reader.global_counts().blocks) {
+        throw std::runtime_error("partitioned global block count mismatch");
+    }
+
+    const auto slash = scratchPath.find_last_of("/\\");
+    std::string temporaryPath =
+        slash == std::string::npos ? "." :
+        slash == 0 ? "/" : scratchPath.substr(0, slash);
+    if (!temporaryPath.empty() && temporaryPath.back() != '/') {
+        temporaryPath.push_back('/');
+    }
+    temporaryPath += ".bubblefinder_validate_spqri_XXXXXX";
+    std::vector<char> temporary(temporaryPath.begin(), temporaryPath.end());
+    temporary.push_back('\0');
+    const int fd = ::mkstemp(temporary.data());
+    if (fd < 0) {
+        throw std::runtime_error("cannot create temporary partitioned shard validator");
+    }
+    temporaryPath.assign(temporary.data());
+    struct RemovePayload {
+        std::string path;
+        ~RemovePayload() { std::remove(path.c_str()); }
+    } removePayload{temporaryPath};
+    if (::close(fd) != 0) {
+        throw std::runtime_error("cannot close temporary partitioned shard validator");
+    }
+
+    for (std::size_t shardNumber = 0;
+         shardNumber < reader.shards().size();
+         ++shardNumber) {
+        {
+            std::ofstream output(
+                temporaryPath, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                throw std::runtime_error("cannot create temporary partitioned shard");
+            }
+            reader.copy_payload(shardNumber, output);
+            output.close();
+            if (!output) {
+                throw std::runtime_error("cannot finish temporary partitioned shard");
+            }
+        }
+
+        const auto& descriptor = reader.shards()[shardNumber];
+        auto mapping = readShardMapping(path, descriptor);
+        std::ifstream probe(temporaryPath, std::ios::binary);
+        if (!probe) throw std::runtime_error("cannot read partitioned shard payload");
+        const bool wide = spqr_partition_index::is_wide_spqr_payload(probe);
+        if (wide) {
+            const auto payload = spqr_partition_index::WideSpqrPayload::read(probe);
+            if (payload.source_node_count != descriptor.counts.nodes ||
+                payload.source_edge_count != descriptor.counts.edges ||
+                descriptor.counts.components != 1 ||
+                descriptor.counts.blocks != 1) {
+                throw std::runtime_error("wide partitioned shard count mismatch");
+            }
+            for (std::size_t edge = 0; edge < payload.sources.size(); ++edge) {
+                const std::uint8_t orientation = payload.orientations[edge];
+                if (payload.sources[edge] < mapping.count) {
+                    observeCutEndpoint(
+                        mapping.at(static_cast<std::size_t>(payload.sources[edge])),
+                        orientation & 1u);
+                }
+                if (payload.targets[edge] < mapping.count) {
+                    observeCutEndpoint(
+                        mapping.at(static_cast<std::size_t>(payload.targets[edge])),
+                        static_cast<std::uint8_t>(
+                            ((orientation >> 1u) & 1u) ^ 1u));
+                }
+            }
+            if (probe.peek() != std::char_traits<char>::eof()) {
+                throw std::runtime_error("wide partitioned shard has trailing data");
+            }
+        } else {
+            probe.close();
+            spqr_index::LoadOptions options;
+            options.load_graph_components = true;
+            options.load_haplotypes = true;
+            const auto index = spqr_index::IndexedSpqrTree::load_binary(
+                temporaryPath, options);
+            if (index.graph_node_count() != descriptor.counts.nodes ||
+                index.graph_edge_count() != descriptor.counts.edges ||
+                index.component_count() != descriptor.counts.components ||
+                index.block_count() != descriptor.counts.blocks) {
+                throw std::runtime_error("partitioned shard count mismatch");
+            }
+            if (index.graph_edge_type_pairs.size() != index.graph_edges.size()) {
+                throw std::runtime_error(
+                    "partitioned shard has incomplete edge types");
+            }
+            for (std::size_t edge = 0; edge < index.graph_edges.size(); ++edge) {
+                const auto endpoints = index.graph_edges[edge];
+                if (endpoints.src >= index.graph_node_count() ||
+                    endpoints.dst >= index.graph_node_count()) {
+                    throw std::runtime_error(
+                        "partitioned shard edge is outside its node table");
+                }
+                if (blockByShard[shardNumber] != no_id) {
+                    const std::uint8_t types = index.graph_edge_type_pairs[edge];
+                    const std::uint8_t sourceType =
+                        static_cast<std::uint8_t>((types >> 4u) & 0x0fu);
+                    const std::uint8_t targetType =
+                        static_cast<std::uint8_t>(types & 0x0fu);
+                    if ((sourceType != 1u && sourceType != 2u) ||
+                        (targetType != 1u && targetType != 2u)) {
+                        throw std::runtime_error(
+                            "partitioned block shard has invalid endpoint types");
+                    }
+                    observeCutEndpoint(
+                        mapping.at(static_cast<std::size_t>(endpoints.src)),
+                        static_cast<std::uint8_t>(sourceType - 1u));
+                    observeCutEndpoint(
+                        mapping.at(static_cast<std::size_t>(endpoints.dst)),
+                        static_cast<std::uint8_t>(targetType - 1u));
+                }
+            }
+        }
+        if (blockByShard[shardNumber] != no_id) {
+            const std::size_t block = blockByShard[shardNumber];
+            const bool manifestWide =
+                (manifest->blocks[block].flags &
+                 spqr_partition_index::block_cut_wide_spqr_flag) != 0;
+            if (manifestWide != wide) {
+                throw std::runtime_error(
+                    "block-cut manifest and shard payload disagree");
+            }
+            for (const auto& expected : expectedCutsByShard[shardNumber]) {
+                if (mapping.at(static_cast<std::size_t>(expected.first)) !=
+                    expected.second) {
+                    throw std::runtime_error(
+                        "block-cut incidence maps to the wrong global node");
+                }
+            }
+        }
+        if (!mapping.identity()) {
+            std::sort(mapping.nodes.begin(), mapping.nodes.end());
+            if (std::adjacent_find(mapping.nodes.begin(), mapping.nodes.end()) !=
+                mapping.nodes.end()) {
+                throw std::runtime_error(
+                    "partitioned shard maps multiple nodes to one global node");
+            }
+        }
+    }
+    if (cutDegrees && *cutDegrees != observedCutDegrees) {
+        throw std::runtime_error(
+            "block-cut degree table disagrees with stored graph edges");
+    }
 }
 
 int main(int argc, char **argv)

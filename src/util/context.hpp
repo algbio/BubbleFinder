@@ -93,6 +93,14 @@ struct Context
         MacroDirect
     };
 
+    enum class StrictBubbleMode
+    {
+        None,
+        Iso,
+        Allo,
+        All
+    };
+
     struct PairHash
     {
         std::size_t operator()(const std::pair<int, int> &p) const
@@ -115,6 +123,8 @@ struct Context
     bool spqrTreeViewExplicit = false;
     bool spqrHaplotypes = false;
     bool forcePartitionedSpqri = false;
+    bool blockShardContext = false;
+    bool haplobubbleCandidateSink = false;
     unsigned partitionedSpqriWorkers = 0;
     std::unique_ptr<spqr_index::IndexedSpqrTree> spqrIndex;
     bool spqrIndexBubbleEdgeTypesChecked = false;
@@ -160,6 +170,9 @@ struct Context
     bool compactOutputChains = false;
     bool spqrWeakUltrabubbles = false;
     bool weakSuperbubbles = false;
+    StrictBubbleMode strictBubbleMode = StrictBubbleMode::None;
+    bool allIncludeSuperbubbles = false;
+    bool allIncludeUltrabubbles = false;
 
     SpCompressMode spCompressMode = SpCompressMode::Off;
 

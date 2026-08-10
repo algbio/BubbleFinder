@@ -1,6 +1,9 @@
 #include "graph_io.hpp"
 #include "util/context.hpp"
 #include "util/graph_index.hpp"
+#include "util/haplobubble_spqri_paths.hpp"
+#include "util/haplobubble.hpp"
+#include "util/spqr_generated_name.hpp"
 #include "util/timer.hpp"
 #include "util/logger.hpp"
 #include "util/profiling_macros.hpp"
@@ -308,8 +311,10 @@ bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal)
 bool useCompactSnarlNameTables(const Context &C)
 {
     return C.bubbleType == Context::BubbleType::SNARL &&
-           C.includeTrivial &&
-           C.spCompressMode == Context::SpCompressMode::MacroDirect;
+           (C.includeTrivial ||
+            C.strictBubbleMode != Context::StrictBubbleMode::None) &&
+           C.spCompressMode == Context::SpCompressMode::MacroDirect &&
+           !C.blockShardContext;
 }
 
 bool useCompactSuperbubbleNameTables(const Context &C,
@@ -1681,6 +1686,7 @@ void readSpqrIndexGraph()
 
     spqr_index::LoadOptions loadOptions;
     const bool keepDirectInputIndex =
+        C.strictBubbleMode != Context::StrictBubbleMode::None ||
         C.spqrHaplotypes ||
         (C.bubbleType == Context::BubbleType::SNARL &&
          C.spCompressMode == Context::SpCompressMode::Off);
@@ -1692,7 +1698,11 @@ void readSpqrIndexGraph()
         !keepDirectInputIndex;
     loadOptions.load_graph_components =
         C.bubbleType == Context::BubbleType::SNARL;
-    loadOptions.load_haplotypes = C.spqrHaplotypes;
+    loadOptions.load_haplotypes =
+        C.spqrHaplotypes ||
+        C.strictBubbleMode != Context::StrictBubbleMode::None;
+    loadOptions.strict_linear_direct =
+        C.strictBubbleMode != Context::StrictBubbleMode::None;
     if (C.bubbleType == Context::BubbleType::SUPERBUBBLE)
     {
         loadOptions.eager_block_hash_lookup = true;
@@ -1703,7 +1713,23 @@ void readSpqrIndexGraph()
     }
 
     auto loaded = std::make_unique<spqr_index::IndexedSpqrTree>(
-        spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
+        C.strictBubbleMode != Context::StrictBubbleMode::None
+            ? spqr_index::IndexedSpqrTree::load_binary(C.graphPath, loadOptions)
+            : spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
+    const std::string loadedProfile =
+        spqr_index::canonical_graph_profile(loaded->graph_view);
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+        if (!spqr_index::graph_profile_is_raw(loadedProfile)) {
+            throw std::runtime_error(
+                "isobubbles, allobubbles and all require direct SPQRI input with the "
+                "raw graph profile; this index uses profile '" +
+                loadedProfile + "'");
+        }
+        if (!loaded->haplotype_paths.empty() ||
+            !loaded->haplotype_steps.empty()) {
+            haplobubble::validate_spqri_haplotype_topology(*loaded);
+        }
+    }
     C.spqrIndexInputLoaded = true;
     C.spqrIndexInputGraphView =
         spqr_index::canonical_graph_profile(loaded->graph_view);
@@ -1860,13 +1886,54 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
             C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
             spqr_index::detail::ends_with(C.outputPath, ".spqri");
         logger::info("GBZ parser: reading '{}'", path);
-        auto bg = GBZParser::parse_file(path, threads, load_haplotypes);
+        GBZParser::ParsedGraph parsed;
+        if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+            auto direct = GBZParser::parse_strict_direct_file(path, threads);
+            haplobubble::store_prepared_direct_compact_evidence(
+                C, std::move(direct.evidence));
+            parsed = std::move(direct.graph);
+        } else {
+            parsed = GBZParser::parse_dynamic_file(
+                path, threads, load_haplotypes, false);
+        }
+        if (auto* wide = std::get_if<gfa_wide::Graph>(&parsed)) {
+            logger::info("GBZ parser: {} segments, {} links",
+                         wide->node_count(), wide->edge_count());
+            return std::move(*wide);
+        }
+        bg = std::get<BiGraph>(std::move(parsed));
         logger::info("GBZ parser: {} segments, {} links", bg.n_nodes, bg.links.size());
         return bg;
     }
 
     logger::info("GFA parser: reading '{}'", path);
-    auto bg = GFAParser::parse_file(path, threads);
+    const bool direct_u32_only =
+        ctx().strictBubbleMode != Context::StrictBubbleMode::None;
+    if (compression == Context::Compression::None) {
+        if (auto wide = gfa_wide::read_mmap_if_wide(
+                path, threads, direct_u32_only)) {
+            logger::info("GFA parser: {} segments, {} links",
+                         wide->node_count(), wide->edge_count());
+            return wide;
+        }
+    }
+    try {
+        bg = GFAParser::parse_file(path, threads);
+    } catch (const gfa_detail::GfaU32Limit&) {
+        // retry only when ids do not fit in 32 bits. Checking first would unzip gzip input twice
+        if (direct_u32_only) {
+            throw std::runtime_error(
+                "isobubbles, allobubbles and all require a direct u32 GFA input; the wide GFA "
+                "backend is disabled for their worst-case linear route");
+        }
+        logger::info("GFA parser: legacy id limit reached; switching to wide backend");
+        auto wide = compression == Context::Compression::Gzip
+            ? gfa_wide::read_gzip(path, threads)
+            : gfa_wide::read_mmap(path, threads);
+        logger::info("GFA parser: {} segments, {} links",
+                     wide.node_count(), wide.edge_count());
+        return wide;
+    }
     logger::info("GFA parser: {} segments, {} links", bg.n_nodes, bg.links.size());
     return bg;
 }
@@ -2296,7 +2363,8 @@ void readGraph() {
             C.bubbleType == Context::BubbleType::SNARL &&
             !C.directSpqrInputGraphUsesIndexNames) {
             const bool keep_for_stored_spqr =
-                C.spCompressMode == Context::SpCompressMode::Off &&
+                C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                (C.spCompressMode == Context::SpCompressMode::Off &&
                 spqr_index::graph_profile_is_raw_or_parallel_subdivided(
                     C.spqrIndexInputGraphView);
             if (!keep_for_stored_spqr) {
