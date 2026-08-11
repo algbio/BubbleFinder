@@ -1,0 +1,227 @@
+// Files that describe a run, written next to its output. Live progress, time and memory of each step, and the
+// bubble metrics counted while solving. They let a user follow a long run and check its numbers later.
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Writes live progress of an SPQR run so another program can read it.
+namespace bfcore::spqr_live
+{
+
+    struct Metadata
+    {
+        std::string operation;
+        std::vector<std::string> argv;
+        std::string watchdog_mode;
+        std::uint64_t watchdog_ceiling_seconds = 0;
+        std::string pilot_policy_sha256;
+        std::string source_sha256;
+        std::string artifact_magic_hex;
+        std::optional<std::uint32_t> artifact_version;
+        std::string durability_owner;
+    };
+
+    struct Snapshot
+    {
+        std::string operation;
+        std::string phase;
+        std::string argv_sha256;
+        std::uint64_t heartbeat_sequence = 0;
+        std::uint64_t phase_activity_sequence = 0;
+        std::uint64_t progress_sequence = 0;
+        std::uint64_t heartbeat_unix_ns = 0;
+        std::uint64_t elapsed_monotonic_ns = 0;
+        std::uint64_t last_progress_elapsed_ns = 0;
+        std::uint64_t blocks_processed = 0;
+        std::uint64_t nodes_processed = 0;
+        std::uint64_t edges_processed = 0;
+        std::uint64_t blocks_total = 0;
+        std::uint64_t native_u32_blocks = 0;
+        std::uint64_t wide_u64_blocks = 0;
+        std::uint64_t cpu_user_ns = 0;
+        std::uint64_t cpu_system_ns = 0;
+        std::uint64_t rss_bytes = 0;
+        bool completed = false;
+        std::map<std::string, std::uint64_t> phase_timings_ns;
+    };
+
+    std::string canonical_argv_sha256(const std::vector<std::string> &argv);
+    std::string watchdog_policy_sha256(std::uint64_t ceiling_seconds);
+    Snapshot read_snapshot(const std::string &path);
+    std::string snapshot_json_value(const Snapshot &snapshot);
+
+    class Writer
+    {
+      public:
+        Writer(std::string path, Metadata metadata,
+               std::optional<std::uint64_t> blocks_total = std::nullopt,
+               std::chrono::seconds heartbeat_interval = std::chrono::seconds(60));
+        ~Writer();
+
+        Writer(const Writer &) = delete;
+        Writer &operator=(const Writer &) = delete;
+
+        void set_phase(const std::string &phase);
+        // Sets the phase for the heartbeat thread without doing I/O here
+        void set_phase_deferred(const std::string &phase);
+        void add_phase_time(const std::string &phase, std::uint64_t elapsed_ns);
+        void advance(std::uint64_t blocks, std::uint64_t nodes, std::uint64_t edges);
+        void record_native_u32_block();
+        void record_wide_u64_block();
+        // Parent process only. Copies a helper process's progress into the main progress file
+        void mirror_worker_snapshot(const Snapshot &snapshot);
+        void finish();
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+}
+
+// Copies an input file safely with its SHA256 hash. If the copy stops half way, the result says at which step.
+namespace bfcore::spqr_raw_evidence
+{
+
+    struct CopyOptions
+    {
+        // No limit in normal runs. Tests set a small value to check a partial copy
+        std::uint64_t fail_after_bytes = std::numeric_limits<std::uint64_t>::max();
+    };
+
+    struct CopyResult
+    {
+        std::string source_path;
+        std::string requested_name;
+        std::string published_name;
+        std::string partial_name;
+
+        bool complete = false;
+        bool source_opened = false;
+        bool source_regular = false;
+        bool source_eof = false;
+        bool source_stable = false;
+        bool source_hash_complete = false;
+        bool destination_created = false;
+        bool destination_hash_complete = false;
+        bool destination_synced = false;
+        bool destination_published = false;
+        bool directory_synced = false;
+
+        std::uint64_t source_size_before = 0;
+        std::uint64_t source_size_after = 0;
+        std::uint64_t bytes_read = 0;
+        std::uint64_t bytes_written = 0;
+        std::uint64_t destination_size = 0;
+        std::string source_sha256;
+        std::string destination_sha256;
+
+        std::string error_stage;
+        int error_number = 0;
+        std::string error_message;
+    };
+
+    // Copy into a private folder. The target is never overwritten (O_EXCL, linkat)
+    // On failure the copied part stays under partial_name
+    CopyResult preserve(const std::string &source_path, const std::string &evidence_directory,
+                        const std::string &destination_name, const CopyOptions &options = {});
+
+    std::string receipt_json(const CopyResult &result, bool source_retained);
+
+    // Write the file with fsync and no overwrite. On failure the .partial file stays
+    void write_receipt_no_clobber(const std::string &evidence_directory,
+                                  const std::string &receipt_name, const std::string &contents);
+
+}
+
+// Writes timing and run details of a benchmark run to a side file, one phase at a time.
+namespace bfcore
+{
+
+    struct BenchmarkRun
+    {
+        std::string run_id;
+        std::string command;
+        std::string input_mode;
+    };
+
+    class BenchmarkSidecar
+    {
+      public:
+        class Phase;
+
+        explicit BenchmarkSidecar(const std::filesystem::path &path, const BenchmarkRun &run);
+        BenchmarkSidecar(const BenchmarkSidecar &) = delete;
+        BenchmarkSidecar &operator=(const BenchmarkSidecar &) = delete;
+        BenchmarkSidecar(BenchmarkSidecar &&) noexcept;
+        BenchmarkSidecar &operator=(BenchmarkSidecar &&) noexcept;
+        ~BenchmarkSidecar();
+
+        Phase begin_phase(std::string phase);
+        void counter(std::string_view name, std::uint64_t value, std::string_view unit = "count");
+        void unavailable(std::string_view name, std::string_view reason);
+        void finish(std::string_view status = "ok");
+
+      private:
+        struct State;
+        std::shared_ptr<State> state_;
+    };
+
+    class BenchmarkSidecar::Phase
+    {
+      public:
+        Phase() = default;
+        Phase(const Phase &) = delete;
+        Phase &operator=(const Phase &) = delete;
+        Phase(Phase &&other) noexcept;
+        Phase &operator=(Phase &&other) noexcept;
+        ~Phase();
+
+        void finish(std::string_view status = "ok");
+
+      private:
+        friend class BenchmarkSidecar;
+        Phase(std::shared_ptr<State> state, std::string phase, std::uint64_t started_ns);
+
+        std::shared_ptr<State> state_;
+        std::string phase_;
+        std::uint64_t started_ns_ = 0;
+        bool finished_ = true;
+    };
+
+}
+
+// Counters and options for timing and memory of a run.
+namespace bfcore::native_metrics
+{
+
+    bool requested() noexcept;
+    bool active() noexcept;
+
+    void begin_run(std::string_view actual_mode, std::uint64_t graph_input_nodes,
+                   std::uint64_t graph_input_edges);
+    void finish_solve();
+
+    void record_uncompressed_block(std::uint64_t input_nodes, std::uint64_t input_edges);
+    void record_compressed_block(std::uint64_t input_nodes, std::uint64_t input_edges,
+                                 std::uint64_t core_nodes, std::uint64_t core_edges,
+                                 std::uint64_t macro_count, std::uint64_t series_reductions,
+                                 std::uint64_t parallel_reductions);
+
+    void begin_scientific_output();
+    void record_scientific_pair(std::string_view first, std::string_view second);
+    void finish_scientific_output(std::size_t expected_pair_count);
+
+    void publish_success();
+
+}

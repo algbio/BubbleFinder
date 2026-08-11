@@ -1,6 +1,8 @@
 // Small streaming format shared by the optional SPQR stats backends
 #pragma once
 
+#include "util/spqr_canonical_certificate.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <sys/resource.h>
 #include <unistd.h>
@@ -28,7 +31,7 @@ namespace spqr_stats_io
     inline constexpr std::array<char, 8> block_magic = {'B', 'F', 'S', 'P', 'Q', 'R', 'B', '\0'};
     inline constexpr std::array<char, 8> result_magic = {'B', 'F', 'S', 'P', 'Q', 'R', 'S', '\0'};
     inline constexpr std::uint32_t block_version = 1;
-    inline constexpr std::uint32_t result_version = 2;
+    inline constexpr std::uint32_t result_version = 3;
     inline constexpr std::uint64_t rss_sample_interval_ms = 2;
 
     inline void write_u32(std::ostream &out, std::uint32_t value)
@@ -306,6 +309,190 @@ namespace spqr_stats_io
     {
         return {read_u64(in), read_u64(in), read_u64(in), read_u64(in),
                 read_u64(in), read_u64(in), read_u64(in)};
+    }
+
+    inline void write_string(std::ostream &out, const std::string &value)
+    {
+        write_u64(out, value.size());
+        out.write(value.data(), static_cast<std::streamsize>(value.size()));
+        if (!out)
+            throw std::runtime_error("cannot write SPQR stats string");
+    }
+
+    inline std::string read_string(std::istream &in)
+    {
+        const std::uint64_t size = read_u64(in);
+        if (size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+            size > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+            throw std::overflow_error("SPQR stats string is too large");
+        std::string value(static_cast<std::size_t>(size), '\0');
+        in.read(value.data(), static_cast<std::streamsize>(size));
+        if (!in)
+            throw std::runtime_error("truncated SPQR stats string");
+        return value;
+    }
+
+    inline void write_semantic_divergence(std::ostream &out, const std::string &reason)
+    {
+        write_u32(out, 2);
+        write_string(out, reason);
+    }
+
+    inline void validate_structural_block_for_write(const bfcore::spqr::Block &block)
+    {
+        for (const auto &node : block.tree_nodes)
+        {
+            for (const auto &edge : node.skeleton_edges)
+            {
+                const bool original = edge.original_edge_id.has_value() &&
+                                      !edge.twin_node_id.has_value() &&
+                                      !edge.twin_edge_index.has_value();
+                const bool virtual_edge = !edge.original_edge_id.has_value() &&
+                                          edge.twin_node_id.has_value() &&
+                                          edge.twin_edge_index.has_value();
+                if (!original && !virtual_edge)
+                {
+                    throw std::runtime_error("semantic_divergence: incomplete SPQR skeleton edge");
+                }
+            }
+        }
+    }
+
+    template <class Materializer>
+    inline bool try_materialize_structural_block(Materializer &materializer,
+                                                 bfcore::spqr::Block &block,
+                                                 std::string &semantic_divergence)
+    {
+        try
+        {
+            bfcore::spqr::Block materialized = materializer();
+            validate_structural_block_for_write(materialized);
+            block = std::move(materialized);
+        }
+        catch (const std::exception &error)
+        {
+            semantic_divergence = error.what();
+            return false;
+        }
+        semantic_divergence.clear();
+        return true;
+    }
+
+    inline void write_structural_block(std::ostream &out, const bfcore::spqr::Block &block)
+    {
+        validate_structural_block_for_write(block);
+        write_u32(out, 1);
+        write_string(out, block.block_id);
+        write_u64(out, block.original_edges.size());
+        for (const auto &edge : block.original_edges)
+        {
+            write_u64(out, edge.id);
+            write_string(out, edge.first);
+            write_string(out, edge.second);
+        }
+        write_u64(out, block.tree_nodes.size());
+        for (const auto &node : block.tree_nodes)
+        {
+            write_u64(out, node.backend_id);
+            write_u32(out, static_cast<std::uint32_t>(node.kind));
+            write_u64(out, node.original_vertices.size());
+            for (const auto &vertex : node.original_vertices)
+                write_string(out, vertex);
+            write_u64(out, node.skeleton_edges.size());
+            for (const auto &edge : node.skeleton_edges)
+            {
+                write_string(out, edge.first);
+                write_string(out, edge.second);
+                if (edge.original_edge_id.has_value() && !edge.twin_node_id.has_value() &&
+                    !edge.twin_edge_index.has_value())
+                {
+                    write_u32(out, 0);
+                    write_u64(out, *edge.original_edge_id);
+                }
+                else if (!edge.original_edge_id.has_value() && edge.twin_node_id.has_value() &&
+                         edge.twin_edge_index.has_value())
+                {
+                    write_u32(out, 1);
+                    write_u64(out, *edge.twin_node_id);
+                    write_u64(out, *edge.twin_edge_index);
+                }
+                else
+                {
+                    throw std::runtime_error("semantic_divergence: incomplete SPQR skeleton edge");
+                }
+            }
+        }
+    }
+
+    inline std::uint64_t read_count(std::istream &in, const char *what)
+    {
+        const std::uint64_t value = read_u64(in);
+        if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            throw std::overflow_error(std::string("too many ") + what);
+        return value;
+    }
+
+    inline bfcore::spqr::Block read_structural_block(std::istream &in)
+    {
+        const std::uint32_t status = read_u32(in);
+        if (status == 2)
+            throw std::runtime_error("semantic_divergence: " + read_string(in));
+        if (status != 1)
+            throw std::runtime_error("semantic_divergence: invalid structural status");
+
+        bfcore::spqr::Block block;
+        block.block_id = read_string(in);
+        const auto original_edges = read_count(in, "SPQR original edges");
+        block.original_edges.reserve(static_cast<std::size_t>(original_edges));
+        for (std::uint64_t index = 0; index < original_edges; ++index)
+        {
+            block.original_edges.push_back({read_u64(in), read_string(in), read_string(in)});
+        }
+        const auto tree_nodes = read_count(in, "SPQR tree nodes");
+        block.tree_nodes.reserve(static_cast<std::size_t>(tree_nodes));
+        for (std::uint64_t index = 0; index < tree_nodes; ++index)
+        {
+            bfcore::spqr::TreeNode node;
+            node.backend_id = read_u64(in);
+            const auto kind = read_u32(in);
+            if (kind > static_cast<std::uint32_t>(bfcore::spqr::NodeKind::R))
+                throw std::runtime_error("semantic_divergence: invalid SPQR node kind");
+            node.kind = static_cast<bfcore::spqr::NodeKind>(kind);
+            const auto vertices = read_count(in, "SPQR skeleton vertices");
+            node.original_vertices.reserve(static_cast<std::size_t>(vertices));
+            for (std::uint64_t vertex = 0; vertex < vertices; ++vertex)
+                node.original_vertices.push_back(read_string(in));
+            const auto skeleton_edges = read_count(in, "SPQR skeleton edges");
+            node.skeleton_edges.reserve(static_cast<std::size_t>(skeleton_edges));
+            for (std::uint64_t edge = 0; edge < skeleton_edges; ++edge)
+            {
+                bfcore::spqr::SkeletonEdge item;
+                item.first = read_string(in);
+                item.second = read_string(in);
+                const auto edge_kind = read_u32(in);
+                if (edge_kind == 0)
+                {
+                    item.original_edge_id = read_u64(in);
+                }
+                else if (edge_kind == 1)
+                {
+                    item.twin_node_id = read_u64(in);
+                    item.twin_edge_index = read_u64(in);
+                }
+                else
+                {
+                    throw std::runtime_error("semantic_divergence: invalid skeleton edge kind");
+                }
+                node.skeleton_edges.push_back(std::move(item));
+            }
+            block.tree_nodes.push_back(std::move(node));
+        }
+        return block;
+    }
+
+    inline void skip_structural_block(std::istream &in)
+    {
+        (void)read_structural_block(in);
     }
 
     inline void add(std::uint64_t &target, std::uint64_t value, const char *what)

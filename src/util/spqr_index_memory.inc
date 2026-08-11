@@ -396,6 +396,16 @@ std::uint64_t graph_node_numeric_name_at(std::uint32_t i) const
     return graph_node_numeric_names[i];
 }
 
+// Small read only access to the index, used to rebuild the certificate
+bool certificate_numeric_graph_node_name_valid(std::uint32_t i) const
+{
+    if (i >= graph_node_count())
+    {
+        throw std::out_of_range("SPQR certificate graph-node ordinal out of range");
+    }
+    return graph_node_numeric_name_valid_at(i);
+}
+
 bool uses_oriented_numeric_graph_node_names() const
 {
     return graph_profile_is_oriented_double(graph_view);
@@ -786,7 +796,10 @@ void build_indices()
     component_by_name.reserve(components.size());
     for (std::uint32_t i = 0; i < components.size(); ++i)
     {
-        component_by_name[components[i].name] = i;
+        if (!component_by_name.emplace(components[i].name, i).second)
+        {
+            throw std::runtime_error("SPQR index contains duplicate component identities");
+        }
         components[i].real_edge_begin = components[i].real_edge_end = 0;
         for (std::uint32_t j = components[i].node_begin; j < components[i].node_end; ++j)
         {
@@ -797,7 +810,10 @@ void build_indices()
     block_by_name.reserve(blocks.size());
     for (std::uint32_t i = 0; i < blocks.size(); ++i)
     {
-        block_by_name[blocks[i].name] = i;
+        if (!block_by_name.emplace(blocks[i].name, i).second)
+        {
+            throw std::runtime_error("SPQR index contains duplicate block identities");
+        }
         blocks[i].spqr_begin = blocks[i].spqr_end = 0;
         blocks[i].real_edge_begin = blocks[i].real_edge_end = 0;
         for (std::uint32_t j = blocks[i].node_begin; j < blocks[i].node_end; ++j)
@@ -809,7 +825,10 @@ void build_indices()
     tree_node_by_name.reserve(tree_nodes.size());
     for (std::uint32_t i = 0; i < tree_nodes.size(); ++i)
     {
-        tree_node_by_name[tree_nodes[i].name] = i;
+        if (!tree_node_by_name.emplace(tree_nodes[i].name, i).second)
+        {
+            throw std::runtime_error("SPQR index contains duplicate tree-node identities");
+        }
         tree_nodes[i].block_index = find_or_invalid(block_by_name, tree_nodes[i].block);
         tree_nodes[i].real_edge_begin = tree_nodes[i].real_edge_end = 0;
         tree_nodes[i].virtual_edge_begin = tree_nodes[i].virtual_edge_end = 0;
@@ -829,22 +848,30 @@ void build_indices()
 
     for (auto &re : real_edges)
     {
-        if ((re.container_index = find_or_invalid(tree_node_by_name, re.container)) != invalid_id)
+        const std::uint32_t tree_owner = find_or_invalid(tree_node_by_name, re.container);
+        const std::uint32_t block_owner = find_or_invalid(block_by_name, re.container);
+        const std::uint32_t component_owner = find_or_invalid(component_by_name, re.container);
+        const unsigned owner_count = (tree_owner != invalid_id ? 1u : 0u) +
+                                     (block_owner != invalid_id ? 1u : 0u) +
+                                     (component_owner != invalid_id ? 1u : 0u);
+        if (owner_count != 1u)
+        {
+            throw std::runtime_error("SPQR real edge must resolve to exactly one canonical owner");
+        }
+        if (tree_owner != invalid_id)
         {
             re.container_kind = ContainerKind::SpqrNode;
+            re.container_index = tree_owner;
         }
-        else if ((re.container_index = find_or_invalid(block_by_name, re.container)) != invalid_id)
+        else if (block_owner != invalid_id)
         {
             re.container_kind = ContainerKind::Block;
-        }
-        else if ((re.container_index = find_or_invalid(component_by_name, re.container)) !=
-                 invalid_id)
-        {
-            re.container_kind = ContainerKind::Component;
+            re.container_index = block_owner;
         }
         else
         {
-            re.container_kind = ContainerKind::Unknown;
+            re.container_kind = ContainerKind::Component;
+            re.container_index = component_owner;
         }
         add_node_name(re.src);
         add_node_name(re.dst);
@@ -855,6 +882,98 @@ void build_indices()
         add_node_name(ge.dst);
     }
 
+    // Block and component ranges index this table, so sort edges by the component, block or tree node
+    // that holds them first
+    const std::uint32_t real_edge_total = graph_index::require_spqr_count_size(
+        real_edges.size(), "SPQR canonical real-edge ownership");
+    std::vector<std::uint32_t> component_counts(components.size(), 0u);
+    std::vector<std::uint32_t> block_counts(blocks.size(), 0u);
+    std::vector<std::uint32_t> tree_counts(tree_nodes.size(), 0u);
+    for (const auto &re : real_edges)
+    {
+        std::vector<std::uint32_t> *counts = nullptr;
+        switch (re.container_kind)
+        {
+        case ContainerKind::Component:
+            counts = &component_counts;
+            break;
+        case ContainerKind::Block:
+            counts = &block_counts;
+            break;
+        case ContainerKind::SpqrNode:
+            counts = &tree_counts;
+            break;
+        default:
+            throw std::runtime_error("SPQR real edge has no canonical owner category");
+        }
+        if (re.container_index >= counts->size() ||
+            (*counts)[re.container_index] == std::numeric_limits<std::uint32_t>::max())
+        {
+            throw std::runtime_error("SPQR real-edge canonical owner is out of range");
+        }
+        ++(*counts)[re.container_index];
+    }
+    auto owner_offsets =
+        [](const std::vector<std::uint32_t> &counts, std::uint32_t base, const char *what)
+    {
+        std::vector<std::uint32_t> offsets(counts.size() + 1u, base);
+        std::uint64_t next = base;
+        for (std::size_t owner = 0; owner < counts.size(); ++owner)
+        {
+            next += counts[owner];
+            offsets[owner + 1u] = graph_index::require_spqr_count(next, what);
+        }
+        return offsets;
+    };
+    const auto component_offsets =
+        owner_offsets(component_counts, 0u, "SPQR component real-edge ownership");
+    const auto block_offsets =
+        owner_offsets(block_counts, component_offsets.back(), "SPQR block real-edge ownership");
+    const auto tree_offsets =
+        owner_offsets(tree_counts, block_offsets.back(), "SPQR tree real-edge ownership");
+    if (tree_offsets.back() != real_edge_total)
+    {
+        throw std::runtime_error("SPQR canonical real-edge ownership is incomplete");
+    }
+    auto component_cursor = component_offsets;
+    auto block_cursor = block_offsets;
+    auto tree_cursor = tree_offsets;
+    std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
+    for (auto &re : real_edges)
+    {
+        std::uint32_t position = invalid_id;
+        switch (re.container_kind)
+        {
+        case ContainerKind::Component:
+            position = component_cursor[re.container_index]++;
+            break;
+        case ContainerKind::Block:
+            position = block_cursor[re.container_index]++;
+            break;
+        case ContainerKind::SpqrNode:
+            position = tree_cursor[re.container_index]++;
+            break;
+        default:
+            throw std::runtime_error("SPQR real edge lost its canonical owner during ordering");
+        }
+        if (position >= canonical_real_edges.size())
+        {
+            throw std::runtime_error("SPQR canonical real-edge position is out of range");
+        }
+        canonical_real_edges[position] = std::move(re);
+    }
+    real_edges = std::move(canonical_real_edges);
+    for (std::uint32_t owner = 0; owner < components.size(); ++owner)
+    {
+        components[owner].real_edge_begin = component_offsets[owner];
+        components[owner].real_edge_end = component_offsets[owner + 1u];
+    }
+    for (std::uint32_t owner = 0; owner < blocks.size(); ++owner)
+    {
+        blocks[owner].real_edge_begin = block_offsets[owner];
+        blocks[owner].real_edge_end = block_offsets[owner + 1u];
+    }
+
     build_owner_index(
         blocks.size(), tree_nodes.size(),
         [&](std::uint32_t i) { return tree_nodes[i].block_index; }, block_to_tree_nodes,
@@ -862,34 +981,6 @@ void build_indices()
         {
             blocks[owner].spqr_begin = begin;
             blocks[owner].spqr_end = end;
-        });
-
-    build_owner_ranges(
-        components.size(), real_edges.size(),
-        [&](std::uint32_t i)
-        {
-            return real_edges[i].container_kind == ContainerKind::Component
-                       ? real_edges[i].container_index
-                       : invalid_id;
-        },
-        [&](std::uint32_t owner, std::uint32_t begin, std::uint32_t end)
-        {
-            components[owner].real_edge_begin = begin;
-            components[owner].real_edge_end = end;
-        });
-
-    build_owner_ranges(
-        blocks.size(), real_edges.size(),
-        [&](std::uint32_t i)
-        {
-            return real_edges[i].container_kind == ContainerKind::Block
-                       ? real_edges[i].container_index
-                       : invalid_id;
-        },
-        [&](std::uint32_t owner, std::uint32_t begin, std::uint32_t end)
-        {
-            blocks[owner].real_edge_begin = begin;
-            blocks[owner].real_edge_end = end;
         });
 
     build_owner_index(

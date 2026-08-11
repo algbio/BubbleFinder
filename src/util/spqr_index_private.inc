@@ -3762,13 +3762,13 @@ static void write_remapped_edge_records(std::ostream &out, const std::vector<Gra
     {
         write_prepared_record_chunks<GraphEdgeRecord>(
             out, src.size(), records_per_chunk,
-            [&](std::size_t base, std::size_t n)
+            [&](std::size_t begin, std::size_t end)
             {
                 std::vector<GraphEdgeRecord> buffer;
-                buffer.reserve(n);
-                for (std::size_t i = 0; i < n; ++i)
+                buffer.reserve(end - begin);
+                for (std::size_t i = begin; i < end; ++i)
                 {
-                    const auto &edge = src[base + i];
+                    const auto &edge = src[i];
                     buffer.push_back(
                         GraphEdgeRecord{remap_graph_node_id(node_remap, edge.src, what),
                                         remap_graph_node_id(node_remap, edge.dst, what)});
@@ -3806,14 +3806,18 @@ void write_compact_block_hashes(std::ostream &out, const NodeRemapTable &node_re
     constexpr std::size_t target_bytes = 4ull * 1024ull * 1024ull;
     const std::size_t values_per_chunk =
         std::max<std::size_t>(1, target_bytes / sizeof(std::uint64_t));
-    auto build_hash_chunk = [&](std::size_t base, std::size_t n)
+    auto build_hash_chunk = [&](std::size_t begin, std::size_t end)
     {
-        std::vector<std::uint64_t> hashes;
-        hashes.reserve(n);
-        std::vector<std::uint32_t> names;
-        for (std::size_t offset = 0; offset < n; ++offset)
+        if (begin > end || end > count)
         {
-            const std::uint32_t bi = static_cast<std::uint32_t>(base + offset);
+            throw std::runtime_error("SPQR block-hash chunk range is invalid");
+        }
+        std::vector<std::uint64_t> hashes;
+        hashes.reserve(end - begin);
+        std::vector<std::uint32_t> names;
+        for (std::size_t ordinal = begin; ordinal < end; ++ordinal)
+        {
+            const std::uint32_t bi = static_cast<std::uint32_t>(ordinal);
             const auto block = block_at(bi);
             names.clear();
             names.reserve(block.node_end - block.node_begin);
@@ -3840,7 +3844,7 @@ void write_compact_block_hashes(std::ostream &out, const NodeRemapTable &node_re
     for (std::uint32_t base = 0; base < count;)
     {
         const std::size_t n = std::min<std::size_t>(values_per_chunk, count - base);
-        hashes = build_hash_chunk(base, n);
+        hashes = build_hash_chunk(base, static_cast<std::size_t>(base) + n);
         write_raw_bytes(out, hashes.data(), hashes.size() * sizeof(std::uint64_t));
         base += static_cast<std::uint32_t>(n);
     }

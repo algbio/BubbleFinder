@@ -11,7 +11,117 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
+
+namespace
+{
+
+    bfcore::spqr::NodeKind node_kind(ogdf::SPQRTree::NodeType type)
+    {
+        switch (type)
+        {
+        case ogdf::SPQRTree::NodeType::SNode:
+            return bfcore::spqr::NodeKind::S;
+        case ogdf::SPQRTree::NodeType::PNode:
+            return bfcore::spqr::NodeKind::P;
+        case ogdf::SPQRTree::NodeType::RNode:
+            return bfcore::spqr::NodeKind::R;
+        }
+        throw std::runtime_error("semantic_divergence: OGDF returned an unknown SPQR node type");
+    }
+
+    bfcore::spqr::Block structural_block(std::uint64_t block_id, const ogdf::Graph &graph,
+                                         const ogdf::StaticSPQRTree &tree)
+    {
+        bfcore::spqr::Block result;
+        result.block_id = std::to_string(block_id);
+        for (ogdf::edge edge : graph.edges)
+        {
+            result.original_edges.push_back({static_cast<std::uint64_t>(edge->index()),
+                                             std::to_string(edge->source()->index()),
+                                             std::to_string(edge->target()->index())});
+        }
+
+        std::vector<ogdf::node> tree_nodes;
+        std::unordered_map<ogdf::node, std::uint64_t> tree_ids;
+        for (ogdf::node node : tree.tree().nodes)
+        {
+            tree_ids.emplace(node, tree_nodes.size());
+            tree_nodes.push_back(node);
+        }
+        std::unordered_map<ogdf::edge, std::pair<std::uint64_t, std::uint64_t>> locations;
+        result.tree_nodes.reserve(tree_nodes.size());
+        for (std::size_t index = 0; index < tree_nodes.size(); ++index)
+        {
+            const auto tree_node = tree_nodes[index];
+            const auto &skeleton = tree.skeleton(tree_node);
+            const auto &skeleton_graph = skeleton.getGraph();
+            bfcore::spqr::TreeNode item;
+            item.backend_id = index;
+            item.kind = node_kind(tree.typeOf(tree_node));
+            for (ogdf::node node : skeleton_graph.nodes)
+            {
+                const ogdf::node original = skeleton.original(node);
+                if (original == nullptr)
+                    throw std::runtime_error(
+                        "semantic_divergence: OGDF skeleton vertex has no original");
+                item.original_vertices.push_back(std::to_string(original->index()));
+            }
+            for (ogdf::edge edge : skeleton_graph.edges)
+            {
+                const ogdf::node first = skeleton.original(edge->source());
+                const ogdf::node second = skeleton.original(edge->target());
+                if (first == nullptr || second == nullptr)
+                    throw std::runtime_error(
+                        "semantic_divergence: OGDF skeleton pole has no original");
+                bfcore::spqr::SkeletonEdge skeleton_edge;
+                skeleton_edge.first = std::to_string(first->index());
+                skeleton_edge.second = std::to_string(second->index());
+                if (skeleton.isVirtual(edge))
+                {
+                    locations.emplace(edge, std::make_pair(static_cast<std::uint64_t>(index),
+                                                           static_cast<std::uint64_t>(
+                                                               item.skeleton_edges.size())));
+                }
+                else
+                {
+                    const ogdf::edge original = skeleton.realEdge(edge);
+                    if (original == nullptr)
+                        throw std::runtime_error(
+                            "semantic_divergence: OGDF real skeleton edge has no original");
+                    skeleton_edge.original_edge_id = static_cast<std::uint64_t>(original->index());
+                }
+                item.skeleton_edges.push_back(std::move(skeleton_edge));
+            }
+            result.tree_nodes.push_back(std::move(item));
+        }
+
+        for (std::size_t index = 0; index < tree_nodes.size(); ++index)
+        {
+            const auto &skeleton = tree.skeleton(tree_nodes[index]);
+            const auto &skeleton_graph = skeleton.getGraph();
+            std::size_t edge_index = 0;
+            for (ogdf::edge edge : skeleton_graph.edges)
+            {
+                if (skeleton.isVirtual(edge))
+                {
+                    const ogdf::edge twin = skeleton.twinEdge(edge);
+                    const auto found = locations.find(twin);
+                    if (twin == nullptr || found == locations.end())
+                        throw std::runtime_error(
+                            "semantic_divergence: OGDF virtual edge has no exact twin");
+                    auto &target = result.tree_nodes[index].skeleton_edges[edge_index];
+                    target.twin_node_id = found->second.first;
+                    target.twin_edge_index = found->second.second;
+                }
+                ++edge_index;
+            }
+        }
+        return result;
+    }
+
+}
 
 int main(int argc, char **argv)
 {
@@ -77,6 +187,14 @@ int main(int argc, char **argv)
                 throw std::runtime_error("OGDF returned a non-tree SPQR decomposition");
             spqr_stats_io::write_block_result(out,
                                               {block, node_count, edge_count, s, p, r, tree_edges});
+            try
+            {
+                spqr_stats_io::write_structural_block(out, structural_block(block, graph, *tree));
+            }
+            catch (const std::exception &error)
+            {
+                spqr_stats_io::write_semantic_divergence(out, error.what());
+            }
             spqr_stats_io::add(result_count, 1, "SPQR block results");
         }
         if (in.peek() != std::char_traits<char>::eof())

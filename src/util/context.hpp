@@ -115,6 +115,14 @@ struct Context
     std::string spqrIndexPath = "";
     std::string spqrTreeView = "raw";
     bool spqrTreeViewExplicit = false;
+    bool explicitBinarySpqriOutput = false;
+    std::string spqrProgressSidecarPath = "";
+    std::string spqrWatchdogMode = "pilot";
+    std::uint64_t spqrWatchdogCeilingSeconds = 3600;
+    bool spqrWatchdogModeExplicit = false;
+    bool spqrWatchdogCeilingExplicit = false;
+    std::string spqrPilotPolicySha256 = "";
+    std::string spqriSourceSha256 = "";
     bool spqrHaplotypes = false;
     std::unique_ptr<spqr_index::IndexedSpqrTree> spqrIndex;
     bool spqrIndexBubbleEdgeTypesChecked = false;

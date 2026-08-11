@@ -1,5 +1,6 @@
 // Loads graphs and SPQR indexes and prepares them for bubble searches.
 #include "graph_io.hpp"
+#include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
 #include "util/context.hpp"
 #include "util/graph_index.hpp"
@@ -3971,6 +3972,13 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 
     if (C.bubbleType == Context::BubbleType::SNARL)
     {
+        if (bfcore::native_metrics::active()) {
+            if (C.includeTrivial || C.fastSnarlPairsEnabled || C.compactOutputChains) {
+                throw std::runtime_error(
+                    "compression-statistics native certificate does not support alternate snarl writers");
+            }
+            bfcore::native_metrics::begin_scientific_output();
+        }
         if (!write_count) {
             throw std::runtime_error("cannot append snarl records without their count");
                 }
@@ -4201,6 +4209,10 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 
                         if (is_trivial) continue;
 
+                        if (bfcore::native_metrics::active()) {
+                            bfcore::native_metrics::record_scientific_pair(*pa, *pb);
+                        }
+
                         if (C.compactOutputChains) {
                             compact_pairs.emplace_back(*pa, *pb);
                         } else {
@@ -4241,6 +4253,9 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 
                 writeStreamedOutput(out);
             if (!out) throw std::runtime_error("Error while writing snarls");
+            if (bfcore::native_metrics::active()) {
+                bfcore::native_metrics::finish_scientific_output(pair_count);
+            }
             }
         return 0;
     }
