@@ -4,12 +4,14 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <functional>
 #include <iosfwd>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // A small file format that holds the parts of a partitioned .spqri
@@ -215,5 +217,35 @@ namespace spqr_partition_index
                                          const std::vector<BlockCutComponent> &components,
                                          const std::vector<BlockCutBlock> &blocks,
                                          std::uint64_t cut_count, std::uint64_t incidence_count);
+
+}
+
+// Tells if a node name was made by BubbleFinder as a placeholder name.
+namespace spqr_generated_name
+{
+
+    inline bool is_trash_name(std::string_view name, std::uint64_t ordinal)
+    {
+        if (name.rfind("__BF__", 0) != 0)
+            return false;
+        const std::string suffix = "N" + std::to_string(ordinal);
+        if (name.size() >= suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+        {
+            return true;
+        }
+
+        std::size_t n_position = 6;
+        while (n_position < name.size() && name[n_position] == '_')
+            ++n_position;
+        if (n_position == name.size() || name[n_position] != 'N' || n_position + 1 == name.size())
+            return false;
+        for (++n_position; n_position < name.size(); ++n_position)
+        {
+            if (name[n_position] < '0' || name[n_position] > '9')
+                return false;
+        }
+        return true;
+    }
 
 }

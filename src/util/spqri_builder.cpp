@@ -176,35 +176,15 @@ namespace spqr_index
         {
             const std::size_t workers =
                 std::max<std::size_t>(1, std::min<std::size_t>(threads, count));
-            std::exception_ptr error;
-            std::mutex error_mutex;
-            util::thread_group pool;
-            pool.reserve(workers);
             const std::size_t base = count / workers;
             const std::size_t extra = count % workers;
-            for (std::size_t worker = 0; worker < workers; ++worker)
-            {
-                const std::size_t begin = base * worker + std::min(worker, extra);
-                const std::size_t end = begin + base + (worker < extra);
-                pool.emplace_back(
-                    [&, begin, end]()
-                    {
-                        try
-                        {
-                            function(begin, end);
-                        }
-                        catch (...)
-                        {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            if (!error)
-                                error = std::current_exception();
-                        }
-                    });
-            }
-            for (auto &thread : pool)
-                thread.join();
-            if (error)
-                std::rethrow_exception(error);
+            util::run_workers(workers,
+                              [&](std::size_t worker)
+                              {
+                                  const std::size_t begin = base * worker + std::min(worker, extra);
+                                  const std::size_t end = begin + base + (worker < extra);
+                                  function(begin, end);
+                              });
         }
 
         struct NodePair
