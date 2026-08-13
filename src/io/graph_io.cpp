@@ -3,7 +3,7 @@
 #include "util/graph_index.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
 #include "util/haplobubble.hpp"
-#include "util/spqr_generated_name.hpp"
+#include "util/spqr_partition_index.hpp"
 #include "util/timer.hpp"
 #include "util/logger.hpp"
 #include "util/profiling_macros.hpp"

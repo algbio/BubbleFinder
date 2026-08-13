@@ -293,6 +293,9 @@ namespace haplobubble
     // read the solver's cliques as they are, never expand them into pairs
     CompactCandidates extract_snarl_factors(const Context &context);
 
+    // For pair export. Keeps the solver's node names, even when the output stores only name ids
+    CompactCandidates extract_snarl_factors_for_pair_export(const Context &context);
+
     // Stores each name once. Clique members refer to names by NameId
     CompactIdCandidates extract_snarl_factors_id(const Context &context);
 

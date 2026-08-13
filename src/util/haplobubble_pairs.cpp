@@ -8,24 +8,34 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <istream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <ostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <system_error>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "util/haplobubble.hpp"
 #include "io/graph_io.hpp"
-#include "util/safe_files.hpp"
 #include "util/context.hpp"
+#include "util/spqr_partition_index.hpp"
+#include "util/haplobubble_pairs.hpp"
+#include "util/safe_files.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
-#include "util/spqr_generated_name.hpp"
 
 // Builds and writes the index of bubble candidates and the haplotype paths that visit their ends,
 // as text or binary.
@@ -1018,6 +1028,1065 @@ namespace haplobubble
         return result;
     }
 
+    // Finds snarl candidates for haplotype bubbles and builds their cliques and pairs.
+    namespace
+    {
+
+        struct ParsedEndpoint
+        {
+            Endpoint endpoint;
+            std::uint32_t node = 0;
+            std::uint8_t sign = 0;
+            bool resolvable = false;
+        };
+
+        struct PackedEndpointRequest
+        {
+            std::uint32_t node = 0;
+            std::uint32_t side = 0;
+            std::size_t original_index = 0;
+        };
+
+        struct ResolvedPackedNode
+        {
+            std::uint32_t node = 0;
+            std::string name;
+            NameId name_id = 0;
+            bool trash = false;
+        };
+
+        struct ParsedIdEndpoint
+        {
+            CompactSide side;
+            std::uint32_t node = 0;
+            std::uint8_t sign = 0;
+            bool resolvable = false;
+            bool trash = false;
+        };
+
+        struct IndexedResolvedName
+        {
+            std::string_view name;
+            std::size_t resolved_index = 0;
+        };
+
+        struct NameSortRange
+        {
+            std::size_t begin = 0;
+            std::size_t end = 0;
+            std::size_t depth = 0;
+        };
+
+        struct IndexedStringName
+        {
+            std::uint32_t node = 0;
+            const std::string *name = nullptr;
+        };
+
+        template <class Value, class KeyOf>
+        void radix_sort_u32(std::vector<Value> &values, const KeyOf &key_of)
+        {
+            if (values.size() < 2u)
+                return;
+            constexpr std::size_t radix_size = 256u;
+            std::vector<Value> scratch(values.size());
+            std::array<std::size_t, radix_size> counts{};
+            std::array<std::size_t, radix_size> offsets{};
+            for (unsigned pass = 0u; pass < 4u; ++pass)
+            {
+                counts.fill(0u);
+                const unsigned shift = pass * 8u;
+                for (const Value &value : values)
+                {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(key_of(value) >> shift);
+                    ++counts[byte];
+                }
+                std::size_t next = 0u;
+                for (std::size_t byte = 0u; byte < radix_size; ++byte)
+                {
+                    offsets[byte] = next;
+                    next += counts[byte];
+                }
+                for (const Value &value : values)
+                {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(key_of(value) >> shift);
+                    scratch[offsets[byte]++] = value;
+                }
+                values.swap(scratch);
+            }
+        }
+
+        std::uint16_t name_radix_byte(std::string_view value, std::size_t depth) noexcept
+        {
+            if (depth == value.size())
+                return 0u;
+            return static_cast<std::uint16_t>(static_cast<unsigned char>(value[depth])) + 1u;
+        }
+
+        void radix_sort_resolved_names(std::vector<IndexedResolvedName> &values)
+        {
+            if (values.size() < 2u)
+                return;
+            std::vector<IndexedResolvedName> scratch(values.size());
+            std::vector<NameSortRange> pending{{0u, values.size(), 0u}};
+            while (!pending.empty())
+            {
+                const NameSortRange range = pending.back();
+                pending.pop_back();
+                if (range.end - range.begin < 2u)
+                    continue;
+                std::array<std::size_t, 257u> counts{};
+                for (std::size_t i = range.begin; i < range.end; ++i)
+                {
+                    ++counts[name_radix_byte(values[i].name, range.depth)];
+                }
+                std::array<std::size_t, 257u> offsets{};
+                std::size_t offset = range.begin;
+                for (std::size_t byte = 0u; byte < counts.size(); ++byte)
+                {
+                    offsets[byte] = offset;
+                    offset += counts[byte];
+                }
+                std::array<std::size_t, 257u> next = offsets;
+                for (std::size_t i = range.begin; i < range.end; ++i)
+                {
+                    scratch[next[name_radix_byte(values[i].name, range.depth)]++] = values[i];
+                }
+                std::copy(scratch.begin() + static_cast<std::ptrdiff_t>(range.begin),
+                          scratch.begin() + static_cast<std::ptrdiff_t>(range.end),
+                          values.begin() + static_cast<std::ptrdiff_t>(range.begin));
+                for (std::size_t byte = 1u; byte < counts.size(); ++byte)
+                {
+                    if (counts[byte] > 1u)
+                    {
+                        pending.push_back(
+                            {offsets[byte], offsets[byte] + counts[byte], range.depth + 1u});
+                    }
+                }
+            }
+        }
+
+        bool parse_endpoint(const std::string &text,
+                            const std::unordered_map<std::string, spqr_compat::node> &name_to_node,
+                            ParsedEndpoint &result)
+        {
+            if (text.size() < 2)
+                return false;
+            const char orientation = text.back();
+            if (orientation != '+' && orientation != '-')
+                return false;
+
+            result.endpoint.name.assign(text.data(), text.size() - 1);
+            if (result.endpoint.name.empty())
+                return false;
+            result.endpoint.reverse = orientation == '-';
+            result.sign = result.endpoint.reverse ? 1u : 0u;
+
+            // Unknown names are kept and printed as non trivial pairs
+            if (result.endpoint.name == "_trash")
+                return true;
+            const auto found = name_to_node.find(result.endpoint.name);
+            if (found == name_to_node.end())
+                return true;
+            result.node = static_cast<std::uint32_t>(found->second.idx);
+            result.resolvable = true;
+            return true;
+        }
+
+        Endpoint endpoint_from_oriented_name(const std::string &value, const char *topology)
+        {
+            if (value.size() < 2 || (value.back() != '+' && value.back() != '-'))
+            {
+                throw std::runtime_error(std::string("haplobubble ") + topology +
+                                         " candidate has a malformed oriented endpoint '" + value +
+                                         "'");
+            }
+            Endpoint result;
+            result.name.assign(value.data(), value.size() - 1);
+            result.reverse = value.back() == '-';
+            if (result.name.empty())
+            {
+                throw std::runtime_error(std::string("haplobubble ") + topology +
+                                         " candidate has an empty endpoint name");
+            }
+            return result;
+        }
+
+        Endpoint factory_endpoint_from_oriented_name(std::string_view value, std::string_view side)
+        {
+            if (value.empty() || (value.back() != '+' && value.back() != '-'))
+            {
+                throw std::runtime_error("haplobubble snarl candidate has a malformed " +
+                                         std::string(side) + " oriented endpoint '" +
+                                         std::string(value) + "' (expected a terminal '+' or '-')");
+            }
+
+            Endpoint result;
+            result.name.assign(value.data(), value.size() - 1);
+            result.reverse = value.back() == '-';
+            if (result.name.empty())
+            {
+                throw std::runtime_error("haplobubble snarl candidate has an empty " +
+                                         std::string(side) + " endpoint name");
+            }
+            if (result.name.find_first_of(std::string_view("\t\r\n\0", 4)) != std::string::npos)
+            {
+                throw std::runtime_error(
+                    "haplobubble snarl candidate " + std::string(side) +
+                    " endpoint name contains a tab, newline, or NUL character");
+            }
+            return result;
+        }
+
+        struct SuperbubbleOutNeighbor
+        {
+            spqr_compat::node source{nullptr};
+            bool active = false;
+            spqr_compat::node neighbor{nullptr};
+            bool seen = false;
+            bool has_other = false;
+        };
+
+        std::vector<SuperbubbleOutNeighbor>
+        collect_superbubble_out_neighbors(const Context &context)
+        {
+            std::vector<SuperbubbleOutNeighbor> result(context.G.numberOfNodes());
+            for (const auto &pair : context.superbubbles)
+            {
+                if (pair.first.idx >= result.size())
+                {
+                    throw std::runtime_error("haplobubble superbubble source is outside the graph");
+                }
+                SuperbubbleOutNeighbor &source = result[pair.first.idx];
+                source.source = pair.first;
+                source.active = true;
+            }
+
+            // Many bubbles can share a hub. Read its neighbours only once
+            for (SuperbubbleOutNeighbor &source : result)
+            {
+                if (!source.active)
+                    continue;
+                context.G.forEachAdj(source.source,
+                                     [&](spqr_compat::node, spqr_compat::edge edge)
+                                     {
+                                         if (source.has_other)
+                                             return;
+                                         if (context.G.source(edge) != source.source)
+                                             return;
+                                         const spqr_compat::node target = context.G.target(edge);
+                                         if (!source.seen)
+                                         {
+                                             source.neighbor = target;
+                                             source.seen = true;
+                                         }
+                                         else if (source.neighbor != target)
+                                         {
+                                             source.has_other = true;
+                                         }
+                                     });
+            }
+            return result;
+        }
+
+        void build_unique_real_neighbors(const Context &context,
+                                         std::vector<std::uint32_t> &unique_plus,
+                                         std::vector<std::uint32_t> &unique_minus)
+        {
+            std::size_t max_idx = 0;
+            bool has_nodes = false;
+            for (spqr_compat::node node : context.G.nodes)
+            {
+                max_idx = std::max(max_idx, static_cast<std::size_t>(node.idx));
+                has_nodes = true;
+            }
+            if (!has_nodes)
+            {
+                unique_plus.clear();
+                unique_minus.clear();
+                return;
+            }
+
+            const std::size_t invalid = std::numeric_limits<std::uint32_t>::max();
+            unique_plus.assign(max_idx + 1, static_cast<std::uint32_t>(invalid));
+            unique_minus.assign(max_idx + 1, static_cast<std::uint32_t>(invalid));
+            std::vector<std::uint8_t> is_trash(max_idx + 1, 0);
+            const std::size_t compact_trash_count =
+                std::min(is_trash.size(), context.isTrashNodeByIndex.size());
+            std::copy_n(context.isTrashNodeByIndex.begin(), compact_trash_count, is_trash.begin());
+            for (const auto &item : context.node2name)
+            {
+                if (item.first.idx <= max_idx && item.second == "_trash")
+                {
+                    is_trash[item.first.idx] = 1;
+                }
+            }
+
+            struct TrashNeighbors
+            {
+                std::uint32_t first = invalid;
+                std::uint32_t second = invalid;
+                std::uint32_t third = invalid;
+            };
+            std::vector<TrashNeighbors> trash_neighbors(max_idx + 1);
+            for (spqr_compat::node trash : context.G.nodes)
+            {
+                if (is_trash[trash.idx] == 0)
+                    continue;
+                TrashNeighbors &neighbors = trash_neighbors[trash.idx];
+                context.G.forEachAdj(trash,
+                                     [&](spqr_compat::node other, spqr_compat::edge)
+                                     {
+                                         const std::uint32_t candidate = other.idx;
+                                         if (is_trash[candidate] != 0u)
+                                             return;
+                                         if (candidate == neighbors.first ||
+                                             candidate == neighbors.second ||
+                                             candidate == neighbors.third)
+                                         {
+                                             return;
+                                         }
+                                         if (neighbors.first == invalid)
+                                         {
+                                             neighbors.first = candidate;
+                                         }
+                                         else if (neighbors.second == invalid)
+                                         {
+                                             neighbors.second = candidate;
+                                         }
+                                         else if (neighbors.third == invalid)
+                                         {
+                                             // Three are enough because removing the current node still leaves two
+                                             neighbors.third = candidate;
+                                         }
+                                     });
+            }
+
+            for (spqr_compat::node u : context.G.nodes)
+            {
+                spqr_compat::node nbr_plus{nullptr};
+                spqr_compat::node nbr_minus{nullptr};
+                std::uint8_t count_plus = 0;
+                std::uint8_t count_minus = 0;
+
+                const auto add_neighbor =
+                    [](std::uint8_t &count, spqr_compat::node &slot, spqr_compat::node candidate)
+                {
+                    if (count > 1)
+                        return;
+                    if (count == 0 || slot == candidate)
+                    {
+                        slot = candidate;
+                        if (count == 0)
+                            ++count;
+                    }
+                    else
+                    {
+                        ++count;
+                    }
+                };
+
+                context.G.forEachAdj(
+                    u,
+                    [&](spqr_compat::node other, spqr_compat::edge edge)
+                    {
+                        const auto types = edgePartTypes(context, edge);
+                        const EdgePartType type_at_u =
+                            context.G.source(edge) == u ? types.first : types.second;
+                        std::uint8_t *count = nullptr;
+                        spqr_compat::node *slot = nullptr;
+                        if (type_at_u == EdgePartType::PLUS)
+                        {
+                            count = &count_plus;
+                            slot = &nbr_plus;
+                        }
+                        else if (type_at_u == EdgePartType::MINUS)
+                        {
+                            count = &count_minus;
+                            slot = &nbr_minus;
+                        }
+                        else
+                        {
+                            return;
+                        }
+
+                        if (*count > 1)
+                            return;
+                        const bool other_is_trash =
+                            other.idx < is_trash.size() && is_trash[other.idx] != 0;
+                        if (other_is_trash)
+                        {
+                            const TrashNeighbors &neighbors = trash_neighbors[other.idx];
+                            const auto add_from_trash = [&](std::uint32_t candidate)
+                            {
+                                if (candidate == invalid || candidate == u.idx)
+                                    return;
+                                add_neighbor(*count, *slot, spqr_compat::node{candidate});
+                            };
+                            add_from_trash(neighbors.first);
+                            add_from_trash(neighbors.second);
+                            add_from_trash(neighbors.third);
+                        }
+                        else
+                        {
+                            add_neighbor(*count, *slot, other);
+                        }
+                    });
+
+                if (count_plus == 1)
+                    unique_plus[u.idx] = nbr_plus.idx;
+                if (count_minus == 1)
+                    unique_minus[u.idx] = nbr_minus.idx;
+            }
+        }
+
+        template <class Parsed, class SameName>
+        void append_trivial_pairs(const std::vector<Parsed> &members, bool enabled,
+                                  const std::vector<std::uint32_t> &unique_plus,
+                                  const std::vector<std::uint32_t> &unique_minus,
+                                  std::vector<std::int64_t> &side_positions,
+                                  std::vector<std::size_t> &touched_sides,
+                                  std::vector<std::pair<std::size_t, std::size_t>> &result,
+                                  const SameName &same_name)
+        {
+            if (!enabled)
+                return;
+
+            touched_sides.clear();
+            for (std::size_t position = 0u; position < members.size(); ++position)
+            {
+                const Parsed &endpoint = members[position];
+                if (!endpoint.resolvable || endpoint.node >= unique_plus.size())
+                    continue;
+                const std::size_t side =
+                    static_cast<std::size_t>(endpoint.node) * 2u + endpoint.sign;
+                if (side >= side_positions.size())
+                {
+                    throw std::runtime_error("haplobubble snarl endpoint is outside the graph");
+                }
+                if (side_positions[side] < 0)
+                {
+                    side_positions[side] = static_cast<std::int64_t>(position);
+                    touched_sides.push_back(side);
+                }
+            }
+
+            const auto neighbor_of = [&](const Parsed &endpoint) {
+                return endpoint.sign == 0u ? unique_plus[endpoint.node]
+                                           : unique_minus[endpoint.node];
+            };
+            for (std::size_t left = 0u; left < members.size(); ++left)
+            {
+                const Parsed &endpoint = members[left];
+                if (!endpoint.resolvable || endpoint.node >= unique_plus.size())
+                    continue;
+                const std::uint32_t neighbor = neighbor_of(endpoint);
+                if (neighbor >= unique_plus.size())
+                    continue;
+                for (std::uint8_t sign = 0u; sign < 2u; ++sign)
+                {
+                    const std::size_t side = static_cast<std::size_t>(neighbor) * 2u + sign;
+                    if (side >= side_positions.size())
+                        continue;
+                    const std::int64_t right_position = side_positions[side];
+                    if (right_position <= static_cast<std::int64_t>(left))
+                        continue;
+                    const Parsed &right = members[static_cast<std::size_t>(right_position)];
+                    if (same_name(endpoint, right) || neighbor_of(endpoint) != right.node ||
+                        neighbor_of(right) != endpoint.node)
+                    {
+                        continue;
+                    }
+                    result.emplace_back(left, static_cast<std::size_t>(right_position));
+                }
+            }
+            for (const std::size_t side : touched_sides)
+                side_positions[side] = -1;
+        }
+
+        void append_compact_clique(CompactCandidates &result, std::vector<ParsedEndpoint> endpoints,
+                                   bool default_nontrivial,
+                                   const std::vector<std::uint32_t> &unique_plus,
+                                   const std::vector<std::uint32_t> &unique_minus,
+                                   std::vector<std::int64_t> &side_positions,
+                                   std::vector<std::size_t> &touched_sides)
+        {
+            CompactSnarlClique clique;
+            std::vector<ParsedEndpoint> members;
+            members.reserve(endpoints.size());
+            clique.endpoints.reserve(endpoints.size());
+            for (ParsedEndpoint &endpoint : endpoints)
+            {
+                // `_trash` is internal, never a real endpoint
+                if (endpoint.endpoint.name == "_trash")
+                    continue;
+                clique.endpoints.push_back(endpoint.endpoint);
+                members.push_back(std::move(endpoint));
+            }
+            if (members.size() < 2)
+                return;
+
+            append_trivial_pairs(members, default_nontrivial, unique_plus, unique_minus,
+                                 side_positions, touched_sides, clique.trivial_pairs,
+                                 [](const ParsedEndpoint &left, const ParsedEndpoint &right)
+                                 { return left.endpoint.name == right.endpoint.name; });
+
+            clique.default_nontrivial = default_nontrivial;
+            result.snarls.push_back(std::move(clique));
+        }
+
+        const std::string *string_name_at(const std::vector<IndexedStringName> &names,
+                                          std::size_t &position, std::uint32_t node)
+        {
+            while (position < names.size() && names[position].node < node)
+                ++position;
+            return position < names.size() && names[position].node == node ? names[position].name
+                                                                           : nullptr;
+        }
+
+        const std::string *
+        spqr_string_name_at(const std::vector<std::pair<std::uint32_t, std::string>> &names,
+                            std::size_t &position, std::uint32_t node)
+        {
+            while (position < names.size() && names[position].first < node)
+                ++position;
+            return position < names.size() && names[position].first == node
+                       ? &names[position].second
+                       : nullptr;
+        }
+
+        std::string resolve_packed_node_name(const Context &context, std::uint32_t node,
+                                             const std::string *direct_name,
+                                             const std::string *sparse_name,
+                                             const std::string *spqr_sparse_name)
+        {
+            if (direct_name != nullptr)
+                return *direct_name;
+
+            if (context.directSpqrInputGraphUsesIndexNames && context.spqrIndex &&
+                node < context.spqrIndex->graph_node_count())
+            {
+                const auto &index = *context.spqrIndex;
+                const std::uint32_t node_count = index.graph_node_count();
+                if (index.node_names.size() == node_count)
+                {
+                    std::string name = index.name(index.node_names[node]);
+                    return spqr_generated_name::is_trash_name(name, node) ? std::string("_trash")
+                                                                          : name;
+                }
+                if (index.has_compact_numeric_graph_node_names())
+                {
+                    bool numeric_valid = spqr_sparse_name == nullptr;
+                    if (numeric_valid && !index.graph_node_numeric_name_valid.empty())
+                    {
+                        if (node >= index.graph_node_numeric_name_valid.size())
+                        {
+                            throw std::runtime_error(
+                                "SPQR index numeric graph node validity table is truncated");
+                        }
+                        numeric_valid = index.graph_node_numeric_name_valid[node] != 0;
+                    }
+                    if (numeric_valid)
+                    {
+                        const std::uint64_t numeric = index.graph_node_numeric_name_at(node);
+                        return index.uses_oriented_numeric_graph_node_names()
+                                   ? spqr_index::IndexedSpqrTree::oriented_numeric_graph_node_name(
+                                         numeric)
+                                   : std::to_string(numeric);
+                    }
+                    if (spqr_sparse_name != nullptr)
+                    {
+                        return spqr_generated_name::is_trash_name(*spqr_sparse_name, node)
+                                   ? std::string("_trash")
+                                   : *spqr_sparse_name;
+                    }
+                }
+                return std::to_string(node);
+            }
+
+            if (node < context.nodeNamesByIndex.size() && !context.nodeNamesByIndex[node].empty())
+            {
+                return context.nodeNamesByIndex[node];
+            }
+            if (node < context.isTrashNodeByIndex.size() && context.isTrashNodeByIndex[node] != 0u)
+            {
+                return "_trash";
+            }
+            const bool numeric_available = node < context.nodeNumericNamesByIndex.size() &&
+                                           (context.nodeNumericNameValidByIndex.empty() ||
+                                            (node < context.nodeNumericNameValidByIndex.size() &&
+                                             context.nodeNumericNameValidByIndex[node] != 0u));
+            if (numeric_available && sparse_name == nullptr)
+            {
+                const std::uint64_t numeric = context.nodeNumericNamesByIndex[node];
+                if (spqr_index::graph_profile_is_oriented_double(context.spqrIndexInputGraphView))
+                {
+                    return spqr_index::IndexedSpqrTree::oriented_numeric_graph_node_name(numeric);
+                }
+                return std::to_string(numeric);
+            }
+            if (sparse_name != nullptr)
+                return *sparse_name;
+            return std::to_string(node);
+        }
+
+        std::size_t packed_endpoint_count(const Context &context)
+        {
+            const std::size_t limit = std::numeric_limits<std::size_t>::max();
+            if (context.fastSnarlPairs.size() > limit / 2u)
+            {
+                throw std::length_error("too many haplobubble packed snarl endpoints");
+            }
+            std::size_t count = context.fastSnarlPairs.size() * 2u;
+            for (const auto &clique : context.fastSnarlCliques)
+            {
+                if (clique.size() < 2u)
+                    continue;
+                if (count > limit - clique.size())
+                {
+                    throw std::length_error("too many haplobubble packed snarl endpoints");
+                }
+                count += clique.size();
+            }
+            return count;
+        }
+
+        template <class ConsumeGroup>
+        std::vector<PackedEndpointRequest>
+        resolve_packed_endpoint_groups(const Context &context,
+                                       const std::vector<std::uint32_t> &unique_plus,
+                                       std::size_t endpoint_count, ConsumeGroup &&consume_group)
+        {
+            std::vector<PackedEndpointRequest> requests;
+            requests.reserve(endpoint_count);
+            const auto add_request = [&](std::uint32_t side)
+            {
+                const std::uint32_t node = side >> 1u;
+                if (node >= unique_plus.size())
+                {
+                    throw std::runtime_error(
+                        "haplobubble packed snarl endpoint is outside the graph");
+                }
+                requests.push_back({node, side, requests.size()});
+            };
+            for (const std::uint64_t pair : context.fastSnarlPairs)
+            {
+                add_request(static_cast<std::uint32_t>(pair >> 32u));
+                add_request(static_cast<std::uint32_t>(pair));
+            }
+            for (const auto &clique : context.fastSnarlCliques)
+            {
+                if (clique.size() < 2u)
+                    continue;
+                for (const std::uint32_t side : clique)
+                    add_request(side);
+            }
+            if (requests.empty())
+                return requests;
+
+            radix_sort_u32(requests,
+                           [](const PackedEndpointRequest &request) { return request.node; });
+
+            std::vector<IndexedStringName> direct_names;
+            direct_names.reserve(context.node2name.size());
+            for (const auto &item : context.node2name)
+            {
+                direct_names.push_back({static_cast<std::uint32_t>(item.first.idx), &item.second});
+            }
+            radix_sort_u32(direct_names, [](const IndexedStringName &item) { return item.node; });
+
+            std::size_t direct_position = 0u;
+            std::size_t spqr_sparse_position = 0u;
+            for (std::size_t begin = 0u; begin < requests.size();)
+            {
+                const std::uint32_t node = requests[begin].node;
+                std::size_t end = begin + 1u;
+                while (end < requests.size() && requests[end].node == node)
+                    ++end;
+
+                const std::string *direct_name =
+                    string_name_at(direct_names, direct_position, node);
+                const std::string *sparse_name = context.sparseNodeNameAt(node);
+                const std::string *spqr_sparse_name = nullptr;
+                if (context.spqrIndex)
+                {
+                    spqr_sparse_name = spqr_string_name_at(
+                        context.spqrIndex->graph_node_string_names, spqr_sparse_position, node);
+                }
+                std::string name = resolve_packed_node_name(context, node, direct_name, sparse_name,
+                                                            spqr_sparse_name);
+                consume_group(requests, begin, end, node, std::move(name));
+                begin = end;
+            }
+            return requests;
+        }
+
+        std::vector<ParsedEndpoint>
+        resolve_packed_endpoints(const Context &context,
+                                 const std::vector<std::uint32_t> &unique_plus)
+        {
+            const std::size_t endpoint_count = packed_endpoint_count(context);
+            std::vector<ParsedEndpoint> resolved(endpoint_count);
+            resolve_packed_endpoint_groups(
+                context, unique_plus, endpoint_count,
+                [&](const std::vector<PackedEndpointRequest> &requests, std::size_t begin,
+                    std::size_t end, std::uint32_t node, std::string &&name)
+                {
+                    for (std::size_t i = begin; i < end; ++i)
+                    {
+                        const PackedEndpointRequest &request = requests[i];
+                        ParsedEndpoint &endpoint = resolved[request.original_index];
+                        endpoint.endpoint.name = name;
+                        endpoint.endpoint.reverse = (request.side & 1u) != 0u;
+                        endpoint.node = node;
+                        endpoint.sign = static_cast<std::uint8_t>(request.side & 1u);
+                        endpoint.resolvable = name != "_trash";
+                    }
+                });
+            return resolved;
+        }
+
+        std::vector<ParsedIdEndpoint>
+        resolve_packed_id_endpoints(const Context &context,
+                                    const std::vector<std::uint32_t> &unique_plus,
+                                    CompactIdCandidates &result)
+        {
+            const std::size_t endpoint_count = packed_endpoint_count(context);
+            std::vector<ParsedIdEndpoint> resolved(endpoint_count);
+            std::vector<ResolvedPackedNode> nodes;
+            nodes.reserve(endpoint_count);
+            std::vector<PackedEndpointRequest> requests = resolve_packed_endpoint_groups(
+                context, unique_plus, endpoint_count,
+                [&](const std::vector<PackedEndpointRequest> &, std::size_t, std::size_t,
+                    std::uint32_t node, std::string &&name)
+                {
+                    nodes.push_back({node, std::move(name), 0u, false});
+                    nodes.back().trash = nodes.back().name == "_trash";
+                });
+
+            std::vector<IndexedResolvedName> names;
+            names.reserve(nodes.size());
+            for (std::size_t i = 0u; i < nodes.size(); ++i)
+            {
+                if (!nodes[i].trash)
+                    names.push_back({nodes[i].name, i});
+            }
+            radix_sort_resolved_names(names);
+            for (std::size_t begin = 0u; begin < names.size();)
+            {
+                std::size_t end = begin + 1u;
+                while (end < names.size() && names[end].name == names[begin].name)
+                    ++end;
+                if (result.names.size() >
+                    static_cast<std::size_t>(std::numeric_limits<NameId>::max()))
+                {
+                    throw std::length_error("too many distinct haplobubble candidate names");
+                }
+                const NameId name_id = static_cast<NameId>(result.names.size());
+                result.names.emplace_back(names[begin].name);
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    nodes[names[i].resolved_index].name_id = name_id;
+                }
+                begin = end;
+            }
+
+            std::size_t node_position = 0u;
+            for (const PackedEndpointRequest &request : requests)
+            {
+                while (node_position < nodes.size() && nodes[node_position].node < request.node)
+                {
+                    ++node_position;
+                }
+                if (node_position == nodes.size() || nodes[node_position].node != request.node)
+                {
+                    throw std::logic_error("haplobubble packed endpoint name resolution changed");
+                }
+                const ResolvedPackedNode &node = nodes[node_position];
+                ParsedIdEndpoint &endpoint = resolved[request.original_index];
+                endpoint.side = {node.name_id, (request.side & 1u) != 0u};
+                endpoint.node = request.node;
+                endpoint.sign = static_cast<std::uint8_t>(request.side & 1u);
+                endpoint.resolvable = !node.trash;
+                endpoint.trash = node.trash;
+            }
+            return resolved;
+        }
+
+        void append_compact_id_clique(CompactIdCandidates &result,
+                                      std::vector<ParsedIdEndpoint> endpoints,
+                                      const std::vector<std::uint32_t> &unique_plus,
+                                      const std::vector<std::uint32_t> &unique_minus,
+                                      std::vector<std::int64_t> &side_positions,
+                                      std::vector<std::size_t> &touched_sides)
+        {
+            CompactIdSnarlClique clique;
+            std::vector<ParsedIdEndpoint> members;
+            members.reserve(endpoints.size());
+            clique.endpoints.reserve(endpoints.size());
+            for (ParsedIdEndpoint &endpoint : endpoints)
+            {
+                if (endpoint.trash)
+                    continue;
+                clique.endpoints.push_back(endpoint.side);
+                members.push_back(std::move(endpoint));
+            }
+            if (members.size() < 2u)
+                return;
+
+            append_trivial_pairs(members, true, unique_plus, unique_minus, side_positions,
+                                 touched_sides, clique.trivial_pairs,
+                                 [](const ParsedIdEndpoint &left, const ParsedIdEndpoint &right)
+                                 { return left.side.name == right.side.name; });
+            result.snarls.push_back(std::move(clique));
+        }
+
+        template <class Parsed, class Append>
+        void consume_packed_endpoint_batches(const Context &context,
+                                             std::vector<Parsed> &packed_endpoints, Append &&append)
+        {
+            std::size_t packed_position = 0u;
+            const auto consume = [&](std::size_t size)
+            {
+                if (size < 2u)
+                    return;
+                if (packed_position > packed_endpoints.size() ||
+                    size > packed_endpoints.size() - packed_position)
+                {
+                    throw std::logic_error(
+                        "haplobubble packed endpoint batch ended before its snarl factors");
+                }
+                std::vector<Parsed> endpoints;
+                endpoints.reserve(size);
+                for (std::size_t i = 0u; i < size; ++i)
+                {
+                    endpoints.push_back(std::move(packed_endpoints[packed_position++]));
+                }
+                append(std::move(endpoints));
+            };
+
+            for (std::size_t i = 0u; i < context.fastSnarlPairs.size(); ++i)
+            {
+                consume(2u);
+            }
+            for (const auto &clique : context.fastSnarlCliques)
+                consume(clique.size());
+            if (packed_position != packed_endpoints.size())
+            {
+                throw std::logic_error(
+                    "haplobubble packed endpoint batch outlived its snarl factors");
+            }
+        }
+
+    }
+
+    Endpoint parse_snarl_endpoint(std::string_view oriented_name)
+    {
+        return factory_endpoint_from_oriented_name(oriented_name, "snarl");
+    }
+
+    namespace
+    {
+
+        CompactCandidates extract_snarl_factors_impl(const Context &context,
+                                                     bool enforce_strict_storage)
+        {
+            if (enforce_strict_storage &&
+                context.strictBubbleMode != Context::StrictBubbleMode::None)
+            {
+                if (!context.node2name.empty())
+                {
+                    throw std::runtime_error(
+                        "haplobubble strict direct route reached non-compact node-name storage; "
+                        "rebuild the graph with compact name tables");
+                }
+                if (!context.snarls.empty())
+                {
+                    throw std::runtime_error(
+                        "haplobubble strict direct route reached the string snarl fallback; "
+                        "the compact SPQR factor stream is incomplete");
+                }
+            }
+            std::vector<std::uint32_t> unique_plus;
+            std::vector<std::uint32_t> unique_minus;
+            build_unique_real_neighbors(context, unique_plus, unique_minus);
+
+            CompactCandidates result;
+            std::vector<std::int64_t> side_positions;
+            if (unique_plus.size() > std::numeric_limits<std::size_t>::max() / 2u)
+            {
+                throw std::runtime_error("haplobubble graph has too many oriented endpoints");
+            }
+            side_positions.assign(unique_plus.size() * 2u, -1);
+            std::vector<std::size_t> touched_sides;
+            std::vector<ParsedEndpoint> packed_endpoints =
+                resolve_packed_endpoints(context, unique_plus);
+            consume_packed_endpoint_batches(context, packed_endpoints,
+                                            [&](std::vector<ParsedEndpoint> endpoints)
+                                            {
+                                                append_compact_clique(
+                                                    result, std::move(endpoints), true, unique_plus,
+                                                    unique_minus, side_positions, touched_sides);
+                                            });
+
+            if (context.snarls.empty())
+                return result;
+
+            // name2node may be empty, so rebuild it only when a fallback clique needs it
+            std::unordered_map<std::string, spqr_compat::node> fallback_name_to_node;
+            const auto *name_to_node = &context.name2node;
+            if (name_to_node->empty())
+            {
+                fallback_name_to_node.reserve(context.node2name.size());
+                for (const auto &item : context.node2name)
+                {
+                    fallback_name_to_node.emplace(item.second, item.first);
+                }
+                name_to_node = &fallback_name_to_node;
+            }
+            for (const auto &source : context.snarls)
+            {
+                if (source.size() < 2)
+                    continue;
+                std::vector<ParsedEndpoint> endpoints;
+                endpoints.reserve(source.size());
+                for (const std::string &endpoint : source)
+                {
+                    ParsedEndpoint parsed;
+                    if (!parse_endpoint(endpoint, *name_to_node, parsed))
+                    {
+                        throw std::runtime_error(
+                            "haplobubble snarl candidate has a malformed endpoint '" + endpoint +
+                            "'");
+                    }
+                    endpoints.push_back(std::move(parsed));
+                }
+                append_compact_clique(result, std::move(endpoints), true, unique_plus, unique_minus,
+                                      side_positions, touched_sides);
+            }
+            return result;
+        }
+
+    }
+
+    CompactCandidates extract_snarl_factors(const Context &context)
+    {
+        return extract_snarl_factors_impl(context, true);
+    }
+
+    CompactCandidates extract_snarl_factors_for_pair_export(const Context &context)
+    {
+        if (context.strictBubbleMode == Context::StrictBubbleMode::None)
+        {
+            throw std::logic_error("pair export named snarl extraction requires the strict route");
+        }
+        return extract_snarl_factors_impl(context, false);
+    }
+
+    CompactIdCandidates extract_snarl_factors_id(const Context &context)
+    {
+        if (context.strictBubbleMode == Context::StrictBubbleMode::None)
+        {
+            throw std::logic_error(
+                "haplobubble ID-only snarl extraction is reserved for the strict route");
+        }
+        if (!context.node2name.empty())
+        {
+            throw std::runtime_error(
+                "haplobubble strict direct route reached non-compact node-name storage; "
+                "rebuild the graph with compact name tables");
+        }
+        if (!context.snarls.empty())
+        {
+            throw std::runtime_error(
+                "haplobubble strict direct route reached the string snarl fallback; "
+                "the compact SPQR factor stream is incomplete");
+        }
+
+        std::vector<std::uint32_t> unique_plus;
+        std::vector<std::uint32_t> unique_minus;
+        build_unique_real_neighbors(context, unique_plus, unique_minus);
+
+        CompactIdCandidates result;
+        if (unique_plus.size() > std::numeric_limits<std::size_t>::max() / 2u)
+        {
+            throw std::runtime_error("haplobubble graph has too many oriented endpoints");
+        }
+        std::vector<std::int64_t> side_positions(unique_plus.size() * 2u, -1);
+        std::vector<std::size_t> touched_sides;
+        std::vector<ParsedIdEndpoint> packed_endpoints =
+            resolve_packed_id_endpoints(context, unique_plus, result);
+        consume_packed_endpoint_batches(context, packed_endpoints,
+                                        [&](std::vector<ParsedIdEndpoint> endpoints)
+                                        {
+                                            append_compact_id_clique(result, std::move(endpoints),
+                                                                     unique_plus, unique_minus,
+                                                                     side_positions, touched_sides);
+                                        });
+        return result;
+    }
+
+    std::vector<CandidatePair> extract_superbubble_candidates(const Context &context)
+    {
+        std::vector<CandidatePair> result;
+        result.reserve(context.superbubbles.size());
+        const auto out_neighbors = collect_superbubble_out_neighbors(context);
+        for (const auto &pair : context.superbubbles)
+        {
+            CandidatePair candidate;
+            candidate.first = endpoint_from_oriented_name(
+                GraphIO::contextGraphNodeName(context, pair.first), "superbubble");
+            candidate.second = endpoint_from_oriented_name(
+                GraphIO::contextGraphNodeName(context, pair.second), "superbubble");
+            if (candidate.first.name == candidate.second.name)
+                continue;
+            candidate.topology_mask = TopologySuperbubble;
+            if (pair.first.idx >= out_neighbors.size())
+            {
+                throw std::runtime_error("haplobubble superbubble source is outside the graph");
+            }
+            const SuperbubbleOutNeighbor &source = out_neighbors[pair.first.idx];
+            if (!source.active || !source.seen || source.has_other ||
+                source.neighbor != pair.second)
+            {
+                candidate.nontrivial_topology_mask = TopologySuperbubble;
+            }
+            result.push_back(std::move(candidate));
+        }
+        return result;
+    }
+
+    std::vector<CandidatePair> extract_ultrabubble_candidates(const Context &context,
+                                                              bool mark_nontrivial)
+    {
+        std::vector<CandidatePair> result;
+        result.reserve(context.ultrabubbleIncPacked.size());
+        for (const auto &pair : context.ultrabubbleIncPacked)
+        {
+            const std::uint32_t first_id = pair.first >> 1u;
+            const std::uint32_t second_id = pair.second >> 1u;
+            if (first_id >= context.ubNodeNames.size() || second_id >= context.ubNodeNames.size())
+            {
+                throw std::runtime_error(
+                    "haplobubble ultrabubble candidate endpoint is outside the node-name table");
+            }
+            if (context.ubNodeNames[first_id] == context.ubNodeNames[second_id])
+            {
+                continue;
+            }
+            CandidatePair candidate;
+            candidate.first = {context.ubNodeNames[first_id], (pair.first & 1u) == 0u};
+            candidate.second = {context.ubNodeNames[second_id], (pair.second & 1u) == 0u};
+            candidate.topology_mask = TopologyUltrabubble;
+            if (mark_nontrivial)
+            {
+                candidate.nontrivial_topology_mask = TopologyUltrabubble;
+            }
+            result.push_back(std::move(candidate));
+        }
+        return result;
+    }
+
     // Runs the isobubble and allobubble commands. Reads the haplotype paths of a GFA or GBZ file
     // and checks the input file did not change during the run.
     namespace
@@ -1329,7 +2398,11 @@ namespace haplobubble
             std::cerr << "Warning: input has no embedded physical path evidence; "
                          "all deferred classifications are unknown.\n";
         }
-        const CompactIndex index = build_compact_index(
+        if (bfcore::haplobubble::maybe_run_pair_export(context, paths, candidates))
+            return;
+        if (bfcore::haplobubble::maybe_run_pair_export(context, paths, candidates))
+            return;
+        CompactIndex index = build_compact_index(
             paths, candidates, compact_selection(context.strictBubbleMode), context.includeTrivial,
             context.allIncludeSuperbubbles, context.allIncludeUltrabubbles);
 
@@ -1339,6 +2412,32 @@ namespace haplobubble
 
     void write_direct_snarl_output(const Context &context, CompactCandidates additional)
     {
+        if (bfcore::haplobubble::pair_export_requested() &&
+            context.inputFormat != Context::InputFormat::SpqrIndex)
+        {
+            CompactCandidates candidates = extract_snarl_factors_for_pair_export(context);
+            for (auto &snarl : additional.snarls)
+            {
+                candidates.snarls.push_back(std::move(snarl));
+            }
+            for (auto &pair : additional.explicit_pairs)
+            {
+                candidates.explicit_pairs.push_back(std::move(pair));
+            }
+            const std::vector<EvidencePath> paths = take_prepared_direct_path_evidence(context);
+            const bool had_candidates =
+                !candidates.snarls.empty() || !candidates.explicit_pairs.empty();
+            if (paths.empty() && had_candidates)
+            {
+                std::cerr << "Warning: input has no embedded physical path evidence; "
+                             "all deferred classifications are unknown.\n";
+            }
+            if (!bfcore::haplobubble::maybe_run_pair_export(context, paths, candidates))
+            {
+                throw std::logic_error("pair export graph route lost its active request");
+            }
+            return;
+        }
         if (!additional.snarls.empty() || !additional.explicit_pairs.empty())
         {
             throw std::logic_error(
@@ -1365,14 +2464,445 @@ namespace haplobubble
             std::cerr << "Warning: input has no embedded physical path evidence; "
                          "all deferred classifications are unknown.\n";
         }
-        const CompactIndex index = build_compact_index(
+        if (bfcore::haplobubble::maybe_run_pair_export(context, evidence, candidates))
+            return;
+        if (bfcore::haplobubble::maybe_run_pair_export(context, evidence, candidates))
+            return;
+        CompactIndex index = build_compact_index(
             evidence, candidates, compact_selection(context.strictBubbleMode),
             context.includeTrivial, context.allIncludeSuperbubbles, context.allIncludeUltrabubbles);
         atomic_output::write_file(context.outputPath, "haplobubble compact output",
                                   [&](std::FILE *output) { write_compact_index(output, index); });
     }
 
-    // Reads haplotype paths and edge data from a SPQR index file.
+}
+
+// Rules that decide the class of a bubble pair from its endpoint haplotypes.
+namespace bfcore::haplobubble
+{
+    namespace
+    {
+
+        std::uint64_t intersection_size(const std::vector<std::uint64_t> &first,
+                                        const std::vector<std::uint64_t> &second)
+        {
+            std::uint64_t count = 0;
+            auto first_it = first.begin();
+            auto second_it = second.begin();
+            while (first_it != first.end() && second_it != second.end())
+            {
+                if (*first_it < *second_it)
+                {
+                    ++first_it;
+                }
+                else if (*second_it < *first_it)
+                {
+                    ++second_it;
+                }
+                else
+                {
+                    ++count;
+                    ++first_it;
+                    ++second_it;
+                }
+            }
+            return count;
+        }
+
+        void require_set(const std::vector<std::uint64_t> &values, const std::string &label)
+        {
+            if (!std::is_sorted(values.begin(), values.end()) ||
+                std::adjacent_find(values.begin(), values.end()) != values.end())
+            {
+                throw std::invalid_argument(label + " must be sorted and duplicate-free");
+            }
+        }
+
+    }
+
+    void validate_endpoint_evidence(const EndpointEvidence &endpoint)
+    {
+        if (endpoint.name.empty())
+        {
+            throw std::invalid_argument("haplobubble endpoint name must not be empty");
+        }
+        require_set(endpoint.single_visit_paths, endpoint.name + ".single_visit_paths");
+        require_set(endpoint.multi_visit_paths, endpoint.name + ".multi_visit_paths");
+        if (intersection_size(endpoint.single_visit_paths, endpoint.multi_visit_paths) != 0)
+        {
+            throw std::invalid_argument(
+                "single-visit and multi-visit evidence overlap for endpoint " + endpoint.name);
+        }
+    }
+
+    PairSemantics classify_native(const EndpointEvidence &first, const EndpointEvidence &second)
+    {
+        validate_endpoint_evidence(first);
+        validate_endpoint_evidence(second);
+
+        const auto n11 = intersection_size(first.single_visit_paths, second.single_visit_paths);
+        const auto n12 = intersection_size(first.single_visit_paths, second.multi_visit_paths);
+        const auto n21 = intersection_size(first.multi_visit_paths, second.single_visit_paths);
+        const auto n22 = intersection_size(first.multi_visit_paths, second.multi_visit_paths);
+
+        PairSemantics result;
+        result.ambiguous = static_cast<std::uint64_t>(first.multi_visit_paths.size()) +
+                           static_cast<std::uint64_t>(second.multi_visit_paths.size()) - n22;
+        result.h_first = static_cast<std::uint64_t>(first.single_visit_paths.size()) - n12;
+        result.h_second = static_cast<std::uint64_t>(second.single_visit_paths.size()) - n21;
+        result.shared = n11;
+        result.first_only = static_cast<std::uint64_t>(first.single_visit_paths.size()) - n11 - n12;
+        result.second_only =
+            static_cast<std::uint64_t>(second.single_visit_paths.size()) - n11 - n21;
+
+        result.native_class =
+            classify_native(result.h_first, result.h_second, result.first_only, result.second_only);
+        return result;
+    }
+
+    NativeClass classify_native(std::uint64_t h_first, std::uint64_t h_second,
+                                std::uint64_t first_only, std::uint64_t second_only) noexcept
+    {
+        if (h_first == 0 && h_second == 0)
+        {
+            return NativeClass::Unknown;
+        }
+        if (first_only == 0 && second_only == 0)
+        {
+            return NativeClass::Iso;
+        }
+        return NativeClass::Allo;
+    }
+
+    std::string_view native_class_name(NativeClass value) noexcept
+    {
+        switch (value)
+        {
+        case NativeClass::Iso:
+            return "Isobubble";
+        case NativeClass::Allo:
+            return "Allobubble";
+        case NativeClass::Unknown:
+            return "Unknown";
+        }
+        return "Unknown";
+    }
+
+    // Writes the haplotype pairs to a file in a standard form, without duplicates.
+    namespace
+    {
+
+        constexpr std::string_view kSchema = "bubblefinder-haplobubble-pairs/1.0.0";
+
+        std::string csv_field(std::string_view value)
+        {
+            std::string output = "\"";
+            for (const char character : value)
+            {
+                if (character == '"')
+                {
+                    output += "\"\"";
+                }
+                else
+                {
+                    output.push_back(character);
+                }
+            }
+            output.push_back('"');
+            return output;
+        }
+
+        std::string json_string(std::string_view value)
+        {
+            std::ostringstream output;
+            output << '"';
+            for (const unsigned char character : value)
+            {
+                switch (character)
+                {
+                case '"':
+                    output << "\\\"";
+                    break;
+                case '\\':
+                    output << "\\\\";
+                    break;
+                case '\n':
+                    output << "\\n";
+                    break;
+                case '\r':
+                    output << "\\r";
+                    break;
+                case '\t':
+                    output << "\\t";
+                    break;
+                default:
+                    if (character < 0x20U)
+                    {
+                        output << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                               << static_cast<unsigned int>(character) << std::dec;
+                    }
+                    else
+                    {
+                        output << static_cast<char>(character);
+                    }
+                }
+            }
+            output << '"';
+            return output.str();
+        }
+
+        std::filesystem::path temporary_path(const std::filesystem::path &target)
+        {
+            return target.string() + ".tmp";
+        }
+
+        void ensure_new_target(const std::filesystem::path &target)
+        {
+            std::error_code error;
+            if (std::filesystem::exists(target, error))
+            {
+                throw std::runtime_error("refusing to replace existing output: " + target.string());
+            }
+            if (error)
+            {
+                throw std::runtime_error("cannot inspect output path: " + target.string() + ": " +
+                                         error.message());
+            }
+        }
+
+        void rename_new(const std::filesystem::path &temporary, const std::filesystem::path &target)
+        {
+            std::error_code error;
+            std::filesystem::rename(temporary, target, error);
+            if (error)
+            {
+                std::filesystem::remove(temporary);
+                throw std::runtime_error("cannot publish output " + target.string() + ": " +
+                                         error.message());
+            }
+        }
+
+        struct Accumulator
+        {
+            std::set<std::string> orientations;
+            std::uint8_t topology_mask = 0;
+            bool observed_trivial = false;
+            bool observed_nontrivial = false;
+        };
+
+        std::string semantic_record(const CanonicalPair &pair)
+        {
+            std::string record;
+            append_framed(record, pair.first);
+            append_framed(record, pair.second);
+            append_framed(record, native_class_name(pair.semantics.native_class));
+            append_framed(record, std::to_string(pair.semantics.h_first));
+            append_framed(record, std::to_string(pair.semantics.h_second));
+            append_framed(record, std::to_string(pair.semantics.shared));
+            append_framed(record, std::to_string(pair.semantics.first_only));
+            append_framed(record, std::to_string(pair.semantics.second_only));
+            append_framed(record, std::to_string(pair.semantics.ambiguous));
+            append_framed(record, std::to_string(pair.topology_mask));
+            append_framed(record, pair.observed_trivial ? "1" : "0");
+            append_framed(record, pair.observed_nontrivial ? "1" : "0");
+            for (const auto &orientation : pair.orientations)
+            {
+                append_framed(record, orientation);
+            }
+            return record;
+        }
+
+    }
+
+    std::vector<CanonicalPair> canonicalize_pairs(const PairDataset &input)
+    {
+        std::map<std::string, const EndpointEvidence *> endpoints;
+        for (const auto &endpoint : input.endpoints)
+        {
+            validate_endpoint_evidence(endpoint);
+            if (!endpoints.emplace(endpoint.name, &endpoint).second)
+            {
+                throw std::invalid_argument("duplicate endpoint profile: " + endpoint.name);
+            }
+        }
+
+        using Key = std::pair<std::string, std::string>;
+        std::map<Key, Accumulator> merged;
+        for (const auto &occurrence : input.occurrences)
+        {
+            if (occurrence.first.empty() || occurrence.second.empty() ||
+                occurrence.first == occurrence.second)
+            {
+                throw std::invalid_argument(
+                    "haplobubble pair boundaries must be distinct non-empty names");
+            }
+            if (endpoints.count(occurrence.first) == 0 || endpoints.count(occurrence.second) == 0)
+            {
+                throw std::invalid_argument(
+                    "haplobubble pair references an endpoint without evidence");
+            }
+            Key key = occurrence.first < occurrence.second
+                          ? Key{occurrence.first, occurrence.second}
+                          : Key{occurrence.second, occurrence.first};
+            auto &accumulator = merged[key];
+            if (!occurrence.orientation.empty())
+            {
+                accumulator.orientations.insert(occurrence.orientation);
+            }
+            accumulator.topology_mask =
+                static_cast<std::uint8_t>(accumulator.topology_mask | occurrence.topology_mask);
+            accumulator.observed_trivial = accumulator.observed_trivial || occurrence.trivial;
+            accumulator.observed_nontrivial =
+                accumulator.observed_nontrivial || !occurrence.trivial;
+        }
+
+        std::vector<CanonicalPair> output;
+        output.reserve(merged.size());
+        for (const auto &[key, accumulator] : merged)
+        {
+            CanonicalPair pair;
+            pair.first = key.first;
+            pair.second = key.second;
+            pair.semantics = classify_native(*endpoints.at(key.first), *endpoints.at(key.second));
+            pair.orientations.assign(accumulator.orientations.begin(),
+                                     accumulator.orientations.end());
+            pair.topology_mask = accumulator.topology_mask;
+            pair.observed_trivial = accumulator.observed_trivial;
+            pair.observed_nontrivial = accumulator.observed_nontrivial;
+            pair.pair_id = sha256_hex(semantic_record(pair));
+            output.push_back(std::move(pair));
+        }
+        return output;
+    }
+
+    CanonicalPairSummary write_canonical_pairs(const std::filesystem::path &pairs_csv,
+                                               const std::filesystem::path &summary_json,
+                                               const PairDataset &input,
+                                               std::string_view input_mode)
+    {
+        if (pairs_csv == summary_json)
+        {
+            throw std::invalid_argument("pair and summary outputs must be different paths");
+        }
+        ensure_new_target(pairs_csv);
+        ensure_new_target(summary_json);
+
+        const auto pairs = canonicalize_pairs(input);
+        CanonicalPairSummary summary;
+        summary.pair_count = static_cast<std::uint64_t>(pairs.size());
+
+        std::string corpus;
+        for (const auto &pair : pairs)
+        {
+            append_framed(corpus, semantic_record(pair));
+            switch (pair.semantics.native_class)
+            {
+            case NativeClass::Iso:
+                ++summary.iso_count;
+                break;
+            case NativeClass::Allo:
+                ++summary.allo_count;
+                break;
+            case NativeClass::Unknown:
+                ++summary.unknown_count;
+                break;
+            }
+        }
+        summary.semantic_sha256 = sha256_hex(corpus);
+
+        const auto csv_temporary = temporary_path(pairs_csv);
+        const auto json_temporary = temporary_path(summary_json);
+        std::filesystem::remove(csv_temporary);
+        std::filesystem::remove(json_temporary);
+
+        bool csv_published = false;
+        try
+        {
+            {
+                std::ofstream output(csv_temporary, std::ios::out | std::ios::trunc);
+                if (!output)
+                {
+                    throw std::runtime_error("cannot create pair output: " +
+                                             csv_temporary.string());
+                }
+                output << "schema,pair_id,first,second,native_class,h_first,h_second,"
+                          "shared,first_only,second_only,ambiguous,topology_mask,"
+                          "observed_trivial,observed_nontrivial,orientations\n";
+                for (const auto &pair : pairs)
+                {
+                    std::ostringstream orientations;
+                    for (std::size_t index = 0; index < pair.orientations.size(); ++index)
+                    {
+                        if (index != 0)
+                        {
+                            orientations << ';';
+                        }
+                        orientations << pair.orientations[index];
+                    }
+                    output << csv_field(kSchema) << ',' << csv_field(pair.pair_id) << ','
+                           << csv_field(pair.first) << ',' << csv_field(pair.second) << ','
+                           << csv_field(native_class_name(pair.semantics.native_class)) << ','
+                           << pair.semantics.h_first << ',' << pair.semantics.h_second << ','
+                           << pair.semantics.shared << ',' << pair.semantics.first_only << ','
+                           << pair.semantics.second_only << ',' << pair.semantics.ambiguous << ','
+                           << static_cast<unsigned int>(pair.topology_mask) << ','
+                           << (pair.observed_trivial ? 1 : 0) << ','
+                           << (pair.observed_nontrivial ? 1 : 0) << ','
+                           << csv_field(orientations.str()) << '\n';
+                }
+                output.flush();
+                if (!output)
+                {
+                    throw std::runtime_error("pair output write/flush failed");
+                }
+            }
+            {
+                std::ofstream output(json_temporary, std::ios::out | std::ios::trunc);
+                if (!output)
+                {
+                    throw std::runtime_error("cannot create pair summary: " +
+                                             json_temporary.string());
+                }
+                output << "{\"schema\":" << json_string(kSchema)
+                       << ",\"input_mode\":" << json_string(input_mode)
+                       << ",\"pair_count\":" << summary.pair_count
+                       << ",\"native_counts\":{\"Isobubble\":" << summary.iso_count
+                       << ",\"Allobubble\":" << summary.allo_count
+                       << ",\"Unknown\":" << summary.unknown_count
+                       << "},\"semantic_sha256\":" << json_string(summary.semantic_sha256)
+                       << ",\"completed\":true"
+                       << ",\"durability\":\"rename-without-fsync\""
+                       << ",\"allobubble_mapping\":null"
+                       << ",\"parasnarl_mapping\":null}\n";
+                output.flush();
+                if (!output)
+                {
+                    throw std::runtime_error("pair summary write/flush failed");
+                }
+            }
+            rename_new(csv_temporary, pairs_csv);
+            csv_published = true;
+            rename_new(json_temporary, summary_json);
+        }
+        catch (...)
+        {
+            std::filesystem::remove(csv_temporary);
+            std::filesystem::remove(json_temporary);
+            if (csv_published)
+            {
+                std::error_code cleanup_error;
+                std::filesystem::remove(pairs_csv, cleanup_error);
+            }
+            throw;
+        }
+        return summary;
+    }
+
+}
+
+// Reads haplotype paths and edge data from a SPQR index file.
+namespace haplobubble
+{
     namespace
     {
 
@@ -2066,6 +3596,545 @@ namespace haplobubble
                 {output_begin, static_cast<std::uint64_t>(result.steps.size()), true});
         }
         return result;
+    }
+
+}
+
+// Writes the bubble pair export straight from a mapped partitioned .spqri index.
+namespace bfcore::haplobubble
+{
+    namespace
+    {
+
+        struct OccurrenceCount
+        {
+            std::uint64_t count = 0;
+        };
+
+        template <class T, class = void> struct HasStepBegin : std::false_type
+        {
+        };
+
+        template <class T>
+        struct HasStepBegin<T, std::void_t<decltype(std::declval<T>().step_begin)>> : std::true_type
+        {
+        };
+
+        template <class T, class = void> struct HasStepEnd : std::false_type
+        {
+        };
+
+        template <class T>
+        struct HasStepEnd<T, std::void_t<decltype(std::declval<T>().step_end)>> : std::true_type
+        {
+        };
+
+        template <class Range> std::uint64_t range_begin(const Range &range)
+        {
+            if constexpr (HasStepBegin<Range>::value)
+            {
+                return range.step_begin;
+            }
+            else
+            {
+                return range.begin;
+            }
+        }
+
+        template <class Range> std::uint64_t range_end(const Range &range)
+        {
+            if constexpr (HasStepEnd<Range>::value)
+            {
+                return range.step_end;
+            }
+            else
+            {
+                return range.end;
+            }
+        }
+
+        void add_path_counts(std::map<std::string, EndpointEvidence> &endpoints,
+                             const std::unordered_map<std::string, OccurrenceCount> &counts,
+                             std::uint64_t path_id)
+        {
+            for (const auto &[name, count] : counts)
+            {
+                auto &endpoint = endpoints[name];
+                endpoint.name = name;
+                if (count.count == 1)
+                {
+                    endpoint.single_visit_paths.push_back(path_id);
+                }
+                else if (count.count > 1)
+                {
+                    endpoint.multi_visit_paths.push_back(path_id);
+                }
+            }
+        }
+
+        std::string orientation(const std::string &first, bool first_reverse,
+                                const std::string &second, bool second_reverse)
+        {
+            return first + (first_reverse ? "-" : "+") + ">" + second +
+                   (second_reverse ? "-" : "+");
+        }
+
+        template <class Endpoint, class Resolver>
+        std::string endpoint_name(const Endpoint &endpoint, const Resolver &resolve)
+        {
+            return resolve(endpoint.name);
+        }
+
+        template <class Candidates, class Resolver>
+        void append_candidates(PairDataset &dataset, const Candidates &candidates,
+                               const Resolver &resolve, bool include_trivial,
+                               bool include_superbubbles, bool include_ultrabubbles)
+        {
+            std::uint8_t allowed = ::haplobubble::TopologySnarl;
+            if (include_superbubbles)
+            {
+                allowed = static_cast<std::uint8_t>(allowed | ::haplobubble::TopologySuperbubble);
+            }
+            if (include_ultrabubbles)
+            {
+                allowed = static_cast<std::uint8_t>(allowed | ::haplobubble::TopologyUltrabubble);
+            }
+
+            for (const auto &clique : candidates.snarls)
+            {
+                for (std::size_t left = 0; left < clique.endpoints.size(); ++left)
+                {
+                    const auto first = endpoint_name(clique.endpoints[left], resolve);
+                    for (std::size_t right = left + 1; right < clique.endpoints.size(); ++right)
+                    {
+                        const auto second = endpoint_name(clique.endpoints[right], resolve);
+                        if (first == second)
+                        {
+                            continue;
+                        }
+                        bool listed_trivial = false;
+                        for (const auto &pair : clique.trivial_pairs)
+                        {
+                            if ((pair.first == left && pair.second == right) ||
+                                (pair.first == right && pair.second == left))
+                            {
+                                listed_trivial = true;
+                                break;
+                            }
+                        }
+                        const bool trivial = !clique.default_nontrivial || listed_trivial;
+                        if (!include_trivial && trivial)
+                        {
+                            continue;
+                        }
+                        dataset.occurrences.push_back(
+                            {first, second,
+                             orientation(first, clique.endpoints[left].reverse, second,
+                                         clique.endpoints[right].reverse),
+                             ::haplobubble::TopologySnarl, trivial});
+                    }
+                }
+            }
+
+            for (const auto &pair : candidates.explicit_pairs)
+            {
+                const auto first = endpoint_name(pair.first, resolve);
+                const auto second = endpoint_name(pair.second, resolve);
+                const auto topology = static_cast<std::uint8_t>(pair.topology_mask & allowed);
+                const auto nontrivial =
+                    static_cast<std::uint8_t>(pair.nontrivial_topology_mask & topology);
+                const auto trivial = static_cast<std::uint8_t>(topology & ~nontrivial);
+                const auto oriented =
+                    orientation(first, pair.first.reverse, second, pair.second.reverse);
+                if (nontrivial != 0)
+                {
+                    dataset.occurrences.push_back({first, second, oriented, nontrivial, false});
+                }
+                if (include_trivial && trivial != 0)
+                {
+                    dataset.occurrences.push_back({first, second, oriented, trivial, true});
+                }
+            }
+        }
+
+        PairDataset from_paths(const std::vector<::haplobubble::EvidencePath> &paths,
+                               const ::haplobubble::CompactCandidates &candidates,
+                               const Context &context)
+        {
+            std::map<std::string, EndpointEvidence> endpoints;
+            for (std::size_t path_id = 0; path_id < paths.size(); ++path_id)
+            {
+                const auto &path = paths[path_id];
+                if (!path.eligible)
+                {
+                    continue;
+                }
+                std::unordered_map<std::string, OccurrenceCount> counts;
+                for (const auto &endpoint : path.endpoints)
+                {
+                    ++counts[endpoint.name].count;
+                }
+                add_path_counts(endpoints, counts, static_cast<std::uint64_t>(path_id));
+            }
+            const auto resolve = [](const std::string &name) { return name; };
+            for (const auto &clique : candidates.snarls)
+            {
+                for (const auto &endpoint : clique.endpoints)
+                {
+                    const auto name = resolve(endpoint.name);
+                    endpoints[name].name = name;
+                }
+            }
+            for (const auto &pair : candidates.explicit_pairs)
+            {
+                endpoints[pair.first.name].name = pair.first.name;
+                endpoints[pair.second.name].name = pair.second.name;
+            }
+
+            PairDataset dataset;
+            for (auto &[name, endpoint] : endpoints)
+            {
+                dataset.endpoints.push_back(std::move(endpoint));
+            }
+            append_candidates(dataset, candidates, resolve, context.includeTrivial,
+                              context.allIncludeSuperbubbles, context.allIncludeUltrabubbles);
+            return dataset;
+        }
+
+        PairDataset from_compact(const ::haplobubble::CompactEvidence &evidence,
+                                 const ::haplobubble::CompactIdCandidates &candidates,
+                                 const Context &context)
+        {
+            std::map<std::string, EndpointEvidence> endpoints;
+            for (const auto &name : evidence.names)
+            {
+                if (name.empty() || !endpoints.emplace(name, EndpointEvidence{name}).second)
+                {
+                    throw std::invalid_argument(
+                        "compact haplobubble evidence has empty or duplicate names");
+                }
+            }
+            for (std::size_t path_id = 0; path_id < evidence.paths.size(); ++path_id)
+            {
+                const auto &path = evidence.paths[path_id];
+                if (!path.eligible)
+                {
+                    continue;
+                }
+                const auto begin = range_begin(path);
+                const auto end = range_end(path);
+                if (begin > end || end > evidence.steps.size())
+                {
+                    throw std::invalid_argument("compact haplobubble path range is out of bounds");
+                }
+                std::unordered_map<std::string, OccurrenceCount> counts;
+                for (std::uint64_t offset = begin; offset < end; ++offset)
+                {
+                    const auto name_id = evidence.steps[static_cast<std::size_t>(offset)];
+                    if (name_id >= evidence.names.size())
+                    {
+                        throw std::invalid_argument(
+                            "compact haplobubble step references an unknown name");
+                    }
+                    ++counts[evidence.names[name_id]].count;
+                }
+                add_path_counts(endpoints, counts, static_cast<std::uint64_t>(path_id));
+            }
+
+            const auto resolve = [&](auto id) -> std::string
+            {
+                const auto index = static_cast<std::size_t>(id);
+                if (index >= candidates.names.size())
+                {
+                    throw std::invalid_argument(
+                        "compact haplobubble candidate references an unknown name");
+                }
+                const auto &name = candidates.names[index];
+                if (name.empty())
+                {
+                    throw std::invalid_argument("compact haplobubble candidate has an empty name");
+                }
+                endpoints[name].name = name;
+                return name;
+            };
+
+            PairDataset dataset;
+            append_candidates(dataset, candidates, resolve, context.includeTrivial,
+                              context.allIncludeSuperbubbles, context.allIncludeUltrabubbles);
+            for (auto &[name, endpoint] : endpoints)
+            {
+                dataset.endpoints.push_back(std::move(endpoint));
+            }
+            return dataset;
+        }
+
+        template <class Builder> bool run_if_requested(const Context &context, Builder &&builder)
+        {
+            if (!pair_export_requested())
+            {
+                return false;
+            }
+            const auto request = current_pair_export_request();
+            run_pair_export(request, [&](const PairExportRequest &, BenchmarkSidecar *)
+                            { return builder(); });
+            return true;
+        }
+
+    }
+
+    bool maybe_run_pair_export(const Context &context,
+                               const std::vector<::haplobubble::EvidencePath> &paths,
+                               const ::haplobubble::CompactCandidates &candidates)
+    {
+        return run_if_requested(context, [&] { return from_paths(paths, candidates, context); });
+    }
+
+    bool maybe_run_pair_export(const Context &context,
+                               const ::haplobubble::CompactEvidence &evidence,
+                               const ::haplobubble::CompactIdCandidates &candidates)
+    {
+        return run_if_requested(context,
+                                [&] { return from_compact(evidence, candidates, context); });
+    }
+
+    // Writes the haplotype pair export file and handles its options after the command line is parsed.
+    namespace
+    {
+
+        std::optional<PairExportRequest> active_request;
+        std::string all_command = "all";
+
+        std::string take_value(int &position, int argc, char **argv, std::string_view option)
+        {
+            if (position + 1 >= argc)
+            {
+                throw std::invalid_argument(std::string(option) + " requires a value");
+            }
+            return argv[++position];
+        }
+
+        InputMode parse_input_mode(std::string_view value)
+        {
+            if (value == "graph-off")
+            {
+                return InputMode::GraphOff;
+            }
+            if (value == "graph-on")
+            {
+                return InputMode::GraphOn;
+            }
+            if (value == "spqri")
+            {
+                return InputMode::Spqri;
+            }
+            throw std::invalid_argument("--input-mode must be graph-off, graph-on, or spqri");
+        }
+
+        bool spqri_suffix(const std::filesystem::path &path)
+        {
+            return path.extension() == ".spqri";
+        }
+
+    }
+
+    std::string_view input_mode_name(InputMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case InputMode::GraphOff:
+            return "graph-off";
+        case InputMode::GraphOn:
+            return "graph-on";
+        case InputMode::Spqri:
+            return "spqri";
+        }
+        return "invalid";
+    }
+
+    CanonicalPairSummary run_pair_export(const PairExportRequest &request,
+                                         const DatasetProducer &producer)
+    {
+        if (!producer)
+        {
+            throw std::invalid_argument("pair-export requires an explicit native dataset producer");
+        }
+        if (request.input.empty() || request.pairs_csv.empty() || request.summary_json.empty())
+        {
+            throw std::invalid_argument(
+                "pair-export requires input, pair output, and summary output");
+        }
+        if (request.benchmark_sidecar.empty())
+        {
+            throw std::invalid_argument("pair-export requires --benchmark-sidecar (fail-closed)");
+        }
+        if (std::filesystem::exists(request.benchmark_sidecar))
+        {
+            throw std::invalid_argument("refusing to replace existing benchmark sidecar: " +
+                                        request.benchmark_sidecar.string());
+        }
+
+        BenchmarkSidecar sidecar(request.benchmark_sidecar,
+                                 BenchmarkRun{request.run_id, "pair-export",
+                                              std::string(input_mode_name(request.input_mode))});
+        auto extraction = sidecar.begin_phase("candidate_extraction");
+        PairDataset dataset = producer(request, &sidecar);
+        extraction.finish();
+        sidecar.counter("endpoint_profiles", dataset.endpoints.size());
+        sidecar.counter("pair_occurrences", dataset.occurrences.size());
+
+        auto materialization = sidecar.begin_phase("pair_materialization");
+        auto summary = write_canonical_pairs(request.pairs_csv, request.summary_json, dataset,
+                                             input_mode_name(request.input_mode));
+        materialization.finish();
+        sidecar.counter("canonical_pairs", summary.pair_count);
+        sidecar.counter("native_isobubbles", summary.iso_count);
+        sidecar.counter("native_allobubbles", summary.allo_count);
+        sidecar.counter("native_unknown", summary.unknown_count);
+        sidecar.unavailable(
+            "allobubble_mapping",
+            "no correspondence is defined by the native haplobubble implementation");
+        sidecar.unavailable(
+            "parasnarl_mapping",
+            "no correspondence is defined by the native haplobubble implementation");
+        sidecar.unavailable("durability",
+                            "outputs are flushed and atomically renamed but not fsync'd");
+        sidecar.finish();
+        return summary;
+    }
+
+    void preprocess_haplobubble_pairs_cli(int &argc, char **argv)
+    {
+        active_request.reset();
+        if (argc < 2 || std::string_view(argv[1]) != "pair-export")
+        {
+            return;
+        }
+
+        PairExportRequest request;
+        bool have_mode = false;
+        std::vector<char *> retained;
+        retained.reserve(static_cast<std::size_t>(argc));
+        retained.push_back(argv[0]);
+        retained.push_back(all_command.data());
+
+        for (int position = 2; position < argc; ++position)
+        {
+            const std::string_view argument(argv[position]);
+            if (argument == "--input-mode")
+            {
+                request.input_mode = parse_input_mode(take_value(position, argc, argv, argument));
+                have_mode = true;
+                continue;
+            }
+            if (argument.rfind("--input-mode=", 0) == 0)
+            {
+                request.input_mode =
+                    parse_input_mode(argument.substr(std::string_view("--input-mode=").size()));
+                have_mode = true;
+                continue;
+            }
+            if (argument == "--summary-json")
+            {
+                request.summary_json = take_value(position, argc, argv, argument);
+                continue;
+            }
+            if (argument == "--benchmark-sidecar")
+            {
+                request.benchmark_sidecar = take_value(position, argc, argv, argument);
+                continue;
+            }
+            if (argument == "--run-id")
+            {
+                request.run_id = take_value(position, argc, argv, argument);
+                continue;
+            }
+            if (argument == "-g")
+            {
+                retained.push_back(argv[position]);
+                request.input = take_value(position, argc, argv, argument);
+                retained.push_back(argv[position]);
+                continue;
+            }
+            if (argument == "-o")
+            {
+                retained.push_back(argv[position]);
+                request.pairs_csv = take_value(position, argc, argv, argument);
+                retained.push_back(argv[position]);
+                continue;
+            }
+            retained.push_back(argv[position]);
+        }
+
+        if (!have_mode)
+        {
+            throw std::invalid_argument("pair-export requires --input-mode");
+        }
+        if (request.input.empty() || request.pairs_csv.empty() || request.summary_json.empty() ||
+            request.benchmark_sidecar.empty())
+        {
+            throw std::invalid_argument("pair-export requires -g, -o, --summary-json, and "
+                                        "--benchmark-sidecar");
+        }
+        if (request.pairs_csv == request.summary_json ||
+            request.pairs_csv == request.benchmark_sidecar ||
+            request.summary_json == request.benchmark_sidecar)
+        {
+            throw std::invalid_argument(
+                "pair-export output, summary, and sidecar paths must differ");
+        }
+        if (request.input_mode == InputMode::Spqri)
+        {
+            if (!spqri_suffix(request.input))
+            {
+                throw std::invalid_argument("--input-mode spqri requires a .spqri input");
+            }
+        }
+        else if (spqri_suffix(request.input))
+        {
+            throw std::invalid_argument("graph input modes reject .spqri input");
+        }
+        if (request.run_id.empty())
+        {
+            request.run_id = "pair-export:" + std::string(input_mode_name(request.input_mode));
+        }
+
+        for (std::size_t index = 0; index < retained.size(); ++index)
+        {
+            argv[index] = retained[index];
+        }
+        argc = static_cast<int>(retained.size());
+        argv[argc] = nullptr;
+        active_request = std::move(request);
+    }
+
+    void configure_haplobubble_pairs_after_parse(Context &context)
+    {
+        if (!active_request.has_value())
+        {
+            return;
+        }
+        if (active_request->input_mode == InputMode::GraphOff)
+        {
+            context.spCompressMode = Context::SpCompressMode::Off;
+        }
+        else if (active_request->input_mode == InputMode::GraphOn)
+        {
+            context.spCompressMode = Context::SpCompressMode::On;
+        }
+    }
+
+    bool pair_export_requested() noexcept
+    {
+        return active_request.has_value();
+    }
+
+    const PairExportRequest &current_pair_export_request()
+    {
+        if (!active_request.has_value())
+        {
+            throw std::logic_error("pair-export request is not active");
+        }
+        return *active_request;
     }
 
 }
