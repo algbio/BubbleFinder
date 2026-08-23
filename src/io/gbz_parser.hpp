@@ -4,6 +4,7 @@
 
 #include <gbwtgraph/gbz.h>
 #include <gbwtgraph/gbwtgraph.h>
+#include <gbwtgraph/utils.h>
 #include <handlegraph/path_metadata.hpp>
 #include <sdsl/simple_sds.hpp>
 
@@ -28,6 +29,69 @@
 #include <omp.h>
 #endif
 
+namespace gbz_parser_detail {
+
+// Mark empty cache slots with the GBWT invalid node, because UINT32_MAX can be a real node
+using LFCacheNode = gbwt::node_type;
+inline constexpr LFCacheNode LF_CACHE_EMPTY_NODE = gbwt::invalid_node();
+static_assert(
+    static_cast<LFCacheNode>(std::numeric_limits<gbwt::short_type>::max()) !=
+        LF_CACHE_EMPTY_NODE,
+    "the bounded LF cache requires a sentinel outside the serialized node domain");
+
+struct LFRunWindow {
+    gbwt::edge_type at_begin = gbwt::invalid_edge();
+    gbwt::short_type begin = 1u;
+    gbwt::short_type end = 0u;
+
+    void clear() noexcept {
+        at_begin = gbwt::invalid_edge();
+        begin = 1u;
+        end = 0u;
+    }
+};
+
+struct LFRunLookup {
+    gbwt::edge_type result;
+    bool derived_from_window;
+};
+
+// Same result as the GBWT LF step, but tries the cached run first and calls exact_lf only on a miss
+template<class ExactLF>
+LFRunLookup lookup_lf_run_window(
+    LFRunWindow& window, gbwt::short_type offset, ExactLF&& exact_lf) {
+    if (window.begin <= offset && offset <= window.end) {
+        gbwt::edge_type result = window.at_begin;
+        const gbwt::short_type delta = offset - window.begin;
+        if (delta <= std::numeric_limits<gbwt::short_type>::max() -
+                         result.second) {
+            result.second += delta;
+            return {result, true};
+        }
+    }
+
+    gbwt::range_type run(0u, 0u);
+    gbwt::size_type run_id = 0u;
+    const gbwt::edge_type result = std::forward<ExactLF>(exact_lf)(
+        offset, run, run_id);
+    window.clear();
+    if (result != gbwt::invalid_edge() &&
+        run.first <= offset && offset <= run.second &&
+        run.second <= std::numeric_limits<gbwt::short_type>::max()) {
+        const gbwt::size_type delta =
+            static_cast<gbwt::size_type>(offset) - run.first;
+        if (delta <= result.second) {
+            window.begin = static_cast<gbwt::short_type>(run.first);
+            window.end = static_cast<gbwt::short_type>(run.second);
+            window.at_begin = result;
+            window.at_begin.second -= static_cast<gbwt::short_type>(delta);
+        }
+    }
+    return {result, false};
+}
+
+}
+
 class GBZParser {
 public:
     static gbwtgraph::GBZ load_topology_file(const std::string& path,
@@ -40,7 +104,7 @@ public:
             gbz.simple_sds_load(in);
         } else {
             load_gbz_topology_only(
-                gbz, in, threads, retain_graph_sequences);
+                gbz, in, threads, retain_graph_sequences, true, false);
         }
         return gbz;
     }
@@ -160,15 +224,54 @@ public:
             n, sizeof(Item), "GBZ topology load: vector size overflow"));
     }
 
-    static size_t skip_zstd_even_string_array(std::istream& in) {
-        sdsl::sd_vector<> index;
-        index.simple_sds_load(in);
-        (void)sdsl::simple_sds::load_value<size_t>(in);
-        skip_simple_sds_vector<char>(in);
-        if (index.ones() > std::numeric_limits<size_t>::max() / 2) {
+    static size_t load_zstd_even_string_array_index(
+        std::istream& in, gbwt::StringArray* sequence_lengths) {
+        sdsl::sd_vector<> offsets;
+        offsets.simple_sds_load(in);
+        const size_t string_size = sdsl::simple_sds::load_value<size_t>(in);
+
+        if (offsets.ones() > std::numeric_limits<size_t>::max() / 2) {
             throw sdsl::simple_sds::InvalidData("GBZ topology load: sequence count overflow");
         }
-        return 2 * index.ones();
+        if (string_size > std::numeric_limits<size_t>::max() / 2) {
+            throw sdsl::simple_sds::InvalidData("GBZ topology load: sequence length overflow");
+        }
+        const size_t sequence_count = 2 * offsets.ones();
+
+        if (sequence_lengths != nullptr) {
+            const size_t doubled_string_size = 2 * string_size;
+            sequence_lengths->index = sdsl::int_vector<>(
+                sequence_count + 1, 0, sdsl::bits::length(doubled_string_size));
+            sequence_lengths->strings.clear();
+
+            auto iter = offsets.one_begin();
+            size_t output = 1;
+            while (iter != offsets.one_end()) {
+                const size_t current = iter->second;
+                ++iter;
+                const size_t next = (iter == offsets.one_end())
+                    ? string_size : static_cast<size_t>(iter->second);
+                if (current > next || next > string_size) {
+                    throw sdsl::simple_sds::InvalidData(
+                        "GBZ topology load: invalid sequence length index");
+                }
+                const size_t length = next - current;
+                sequence_lengths->index[output] =
+                    sequence_lengths->index[output - 1] + length;
+                ++output;
+                sequence_lengths->index[output] =
+                    sequence_lengths->index[output - 1] + length;
+                ++output;
+            }
+            if (output != sequence_count + 1 ||
+                sequence_lengths->index[sequence_count] != doubled_string_size) {
+                throw sdsl::simple_sds::InvalidData(
+                    "GBZ topology load: invalid sequence length index");
+            }
+        }
+
+        skip_simple_sds_vector<char>(in);
+        return sequence_count;
     }
 
     static void determine_real_nodes(gbwtgraph::GBWTGraph& graph,
@@ -237,7 +340,8 @@ public:
                                              const gbwt::GBWT& index,
                                              std::istream& in,
                                              int threads,
-                                             bool retain_sequences) {
+                                             bool retain_sequences,
+                                             bool retain_sequence_lengths) {
         graph.set_gbwt_address(index);
 
         gbwtgraph::GBWTGraph::Header h =
@@ -266,13 +370,17 @@ public:
 
                 try {
                     if (use_zstd && !retain_sequences) {
-                        const size_t sequence_count = skip_zstd_even_string_array(in);
+                        const size_t sequence_count = load_zstd_even_string_array_index(
+                            in, retain_sequence_lengths ? &graph.sequences : nullptr);
                         if (sequence_count == std::numeric_limits<size_t>::max()) {
                             throw sdsl::simple_sds::InvalidData(
                                 "GBZ topology load: sequence count overflow");
                         }
-                        graph.sequences.index = sdsl::int_vector<>(sequence_count + 1, 0, 1);
-                        graph.sequences.strings.clear();
+                        if (!retain_sequence_lengths) {
+                            graph.sequences.index =
+                                sdsl::int_vector<>(sequence_count + 1, 0, 1);
+                            graph.sequences.strings.clear();
+                        }
                     } else if (use_zstd) {
                         graph.sequences.simple_sds_decompress_duplicate(
                             in, gbwtgraph::reverse_complement);
@@ -288,13 +396,17 @@ public:
                 join_real_nodes();
             } else {
                 if (use_zstd && !retain_sequences) {
-                    const size_t sequence_count = skip_zstd_even_string_array(in);
+                    const size_t sequence_count = load_zstd_even_string_array_index(
+                        in, retain_sequence_lengths ? &graph.sequences : nullptr);
                     if (sequence_count == std::numeric_limits<size_t>::max()) {
                         throw sdsl::simple_sds::InvalidData(
                             "GBZ topology load: sequence count overflow");
                     }
-                    graph.sequences.index = sdsl::int_vector<>(sequence_count + 1, 0, 1);
-                    graph.sequences.strings.clear();
+                    if (!retain_sequence_lengths) {
+                        graph.sequences.index =
+                            sdsl::int_vector<>(sequence_count + 1, 0, 1);
+                        graph.sequences.strings.clear();
+                    }
                 } else if (use_zstd) {
                     graph.sequences.simple_sds_decompress_duplicate(
                         in, gbwtgraph::reverse_complement);
@@ -316,7 +428,8 @@ public:
         validate_gbz_graph_topology(graph, index, simple_sds);
     }
 
-    static void load_gbwt_topology_only(gbwt::GBWT& index, std::istream& in) {
+    static void load_gbwt_topology_only(gbwt::GBWT& index, std::istream& in,
+                                        bool retain_path_metadata) {
         const std::streampos start = in.tellg();
         gbwt::GBWTHeader h = sdsl::simple_sds::load_value<gbwt::GBWTHeader>(in);
         h.check();
@@ -357,20 +470,56 @@ public:
         skip_simple_sds_option_seekable(in);
         index.da_samples = gbwt::DASamples();
 
-        skip_simple_sds_option_seekable(in);
-        index.clearMetadata();
+        if (retain_path_metadata) {
+            const bool loaded = sdsl::simple_sds::load_option(index.metadata, in);
+            if (loaded != index.hasMetadata()) {
+                throw sdsl::simple_sds::InvalidData(
+                    "GBZ path load: invalid metadata flag");
+            }
+            if (index.hasMetadata() && index.metadata.hasPathNames()) {
+                const gbwt::size_type expected_paths = index.bidirectional()
+                    ? index.sequences() / 2u : index.sequences();
+                if (index.metadata.paths() != expected_paths) {
+                    throw sdsl::simple_sds::InvalidData(
+                        "GBZ path load: path name / sequence count mismatch");
+                }
+            }
+        } else {
+            skip_simple_sds_option_seekable(in);
+            index.clearMetadata();
+        }
     }
 
     static void load_gbz_topology_only(gbwtgraph::GBZ& gbz, std::istream& in,
-                                       int threads, bool retain_sequences) {
+                                       int threads, bool retain_sequences,
+                                       bool retain_sequence_lengths,
+                                       bool retain_path_metadata) {
         gbz.header = sdsl::simple_sds::load_value<gbwtgraph::GBZ::Header>(in);
         gbz.header.check();
         gbz.header.set_version();
 
         gbz.tags.simple_sds_load(in);
-        load_gbwt_topology_only(gbz.index, in);
+        load_gbwt_topology_only(gbz.index, in, retain_path_metadata);
         load_gbz_graph_topology_only(
-            gbz.graph, gbz.index, in, threads, retain_sequences);
+            gbz.graph, gbz.index, in, threads, retain_sequences,
+            retain_sequence_lengths);
+    }
+
+    static gbwtgraph::GBZ load_path_file(const std::string& path, int threads) {
+        gbwtgraph::GBZ gbz;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("Cannot open GBZ file: " + path);
+        load_gbz_topology_only(gbz, in, threads, false, false, true);
+        return gbz;
+    }
+
+    static void release_graph_sequence_lengths(gbwtgraph::GBWTGraph& graph) {
+        const std::size_t sequence_count = graph.sequences.size();
+        if (sequence_count == std::numeric_limits<std::size_t>::max()) {
+            throw std::overflow_error("GBZ sequence-count sentinel overflow");
+        }
+        graph.sequences.index = sdsl::int_vector<>(sequence_count + 1u, 0u, 1u);
+        std::vector<char>().swap(graph.sequences.strings);
     }
 
     static void set_worker_count(int threads) {
@@ -494,6 +643,9 @@ public:
         uint32_t seg_count = 0;
         bg.numeric_node_names.reserve(segment_count);
         bg.numeric_node_name_valid.reserve(segment_count);
+        bg.node_bp_lengths.reserve(segment_count);
+        bg.node_bp_length_known.reserve(segment_count);
+        const bool have_sequence_lengths = !graph.sequences.empty();
 
         for_each_segment(graph, [&](gbwt::size_type segment_id, nid_t start, nid_t limit) {
             uint32_t id = seg_count++;
@@ -510,6 +662,18 @@ public:
             }
             std::pair<nid_t, nid_t> nodes(start, limit);
             seg_ranges.push_back(nodes);
+            std::uint64_t sequence_length = 0;
+            if (have_sequence_lengths) {
+                for (nid_t node = start; node < limit; ++node) {
+                    if (!graph.has_node(node)) continue;
+                    add_wide_count(sequence_length,
+                        static_cast<std::uint64_t>(
+                            graph.get_length(graph.get_handle(node, false))),
+                        "GBZ segment sequence is too long");
+                }
+            }
+            bg.node_bp_lengths.push_back(sequence_length);
+            bg.node_bp_length_known.push_back(have_sequence_lengths ? 1u : 0u);
             for (nid_t n = nodes.first; n < nodes.second; n++) {
                 nid_to_seg[node_offset(n)] = id;
         }
@@ -944,6 +1108,21 @@ public:
             throw std::runtime_error("GBZ edge has an unknown node");
         }
         bg.n_nodes = next_id;
+        bg.node_bp_lengths.assign(next_id, 0);
+        bg.node_bp_length_known.assign(next_id, 0);
+        const bool have_sequence_lengths = !graph.sequences.empty();
+        if (have_sequence_lengths) {
+            graph.for_each_handle([&](const handlegraph::handle_t& handle) {
+                uint32_t node = 0;
+                if (!map_node_id(graph.get_id(handle), node) || node >= next_id) {
+                    throw std::runtime_error("GBZ sequence has an unknown node");
+                }
+                bg.node_bp_lengths[node] = static_cast<std::uint64_t>(
+                    graph.get_length(handle));
+                bg.node_bp_length_known[node] = 1u;
+                return true;
+            });
+        }
         if (load_haplotypes) {
             auto map_node = [&](nid_t nid, std::uint64_t& out) -> bool {
                 uint32_t id = 0;

@@ -37,12 +37,17 @@ struct BiHaplotypeStep {
 };
 
 struct BiHaplotypePath {
+    char kind = 'P';
+    std::uint64_t input_ordinal = 0;
     std::string name;
     std::string sample;
     std::string locus;
+    std::string metadata;
     uint64_t haplotype = std::numeric_limits<uint64_t>::max();
     uint64_t phase_block = std::numeric_limits<uint64_t>::max();
     uint8_t sense = 0;
+    uint64_t range_begin = std::numeric_limits<uint64_t>::max();
+    uint64_t range_end = std::numeric_limits<uint64_t>::max();
     uint64_t step_begin = 0;
     uint64_t step_end = 0;
 };
@@ -50,6 +55,8 @@ struct BiHaplotypePath {
 struct BiGraph {
     uint32_t                 n_nodes = 0;
     std::vector<std::string> node_names;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
     std::vector<uint64_t>    numeric_node_names;
     std::vector<uint8_t>     numeric_node_name_valid;
     std::vector<std::pair<uint32_t, std::string>> string_node_names;
@@ -330,6 +337,26 @@ struct NameMap {
         return nodes[parent].terminal ? nodes[parent].id : UINT32_MAX;
     }
 
+    bool is_declared(StringView sv) const {
+        if (nodes.empty()) return false;
+        size_t parent = 0;
+        uint32_t offset = 0;
+        while (offset < sv.len) {
+            const size_t child = find_child(
+                parent, static_cast<unsigned char>(sv.ptr[offset]));
+            if (child == no_index) return false;
+            const Node& node = nodes[child];
+            if (node.name_len > sv.len - offset ||
+                std::memcmp(store.data() + node.name_off,
+                            sv.ptr + offset, node.name_len) != 0) {
+                return false;
+            }
+            offset += node.name_len;
+            parent = child;
+        }
+        return nodes[parent].terminal && nodes[parent].declared;
+    }
+
     std::vector<std::string> to_names() const {
         std::vector<std::string> v(count);
         for (auto& s : slots)
@@ -358,6 +385,8 @@ struct NumericScan {
     size_t undeclared = 0;
     std::vector<uint32_t> id_map;
     std::vector<SegmentRef> name_refs;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
     std::vector<size_t> link_offsets;
 };
 
@@ -409,6 +438,8 @@ inline bool ensure_numeric_name(NumericScan& scan,
         if (scan.n_nodes == UINT32_MAX) return false;
         mapped = scan.n_nodes++;
         scan.name_refs.push_back({name, name_len});
+        scan.node_bp_lengths.push_back(0);
+        scan.node_bp_length_known.push_back(0);
         ++scan.undeclared;
         return true;
     }
@@ -449,6 +480,25 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
             }
             mapped |= gfa_declared_id_bit;
             --scan.undeclared;
+            const char* sequence = p;
+            std::uint64_t sequence_length = 0;
+            bool sequence_known = false;
+            if (sequence < end && *sequence == '\t') {
+                ++sequence;
+                const char* sequence_end = next_tab(sequence, end);
+                if (sequence_end != sequence && *sequence != '*') {
+                    sequence_length =
+                        static_cast<std::uint64_t>(sequence_end - sequence);
+                    sequence_known = true;
+                }
+            }
+            const std::uint32_t ordinal = gfa_id_value(mapped);
+            if (ordinal >= scan.node_bp_lengths.size())
+                scan.node_bp_lengths.resize(static_cast<std::size_t>(ordinal) + 1u, 0);
+            if (ordinal >= scan.node_bp_length_known.size())
+                scan.node_bp_length_known.resize(static_cast<std::size_t>(ordinal) + 1u, 0);
+            scan.node_bp_lengths[ordinal] = sequence_length;
+            scan.node_bp_length_known[ordinal] = sequence_known ? 1u : 0u;
             p = skip_line(p, end);
         } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
             const size_t link_offset = static_cast<size_t>(line - data);
@@ -508,6 +558,10 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
             p = skip_line(p, end);
             require_more_gfa_links_fit_legacy(scan.n_nodes, scan.link_offsets.size());
             scan.link_offsets.push_back(link_offset);
+        } else if (*p == 'P' || *p == 'W') {
+            // Paths need the serial parser, so stop this fast scan instead of skipping them
+            scan.ok = false;
+            return scan;
         } else {
             p = skip_line(p, end);
         }
@@ -584,11 +638,31 @@ struct ParseState {
                 }
                 if (entry.inserted) {
                     ++next_id;
+                    node_bp_lengths.push_back(0);
+                    node_bp_length_known.push_back(0);
                     require_gfa_legacy_capacity(
                         next_id, links.size(), "assigning segment ids");
                 } else {
                     --undeclared;
                 }
+                const char* sequence = p;
+                std::uint64_t sequence_length = 0;
+                bool sequence_known = false;
+                if (sequence < end && *sequence == '\t') {
+                    ++sequence;
+                    const char* sequence_end = next_tab(sequence, end);
+                    if (sequence_end != sequence && *sequence != '*') {
+                        sequence_length =
+                            static_cast<std::uint64_t>(sequence_end - sequence);
+                        sequence_known = true;
+                    }
+                }
+                if (entry.id >= node_bp_lengths.size())
+                    node_bp_lengths.resize(static_cast<std::size_t>(entry.id) + 1u, 0);
+                if (entry.id >= node_bp_length_known.size())
+                    node_bp_length_known.resize(static_cast<std::size_t>(entry.id) + 1u, 0);
+                node_bp_lengths[entry.id] = sequence_length;
+                node_bp_length_known[entry.id] = sequence_known ? 1u : 0u;
                 p = skip_line(p, end);
             }
             else if (*p == 'L' && p+1 < end && p[1] == '\t') {
@@ -667,9 +741,6 @@ struct ParseState {
                 links.push_back({source.id, target.id, o1, o2});
                 p = skip_line(p, end);
             }
-            else if (*p == 'S' || *p == 'L') {
-                throw std::runtime_error("invalid GFA record delimiter");
-            }
             else {
                 p = skip_line(p, end);
             }
@@ -684,11 +755,82 @@ struct ParseState {
         BiGraph bg;
         bg.n_nodes    = next_id;
         bg.node_names = names.to_names();
+        bg.node_bp_lengths = std::move(node_bp_lengths);
+        bg.node_bp_length_known = std::move(node_bp_length_known);
         bg.links      = std::move(links);
         return bg;
     }
 
 private:
+    static StringView take_field(const char*& p, const char* end, bool required)
+    {
+        const char* begin = p;
+        p = next_tab(p, end);
+        const StringView result{begin, static_cast<std::uint32_t>(p - begin)};
+        if (required && (result.len == 0 || p >= end || *p != '\t'))
+            throw std::runtime_error("incomplete GFA path record");
+        if (p < end && *p == '\t') ++p;
+        return result;
+    }
+
+    static std::uint64_t parse_optional_u64(StringView value, const char* what)
+    {
+        if (value.len == 1 && value.ptr[0] == '*')
+            return std::numeric_limits<std::uint64_t>::max();
+        if (value.len == 0) throw std::runtime_error(std::string("empty ") + what);
+        std::uint64_t result = 0;
+        for (std::uint32_t i = 0; i < value.len; ++i) {
+            if (value.ptr[i] < '0' || value.ptr[i] > '9' ||
+                result > (std::numeric_limits<std::uint64_t>::max() -
+                         static_cast<std::uint64_t>(value.ptr[i] - '0')) / 10u)
+                throw std::runtime_error(std::string("invalid ") + what);
+            result = result * 10u + static_cast<std::uint64_t>(value.ptr[i] - '0');
+        }
+        return result;
+    }
+
+    void append_step(StringView name, bool reverse)
+    {
+        if (!valid_gfa_segment_name(name) || !names.is_declared(name))
+            throw std::runtime_error("GFA path references an undefined segment");
+        const std::uint32_t id = names.find(name);
+        if (id == UINT32_MAX)
+            throw std::runtime_error("GFA path segment lookup failed");
+        haplotype_steps.push_back({id, static_cast<std::uint8_t>(reverse)});
+    }
+
+    void append_oriented_list(StringView list)
+    {
+        const char* p = list.ptr;
+        const char* end = list.ptr + list.len;
+        while (p < end) {
+            const char* token = p;
+            while (p < end && *p != ',') ++p;
+            const std::uint32_t length = static_cast<std::uint32_t>(p - token);
+            if (length < 2u || (token[length - 1u] != '+' && token[length - 1u] != '-'))
+                throw std::runtime_error("invalid GFA P oriented step");
+            append_step({token, length - 1u}, token[length - 1u] == '-');
+            if (p < end) ++p;
+        }
+    }
+
+    void append_walk(StringView walk)
+    {
+        const char* p = walk.ptr;
+        const char* end = walk.ptr + walk.len;
+        if (*p == '>' || *p == '<') {
+            while (p < end) {
+                const bool reverse = *p++ == '<';
+                const char* token = p;
+                while (p < end && *p != '>' && *p != '<') ++p;
+                if (token == p) throw std::runtime_error("invalid GFA W walk step");
+                append_step({token, static_cast<std::uint32_t>(p - token)}, reverse);
+            }
+            return;
+        }
+        append_oriented_list(walk);
+    }
+
     NameMap::Lookup intern_link_endpoint(StringView name) {
         const auto entry = names.get_or_insert(name, next_id);
         if (entry.inserted) {
@@ -812,6 +954,8 @@ private:
         BiGraph bg;
         bg.n_nodes = scan.n_nodes;
         bg.node_names.resize(scan.n_nodes);
+        bg.node_bp_lengths = std::move(scan.node_bp_lengths);
+        bg.node_bp_length_known = std::move(scan.node_bp_length_known);
         for (uint32_t i = 0; i < scan.n_nodes; ++i) {
             const auto& ref = scan.name_refs[i];
             bg.node_names[i] = std::string(ref.ptr, ref.len);

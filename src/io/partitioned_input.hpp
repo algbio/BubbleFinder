@@ -210,12 +210,17 @@ namespace gfa_wide
 
     struct HaplotypePath
     {
+        char kind = 'G';
+        std::uint64_t input_ordinal = 0;
         std::string name;
         std::string sample;
         std::string locus;
+        std::string metadata;
         std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
         std::uint8_t sense = 0;
+        std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t step_begin = 0;
         std::uint64_t step_end = 0;
     };
@@ -243,6 +248,8 @@ namespace gfa_wide
         std::uint64_t trash_node_begin = std::numeric_limits<std::uint64_t>::max();
         std::vector<std::uint64_t> node_name_offsets;
         std::vector<char> node_name_bytes;
+        std::vector<std::uint64_t> node_bp_lengths;
+        std::vector<std::uint8_t> node_bp_length_known;
         EdgeColumns edges;
         std::vector<HaplotypePath> haplotype_paths;
         HaplotypeSteps haplotype_steps;
@@ -284,16 +291,23 @@ namespace gfa_wide
         std::uint64_t isolated_components = 0;
     };
 
-    Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads = 1);
-    Graph read_mmap(const std::string &path, std::uint32_t threads = 1);
-    Graph read_gzip(const std::string &path, std::uint32_t threads = 1);
+    Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads = 1,
+                       bool retain_source_metadata = false);
+    Graph read_mmap(const std::string &path, std::uint32_t threads = 1,
+                    bool retain_source_metadata = false);
+    Graph read_gzip(const std::string &path, std::uint32_t threads = 1,
+                    bool retain_source_metadata = false);
     inline bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
     {
         const std::uint64_t max = std::numeric_limits<std::uint32_t>::max() >> 1u;
         return nodes > max || edges > (max - nodes) / 2u;
     }
     std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads = 1,
-                                           bool direct_u32_only = false);
+                                           bool direct_u32_only = false,
+                                           bool retain_source_metadata = false);
+    std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads = 1,
+                                           bool direct_u32_only = false,
+                                           bool retain_source_metadata = false);
     Partition partition_connected(const Graph &graph, std::uint32_t threads = 1);
     Partition partition_connected_releasing_edges(Graph &graph, std::uint32_t threads = 1);
 

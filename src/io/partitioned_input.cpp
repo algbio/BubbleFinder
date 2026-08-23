@@ -256,7 +256,8 @@ namespace gfa_wide
 
         void require_supported_record_delimiter(const char *line, const char *end)
         {
-            if (line < end && (line[0] == 'S' || line[0] == 'L') &&
+            if (line < end &&
+                (line[0] == 'S' || line[0] == 'L' || line[0] == 'P' || line[0] == 'W') &&
                 (end - line < 2 || line[1] != '\t'))
             {
                 throw std::runtime_error("invalid GFA record delimiter");
@@ -276,6 +277,20 @@ namespace gfa_wide
                 throw std::runtime_error("GFA segment record has an empty name");
             }
             return name;
+        }
+
+        std::pair<std::uint64_t, bool> segment_length(const char *line, const char *end)
+        {
+            if (end - line < 3 || line[0] != 'S' || line[1] != '\t')
+            {
+                throw std::runtime_error("invalid GFA segment record");
+            }
+            const char *current = line + 2;
+            (void)next_field(current, end);
+            const Token sequence = next_field(current, end);
+            if (sequence.size() == 0 || (sequence.size() == 1 && sequence.begin[0] == '*'))
+                return {0, false};
+            return {static_cast<std::uint64_t>(sequence.size()), true};
         }
 
         struct LinkFields
@@ -932,11 +947,124 @@ namespace gfa_wide
             return NodeNameMode::dense_numeric;
         }
 
+        std::uint64_t path_optional_u64(Token token, const char *what)
+        {
+            if (token.size() == 1 && token.begin[0] == '*')
+            {
+                return std::numeric_limits<std::uint64_t>::max();
+            }
+            std::uint64_t value = 0;
+            if (!parse_u64(token.view(), value))
+            {
+                throw std::runtime_error(std::string("invalid GFA ") + what);
+            }
+            return value;
+        }
+
+        void append_wide_path(Graph &graph, const NameResolver &resolver, const char *line,
+                              const char *end, std::uint64_t ordinal)
+        {
+            if (end - line < 3 || line[1] != '\t' || (line[0] != 'P' && line[0] != 'W'))
+                return;
+            const char *current = line + 2;
+            HaplotypePath path;
+            path.kind = line[0];
+            path.input_ordinal = ordinal;
+            const auto append_step = [&](Token name, bool reverse)
+            {
+                if (!valid_segment_name(name))
+                {
+                    throw std::runtime_error("invalid GFA path segment name");
+                }
+                graph.haplotype_steps.push_back(resolver.resolve(name),
+                                                static_cast<std::uint8_t>(reverse));
+            };
+            const auto append_oriented_list = [&](Token list)
+            {
+                const char *item = list.begin;
+                while (item < list.end)
+                {
+                    const char *item_end = item;
+                    while (item_end < list.end && *item_end != ',')
+                        ++item_end;
+                    if (item_end - item < 2 || (item_end[-1] != '+' && item_end[-1] != '-'))
+                    {
+                        throw std::runtime_error("invalid GFA P oriented step");
+                    }
+                    append_step({item, item_end - 1}, item_end[-1] == '-');
+                    item = item_end == list.end ? item_end : item_end + 1;
+                }
+            };
+            path.step_begin = graph.haplotype_steps.size();
+            if (line[0] == 'P')
+            {
+                const Token name = next_field(current, end);
+                const Token steps = next_field(current, end);
+                const Token overlaps = next_field(current, end);
+                if (!valid_segment_name(name) || steps.size() == 0)
+                {
+                    throw std::runtime_error("invalid GFA P path record");
+                }
+                path.name.assign(name.begin, name.end);
+                path.metadata.assign(overlaps.begin, overlaps.end);
+                append_oriented_list(steps);
+            }
+            else
+            {
+                const Token sample = next_field(current, end);
+                const Token haplotype = next_field(current, end);
+                const Token locus = next_field(current, end);
+                const Token begin = next_field(current, end);
+                const Token finish = next_field(current, end);
+                const Token walk = next_field(current, end);
+                if (!valid_segment_name(sample) || !valid_segment_name(locus) || walk.size() == 0)
+                {
+                    throw std::runtime_error("invalid GFA W path record");
+                }
+                path.sample.assign(sample.begin, sample.end);
+                path.locus.assign(locus.begin, locus.end);
+                path.name = path.sample + ":" + path.locus;
+                path.haplotype = path_optional_u64(haplotype, "W haplotype");
+                path.range_begin = path_optional_u64(begin, "W start");
+                path.range_end = path_optional_u64(finish, "W end");
+                path.metadata.assign(walk.begin, walk.end);
+                if (walk.begin[0] == '>' || walk.begin[0] == '<')
+                {
+                    const char *item = walk.begin;
+                    while (item < walk.end)
+                    {
+                        const bool reverse = *item++ == '<';
+                        const char *item_end = item;
+                        while (item_end < walk.end && *item_end != '>' && *item_end != '<')
+                            ++item_end;
+                        if (item == item_end)
+                            throw std::runtime_error("invalid GFA W walk step");
+                        append_step({item, item_end}, reverse);
+                        item = item_end;
+                    }
+                }
+                else
+                {
+                    append_oriented_list(walk);
+                }
+            }
+            path.step_end = graph.haplotype_steps.size();
+            if (path.step_begin == path.step_end)
+                throw std::runtime_error("GFA path has no steps");
+            graph.haplotype_paths.push_back(std::move(path));
+        }
+
         Graph read_gzip_from_scan(const std::string &path, std::uint32_t threads,
-                                  const ChunkCounts &counts)
+                                  const ChunkCounts &counts, bool retain_source_metadata)
         {
             Graph graph;
             graph.nodes = counts.nodes;
+            if (retain_source_metadata)
+            {
+                graph.node_bp_lengths.resize(as_size(counts.nodes, "too many GFA segments"), 0);
+                graph.node_bp_length_known.resize(as_size(counts.nodes, "too many GFA segments"),
+                                                  0);
+            }
             const NodeNameMode name_mode = gzip_name_mode(counts);
             if (name_mode == NodeNameMode::stored)
             {
@@ -973,6 +1101,25 @@ namespace gfa_wide
             {
                 graph.node_name_mode = name_mode;
             }
+            if (retain_source_metadata)
+            {
+                std::uint64_t length_node = 0;
+                for_each_gzip_line(path, threads,
+                                   [&](const char *line, const char *end)
+                                   {
+                                       if (end - line < 2 || line[0] != 'S' || line[1] != '\t')
+                                           return;
+                                       const auto [length, known] = segment_length(line, end);
+                                       const std::size_t index =
+                                           as_size(length_node++, "too many GFA segments");
+                                       graph.node_bp_lengths[index] = length;
+                                       graph.node_bp_length_known[index] = known ? 1u : 0u;
+                                   });
+                if (length_node != counts.nodes)
+                {
+                    throw std::runtime_error("inconsistent compressed GFA length scan");
+                }
+            }
             graph.edges.resize(as_size(counts.edges, "too many GFA links"),
                                counts.nodes == 0 ? 0 : counts.nodes - 1);
 
@@ -999,6 +1146,20 @@ namespace gfa_wide
             if (edge != counts.edges)
             {
                 throw std::runtime_error("inconsistent compressed GFA link scan");
+            }
+            if (retain_source_metadata)
+            {
+                std::uint64_t path_ordinal = 0;
+                for_each_gzip_line(path, threads,
+                                   [&](const char *line, const char *end)
+                                   {
+                                       if (end - line >= 2 && line[1] == '\t' &&
+                                           (line[0] == 'P' || line[0] == 'W'))
+                                       {
+                                           append_wide_path(graph, resolver, line, end,
+                                                            path_ordinal++);
+                                       }
+                                   });
             }
             return graph;
         }
@@ -1471,7 +1632,8 @@ namespace gfa_wide
     }
 
     Graph parse_buffer_impl(const char *data, std::size_t size, std::uint32_t threads,
-                            bool release_mapped_pages, BufferScan *previous_scan = nullptr)
+                            bool release_mapped_pages, BufferScan *previous_scan = nullptr,
+                            bool retain_source_metadata = false)
     {
         if (size != 0 && data == nullptr)
         {
@@ -1541,6 +1703,11 @@ namespace gfa_wide
 
         Graph graph;
         graph.nodes = node_count;
+        if (retain_source_metadata)
+        {
+            graph.node_bp_lengths.resize(as_size(node_count, "too many GFA segments"), 0);
+            graph.node_bp_length_known.resize(as_size(node_count, "too many GFA segments"), 0);
+        }
         const NodeNameMode detected_name_mode =
             !dense_numeric         ? NodeNameMode::stored
             : dense_name_base == 0 ? NodeNameMode::dense_zero_based
@@ -1612,11 +1779,20 @@ namespace gfa_wide
                 for (std::size_t range = begin; range < end; ++range)
                 {
                     std::uint64_t edge = edge_starts[range];
+                    std::uint64_t node = node_starts[range];
                     for_each_line(
                         data, ranges[range],
                         [&](const char *line, const char *line_end)
                         {
-                            if (line_end - line >= 2 && line[0] == 'L' && line[1] == '\t')
+                            if (retain_source_metadata && line_end - line >= 2 && line[0] == 'S' &&
+                                line[1] == '\t')
+                            {
+                                const auto [length, known] = segment_length(line, line_end);
+                                const std::size_t index = as_size(node++, "too many GFA segments");
+                                graph.node_bp_lengths[index] = length;
+                                graph.node_bp_length_known[index] = known ? 1u : 0u;
+                            }
+                            else if (line_end - line >= 2 && line[0] == 'L' && line[1] == '\t')
                             {
                                 const LinkFields fields = link_fields(line, line_end);
                                 const std::size_t index = as_size(edge, "too many GFA links");
@@ -1632,33 +1808,72 @@ namespace gfa_wide
                     {
                         throw std::runtime_error("inconsistent GFA link scan");
                     }
+                    if (retain_source_metadata && node != node_starts[range] + counts[range].nodes)
+                    {
+                        throw std::runtime_error("inconsistent GFA length scan");
+                    }
                     if (release_mapped_pages)
                         discard_mapped_range(data, ranges[range]);
                 }
             });
 
+        if (retain_source_metadata)
+        {
+            std::uint64_t path_ordinal = 0;
+            for (const ByteRange range : ranges)
+            {
+                for_each_line(data, range,
+                              [&](const char *line, const char *line_end)
+                              {
+                                  if (line_end - line >= 2 && line[1] == '\t' &&
+                                      (line[0] == 'P' || line[0] == 'W'))
+                                  {
+                                      append_wide_path(graph, resolver, line, line_end,
+                                                       path_ordinal++);
+                                  }
+                              });
+            }
+        }
+
         return graph;
     }
 
-    Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads)
+    Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads,
+                       bool retain_source_metadata)
     {
-        return parse_buffer_impl(data, size, threads, false);
+        return parse_buffer_impl(data, size, threads, false, nullptr, retain_source_metadata);
     }
 
-    Graph read_mmap(const std::string &path, std::uint32_t threads)
+    Graph read_mmap(const std::string &path, std::uint32_t threads, bool retain_source_metadata)
     {
         MappedFile file(path);
-        return parse_buffer_impl(file.data(), file.size(), threads, true);
+        return parse_buffer_impl(file.data(), file.size(), threads, true, nullptr,
+                                 retain_source_metadata);
     }
 
-    Graph read_gzip(const std::string &path, std::uint32_t threads)
+    Graph read_gzip(const std::string &path, std::uint32_t threads, bool retain_source_metadata)
     {
         const ChunkCounts counts = scan_gzip(path, threads);
-        return read_gzip_from_scan(path, threads, counts);
+        return read_gzip_from_scan(path, threads, counts, retain_source_metadata);
+    }
+
+    std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads,
+                                           bool direct_u32_only, bool retain_source_metadata)
+    {
+        const ChunkCounts counts = scan_gzip(path, threads);
+        if (!needs_wide_ids(counts.nodes, counts.edges))
+            return std::nullopt;
+        if (direct_u32_only)
+        {
+            throw std::runtime_error(
+                "isobubbles, allobubbles and all require a direct u32 GFA input; the wide GFA "
+                "backend is disabled for their worst-case linear route");
+        }
+        return read_gzip_from_scan(path, threads, counts, retain_source_metadata);
     }
 
     std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads,
-                                           bool direct_u32_only)
+                                           bool direct_u32_only, bool retain_source_metadata)
     {
         constexpr std::uint64_t smallest_wide_gfa = ((std::uint64_t(1) << 31) * 4) - 1;
 
@@ -1686,7 +1901,8 @@ namespace gfa_wide
                 "isobubbles, allobubbles and all require a direct u32 GFA input; the wide GFA "
                 "backend is disabled for their worst-case linear route");
         }
-        return parse_buffer_impl(file.data(), file.size(), threads, true, &scan);
+        return parse_buffer_impl(file.data(), file.size(), threads, true, &scan,
+                                 retain_source_metadata);
     }
 
     Partition partition_connected_impl(const Graph &graph, Graph *releasing_graph,

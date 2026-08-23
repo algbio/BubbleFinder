@@ -41,12 +41,17 @@ struct InputHaplotypeStep
 
 struct InputHaplotypePath
 {
+    char kind = 'P';
+    std::uint64_t input_ordinal = 0;
     std::string name;
     std::string sample;
     std::string locus;
+    std::string metadata;
     std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
     std::uint8_t sense = 0;
+    std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t step_begin = 0;
     std::uint64_t step_end = 0;
 };
@@ -181,6 +186,8 @@ struct Context
     std::unordered_map<std::string, spqr_compat::node> name2node;
     std::unordered_map<spqr_compat::node, std::string> node2name;
     std::vector<std::string> nodeNamesByIndex;
+    std::vector<std::uint64_t> nodeBpLengthsByIndex;
+    std::unordered_map<std::string, std::uint64_t> segmentBpLengthsByName;
     std::vector<std::uint64_t> nodeNumericNamesByIndex;
     std::vector<std::uint8_t> nodeNumericNameValidByIndex;
     static constexpr std::uint32_t noSparseNodeName =

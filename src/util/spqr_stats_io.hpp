@@ -1,7 +1,7 @@
 // Small streaming format shared by the optional SPQR stats backends
 #pragma once
 
-#include "util/spqr_canonical_certificate.hpp"
+#include "util/certificates.hpp"
 
 #include <algorithm>
 #include <array>
