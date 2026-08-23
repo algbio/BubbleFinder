@@ -5,12 +5,101 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#include "util/spqr_canonical_certificate.hpp"
 #include "util/spqr_index.hpp"
+
+// Puts an SPQR block in one standard form and writes it as JSON, so two builds can be compared.
+namespace bfcore::spqr
+{
+
+    enum class NodeKind : std::uint8_t
+    {
+        S = 0,
+        P = 1,
+        R = 2
+    };
+
+    struct OriginalEdge
+    {
+        std::uint64_t id = 0;
+        std::string first;
+        std::string second;
+    };
+
+    struct SkeletonEdge
+    {
+        std::string first;
+        std::string second;
+        std::optional<std::uint64_t> original_edge_id;
+        std::optional<std::uint64_t> twin_node_id;
+        std::optional<std::uint64_t> twin_edge_index;
+    };
+
+    struct TreeNode
+    {
+        std::uint64_t backend_id = 0;
+        NodeKind kind = NodeKind::R;
+        std::vector<std::string> original_vertices;
+        std::vector<SkeletonEdge> skeleton_edges;
+    };
+
+    struct Block
+    {
+        std::string block_id;
+        std::vector<OriginalEdge> original_edges;
+        std::vector<TreeNode> tree_nodes;
+    };
+
+    struct BlockCertificate
+    {
+        struct VirtualIncidence
+        {
+            std::string first;
+            std::string second;
+            std::string first_node_sha256;
+            std::string second_node_sha256;
+        };
+
+        struct SeparationPair
+        {
+            std::string first;
+            std::string second;
+        };
+
+        std::string block_id;
+        std::uint64_t original_vertex_count = 0;
+        std::uint64_t original_edge_count = 0;
+        std::uint64_t s_count = 0;
+        std::uint64_t p_count = 0;
+        std::uint64_t r_count = 0;
+        std::uint64_t tree_edge_count = 0;
+        std::string semantic_sha256;
+        std::vector<VirtualIncidence> virtual_incidences;
+        std::vector<SeparationPair> separation_pairs;
+    };
+
+    struct Certificate
+    {
+        std::vector<BlockCertificate> blocks;
+        std::string semantic_sha256;
+    };
+
+    BlockCertificate canonicalize_block(const Block &block);
+    // Same result as one thread, but may use several threads inside one block
+    BlockCertificate canonicalize_block(const Block &block, std::uint32_t threads);
+    Certificate canonicalize_block_certificates(std::vector<BlockCertificate> blocks);
+    Certificate canonicalize(const std::vector<Block> &blocks);
+    void write_certificate_json_value(std::ostream &output, const Certificate &certificate);
+    void write_certificate_json(const std::filesystem::path &output, const Certificate &certificate,
+                                std::string_view backend);
+
+}
 
 // Makes checksums of an index so two indexes can be compared.
 namespace bfcore::spqri_certificate

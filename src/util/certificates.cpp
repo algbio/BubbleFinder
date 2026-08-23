@@ -4,28 +4,45 @@
 // same SPQR trees.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
+#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include "util/spqr_canonical_certificate.hpp"
+#include "util/certificates.hpp"
 #include "util/safe_files.hpp"
+#include "util/spqr_index.hpp"
+#include "util/spqr_partition_index.hpp"
 
 // Sorts and loops in parallel and gives the same result on every run.
 namespace bfcore::deterministic_parallel
@@ -784,6 +801,1661 @@ namespace bfcore::spqr
         if (!stream)
         {
             throw std::runtime_error("SPQR certificate JSON write failed");
+        }
+    }
+
+}
+
+// Builds a hash summary of the SPQR trees in a .spqri index that does not depend on id order,
+// so two indexes can be compared. Big blocks use several threads.
+namespace bfcore::spqri_certificate
+{
+    namespace
+    {
+
+        constexpr std::uint64_t kIntraBlockParallelMinimumEdges = 16384u;
+
+        void require_range(std::uint32_t begin, std::uint32_t end, std::size_t size,
+                           const char *what)
+        {
+            if (begin > end || static_cast<std::uint64_t>(end) > size)
+            {
+                throw std::runtime_error(std::string("semantic_divergence: invalid stored SPQRI ") +
+                                         what);
+            }
+        }
+
+        spqr::NodeKind node_kind(std::uint8_t value)
+        {
+            switch (static_cast<char>(value))
+            {
+            case 'S':
+                return spqr::NodeKind::S;
+            case 'P':
+                return spqr::NodeKind::P;
+            case 'R':
+                return spqr::NodeKind::R;
+            default:
+                throw std::runtime_error(
+                    "semantic_divergence: stored SPQRI tree node has unknown type");
+            }
+        }
+
+        std::uint32_t virtual_edge_at(const spqr_index::IndexedSpqrTree &index,
+                                      std::uint32_t offset)
+        {
+            if (offset >= index.tree_node_virtual_edges.size())
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: stored SPQRI virtual-edge incidence is missing");
+            }
+            const std::uint32_t edge = index.tree_node_virtual_edges[offset];
+            if (edge >= index.virtual_edge_count())
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: stored SPQRI virtual-edge incidence is out of range");
+            }
+            return edge;
+        }
+
+        struct Ownership
+        {
+            std::vector<std::uint32_t> block;
+            std::vector<std::uint32_t> tree;
+            std::vector<std::uint32_t> tree_node_block;
+            std::uint64_t block_count = 0;
+            std::uint64_t tree_count = 0;
+            std::uint64_t residual_count = 0;
+            std::uint64_t raw_tree_incidences = 0;
+            std::uint64_t self_loops = 0;
+            std::uint64_t scientific_non_loops = 0;
+            std::string digest;
+        };
+
+        struct BlockDiagnostics
+        {
+            std::uint64_t virtual_incidences_checked = 0;
+            std::uint64_t self_loop_twin_index_adjustments = 0;
+            std::optional<FastVirtualTwinDiagnostic> first_adjustment;
+        };
+
+        Ownership validate_ownership(const spqr_index::IndexedSpqrTree &index)
+        {
+            if (!spqr_index::graph_profile_is_raw(index.graph_view))
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: exact SPQRI certificate reconstruction "
+                    "requires an unpartitioned raw graph profile");
+            }
+            if (index.block_input_edge_offsets.size() != index.block_count() + 1U ||
+                index.block_input_edge_local_endpoints.size() != index.block_input_edges.size())
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: SPQRI lacks the stored block-local input "
+                    "proof required for exact certificate reconstruction");
+            }
+
+            Ownership out;
+            const std::uint32_t real_count = index.real_edge_count();
+            out.block.assign(real_count, spqr_index::invalid_id);
+            out.tree.assign(real_count, spqr_index::invalid_id);
+            out.tree_node_block.assign(index.tree_node_count(), spqr_index::invalid_id);
+
+            for (std::uint32_t bi = 0; bi < index.block_count(); ++bi)
+            {
+                const auto block = index.block_at(bi);
+                require_range(block.node_begin, block.node_end, index.block_nodes.size(),
+                              "block-node range");
+                if (block.real_edge_begin > block.real_edge_end || block.real_edge_end > real_count)
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: invalid stored SPQRI block real-edge range");
+                }
+                for (std::uint32_t edge = block.real_edge_begin; edge < block.real_edge_end; ++edge)
+                {
+                    if (out.block[edge] != spqr_index::invalid_id)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI real edge has multiple block owners");
+                    }
+                    if (out.tree[edge] != spqr_index::invalid_id)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI real edge is both block-owned and SPQR-owned");
+                    }
+                    out.block[edge] = bi;
+                    ++out.block_count;
+                }
+                if (block.spqr_begin > block.spqr_end)
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: invalid stored SPQRI block/tree range");
+                }
+                for (std::uint32_t p = block.spqr_begin; p < block.spqr_end; ++p)
+                {
+                    const std::uint32_t node = index.block_tree_node_at(p);
+                    if (node >= index.tree_node_count() ||
+                        out.tree_node_block[node] != spqr_index::invalid_id)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI tree node has invalid or duplicate ownership");
+                    }
+                    out.tree_node_block[node] = bi;
+                    const auto tree_node = index.tree_node_at(node);
+                    require_range(tree_node.node_begin, tree_node.node_end,
+                                  index.tree_node_original_nodes.size(),
+                                  "tree-node original-vertex range");
+                    if (tree_node.real_edge_begin > tree_node.real_edge_end ||
+                        tree_node.virtual_edge_begin > tree_node.virtual_edge_end ||
+                        tree_node.virtual_edge_end > index.tree_node_virtual_edges.size())
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: invalid stored SPQRI skeleton ranges");
+                    }
+                    for (std::uint32_t q = tree_node.real_edge_begin; q < tree_node.real_edge_end;
+                         ++q)
+                    {
+                        const std::uint32_t edge = index.tree_node_real_edge_at(node, q);
+                        if (edge >= real_count)
+                        {
+                            throw std::runtime_error(
+                                "semantic_divergence: stored SPQRI real-edge sentinel is not an input edge");
+                        }
+                        if (out.block[edge] != spqr_index::invalid_id)
+                        {
+                            throw std::runtime_error(
+                                "semantic_divergence: stored SPQRI real edge is both block-owned and SPQR-owned");
+                        }
+                        if (out.tree[edge] != spqr_index::invalid_id)
+                        {
+                            throw std::runtime_error(
+                                "semantic_divergence: stored SPQRI real edge has duplicate SPQR ownership");
+                        }
+                        out.tree[edge] = bi;
+                        ++out.tree_count;
+                        ++out.raw_tree_incidences;
+                    }
+                }
+            }
+            for (std::uint32_t node = 0; node < index.tree_node_count(); ++node)
+            {
+                if (out.tree_node_block[node] == spqr_index::invalid_id)
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: stored SPQRI tree node is not covered by a block");
+                }
+            }
+
+            Sha256 ownership_digest;
+            ownership_digest.update_framed("bubblefinder-spqri-ownership/1.0.0");
+            ownership_digest.update_u64_be(real_count);
+            for (std::uint32_t edge = 0; edge < real_count; ++edge)
+            {
+                const auto endpoints = index.real_edge_endpoint_at(edge);
+                if (endpoints.src >= index.graph_node_count() ||
+                    endpoints.dst >= index.graph_node_count())
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: stored SPQRI real edge endpoint is out of range");
+                }
+                std::uint64_t owner_kind = 0;
+                std::uint64_t owner = 0;
+                if (out.block[edge] != spqr_index::invalid_id)
+                {
+                    owner_kind = 1;
+                    owner = out.block[edge];
+                }
+                else if (out.tree[edge] != spqr_index::invalid_id)
+                {
+                    owner_kind = 2;
+                    owner = out.tree[edge];
+                }
+                else
+                {
+                    owner_kind = 3;
+                    ++out.residual_count;
+                }
+                if (endpoints.src == endpoints.dst)
+                {
+                    ++out.self_loops;
+                }
+                else if (owner_kind == 2)
+                {
+                    ++out.scientific_non_loops;
+                }
+                ownership_digest.update_u64_be(edge);
+                ownership_digest.update_u64_be(owner_kind);
+                ownership_digest.update_u64_be(owner);
+                ownership_digest.update_u64_be(endpoints.src);
+                ownership_digest.update_u64_be(endpoints.dst);
+            }
+            out.digest = ownership_digest.finish_hex();
+            return out;
+        }
+
+        std::optional<spqr::Block> materialize_block(const spqr_index::IndexedSpqrTree &index,
+                                                     const Ownership &ownership,
+                                                     std::uint32_t block_index,
+                                                     BlockDiagnostics *diagnostics = nullptr,
+                                                     std::uint32_t sort_threads = 1u)
+        {
+            const auto stored_block = index.block_at(block_index);
+            std::vector<std::uint32_t> global_tree_nodes;
+            std::unordered_map<std::uint32_t, std::uint64_t> local_tree_node;
+            global_tree_nodes.reserve(stored_block.spqr_end - stored_block.spqr_begin);
+            for (std::uint32_t offset = stored_block.spqr_begin; offset < stored_block.spqr_end;
+                 ++offset)
+            {
+                const std::uint32_t global = index.block_tree_node_at(offset);
+                if (global >= index.tree_node_count() ||
+                    ownership.tree_node_block[global] != block_index ||
+                    !local_tree_node.emplace(global, global_tree_nodes.size()).second)
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: stored SPQRI block has invalid tree-node identity");
+                }
+                global_tree_nodes.push_back(global);
+            }
+            if (global_tree_nodes.empty())
+                return std::nullopt;
+            if (stored_block.real_edge_begin != stored_block.real_edge_end)
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: stored SPQRI mixes block-owned boundary edges with an SPQR tree");
+            }
+
+            std::unordered_map<std::uint32_t, std::uint32_t> block_local_id;
+            block_local_id.reserve(stored_block.node_end - stored_block.node_begin);
+            for (std::uint32_t offset = stored_block.node_begin; offset < stored_block.node_end;
+                 ++offset)
+            {
+                const std::uint32_t global_node = index.block_nodes[offset];
+                if (global_node >= index.graph_node_count() ||
+                    !block_local_id.emplace(global_node, offset - stored_block.node_begin).second)
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: stored SPQRI block-node mapping is not a bounded bijection");
+                }
+            }
+            const auto local_name = [&](std::uint32_t global_node)
+            {
+                const auto found = block_local_id.find(global_node);
+                if (found == block_local_id.end())
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: stored SPQRI skeleton node is absent from its block-local namespace");
+                }
+                return std::to_string(found->second);
+            };
+
+            const std::uint64_t input_begin = index.block_input_edge_offsets[block_index];
+            const std::uint64_t input_end = index.block_input_edge_offsets[block_index + 1U];
+            if (input_begin > input_end || input_end > index.block_input_edges.size())
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: invalid stored SPQRI block-input edge range");
+            }
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> input_proof;
+            input_proof.reserve(static_cast<std::size_t>(input_end - input_begin));
+            const std::uint32_t local_node_count = stored_block.node_end - stored_block.node_begin;
+            for (std::uint64_t p = input_begin; p < input_end; ++p)
+            {
+                const auto endpoints = index.block_input_edge_local_endpoints[p];
+                if (endpoints.src >= local_node_count || endpoints.dst >= local_node_count ||
+                    endpoints.src == endpoints.dst)
+                {
+                    throw std::runtime_error(
+                        "semantic_divergence: invalid stored SPQRI block-local input edge");
+                }
+                input_proof.emplace_back(std::min(endpoints.src, endpoints.dst),
+                                         std::max(endpoints.src, endpoints.dst));
+            }
+            deterministic_parallel::sort(input_proof.begin(), input_proof.end(), sort_threads,
+                                         std::less<>{});
+
+            std::unordered_map<std::uint32_t, std::uint64_t> local_real_edge;
+            std::vector<std::uint32_t> scientific_real_edges;
+            local_real_edge.reserve(input_proof.size());
+            scientific_real_edges.reserve(input_proof.size());
+            std::vector<std::uint32_t> scientific_real_edges_by_tree_node(global_tree_nodes.size(),
+                                                                          0u);
+            std::uint64_t raw_incidences = 0;
+            for (std::uint32_t global : global_tree_nodes)
+            {
+                const auto node = index.tree_node_at(global);
+                for (std::uint32_t p = node.real_edge_begin; p < node.real_edge_end; ++p)
+                {
+                    const std::uint32_t edge = index.tree_node_real_edge_at(global, p);
+                    if (edge >= ownership.tree.size() || ownership.tree[edge] != block_index)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI real edge leaves its block ownership");
+                    }
+                    const auto endpoints = index.real_edge_endpoint_at(edge);
+                    if (block_local_id.find(endpoints.src) == block_local_id.end() ||
+                        block_local_id.find(endpoints.dst) == block_local_id.end())
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI real edge leaves its block");
+                    }
+                    ++raw_incidences;
+                    if (endpoints.src == endpoints.dst)
+                        continue;
+                    const std::uint64_t local = scientific_real_edges.size();
+                    if (!local_real_edge.emplace(edge, local).second)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI real edge has duplicate local ownership");
+                    }
+                    ++scientific_real_edges_by_tree_node[static_cast<std::size_t>(
+                        local_tree_node.at(global))];
+                    scientific_real_edges.push_back(edge);
+                }
+            }
+            const auto stored_counts = index.block_tree_edge_counts(block_index);
+            if (stored_counts.first != raw_incidences || scientific_real_edges.empty() ||
+                input_proof.size() != scientific_real_edges.size())
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: stored SPQRI real-edge incidence count is inconsistent for block " +
+                    std::to_string(block_index));
+            }
+
+            spqr::Block block;
+            block.block_id = std::to_string(block_index);
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> reconstructed;
+            block.original_edges.resize(scientific_real_edges.size());
+            reconstructed.resize(scientific_real_edges.size());
+            const auto &local_real_edge_lookup = local_real_edge;
+            const auto &block_local_id_lookup = block_local_id;
+            deterministic_parallel::for_each_index(
+                scientific_real_edges.size(), sort_threads,
+                [&](std::size_t item)
+                {
+                    const std::uint32_t edge = scientific_real_edges[item];
+                    const auto endpoints = index.real_edge_endpoint_at(edge);
+                    const auto source = block_local_id_lookup.at(endpoints.src);
+                    const auto target = block_local_id_lookup.at(endpoints.dst);
+                    const std::uint64_t local = local_real_edge_lookup.at(edge);
+                    if (local != item)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: unstable local SPQRI real-edge order");
+                    }
+                    reconstructed[item] = {std::min(source, target), std::max(source, target)};
+                    block.original_edges[item] = {local, std::to_string(source),
+                                                  std::to_string(target)};
+                });
+            deterministic_parallel::sort(reconstructed.begin(), reconstructed.end(), sort_threads,
+                                         std::less<>{});
+            if (reconstructed != input_proof)
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: stored SPQRI skeleton/input edge multisets disagree");
+            }
+
+            std::unordered_map<std::uint64_t, std::uint32_t> virtual_position;
+            virtual_position.reserve(index.block_tree_edge_counts(block_index).second);
+            for (std::uint32_t global : global_tree_nodes)
+            {
+                const auto node = index.tree_node_at(global);
+                for (std::uint32_t p = node.virtual_edge_begin; p < node.virtual_edge_end; ++p)
+                {
+                    const std::uint32_t edge = virtual_edge_at(index, p);
+                    const std::uint64_t key = (static_cast<std::uint64_t>(global) << 32u) | edge;
+                    if (!virtual_position.emplace(key, p - node.virtual_edge_begin).second)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI virtual twin is ambiguous");
+                    }
+                }
+            }
+
+            block.tree_nodes.reserve(global_tree_nodes.size());
+            for (std::uint32_t global : global_tree_nodes)
+            {
+                const auto stored_node = index.tree_node_at(global);
+                spqr::TreeNode node;
+                node.backend_id = local_tree_node.at(global);
+                node.kind = node_kind(stored_node.type);
+                for (std::uint32_t p = stored_node.node_begin; p < stored_node.node_end; ++p)
+                {
+                    node.original_vertices.push_back(local_name(index.tree_node_original_nodes[p]));
+                }
+                for (std::uint32_t p = stored_node.real_edge_begin; p < stored_node.real_edge_end;
+                     ++p)
+                {
+                    const std::uint32_t edge = index.tree_node_real_edge_at(global, p);
+                    const auto endpoints = index.real_edge_endpoint_at(edge);
+                    if (endpoints.src == endpoints.dst)
+                        continue;
+                    const auto local = local_real_edge.find(edge);
+                    if (local == local_real_edge.end())
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI skeleton references an edge outside its block");
+                    }
+                    spqr::SkeletonEdge output;
+                    output.first = local_name(endpoints.src);
+                    output.second = local_name(endpoints.dst);
+                    output.original_edge_id = local->second;
+                    node.skeleton_edges.push_back(std::move(output));
+                }
+                for (std::uint32_t p = stored_node.virtual_edge_begin;
+                     p < stored_node.virtual_edge_end; ++p)
+                {
+                    const std::uint32_t edge = virtual_edge_at(index, p);
+                    const auto stored_edge = index.virtual_edge_at(edge);
+                    std::uint32_t twin_global = spqr_index::invalid_id;
+                    if (stored_edge.node1_index == global && stored_edge.node2_index != global)
+                    {
+                        twin_global = stored_edge.node2_index;
+                    }
+                    else if (stored_edge.node2_index == global && stored_edge.node1_index != global)
+                    {
+                        twin_global = stored_edge.node1_index;
+                    }
+                    else
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI virtual edge has invalid endpoint nodes");
+                    }
+                    const auto twin_local = local_tree_node.find(twin_global);
+                    if (twin_local == local_tree_node.end())
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: stored SPQRI virtual edge leaves its block");
+                    }
+                    const std::uint64_t key =
+                        (static_cast<std::uint64_t>(twin_global) << 32u) | edge;
+                    const auto twin_position = virtual_position.find(key);
+                    if (twin_position == virtual_position.end())
+                    {
+                        throw std::runtime_error("semantic_divergence: stored SPQRI virtual edge " +
+                                                 std::to_string(edge) + " in block " +
+                                                 std::to_string(block_index) + ", tree node " +
+                                                 std::to_string(global) +
+                                                 " has no reciprocal incidence in tree node " +
+                                                 std::to_string(twin_global));
+                    }
+                    const auto twin_node = index.tree_node_at(twin_global);
+                    const std::uint32_t raw_twin_real_edge_count =
+                        twin_node.real_edge_end - twin_node.real_edge_begin;
+                    const std::uint32_t scientific_twin_real_edge_count =
+                        scientific_real_edges_by_tree_node[static_cast<std::size_t>(
+                            twin_local->second)];
+                    const std::uint32_t twin_virtual_position = twin_position->second;
+                    const std::uint64_t reconstructed_twin_edge_index =
+                        static_cast<std::uint64_t>(scientific_twin_real_edge_count) +
+                        twin_virtual_position;
+                    const std::uint64_t twin_skeleton_edge_count =
+                        static_cast<std::uint64_t>(scientific_twin_real_edge_count) +
+                        twin_node.virtual_edge_end - twin_node.virtual_edge_begin;
+                    if (reconstructed_twin_edge_index >= twin_skeleton_edge_count)
+                    {
+                        throw std::runtime_error(
+                            "semantic_divergence: reconstructed SPQRI virtual twin index " +
+                            std::to_string(reconstructed_twin_edge_index) +
+                            " is out of range for block " + std::to_string(block_index) +
+                            ", tree node " + std::to_string(global) + ", virtual edge " +
+                            std::to_string(edge) + ", twin tree node " +
+                            std::to_string(twin_global) + ", twin skeleton size " +
+                            std::to_string(twin_skeleton_edge_count));
+                    }
+                    if (diagnostics != nullptr)
+                    {
+                        ++diagnostics->virtual_incidences_checked;
+                        if (raw_twin_real_edge_count != scientific_twin_real_edge_count)
+                        {
+                            ++diagnostics->self_loop_twin_index_adjustments;
+                            if (!diagnostics->first_adjustment)
+                            {
+                                diagnostics->first_adjustment = FastVirtualTwinDiagnostic{
+                                    block_index,
+                                    global,
+                                    p - stored_node.virtual_edge_begin,
+                                    edge,
+                                    twin_global,
+                                    raw_twin_real_edge_count,
+                                    scientific_twin_real_edge_count,
+                                    twin_virtual_position,
+                                    static_cast<std::uint64_t>(raw_twin_real_edge_count) +
+                                        twin_virtual_position,
+                                    reconstructed_twin_edge_index};
+                            }
+                        }
+                    }
+                    spqr::SkeletonEdge output;
+                    output.first = local_name(stored_edge.pole1);
+                    output.second = local_name(stored_edge.pole2);
+                    output.twin_node_id = twin_local->second;
+                    // Self loops are not real edges here, so the virtual index skips them
+                    output.twin_edge_index = reconstructed_twin_edge_index;
+                    node.skeleton_edges.push_back(std::move(output));
+                }
+                block.tree_nodes.push_back(std::move(node));
+            }
+            return block;
+        }
+
+        std::uint64_t block_parallel_items(const spqr_index::IndexedSpqrTree &index,
+                                           std::uint32_t block_index)
+        {
+            const std::uint64_t begin = index.block_input_edge_offsets[block_index];
+            const std::uint64_t end = index.block_input_edge_offsets[block_index + 1u];
+            if (begin > end || end > index.block_input_edges.size())
+            {
+                throw std::runtime_error(
+                    "semantic_divergence: invalid stored SPQRI block-input edge range");
+            }
+            return end - begin;
+        }
+
+        FastBlockDigest compact(const spqr::BlockCertificate &block)
+        {
+            return {block.block_id,
+                    block.original_vertex_count,
+                    block.original_edge_count,
+                    block.s_count,
+                    block.p_count,
+                    block.r_count,
+                    block.tree_edge_count,
+                    block.semantic_sha256};
+        }
+
+        spqr::BlockCertificate expand(const FastBlockDigest &block)
+        {
+            spqr::BlockCertificate result;
+            result.block_id = block.block_id;
+            result.original_vertex_count = block.original_vertex_count;
+            result.original_edge_count = block.original_edge_count;
+            result.s_count = block.s_count;
+            result.p_count = block.p_count;
+            result.r_count = block.r_count;
+            result.tree_edge_count = block.tree_edge_count;
+            result.semantic_sha256 = block.semantic_sha256;
+            return result;
+        }
+
+        std::string merkle_root(const std::vector<FastBlockDigest> &blocks)
+        {
+            std::vector<std::string> level;
+            level.reserve(blocks.size());
+            for (const auto &block : blocks)
+            {
+                Sha256 leaf;
+                leaf.update_framed("bubblefinder-spqri-merkle-leaf/1.0.0");
+                leaf.update_framed(block.block_id);
+                leaf.update_framed(block.semantic_sha256);
+                leaf.update_u64_be(block.original_vertex_count);
+                leaf.update_u64_be(block.original_edge_count);
+                leaf.update_u64_be(block.s_count);
+                leaf.update_u64_be(block.p_count);
+                leaf.update_u64_be(block.r_count);
+                leaf.update_u64_be(block.tree_edge_count);
+                level.push_back(leaf.finish_hex());
+            }
+            if (level.empty())
+            {
+                return sha256_hex("bubblefinder-spqri-merkle-empty/1.0.0");
+            }
+            while (level.size() > 1)
+            {
+                std::vector<std::string> parent;
+                parent.reserve((level.size() + 1u) / 2u);
+                for (std::size_t i = 0; i < level.size(); i += 2u)
+                {
+                    Sha256 node;
+                    node.update_framed("bubblefinder-spqri-merkle-node/1.0.0");
+                    node.update_framed(level[i]);
+                    if (i + 1u < level.size())
+                    {
+                        node.update_framed(level[i + 1u]);
+                    }
+                    else
+                    {
+                        node.update_framed("bubblefinder-spqri-merkle-no-right-child");
+                    }
+                    parent.push_back(node.finish_hex());
+                }
+                level = std::move(parent);
+            }
+            Sha256 root;
+            root.update_framed("bubblefinder-spqri-merkle-root/1.0.0");
+            root.update_u64_be(blocks.size());
+            root.update_framed(level.front());
+            return root.finish_hex();
+        }
+
+    }
+
+    spqr::Certificate canonical_certificate_from_index(const spqr_index::IndexedSpqrTree &index)
+    {
+        const Ownership ownership = validate_ownership(index);
+        std::vector<spqr::BlockCertificate> blocks;
+        blocks.reserve(index.block_count());
+        for (std::uint32_t bi = 0; bi < index.block_count(); ++bi)
+        {
+            auto block = materialize_block(index, ownership, bi);
+            if (block)
+                blocks.push_back(spqr::canonicalize_block(*block));
+        }
+        return spqr::canonicalize_block_certificates(std::move(blocks));
+    }
+
+    FastCertificate fast_certificate_from_index(const spqr_index::IndexedSpqrTree &index,
+                                                std::uint32_t threads)
+    {
+        const Ownership ownership = validate_ownership(index);
+        const std::uint32_t block_count = index.block_count();
+        std::vector<std::optional<FastBlockDigest>> slots(block_count);
+        std::vector<BlockDiagnostics> block_diagnostics(block_count);
+        const std::uint32_t requested_workers = std::max<std::uint32_t>(1u, threads);
+        std::optional<std::uint32_t> parallel_block;
+        std::uint64_t largest_block_items = 0u;
+        if (requested_workers > 1u)
+        {
+            for (std::uint32_t bi = 0; bi < block_count; ++bi)
+            {
+                const std::uint64_t items = block_parallel_items(index, bi);
+                if (items > largest_block_items)
+                {
+                    largest_block_items = items;
+                    parallel_block = bi;
+                }
+            }
+            if (largest_block_items < kIntraBlockParallelMinimumEdges)
+            {
+                parallel_block.reset();
+            }
+        }
+        if (parallel_block)
+        {
+            auto block = materialize_block(index, ownership, *parallel_block,
+                                           &block_diagnostics[*parallel_block], requested_workers);
+            if (block)
+            {
+                slots[*parallel_block] =
+                    compact(spqr::canonicalize_block(*block, requested_workers));
+            }
+        }
+
+        std::atomic<std::uint32_t> next{0};
+        std::atomic<bool> stop{false};
+        std::exception_ptr failure;
+        std::mutex failure_mutex;
+        const std::uint32_t remaining_blocks = block_count - (parallel_block ? 1u : 0u);
+        const std::uint32_t worker_count =
+            std::min<std::uint32_t>(requested_workers, remaining_blocks);
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count);
+        for (std::uint32_t worker = 0; worker < worker_count; ++worker)
+        {
+            workers.emplace_back(
+                [&]
+                {
+                    try
+                    {
+                        while (!stop.load(std::memory_order_relaxed))
+                        {
+                            const std::uint32_t bi = next.fetch_add(1u, std::memory_order_relaxed);
+                            if (bi >= block_count)
+                                break;
+                            if (parallel_block && bi == *parallel_block)
+                                continue;
+                            auto block =
+                                materialize_block(index, ownership, bi, &block_diagnostics[bi], 1u);
+                            if (block)
+                            {
+                                slots[bi] = compact(spqr::canonicalize_block(*block));
+                            }
+                        }
+                    }
+                    catch (...)
+                    {
+                        stop.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lock(failure_mutex);
+                        if (!failure)
+                            failure = std::current_exception();
+                    }
+                });
+        }
+        for (auto &worker : workers)
+            worker.join();
+        if (failure)
+            std::rethrow_exception(failure);
+
+        FastCertificate result;
+        result.raw_real_edges = index.real_edge_count();
+        result.block_owned_real_edges = ownership.block_count;
+        result.tree_owned_real_edges = ownership.tree_count;
+        result.residual_component_real_edges = ownership.residual_count;
+        result.raw_tree_incidences = ownership.raw_tree_incidences;
+        result.self_loop_real_edges = ownership.self_loops;
+        result.scientific_non_loop_real_edges = ownership.scientific_non_loops;
+        result.ownership_sha256 = ownership.digest;
+        for (const auto &diagnostic : block_diagnostics)
+        {
+            result.virtual_incidences_checked += diagnostic.virtual_incidences_checked;
+            result.self_loop_twin_index_adjustments += diagnostic.self_loop_twin_index_adjustments;
+            if (!result.first_self_loop_twin_index_adjustment && diagnostic.first_adjustment)
+            {
+                result.first_self_loop_twin_index_adjustment = diagnostic.first_adjustment;
+            }
+        }
+        for (auto &slot : slots)
+        {
+            if (slot)
+                result.blocks.push_back(std::move(*slot));
+        }
+        std::sort(result.blocks.begin(), result.blocks.end(),
+                  [](const auto &left, const auto &right)
+                  { return left.block_id < right.block_id; });
+        std::vector<spqr::BlockCertificate> legacy;
+        legacy.reserve(result.blocks.size());
+        for (const auto &block : result.blocks)
+            legacy.push_back(expand(block));
+        result.legacy_semantic_sha256 =
+            spqr::canonicalize_block_certificates(std::move(legacy)).semantic_sha256;
+        result.ordered_merkle_sha256 = merkle_root(result.blocks);
+        return result;
+    }
+
+}
+
+// Fast check of a .spqri file. Reads the index and writes a report.
+namespace bfcore::spqri_fast_verify
+{
+    namespace
+    {
+
+        constexpr std::array<unsigned char, 8> kMagic = {'B', 'F', 'S', 'Q', 'R', 'I', 1, 0};
+        constexpr std::uint32_t kVersion = 34u;
+        constexpr std::uint32_t kRuntimeMagic = 0x31544353u;
+        constexpr std::uint32_t kTableMagic = 0x314c4254u;
+
+        std::string json_string(std::string_view value)
+        {
+            std::ostringstream output;
+            output << '"';
+            for (unsigned char c : value)
+            {
+                switch (c)
+                {
+                case '"':
+                    output << "\\\"";
+                    break;
+                case '\\':
+                    output << "\\\\";
+                    break;
+                case '\n':
+                    output << "\\n";
+                    break;
+                case '\r':
+                    output << "\\r";
+                    break;
+                case '\t':
+                    output << "\\t";
+                    break;
+                default:
+                    if (c < 0x20u)
+                    {
+                        output << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                               << static_cast<unsigned>(c) << std::dec;
+                    }
+                    else
+                    {
+                        output << static_cast<char>(c);
+                    }
+                }
+            }
+            output << '"';
+            return output.str();
+        }
+
+        template <class T> T read_scalar(std::istream &input, const char *what)
+        {
+            static_assert(std::is_integral<T>::value, "integral scalar required");
+            T value{};
+            input.read(reinterpret_cast<char *>(&value), sizeof(value));
+            if (!input)
+                throw std::runtime_error(std::string("truncated ") + what);
+            return value;
+        }
+
+        std::string read_string(std::istream &input, std::uint64_t file_size, const char *what)
+        {
+            const std::uint64_t size = read_scalar<std::uint64_t>(input, what);
+            const auto position = input.tellg();
+            if (position < 0 || static_cast<std::uint64_t>(position) > file_size ||
+                size > file_size - static_cast<std::uint64_t>(position) ||
+                size > std::numeric_limits<std::size_t>::max())
+            {
+                throw std::runtime_error(std::string("invalid ") + what + " bounds");
+            }
+            std::string value(static_cast<std::size_t>(size), '\0');
+            input.read(value.data(), static_cast<std::streamsize>(value.size()));
+            if (!input)
+                throw std::runtime_error(std::string("truncated ") + what);
+            return value;
+        }
+
+        struct ContainerInspection
+        {
+            std::uint64_t file_size = 0;
+            std::uint32_t version = 0;
+            std::uint32_t runtime_version = 0;
+            std::uint64_t table_offset = 0;
+            std::uint64_t section_count = 0;
+            std::uint64_t encoded_section_bytes = 0;
+            std::uint64_t decoded_section_bytes = 0;
+            std::string format_version;
+            std::string format_url;
+            std::string graph_profile;
+        };
+
+        ContainerInspection inspect_container(const std::filesystem::path &path)
+        {
+            ContainerInspection result;
+            std::error_code error;
+            result.file_size = std::filesystem::file_size(path, error);
+            if (error)
+            {
+                throw std::runtime_error("cannot stat .spqri: " + error.message());
+            }
+            std::ifstream input(path, std::ios::in | std::ios::binary);
+            if (!input)
+                throw std::runtime_error("cannot open .spqri container");
+            std::array<unsigned char, 8> magic{};
+            input.read(reinterpret_cast<char *>(magic.data()), magic.size());
+            if (!input || magic != kMagic)
+            {
+                throw std::runtime_error("invalid BFSQRI magic");
+            }
+            result.version = read_scalar<std::uint32_t>(input, "BFSQRI version");
+            if (result.version != kVersion)
+            {
+                throw std::runtime_error("unsupported BFSQRI version");
+            }
+            result.format_version = read_string(input, result.file_size, "format version");
+            result.format_url = read_string(input, result.file_size, "format URL");
+            result.graph_profile = read_string(input, result.file_size, "graph profile");
+            if (read_scalar<std::uint32_t>(input, "runtime magic") != kRuntimeMagic)
+            {
+                throw std::runtime_error("invalid BFSQRI runtime magic");
+            }
+            result.runtime_version = read_scalar<std::uint32_t>(input, "runtime version");
+            if (result.runtime_version != 2u)
+            {
+                throw std::runtime_error("unsupported BFSQRI runtime version");
+            }
+            (void)read_scalar<std::uint64_t>(input, "runtime flags");
+            result.table_offset = read_scalar<std::uint64_t>(input, "section table offset");
+            const auto header_end_position = input.tellg();
+            if (header_end_position < 0)
+            {
+                throw std::runtime_error("cannot determine BFSQRI header bounds");
+            }
+            const std::uint64_t header_end = static_cast<std::uint64_t>(header_end_position);
+            constexpr std::uint64_t table_header_size = 16u;
+            constexpr std::uint64_t entry_size = 40u;
+            if (result.table_offset < header_end || result.table_offset > result.file_size ||
+                result.file_size - result.table_offset < table_header_size ||
+                result.table_offset >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            {
+                throw std::runtime_error("invalid BFSQRI section-table bounds");
+            }
+            input.seekg(static_cast<std::streamoff>(result.table_offset));
+            if (!input || read_scalar<std::uint32_t>(input, "table magic") != kTableMagic ||
+                read_scalar<std::uint32_t>(input, "table version") != 1u)
+            {
+                throw std::runtime_error("invalid BFSQRI section table");
+            }
+            result.section_count = read_scalar<std::uint64_t>(input, "section count");
+            const std::uint64_t table_payload =
+                result.file_size - result.table_offset - table_header_size;
+            if (result.section_count > table_payload / entry_size ||
+                result.section_count * entry_size != table_payload)
+            {
+                throw std::runtime_error("BFSQRI section table has invalid size or trailing bytes");
+            }
+            std::set<std::uint32_t> ids;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+            ranges.reserve(static_cast<std::size_t>(result.section_count));
+            for (std::uint64_t i = 0; i < result.section_count; ++i)
+            {
+                const std::uint32_t id = read_scalar<std::uint32_t>(input, "section id");
+                const std::uint8_t codec = read_scalar<std::uint8_t>(input, "section codec");
+                (void)read_scalar<std::uint8_t>(input, "section flags");
+                (void)read_scalar<std::uint16_t>(input, "section reserved");
+                const std::uint64_t offset = read_scalar<std::uint64_t>(input, "section offset");
+                const std::uint64_t encoded =
+                    read_scalar<std::uint64_t>(input, "section encoded size");
+                const std::uint64_t decoded =
+                    read_scalar<std::uint64_t>(input, "section decoded size");
+                (void)read_scalar<std::uint64_t>(input, "section checksum");
+                if (id == 0u || !ids.insert(id).second || codec > 2u || offset < header_end ||
+                    offset > result.table_offset || encoded > result.table_offset - offset ||
+                    (codec == 0u && encoded != decoded))
+                {
+                    throw std::runtime_error("invalid, duplicate, or out-of-bounds BFSQRI section");
+                }
+                if (encoded >
+                        std::numeric_limits<std::uint64_t>::max() - result.encoded_section_bytes ||
+                    decoded >
+                        std::numeric_limits<std::uint64_t>::max() - result.decoded_section_bytes)
+                {
+                    throw std::runtime_error("BFSQRI section byte count overflow");
+                }
+                result.encoded_section_bytes += encoded;
+                result.decoded_section_bytes += decoded;
+                ranges.emplace_back(offset, offset + encoded);
+            }
+            std::sort(ranges.begin(), ranges.end());
+            for (std::size_t i = 1; i < ranges.size(); ++i)
+            {
+                if (ranges[i].first < ranges[i - 1u].second)
+                {
+                    throw std::runtime_error("overlapping BFSQRI sections");
+                }
+            }
+            return result;
+        }
+
+        std::string graph_node_name(const spqr_index::IndexedSpqrTree &index, std::uint32_t node)
+        {
+            if (node >= index.graph_node_count())
+            {
+                throw std::runtime_error("graph-node ordinal is out of range");
+            }
+            if (index.has_compact_numeric_graph_node_names() &&
+                index.certificate_numeric_graph_node_name_valid(node))
+            {
+                const std::uint64_t value = index.graph_node_numeric_name_at(node);
+                return index.uses_oriented_numeric_graph_node_names()
+                           ? spqr_index::IndexedSpqrTree::oriented_numeric_graph_node_name(value)
+                           : std::to_string(value);
+            }
+            const auto sparse = std::lower_bound(
+                index.graph_node_string_names.begin(), index.graph_node_string_names.end(), node,
+                [](const auto &item, std::uint32_t value) { return item.first < value; });
+            if (sparse != index.graph_node_string_names.end() && sparse->first == node)
+            {
+                return sparse->second;
+            }
+            if (node < index.node_names.size())
+                return index.name(index.node_names[node]);
+            throw std::runtime_error("SPQRI graph-node name proof is incomplete");
+        }
+
+        struct IndexSummary
+        {
+            std::string graph_profile;
+            std::uint64_t graph_nodes = 0;
+            std::uint64_t graph_edges = 0;
+            std::uint64_t components = 0;
+            std::uint64_t blocks = 0;
+            std::uint64_t tree_nodes = 0;
+            std::uint64_t virtual_edges = 0;
+            std::uint64_t real_edges = 0;
+            std::uint64_t graph_self_loops = 0;
+            std::string node_names_sha256;
+            std::string graph_incidence_sha256;
+            spqri_certificate::FastCertificate certificate;
+        };
+
+        IndexSummary summarize_index(const std::filesystem::path &path, std::uint32_t threads)
+        {
+            spqr_index::LoadOptions options;
+            options.skip_graph_node_degrees = true;
+            options.skip_macro_tree_cache = true;
+            options.load_graph_components = true;
+            options.strict_linear_direct = true;
+            auto index = spqr_index::IndexedSpqrTree::load_binary(path.string(), options);
+            IndexSummary result;
+            result.graph_profile = spqr_index::canonical_graph_profile(index.graph_view);
+            result.graph_nodes = index.graph_node_count();
+            result.graph_edges = index.graph_edge_count();
+            result.components = index.component_count();
+            result.blocks = index.block_count();
+            result.tree_nodes = index.tree_node_count();
+            result.virtual_edges = index.virtual_edge_count();
+            result.real_edges = index.real_edge_count();
+            if (index.graph_edges.size() != result.graph_edges)
+            {
+                throw std::runtime_error("SPQRI graph-edge table is absent or has the wrong count");
+            }
+
+            Sha256 names;
+            names.update_framed("bubblefinder-spqri-node-order/1.0.0");
+            names.update_u64_be(result.graph_nodes);
+            for (std::uint32_t node = 0; node < result.graph_nodes; ++node)
+            {
+                names.update_framed(graph_node_name(index, node));
+            }
+            result.node_names_sha256 = names.finish_hex();
+
+            Sha256 graph;
+            graph.update_framed("bubblefinder-spqri-graph-incidence/1.0.0");
+            graph.update_u64_be(result.graph_nodes);
+            graph.update_u64_be(result.graph_edges);
+            for (std::size_t edge = 0; edge < index.graph_edges.size(); ++edge)
+            {
+                const auto endpoints = index.graph_edges[edge];
+                if (endpoints.src >= result.graph_nodes || endpoints.dst >= result.graph_nodes)
+                {
+                    throw std::runtime_error("SPQRI graph edge endpoint is out of range");
+                }
+                if (endpoints.src == endpoints.dst)
+                    ++result.graph_self_loops;
+                graph.update_u64_be(edge);
+                graph.update_u64_be(endpoints.src);
+                graph.update_u64_be(endpoints.dst);
+                graph.update_u64_be(edge < index.graph_edge_type_pairs.size()
+                                        ? index.graph_edge_type_pairs[edge]
+                                        : 0u);
+                graph.update_u64_be(edge < index.graph_edge_multi_flags.size()
+                                        ? index.graph_edge_multi_flags[edge]
+                                        : 0u);
+            }
+            result.graph_incidence_sha256 = graph.finish_hex();
+            result.certificate = spqri_certificate::fast_certificate_from_index(index, threads);
+            return result;
+        }
+
+        struct CliOptions
+        {
+            std::filesystem::path gfa;
+            std::filesystem::path spqri;
+            std::filesystem::path output;
+            std::filesystem::path temp_parent;
+            std::string source_sha256;
+            std::uint32_t threads = 1;
+            std::size_t max_differences = 8;
+        };
+
+        std::uint64_t parse_u64(std::string_view value, const char *what)
+        {
+            std::uint64_t result = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+            if (value.empty() || parsed.ec != std::errc() ||
+                parsed.ptr != value.data() + value.size())
+            {
+                throw std::runtime_error(std::string("invalid ") + what);
+            }
+            return result;
+        }
+
+        bool valid_sha256(std::string_view value)
+        {
+            return value.size() == 64u &&
+                   std::all_of(value.begin(), value.end(), [](unsigned char c)
+                               { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+        }
+
+        void usage()
+        {
+            std::cout << "Usage: BubbleFinder spqri-verify-fast -g SOURCE.gfa "
+                         "-i INDEX.spqri -o RESULT.json --source-sha256 HEX "
+                         "[-j THREADS] [--tmp-dir DIR] [--max-differences N]\n"
+                      << "Recomputes the direct decomposition, validates the stored container "
+                         "and compares exact per-block canonical SHA-256/Merkle summaries.\n";
+        }
+
+        CliOptions parse_options(int argc, char **argv, bool &help)
+        {
+            CliOptions options;
+            help = false;
+            for (int i = 2; i < argc; ++i)
+            {
+                const std::string option = argv[i] == nullptr ? "" : argv[i];
+                auto value = [&](const char *what) -> std::string
+                {
+                    if (++i >= argc || argv[i] == nullptr)
+                    {
+                        throw std::runtime_error(std::string("missing ") + what);
+                    }
+                    return argv[i];
+                };
+                if (option == "-h" || option == "--help")
+                {
+                    help = true;
+                }
+                else if (option == "-g" || option == "--gfa")
+                {
+                    options.gfa = value("GFA path");
+                }
+                else if (option == "-i" || option == "--spqri")
+                {
+                    options.spqri = value("SPQRI path");
+                }
+                else if (option == "-o" || option == "--output")
+                {
+                    options.output = value("output path");
+                }
+                else if (option == "--source-sha256")
+                {
+                    options.source_sha256 = value("source SHA-256");
+                }
+                else if (option == "-j" || option == "--threads")
+                {
+                    const auto parsed = parse_u64(value("thread count"), "thread count");
+                    if (parsed == 0 || parsed > 256u)
+                    {
+                        throw std::runtime_error("thread count must be in [1, 256]");
+                    }
+                    options.threads = static_cast<std::uint32_t>(parsed);
+                }
+                else if (option == "--tmp-dir")
+                {
+                    options.temp_parent = value("temporary directory");
+                }
+                else if (option == "--max-differences")
+                {
+                    const auto parsed =
+                        parse_u64(value("maximum difference count"), "maximum difference count");
+                    if (parsed > 1024u)
+                    {
+                        throw std::runtime_error("maximum difference count must be at most 1024");
+                    }
+                    options.max_differences = static_cast<std::size_t>(parsed);
+                }
+                else
+                {
+                    throw std::runtime_error("spqri-verify-fast does not recognize option: " +
+                                             option);
+                }
+            }
+            return options;
+        }
+
+        void write_all(int fd, std::string_view bytes)
+        {
+            while (!bytes.empty())
+            {
+                const ssize_t written = ::write(fd, bytes.data(), bytes.size());
+                if (written < 0)
+                {
+                    if (errno == EINTR)
+                        continue;
+                    throw std::runtime_error("cannot write verification report: " +
+                                             std::string(std::strerror(errno)));
+                }
+                bytes.remove_prefix(static_cast<std::size_t>(written));
+            }
+        }
+
+        void publish_json(const std::filesystem::path &output, std::string_view json)
+        {
+            if (output.empty())
+                throw std::runtime_error("missing result JSON path");
+            std::filesystem::path parent = output.parent_path();
+            if (parent.empty())
+                parent = ".";
+            std::string temporary = output.string() + ".tmp." + std::to_string(::getpid());
+            const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                                  S_IRUSR | S_IWUSR);
+            if (fd < 0)
+            {
+                throw std::runtime_error("cannot create verification report temporary: " +
+                                         std::string(std::strerror(errno)));
+            }
+            try
+            {
+                write_all(fd, json);
+                if (::fsync(fd) != 0)
+                {
+                    throw std::runtime_error("cannot fsync verification report");
+                }
+                if (::close(fd) != 0)
+                {
+                    throw std::runtime_error("cannot close verification report");
+                }
+                if (::link(temporary.c_str(), output.c_str()) != 0)
+                {
+                    throw std::runtime_error(
+                        "cannot publish verification report without replacement: " +
+                        std::string(std::strerror(errno)));
+                }
+                ::unlink(temporary.c_str());
+                const int parent_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (parent_fd < 0 || ::fsync(parent_fd) != 0)
+                {
+                    if (parent_fd >= 0)
+                        ::close(parent_fd);
+                    throw std::runtime_error("cannot fsync verification report directory");
+                }
+                ::close(parent_fd);
+            }
+            catch (...)
+            {
+                ::close(fd);
+                ::unlink(temporary.c_str());
+                throw;
+            }
+        }
+
+        class TempDirectory
+        {
+          public:
+            explicit TempDirectory(const std::filesystem::path &parent)
+            {
+                std::filesystem::create_directories(parent);
+                std::string pattern = (parent / ".spqri-verify-fast.XXXXXX").string();
+                std::vector<char> bytes(pattern.begin(), pattern.end());
+                bytes.push_back('\0');
+                char *created = ::mkdtemp(bytes.data());
+                if (created == nullptr)
+                {
+                    throw std::runtime_error("cannot create private verification directory: " +
+                                             std::string(std::strerror(errno)));
+                }
+                path_ = created;
+            }
+            ~TempDirectory()
+            {
+                std::error_code ignored;
+                std::filesystem::remove_all(path_, ignored);
+            }
+            const std::filesystem::path &path() const { return path_; }
+
+          private:
+            std::filesystem::path path_;
+        };
+
+        void run_child(const std::vector<std::string> &arguments)
+        {
+            std::vector<char *> argv;
+            argv.reserve(arguments.size() + 1u);
+            for (const auto &argument : arguments)
+            {
+                argv.push_back(const_cast<char *>(argument.c_str()));
+            }
+            argv.push_back(nullptr);
+            const pid_t child = ::fork();
+            if (child < 0)
+                throw std::runtime_error("cannot fork direct verifier");
+            if (child == 0)
+            {
+                ::execvp(argv[0], argv.data());
+                _exit(127);
+            }
+            int status = 0;
+            while (::waitpid(child, &status, 0) < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                throw std::runtime_error("cannot wait for direct verifier");
+            }
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            {
+                throw std::runtime_error("direct GFA decomposition failed with child status " +
+                                         std::to_string(status));
+            }
+        }
+
+        bool same_counts(const IndexSummary &left, const IndexSummary &right)
+        {
+            return std::tie(
+                       left.graph_nodes, left.graph_edges, left.components, left.blocks,
+                       left.tree_nodes, left.virtual_edges, left.real_edges, left.graph_self_loops,
+                       left.certificate.raw_real_edges, left.certificate.block_owned_real_edges,
+                       left.certificate.tree_owned_real_edges,
+                       left.certificate.residual_component_real_edges,
+                       left.certificate.raw_tree_incidences, left.certificate.self_loop_real_edges,
+                       left.certificate.scientific_non_loop_real_edges) ==
+                   std::tie(right.graph_nodes, right.graph_edges, right.components, right.blocks,
+                            right.tree_nodes, right.virtual_edges, right.real_edges,
+                            right.graph_self_loops, right.certificate.raw_real_edges,
+                            right.certificate.block_owned_real_edges,
+                            right.certificate.tree_owned_real_edges,
+                            right.certificate.residual_component_real_edges,
+                            right.certificate.raw_tree_incidences,
+                            right.certificate.self_loop_real_edges,
+                            right.certificate.scientific_non_loop_real_edges);
+        }
+
+        bool same_block(const spqri_certificate::FastBlockDigest &left,
+                        const spqri_certificate::FastBlockDigest &right)
+        {
+            return std::tie(left.block_id, left.original_vertex_count, left.original_edge_count,
+                            left.s_count, left.p_count, left.r_count, left.tree_edge_count,
+                            left.semantic_sha256) ==
+                   std::tie(right.block_id, right.original_vertex_count, right.original_edge_count,
+                            right.s_count, right.p_count, right.r_count, right.tree_edge_count,
+                            right.semantic_sha256);
+        }
+
+        std::vector<std::string> first_differences(const IndexSummary &direct,
+                                                   const IndexSummary &reload, std::size_t limit)
+        {
+            std::vector<std::string> result;
+            const auto append = [&](std::string value)
+            {
+                if (result.size() < limit)
+                    result.push_back(std::move(value));
+            };
+            if (direct.graph_profile != reload.graph_profile)
+                append("graph_profile");
+            if (!same_counts(direct, reload))
+                append("counts");
+            if (direct.node_names_sha256 != reload.node_names_sha256)
+                append("node_names_sha256");
+            if (direct.graph_incidence_sha256 != reload.graph_incidence_sha256)
+                append("graph_incidence_sha256");
+            if (direct.certificate.ownership_sha256 != reload.certificate.ownership_sha256)
+                append("ownership_sha256");
+            if (direct.certificate.legacy_semantic_sha256 !=
+                reload.certificate.legacy_semantic_sha256)
+                append("legacy_semantic_sha256");
+            if (direct.certificate.ordered_merkle_sha256 !=
+                reload.certificate.ordered_merkle_sha256)
+                append("ordered_merkle_sha256");
+            std::size_t i = 0;
+            std::size_t j = 0;
+            const auto &a = direct.certificate.blocks;
+            const auto &b = reload.certificate.blocks;
+            while (result.size() < limit && (i < a.size() || j < b.size()))
+            {
+                if (i == a.size())
+                {
+                    append("block_missing_direct:" + b[j++].block_id);
+                }
+                else if (j == b.size())
+                {
+                    append("block_missing_reload:" + a[i++].block_id);
+                }
+                else if (a[i].block_id < b[j].block_id)
+                {
+                    append("block_missing_reload:" + a[i++].block_id);
+                }
+                else if (b[j].block_id < a[i].block_id)
+                {
+                    append("block_missing_direct:" + b[j++].block_id);
+                }
+                else
+                {
+                    if (!same_block(a[i], b[j]))
+                    {
+                        append("block_mismatch:" + a[i].block_id);
+                    }
+                    ++i;
+                    ++j;
+                }
+            }
+            return result;
+        }
+
+        void write_container_json(std::ostream &out, const ContainerInspection &container)
+        {
+            out << "{\"magic_hex\":\"4246535152490100\",\"version\":" << container.version
+                << ",\"runtime_version\":" << container.runtime_version
+                << ",\"file_size_bytes\":" << container.file_size
+                << ",\"table_offset\":" << container.table_offset
+                << ",\"section_count\":" << container.section_count
+                << ",\"encoded_section_bytes\":" << container.encoded_section_bytes
+                << ",\"decoded_section_bytes\":" << container.decoded_section_bytes
+                << ",\"format_version\":" << json_string(container.format_version)
+                << ",\"graph_profile\":" << json_string(container.graph_profile) << '}';
+        }
+
+        void write_summary_json(std::ostream &out, const IndexSummary &summary)
+        {
+            out << "{\"graph_profile\":" << json_string(summary.graph_profile)
+                << ",\"counts\":{\"graph_nodes\":" << summary.graph_nodes
+                << ",\"graph_edges\":" << summary.graph_edges
+                << ",\"components\":" << summary.components << ",\"blocks\":" << summary.blocks
+                << ",\"certified_blocks\":" << summary.certificate.blocks.size()
+                << ",\"tree_nodes\":" << summary.tree_nodes
+                << ",\"virtual_edges\":" << summary.virtual_edges
+                << ",\"real_edges\":" << summary.real_edges
+                << ",\"graph_self_loops\":" << summary.graph_self_loops
+                << ",\"block_owned_real_edges\":" << summary.certificate.block_owned_real_edges
+                << ",\"tree_owned_real_edges\":" << summary.certificate.tree_owned_real_edges
+                << ",\"residual_component_real_edges\":"
+                << summary.certificate.residual_component_real_edges
+                << ",\"raw_tree_incidences\":" << summary.certificate.raw_tree_incidences
+                << ",\"self_loop_real_edges\":" << summary.certificate.self_loop_real_edges
+                << ",\"scientific_non_loop_real_edges\":"
+                << summary.certificate.scientific_non_loop_real_edges
+                << "},\"structural_diagnostics\":{\"virtual_incidences_checked\":"
+                << summary.certificate.virtual_incidences_checked
+                << ",\"self_loop_twin_index_adjustments\":"
+                << summary.certificate.self_loop_twin_index_adjustments
+                << ",\"first_self_loop_twin_index_adjustment\":";
+            if (summary.certificate.first_self_loop_twin_index_adjustment)
+            {
+                const auto &diagnostic = *summary.certificate.first_self_loop_twin_index_adjustment;
+                out << "{\"block_index\":" << diagnostic.block_index
+                    << ",\"tree_node_index\":" << diagnostic.tree_node_index
+                    << ",\"tree_virtual_position\":" << diagnostic.tree_virtual_position
+                    << ",\"virtual_edge_index\":" << diagnostic.virtual_edge_index
+                    << ",\"twin_tree_node_index\":" << diagnostic.twin_tree_node_index
+                    << ",\"raw_twin_real_edge_count\":" << diagnostic.raw_twin_real_edge_count
+                    << ",\"scientific_twin_real_edge_count\":"
+                    << diagnostic.scientific_twin_real_edge_count
+                    << ",\"twin_virtual_position\":" << diagnostic.twin_virtual_position
+                    << ",\"legacy_raw_twin_edge_index\":" << diagnostic.legacy_raw_twin_edge_index
+                    << ",\"reconstructed_twin_edge_index\":"
+                    << diagnostic.reconstructed_twin_edge_index << '}';
+            }
+            else
+            {
+                out << "null";
+            }
+            out << "},\"digests\":{\"node_names_sha256\":" << json_string(summary.node_names_sha256)
+                << ",\"graph_incidence_sha256\":" << json_string(summary.graph_incidence_sha256)
+                << ",\"ownership_sha256\":" << json_string(summary.certificate.ownership_sha256)
+                << ",\"legacy_semantic_sha256\":"
+                << json_string(summary.certificate.legacy_semantic_sha256)
+                << ",\"ordered_merkle_sha256\":"
+                << json_string(summary.certificate.ordered_merkle_sha256) << "}}";
+        }
+
+        std::string make_report(const CliOptions &options, std::string_view actual_source_sha,
+                                const ContainerInspection &direct_container,
+                                const ContainerInspection &reload_container,
+                                const IndexSummary &direct, const IndexSummary &reload)
+        {
+            const bool profile_equal = direct.graph_profile == reload.graph_profile;
+            const bool counts_equal = same_counts(direct, reload);
+            const bool names_equal = direct.node_names_sha256 == reload.node_names_sha256;
+            const bool graph_equal = direct.graph_incidence_sha256 == reload.graph_incidence_sha256;
+            const bool ownership_equal =
+                direct.certificate.ownership_sha256 == reload.certificate.ownership_sha256;
+            const bool legacy_equal = direct.certificate.legacy_semantic_sha256 ==
+                                      reload.certificate.legacy_semantic_sha256;
+            const bool merkle_equal = direct.certificate.ordered_merkle_sha256 ==
+                                      reload.certificate.ordered_merkle_sha256;
+            const auto differences = first_differences(direct, reload, options.max_differences);
+            const bool equal = profile_equal && counts_equal && names_equal && graph_equal &&
+                               ownership_equal && legacy_equal && merkle_equal &&
+                               differences.empty();
+            std::ostringstream out;
+            out << "{\"schema\":\"bubblefinder-spqri-fast-verification/1.0.0\","
+                   "\"report_version\":\"1\",\"completed\":true,"
+                   "\"verdict\":"
+                << json_string(equal ? "equal" : "different")
+                << ",\"exact_scientific_contract\":true,"
+                   "\"ordered_non_commutative_merkle\":true,"
+                   "\"source\":{\"gfa\":"
+                << json_string(options.gfa.string())
+                << ",\"spqri\":" << json_string(options.spqri.string())
+                << ",\"expected_sha256\":" << json_string(options.source_sha256)
+                << ",\"actual_sha256\":" << json_string(actual_source_sha)
+                << ",\"sha256_equal\":true},\"threads\":" << options.threads
+                << ",\"containers\":{\"direct\":";
+            write_container_json(out, direct_container);
+            out << ",\"reload\":";
+            write_container_json(out, reload_container);
+            out << "},\"direct\":";
+            write_summary_json(out, direct);
+            out << ",\"reload\":";
+            write_summary_json(out, reload);
+            out << ",\"comparison\":{\"graph_profile_equal\":" << (profile_equal ? "true" : "false")
+                << ",\"counts_equal\":" << (counts_equal ? "true" : "false")
+                << ",\"node_names_equal\":" << (names_equal ? "true" : "false")
+                << ",\"graph_incidence_equal\":" << (graph_equal ? "true" : "false")
+                << ",\"ownership_equal\":" << (ownership_equal ? "true" : "false")
+                << ",\"legacy_certificate_equal\":" << (legacy_equal ? "true" : "false")
+                << ",\"ordered_merkle_equal\":" << (merkle_equal ? "true" : "false")
+                << "},\"first_differences\":[";
+            for (std::size_t i = 0; i < differences.size(); ++i)
+            {
+                if (i != 0)
+                    out << ',';
+                out << json_string(differences[i]);
+            }
+            out << "]}\n";
+            return out.str();
+        }
+
+        class SummaryStageError : public std::runtime_error
+        {
+          public:
+            SummaryStageError(std::string role, std::filesystem::path path, std::string cause)
+                : std::runtime_error("cannot summarize " + role + " SPQRI: " + cause),
+                  role_(std::move(role)), path_(std::move(path)), cause_(std::move(cause))
+            {
+            }
+            const std::string &role() const noexcept { return role_; }
+            const std::filesystem::path &path() const noexcept { return path_; }
+            const std::string &cause() const noexcept { return cause_; }
+
+          private:
+            std::string role_;
+            std::filesystem::path path_;
+            std::string cause_;
+        };
+
+        IndexSummary summarize_index_for_role(const std::filesystem::path &path,
+                                              std::uint32_t threads, const char *role)
+        {
+            try
+            {
+                return summarize_index(path, threads);
+            }
+            catch (const std::exception &error)
+            {
+                throw SummaryStageError(role, path, error.what());
+            }
+        }
+
+        std::string failure_report(const std::exception &error)
+        {
+            std::ostringstream out;
+            out << "{\"schema\":\"bubblefinder-spqri-fast-verification/1.0.0\","
+                   "\"report_version\":\"1\",\"completed\":false,"
+                   "\"verdict\":\"error\",\"error\":"
+                << json_string(error.what()) << ",\"diagnostic\":";
+            if (const auto *stage = dynamic_cast<const SummaryStageError *>(&error))
+            {
+                out << "{\"stage\":\"semantic_summary\",\"container_role\":"
+                    << json_string(stage->role())
+                    << ",\"path\":" << json_string(stage->path().string())
+                    << ",\"cause\":" << json_string(stage->cause()) << '}';
+            }
+            else
+            {
+                out << "{\"stage\":\"setup_creation_or_publication\","
+                       "\"container_role\":null,\"path\":null,\"cause\":"
+                    << json_string(error.what()) << '}';
+            }
+            out << "}\n";
+            return out.str();
+        }
+
+        int run(const CliOptions &options, const char *executable)
+        {
+            if (options.gfa.empty() || options.spqri.empty() || options.output.empty() ||
+                !valid_sha256(options.source_sha256))
+            {
+                throw std::runtime_error(
+                    "spqri-verify-fast requires GFA, SPQRI, output and lowercase source SHA-256");
+            }
+            if (std::filesystem::exists(options.output))
+            {
+                throw std::runtime_error("spqri-verify-fast refuses to replace its result JSON");
+            }
+            if (spqr_partition_index::is_partitioned(options.spqri.string()))
+            {
+                throw std::runtime_error(
+                    "partitioned .spqri is outside the exact unpartitioned certificate contract");
+            }
+            const std::string actual_source_sha = sha256_file_hex(options.gfa);
+            if (actual_source_sha != options.source_sha256)
+            {
+                throw std::runtime_error("source SHA-256 mismatch: expected " +
+                                         options.source_sha256 + ", observed " + actual_source_sha);
+            }
+            const ContainerInspection reload_container = inspect_container(options.spqri);
+
+            std::filesystem::path temp_parent = options.temp_parent;
+            if (temp_parent.empty())
+            {
+                temp_parent = options.output.parent_path();
+                if (temp_parent.empty())
+                    temp_parent = ".";
+            }
+            TempDirectory temporary(temp_parent);
+            const auto direct_path = temporary.path() / "direct.spqri";
+            const auto sidecar_path = temporary.path() / "direct.live.json";
+            run_child({executable == nullptr ? "BubbleFinder" : executable, "spqri-create", "-g",
+                       options.gfa.string(), "-o", direct_path.string(), "-j",
+                       std::to_string(options.threads), "--progress-sidecar", sidecar_path.string(),
+                       "--watchdog-mode", "pilot", "--watchdog-ceiling-seconds", "259200",
+                       "--source-sha256", options.source_sha256});
+            const ContainerInspection direct_container = inspect_container(direct_path);
+
+            // Each call loads and frees one index, so both are never in memory at once
+            const IndexSummary direct =
+                summarize_index_for_role(direct_path, options.threads, "direct");
+            const IndexSummary reload =
+                summarize_index_for_role(options.spqri, options.threads, "reload");
+            const std::string report = make_report(options, actual_source_sha, direct_container,
+                                                   reload_container, direct, reload);
+            const bool equal = report.find("\"verdict\":\"equal\"") != std::string::npos;
+            publish_json(options.output, report);
+            return equal ? 0 : 2;
+        }
+
+    }
+
+    int maybe_run_cli(int argc, char **argv)
+    {
+        if (argc < 2 || argv[1] == nullptr || std::strcmp(argv[1], "spqri-verify-fast") != 0)
+        {
+            return -1;
+        }
+        CliOptions options;
+        try
+        {
+            bool help = false;
+            options = parse_options(argc, argv, help);
+            if (help)
+            {
+                usage();
+                return 0;
+            }
+            return run(options, argc > 0 ? argv[0] : nullptr);
+        }
+        catch (const std::exception &error)
+        {
+            if (!options.output.empty() && !std::filesystem::exists(options.output))
+            {
+                try
+                {
+                    publish_json(options.output, failure_report(error));
+                }
+                catch (const std::exception &publication_error)
+                {
+                    std::cerr << "spqri-verify-fast report error: " << publication_error.what()
+                              << '\n';
+                }
+            }
+            std::cerr << "spqri-verify-fast: " << error.what() << '\n';
+            return 2;
         }
     }
 

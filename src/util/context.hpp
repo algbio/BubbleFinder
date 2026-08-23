@@ -42,12 +42,17 @@ struct InputHaplotypeStep
 
 struct InputHaplotypePath
 {
+    char kind = 'P';
+    std::uint64_t input_ordinal = 0;
     std::string name;
     std::string sample;
     std::string locus;
+    std::string metadata;
     std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
     std::uint8_t sense = 0;
+    std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t step_begin = 0;
     std::uint64_t step_end = 0;
 };

@@ -48,6 +48,91 @@ struct IndexedU64
     std::size_t input_index = 0;
 };
 
+class FlatU64Set
+{
+public:
+    void reserve(std::size_t expected)
+    {
+        if (expected == 0u) return;
+        if (expected > (std::numeric_limits<std::size_t>::max() - 6u) / 10u) {
+            throw std::overflow_error("numeric snarl-pair set is too large");
+        }
+        const std::size_t needed = (expected * 10u + 6u) / 7u;
+        std::size_t capacity = 16u;
+        while (capacity < needed) {
+            if (capacity > (std::numeric_limits<std::size_t>::max() >> 1u)) {
+                throw std::overflow_error("numeric snarl-pair set is too large");
+            }
+            capacity <<= 1u;
+        }
+        rehash(capacity);
+    }
+
+    bool insert(std::uint64_t key)
+    {
+        if (keys_.empty()) rehash(16u);
+        if (size_ + 1u > keys_.size() * 7u / 10u) rehash(keys_.size() << 1u);
+        std::size_t slot = hash(key) & (keys_.size() - 1u);
+        while (occupied(slot)) {
+            if (keys_[slot] == key) return false;
+            slot = (slot + 1u) & (keys_.size() - 1u);
+        }
+        keys_[slot] = key;
+        set_occupied(slot);
+        ++size_;
+        return true;
+    }
+
+    void release()
+    {
+        std::vector<std::uint64_t>().swap(keys_);
+        std::vector<std::uint64_t>().swap(occupied_);
+        size_ = 0;
+    }
+
+private:
+    static std::size_t hash(std::uint64_t value) noexcept
+    {
+        value += 0x9e3779b97f4a7c15ULL;
+        value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+        value = (value ^ (value >> 27u)) * 0x94d049bb133111ebULL;
+        value ^= value >> 31u;
+        return static_cast<std::size_t>(value);
+    }
+
+    bool occupied(std::size_t slot) const noexcept
+    {
+        return (occupied_[slot >> 6u] & (std::uint64_t{1} << (slot & 63u))) != 0u;
+    }
+    void set_occupied(std::size_t slot) noexcept
+    {
+        occupied_[slot >> 6u] |= std::uint64_t{1} << (slot & 63u);
+    }
+
+    void rehash(std::size_t capacity)
+    {
+        std::vector<std::uint64_t> old_keys = std::move(keys_);
+        std::vector<std::uint64_t> old_occupied = std::move(occupied_);
+        keys_.assign(capacity, 0u);
+        occupied_.assign((capacity + 63u) / 64u, 0u);
+        const std::size_t old_size = size_;
+        size_ = 0u;
+        for (std::size_t slot = 0; slot < old_keys.size(); ++slot) {
+            if ((old_occupied[slot >> 6u] &
+                 (std::uint64_t{1} << (slot & 63u))) != 0u) {
+                insert(old_keys[slot]);
+            }
+        }
+        if (size_ != old_size) {
+            throw std::runtime_error("numeric snarl-pair rehash lost an entry");
+        }
+    }
+
+    std::vector<std::uint64_t> keys_;
+    std::vector<std::uint64_t> occupied_;
+    std::size_t size_ = 0u;
+};
+
 // Keep the input position with each key, so no binary search per edge later
 bool markRepeatedU64Keys(std::vector<IndexedU64>& values,
                          std::vector<std::uint8_t>& repeated,
@@ -552,10 +637,21 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
     } else {
         C.node2name.reserve(node_storage_size);
     }
+    C.nodeBpLengthsByIndex.resize(node_storage_size, 0);
     spqr_compat::node first = C.G.newNodes(bg.n_nodes);
     for (uint32_t i = 0; i < bg.n_nodes; ++i) {
         spqr_compat::node v(first.index() + i);
         id2node[i] = v;
+        if (i < bg.node_bp_lengths.size())
+            C.nodeBpLengthsByIndex[i] = bg.node_bp_lengths[i];
+        if (C.nodeBpLengthsByIndex[i] == 0) {
+            std::string name = biGraphNodeName(bg, i);
+            if (!name.empty() && (name.back() == '+' || name.back() == '-'))
+                name.pop_back();
+            const auto length = C.segmentBpLengthsByName.find(name);
+            if (length != C.segmentBpLengthsByName.end())
+                C.nodeBpLengthsByIndex[i] = length->second;
+        }
         if (compact_names) {
             if (bg_has_numeric_names) {
                 if (bg.numeric_node_name_valid[i]) {
@@ -586,6 +682,7 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
         }
     }
     std::vector<std::string>().swap(bg.node_names);
+    std::vector<std::uint64_t>().swap(bg.node_bp_lengths);
     std::vector<uint64_t>().swap(bg.numeric_node_names);
     std::vector<uint8_t>().swap(bg.numeric_node_name_valid);
     std::vector<std::pair<uint32_t, std::string>>().swap(bg.string_node_names);
@@ -1738,6 +1835,62 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
     return bg;
 }
 
+void materializeRawReadySpqrIndex(
+    const std::shared_ptr<spqr_index::IndexedSpqrTree>& index)
+{
+    if (!index) {
+        throw std::invalid_argument(
+            "batch-session cannot materialize a null SPQRI ready state");
+    }
+    auto& C = ctx();
+    const std::string profile =
+        spqr_index::canonical_graph_profile(index->graph_view);
+    if (!spqr_index::graph_profile_is_raw(profile)) {
+        throw std::runtime_error(
+            "batch-session require a raw SPQRI ready state; observed profile '" +
+            profile + "'");
+    }
+    if (C.bubbleType != Context::BubbleType::SNARL &&
+        C.bubbleType != Context::BubbleType::SUPERBUBBLE &&
+        C.bubbleType != Context::BubbleType::ULTRABUBBLE) {
+        throw std::invalid_argument(
+            "batch-session ready-state materialization supports only the three "
+            "topological analyses");
+    }
+
+    C.inputFormat = Context::InputFormat::SpqrIndex;
+    C.spqrIndexInputLoaded = true;
+    C.spqrIndexInputGraphView = profile;
+    C.spqrIndexHasCompleteBubbleEdgeTypes =
+        index->has_complete_bubble_edge_types();
+    C.spqrIndexBubbleEdgeTypesChecked = true;
+    C.directSpqrInputGraphUsesIndexNames = false;
+    C.directSpqrInputGraphEdgesMaterialized = true;
+    BiGraph graph = buildBiGraphFromSpqrIndex(*index);
+    switch (C.bubbleType) {
+        case Context::BubbleType::SNARL:
+            buildSnarlGraph(graph);
+            break;
+        case Context::BubbleType::SUPERBUBBLE:
+            buildSuperbubbleGraph(graph, C.directedSuperbubbles);
+            break;
+        case Context::BubbleType::ULTRABUBBLE:
+            if (C.doubledUltrabubbles) {
+                buildSuperbubbleGraph(graph, false);
+            } else {
+                buildUltrabubbleLightGraph(graph);
+            }
+            break;
+        default:
+            throw std::logic_error("unreachable batch-session topological analysis");
+    }
+    initializeGraphState();
+
+    // attach the index only after the graph state is built, because initializeGraphState()
+    // would otherwise read the degree data saved in the index
+    C.spqrIndex = index;
+}
+
 void readSpqrIndexGraph()
 {
     auto &C = ctx();
@@ -1920,14 +2073,17 @@ std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
                                                  int threads,
                                                  BiGraph& bg,
                                                  bool is_gbz,
-                                                 Context::Compression compression) {
+                                                 Context::Compression compression,
+                                                 GBZParser::StreamedPathSource& streamed_source) {
     if (is_gbz) {
         const auto &C = ctx();
+        // Reuse the GBWT and path data already loaded. Never load the GBWT twice
         const bool load_haplotypes =
             C.spqrHaplotypes &&
             C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
-            spqr_index::detail::ends_with_case_insensitive(
-                C.outputPath, ".spqri");
+            (C.retainSpqrReadyState ||
+             spqr_index::detail::ends_with_case_insensitive(
+                 C.outputPath, ".spqri"));
         logger::info("GBZ parser: reading '{}'", path);
         auto parsed = GBZParser::parse_dynamic_file(path, threads);
         if (auto* wide = std::get_if<gfa_wide::Graph>(&parsed)) {
@@ -2004,8 +2160,6 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
     if (C.graphPath.empty())
         throw std::runtime_error("GFA input needs -g <file>");
 
-    C.inputHaplotypePaths.clear();
-    C.inputHaplotypeSteps.clear();
     BiGraph bg;
     const bool is_gbz =
         spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz") ||
@@ -2029,33 +2183,22 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
         std::string* path;
         ~RemoveTemporaryInput() { if (path != nullptr) std::remove(path->c_str()); }
     } remove_temporary{temporary_path.empty() ? nullptr : &temporary_path};
+    bool direct_snarl_graph_built = false;
     if (auto wide = parse_graph_input(
-            *input_path, (int)C.threads, bg, is_gbz, compression)) {
+            *input_path, (int)C.threads, bg, direct_snarl_graph_built,
+            is_gbz, compression)) {
+        if (bfcore::native_metrics::active())
+            bfcore::metrics_topology::record(*wide);
         return wide;
     }
-    if (bg.n_nodes == 0) { logger::info("Empty graph"); return std::nullopt; }
-    if (!bg.haplotype_paths.empty()) {
-        C.inputHaplotypePaths.reserve(bg.haplotype_paths.size());
-        for (auto &path_rec : bg.haplotype_paths) {
-            InputHaplotypePath rec;
-            rec.name = std::move(path_rec.name);
-            rec.sample = std::move(path_rec.sample);
-            rec.locus = std::move(path_rec.locus);
-            rec.haplotype = path_rec.haplotype;
-            rec.phase_block = path_rec.phase_block;
-            rec.sense = path_rec.sense;
-            rec.step_begin = path_rec.step_begin;
-            rec.step_end = path_rec.step_end;
-            C.inputHaplotypePaths.push_back(std::move(rec));
-        }
-        C.inputHaplotypeSteps.reserve(bg.haplotype_steps.size());
-        for (const auto &step : bg.haplotype_steps) {
-            C.inputHaplotypeSteps.push_back({step.node, step.is_reverse});
-        }
-        std::vector<BiHaplotypePath>().swap(bg.haplotype_paths);
-        std::vector<BiHaplotypeStep>().swap(bg.haplotype_steps);
+    if (direct_snarl_graph_built) {
+        logger::info("spqr-rust graph built: {} nodes, {} edges",
+                     C.G.numberOfNodes(), C.G.numberOfEdges());
+        return std::nullopt;
     }
-
+    if (bfcore::native_metrics::active())
+        bfcore::metrics_topology::record(bg);
+    if (bg.n_nodes == 0) { logger::info("Empty graph"); return std::nullopt; }
     buildGfaGraph(bg);
 
     if (C.bubbleType != Context::BubbleType::ULTRABUBBLE || C.doubledUltrabubbles) {
@@ -3996,25 +4139,16 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
         }
         else
         {
-            struct RealNbrKey {
-                uint32_t node_idx;
-                uint8_t sign;  // 0 = PLUS, 1 = MINUS
-                bool operator==(const RealNbrKey &o) const noexcept {
-                    return node_idx == o.node_idx && sign == o.sign;
-                }
-            };
-            struct RealNbrKeyHash {
-                size_t operator()(const RealNbrKey &k) const noexcept {
-                    return (static_cast<size_t>(k.node_idx) << 1) ^ k.sign;
-                }
-            };
-            std::unordered_map<RealNbrKey, spqr_compat::node, RealNbrKeyHash> uniqueRealNbr;
-            uniqueRealNbr.reserve(C.G.numberOfNodes() * 2);
-
             size_t max_idx = 0;
             for (spqr_compat::node n : C.G.nodes) {
                 if (static_cast<size_t>(n.idx) > max_idx) max_idx = static_cast<size_t>(n.idx);
             }
+            if (max_idx > (std::numeric_limits<size_t>::max() - 2u) / 2u) {
+                throw std::overflow_error("snarl real-neighbour index is too large");
+            }
+            // Node ids are dense, so a flat table with two slots per node beats a hash map
+            constexpr uint32_t no_real_nbr = std::numeric_limits<uint32_t>::max();
+            std::vector<uint32_t> uniqueRealNbr((max_idx + 1u) * 2u, no_real_nbr);
             std::vector<bool> is_trash(max_idx + 1, false);
             for (const auto &kv : C.node2name) {
                 if (kv.second == "_trash") {
@@ -4059,8 +4193,9 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
                         }
                     }
                 });
-                if (countPlus  == 1) uniqueRealNbr[{static_cast<uint32_t>(u.idx), 0}] = nbrPlus;
-                if (countMinus == 1) uniqueRealNbr[{static_cast<uint32_t>(u.idx), 1}] = nbrMinus;
+                const size_t base = static_cast<size_t>(u.idx) * 2u;
+                if (countPlus  == 1) uniqueRealNbr[base] = nbrPlus.idx;
+                if (countMinus == 1) uniqueRealNbr[base + 1u] = nbrMinus.idx;
             }
 
 
@@ -4127,8 +4262,25 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 
             std::vector<std::pair<uint32_t, uint8_t>> snarl_nodes;
 
-            std::unordered_set<uint64_t> seen_num;
-            seen_num.reserve(20'000'000);
+            FlatU64Set seen_num;
+            // Reserve only for the pairs this call can see (max 20M), but the set can still grow
+            constexpr size_t legacy_reserve_cap = 20'000'000;
+            size_t candidate_pairs = 0;
+            for (const auto& snarl : C.snarls) {
+                const size_t n = snarl.size();
+                if (n < 2u) continue;
+                const size_t remaining = legacy_reserve_cap - candidate_pairs;
+                if (n - 1u > remaining / n) {
+                    candidate_pairs = legacy_reserve_cap;
+                    break;
+                }
+                candidate_pairs += n * (n - 1u) / 2u;
+                if (candidate_pairs >= legacy_reserve_cap) {
+                    candidate_pairs = legacy_reserve_cap;
+                    break;
+                }
+            }
+            if (candidate_pairs != 0u) seen_num.reserve(candidate_pairs);
 
             struct PairHash {
                 size_t operator()(const std::pair<std::string, std::string> &p) const noexcept {
@@ -4191,14 +4343,14 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 
                         if (su != 255 && sv != 255) {
                             uint64_t key = pack_key(iu, su, iv, sv);
-                            if (!seen_num.insert(key).second) continue;
+                            if (!seen_num.insert(key)) continue;
 
-                            auto it_u = uniqueRealNbr.find({iu, su});
-                            if (it_u != uniqueRealNbr.end() &&
-                                static_cast<uint32_t>(it_u->second.idx) == iv) {
-                                auto it_v = uniqueRealNbr.find({iv, sv});
-                                if (it_v != uniqueRealNbr.end() &&
-                                    static_cast<uint32_t>(it_v->second.idx) == iu) {
+                            const size_t side_u = static_cast<size_t>(iu) * 2u + su;
+                            const size_t side_v = static_cast<size_t>(iv) * 2u + sv;
+                            if (side_u < uniqueRealNbr.size() &&
+                                uniqueRealNbr[side_u] == iv) {
+                                if (side_v < uniqueRealNbr.size() &&
+                                    uniqueRealNbr[side_v] == iu) {
                                     is_trivial = true;
                                 }
                             }
@@ -4227,7 +4379,7 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
             }
 
             // Free dedup memory before writing (out_buf alone is ~340 MB).
-            std::unordered_set<uint64_t>().swap(seen_num);
+            seen_num.release();
             std::unordered_set<std::pair<std::string, std::string>, PairHash>().swap(seen_str);
             std::vector<std::pair<uint32_t, uint8_t>>().swap(snarl_nodes);
             if (C.compactOutputChains) compact_pairs = compactStringPairChains(std::move(compact_pairs));
