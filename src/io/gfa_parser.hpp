@@ -385,8 +385,10 @@ struct NumericScan {
     size_t undeclared = 0;
     std::vector<uint32_t> id_map;
     std::vector<SegmentRef> name_refs;
+    std::vector<std::uint64_t> numeric_names;
     std::vector<std::uint64_t> node_bp_lengths;
     std::vector<std::uint8_t> node_bp_length_known;
+    std::vector<BiLink> links;
     std::vector<size_t> link_offsets;
 };
 
@@ -418,6 +420,8 @@ inline bool ensure_numeric_name(NumericScan& scan,
                                 uint32_t name_len) {
     if (numeric_id == 0) return false;
     if (numeric_id == UINT32_MAX) return false;
+    // Names like "001" must keep their spelling, so use the string parser
+    if (name_len > 1 && name[0] == '0') return false;
     // Use numeric IDs only when they have few gaps, to avoid huge allocations
     constexpr std::uint64_t initial_map_size = std::uint64_t{1} << 20;
     const std::uint64_t density_limit =
@@ -432,12 +436,13 @@ inline bool ensure_numeric_name(NumericScan& scan,
     if (mapped == UINT32_MAX) {
         if (gfa_wide::needs_wide_ids(
                 static_cast<std::uint64_t>(scan.n_nodes) + 1u,
-                scan.link_offsets.size())) {
+                scan.links.size())) {
             throw_gfa_u32_limit("assigning segment ids");
         }
         if (scan.n_nodes == UINT32_MAX) return false;
         mapped = scan.n_nodes++;
         scan.name_refs.push_back({name, name_len});
+        scan.numeric_names.push_back(numeric_id);
         scan.node_bp_lengths.push_back(0);
         scan.node_bp_length_known.push_back(0);
         ++scan.undeclared;
@@ -520,7 +525,7 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
-            ++p;
+            const char o1 = *p++;
             if (p >= end || *p != '\t') {
                 scan.ok = false;
                 return scan;
@@ -543,7 +548,7 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
-            ++p;
+            const char o2 = *p++;
             if (p >= end || *p != '\t') {
                 scan.ok = false;
                 return scan;
@@ -556,8 +561,15 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 return scan;
             }
             p = skip_line(p, end);
-            require_more_gfa_links_fit_legacy(scan.n_nodes, scan.link_offsets.size());
-            scan.link_offsets.push_back(link_offset);
+            require_more_gfa_links_fit_legacy(scan.n_nodes, scan.links.size());
+            const uint32_t src_id = scan.id_map[src];
+            const uint32_t dst_id = scan.id_map[dst];
+            if (src_id == UINT32_MAX || dst_id == UINT32_MAX) {
+                scan.ok = false;
+                return scan;
+            }
+            scan.links.push_back({gfa_id_value(src_id), gfa_id_value(dst_id),
+                                  o1, o2});
         } else if (*p == 'P' || *p == 'W') {
             // Paths need the serial parser, so stop this fast scan instead of skipping them
             scan.ok = false;
@@ -905,63 +917,33 @@ private:
         gfa_detail::NumericScan scan = gfa_detail::scan_numeric_gfa_in_serial_order(data, size);
         if (!scan.ok) {
             std::vector<size_t>().swap(scan.link_offsets);
+            std::vector<BiLink>().swap(scan.links);
             std::vector<uint32_t>().swap(scan.id_map);
             std::vector<gfa_detail::SegmentRef>().swap(scan.name_refs);
+            std::vector<std::uint64_t>().swap(scan.numeric_names);
             return parse_buffer_serial(data, size);
         }
 
-        std::vector<BiLink> links(scan.link_offsets.size());
-        const char* end = data + size;
-        std::atomic<bool> ok{true};
-        size_t workers = (threads > 1) ? static_cast<size_t>(threads) : 1;
-        workers = std::min(workers, std::max<size_t>(1, links.size() / (1 << 20)));
-
-        if (workers <= 1) {
-            for (size_t i = 0; i < scan.link_offsets.size(); ++i) {
-                if (!gfa_detail::parse_numeric_link_at(
-                        data, end, scan.link_offsets[i], scan.id_map, links[i])) {
-                    ok.store(false, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        } else {
-            util::thread_group pool;
-            pool.reserve(workers);
-            for (size_t w = 0; w < workers; ++w) {
-                size_t begin = (scan.link_offsets.size() * w) / workers;
-                size_t finish = (scan.link_offsets.size() * (w + 1)) / workers;
-                pool.emplace_back([&, begin, finish]() {
-                    for (size_t i = begin; i < finish; ++i) {
-                        if (!gfa_detail::parse_numeric_link_at(
-                                data, end, scan.link_offsets[i], scan.id_map, links[i])) {
-                            ok.store(false, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                });
-            }
-            for (auto& th : pool) th.join();
-        }
-
+        std::vector<BiLink> links = std::move(scan.links);
         std::vector<size_t>().swap(scan.link_offsets);
-        if (!ok.load(std::memory_order_relaxed)) {
-            std::vector<BiLink>().swap(links);
-            std::vector<uint32_t>().swap(scan.id_map);
-            std::vector<gfa_detail::SegmentRef>().swap(scan.name_refs);
-            return parse_buffer_serial(data, size);
-        }
 
         BiGraph bg;
         bg.n_nodes = scan.n_nodes;
-        bg.node_names.resize(scan.n_nodes);
         bg.node_bp_lengths = std::move(scan.node_bp_lengths);
         bg.node_bp_length_known = std::move(scan.node_bp_length_known);
-        for (uint32_t i = 0; i < scan.n_nodes; ++i) {
-            const auto& ref = scan.name_refs[i];
-            bg.node_names[i] = std::string(ref.ptr, ref.len);
+        if (scan.numeric_names.size() == scan.n_nodes) {
+            bg.numeric_node_names = std::move(scan.numeric_names);
+            bg.numeric_node_name_valid.assign(scan.n_nodes, 1u);
+        } else {
+            bg.node_names.resize(scan.n_nodes);
+            for (uint32_t i = 0; i < scan.n_nodes; ++i) {
+                const auto& ref = scan.name_refs[i];
+                bg.node_names[i] = std::string(ref.ptr, ref.len);
+            }
         }
         std::vector<uint32_t>().swap(scan.id_map);
         std::vector<gfa_detail::SegmentRef>().swap(scan.name_refs);
+        std::vector<std::uint64_t>().swap(scan.numeric_names);
         bg.links = std::move(links);
         return bg;
     }

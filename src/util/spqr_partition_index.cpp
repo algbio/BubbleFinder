@@ -30,6 +30,20 @@ namespace spqr_partition_index
         constexpr std::uint32_t shard_entry_size = 48;
         constexpr std::uint32_t section_entry_size = 24;
         constexpr std::size_t copy_buffer_size = 1u << 20;
+        constexpr std::array<char, 8> bfsqri_magic = {'B', 'F', 'S', 'Q', 'R', 'I', 1, 0};
+        constexpr std::uint32_t bfsqri_version = 34u;
+        constexpr std::uint32_t bfsqri_runtime_magic = 0x31544353u;
+        constexpr std::uint32_t bfsqri_runtime_version = 2u;
+        constexpr std::uint32_t bfsqri_table_magic = 0x314c4254u;
+        constexpr std::uint32_t bfsqri_table_version = 1u;
+        constexpr std::uint64_t bfsqri_table_header_size = 16u;
+        constexpr std::uint64_t bfsqri_table_entry_size = 40u;
+        constexpr std::uint64_t bfsqri_section_offset_entry_offset = 8u;
+        constexpr std::uint32_t bfsqri_section_id_zstd_chunk_directory = 3u;
+        constexpr std::uint32_t bfsqri_zstd_chunk_directory_magic = 0x3144435au;
+        constexpr std::uint64_t bfsqri_zstd_directory_header_size = 24u;
+        constexpr std::uint64_t bfsqri_zstd_directory_record_prefix_size = 48u;
+        constexpr std::uint64_t bfsqri_zstd_directory_chunk_entry_size = 32u;
 
         std::runtime_error error(const std::string &path, std::string_view what)
         {
@@ -284,9 +298,17 @@ namespace spqr_partition_index
         return value;                                                                              \
     }
 
+        BF_READ_NUMBER(read_u16, std::uint16_t, 2)
         BF_READ_NUMBER(read_u32, std::uint32_t, 4)
         BF_READ_NUMBER(read_u64, std::uint64_t, 8)
 #undef BF_READ_NUMBER
+
+        std::uint8_t read_u8(std::istream &in, const std::string &path, std::string_view what)
+        {
+            char byte = 0;
+            read_bytes(in, &byte, 1, path, what);
+            return static_cast<std::uint8_t>(static_cast<unsigned char>(byte));
+        }
 
         std::uint64_t tellp(std::ostream &out, const std::string &path)
         {
@@ -294,6 +316,16 @@ namespace spqr_partition_index
             if (position == std::streampos(-1))
             {
                 throw error(path, "cannot determine partition index output position");
+            }
+            return static_cast<std::uint64_t>(position);
+        }
+
+        std::uint64_t tellg(std::istream &in, const std::string &path)
+        {
+            const std::streampos position = in.tellg();
+            if (position == std::streampos(-1))
+            {
+                throw error(path, "cannot determine partition index input position");
             }
             return static_cast<std::uint64_t>(position);
         }
@@ -606,6 +638,311 @@ namespace spqr_partition_index
             return descriptor.size - shard_size(mapping_count, 0, path);
         }
 
+        bool skip_bfsqri_string(std::istream &in, std::uint64_t payload_begin,
+                                std::uint64_t payload_bytes, const std::string &path)
+        {
+            const std::uint64_t size = read_u64(in, path, "cannot read embedded BFSQRI string");
+            const std::uint64_t position = tellg(in, path);
+            if (position < payload_begin)
+                return false;
+            const std::uint64_t local_position = position - payload_begin;
+            if (local_position > payload_bytes || size > payload_bytes - local_position)
+                return false;
+            seekg(in, checked_add(position, size, path, "embedded BFSQRI string bounds overflow"),
+                  path);
+            return true;
+        }
+
+        struct BfsqriTableLocation
+        {
+            std::uint64_t local_offset = 0;
+            std::uint64_t absolute_offset = 0;
+            std::uint64_t section_count = 0;
+        };
+
+        struct BfsqriSectionRebaseEntry
+        {
+            std::uint32_t id = 0;
+            std::uint8_t codec = 0;
+            std::uint64_t local_offset = 0;
+            std::uint64_t absolute_offset = 0;
+            std::uint64_t encoded_size = 0;
+            std::uint64_t decoded_size = 0;
+        };
+
+        bool inspect_bfsqri_table(std::istream &in, std::uint64_t payload_begin,
+                                  std::uint64_t payload_bytes, std::uint64_t header_end_local,
+                                  std::uint64_t table_local, std::uint64_t table_absolute,
+                                  BfsqriTableLocation &location, const std::string &path)
+        {
+            if (table_local < header_end_local || table_local > payload_bytes ||
+                payload_bytes - table_local < bfsqri_table_header_size)
+            {
+                return false;
+            }
+            const std::uint64_t payload_end = checked_add(
+                payload_begin, payload_bytes, path, "embedded BFSQRI payload bounds overflow");
+            if (table_absolute < payload_begin || table_absolute > payload_end ||
+                payload_end - table_absolute < bfsqri_table_header_size ||
+                table_absolute - payload_begin != table_local)
+            {
+                return false;
+            }
+
+            seekg(in, table_absolute, path);
+            if (read_u32(in, path, "cannot read embedded BFSQRI table magic") !=
+                    bfsqri_table_magic ||
+                read_u32(in, path, "cannot read embedded BFSQRI table version") !=
+                    bfsqri_table_version)
+            {
+                return false;
+            }
+            const std::uint64_t section_count =
+                read_u64(in, path, "cannot read embedded BFSQRI section count");
+            const std::uint64_t table_payload =
+                payload_bytes - table_local - bfsqri_table_header_size;
+            if (section_count > table_payload / bfsqri_table_entry_size ||
+                section_count * bfsqri_table_entry_size != table_payload)
+            {
+                return false;
+            }
+
+            location.local_offset = table_local;
+            location.absolute_offset = table_absolute;
+            location.section_count = section_count;
+            return true;
+        }
+
+        void patch_rebased_u64(std::ostream &out, std::uint64_t output_offset,
+                               std::uint64_t absolute_value, std::uint64_t payload_begin,
+                               std::uint64_t payload_bytes, const std::string &path,
+                               std::string_view what)
+        {
+            if (absolute_value < payload_begin)
+                return;
+            if (absolute_value - payload_begin > payload_bytes)
+                throw error(path, what);
+            seekp(out, output_offset, path);
+            write_u64(out, absolute_value - payload_begin, path);
+        }
+
+        void rebase_embedded_zstd_chunk_directory(std::istream &in,
+                                                  const BfsqriSectionRebaseEntry &directory,
+                                                  std::uint64_t payload_begin,
+                                                  std::uint64_t payload_bytes, std::ostream &out,
+                                                  const std::string &path)
+        {
+            if (directory.encoded_size < bfsqri_zstd_directory_header_size ||
+                directory.encoded_size != directory.decoded_size ||
+                directory.local_offset > payload_bytes ||
+                directory.encoded_size > payload_bytes - directory.local_offset)
+            {
+                return;
+            }
+
+            seekg(in, directory.absolute_offset, path);
+            if (read_u32(in, path, "cannot read embedded zstd directory magic") !=
+                    bfsqri_zstd_chunk_directory_magic ||
+                read_u32(in, path, "cannot read embedded zstd directory version") != 1u)
+            {
+                return;
+            }
+            (void)read_u64(in, path, "cannot read embedded zstd directory flags");
+            const std::uint64_t record_count =
+                read_u64(in, path, "cannot read embedded zstd directory record count");
+            std::uint64_t consumed = bfsqri_zstd_directory_header_size;
+            if (record_count >
+                (directory.encoded_size - consumed) / bfsqri_zstd_directory_record_prefix_size)
+            {
+                throw error(path, "invalid embedded zstd directory record table");
+            }
+
+            for (std::uint64_t record = 0; record != record_count; ++record)
+            {
+                if (directory.encoded_size - consumed < bfsqri_zstd_directory_record_prefix_size)
+                {
+                    throw error(path, "invalid embedded zstd directory record");
+                }
+                const std::uint64_t record_absolute =
+                    checked_add(directory.absolute_offset, consumed, path,
+                                "embedded zstd directory record overflow");
+                const std::uint64_t record_local =
+                    checked_add(directory.local_offset, consumed, path,
+                                "embedded zstd directory output record overflow");
+                seekg(in, record_absolute, path);
+                (void)read_u32(in, path, "cannot read embedded zstd directory section id");
+                (void)read_u32(in, path, "cannot read embedded zstd directory reserved");
+                const std::uint64_t section_absolute =
+                    read_u64(in, path, "cannot read embedded zstd directory section offset");
+                const std::uint64_t section_encoded_size =
+                    read_u64(in, path, "cannot read embedded zstd directory section size");
+                (void)read_u64(in, path, "cannot read embedded zstd directory decoded size");
+                (void)read_u64(in, path, "cannot read embedded zstd directory target chunk bytes");
+                const std::uint64_t chunk_count =
+                    read_u64(in, path, "cannot read embedded zstd directory chunk count");
+                patch_rebased_u64(out, record_local + 8u, section_absolute, payload_begin,
+                                  payload_bytes, path,
+                                  "invalid embedded zstd directory section offset");
+                const std::uint64_t section_local = section_absolute >= payload_begin
+                                                        ? section_absolute - payload_begin
+                                                        : section_absolute;
+                if (section_local > payload_bytes ||
+                    section_encoded_size > payload_bytes - section_local)
+                {
+                    throw error(path, "invalid embedded zstd directory section bounds");
+                }
+                consumed += bfsqri_zstd_directory_record_prefix_size;
+                if (chunk_count >
+                    (directory.encoded_size - consumed) / bfsqri_zstd_directory_chunk_entry_size)
+                {
+                    throw error(path, "invalid embedded zstd directory chunk table");
+                }
+                for (std::uint64_t chunk = 0; chunk != chunk_count; ++chunk)
+                {
+                    const std::uint64_t chunk_absolute_field =
+                        checked_add(directory.absolute_offset, consumed, path,
+                                    "embedded zstd directory chunk overflow");
+                    const std::uint64_t chunk_local_field =
+                        checked_add(directory.local_offset, consumed, path,
+                                    "embedded zstd directory output chunk overflow");
+                    seekg(in, chunk_absolute_field, path);
+                    const std::uint64_t chunk_absolute =
+                        read_u64(in, path, "cannot read embedded zstd directory chunk offset");
+                    const std::uint64_t chunk_encoded_size =
+                        read_u64(in, path, "cannot read embedded zstd directory chunk size");
+                    patch_rebased_u64(out, chunk_local_field, chunk_absolute, payload_begin,
+                                      payload_bytes, path,
+                                      "invalid embedded zstd directory chunk offset");
+                    const std::uint64_t chunk_local = chunk_absolute >= payload_begin
+                                                          ? chunk_absolute - payload_begin
+                                                          : chunk_absolute;
+                    if (chunk_local < section_local ||
+                        chunk_encoded_size > payload_bytes - chunk_local ||
+                        chunk_local + chunk_encoded_size > section_local + section_encoded_size)
+                    {
+                        throw error(path, "invalid embedded zstd directory chunk bounds");
+                    }
+                    consumed += bfsqri_zstd_directory_chunk_entry_size;
+                }
+            }
+            if (consumed > directory.encoded_size)
+            {
+                throw error(path, "invalid embedded zstd directory size");
+            }
+        }
+
+        void rebase_embedded_bfsqri_payload(std::istream &in, std::uint64_t payload_begin,
+                                            std::uint64_t payload_bytes, std::ostream &out,
+                                            const std::string &path)
+        {
+            if (payload_bytes < bfsqri_magic.size() + sizeof(std::uint32_t))
+                return;
+
+            seekg(in, payload_begin, path);
+            std::array<char, bfsqri_magic.size()> magic{};
+            read_bytes(in, magic.data(), magic.size(), path, "cannot read embedded BFSQRI magic");
+            if (magic != bfsqri_magic)
+                return;
+            if (read_u32(in, path, "cannot read embedded BFSQRI version") != bfsqri_version)
+                return;
+            if (!skip_bfsqri_string(in, payload_begin, payload_bytes, path) ||
+                !skip_bfsqri_string(in, payload_begin, payload_bytes, path) ||
+                !skip_bfsqri_string(in, payload_begin, payload_bytes, path))
+            {
+                return;
+            }
+            if (read_u32(in, path, "cannot read embedded BFSQRI runtime magic") !=
+                    bfsqri_runtime_magic ||
+                read_u32(in, path, "cannot read embedded BFSQRI runtime version") !=
+                    bfsqri_runtime_version)
+            {
+                return;
+            }
+            (void)read_u64(in, path, "cannot read embedded BFSQRI runtime flags");
+
+            const std::uint64_t table_field_absolute = tellg(in, path);
+            const std::uint64_t table_field_local = table_field_absolute - payload_begin;
+            const std::uint64_t table_offset =
+                read_u64(in, path, "cannot read embedded BFSQRI section table offset");
+            const std::uint64_t header_end_local = tellg(in, path) - payload_begin;
+
+            BfsqriTableLocation location;
+            if (table_offset <= payload_bytes)
+            {
+                const std::uint64_t local_table_absolute = checked_add(
+                    payload_begin, table_offset, path, "embedded BFSQRI table bounds overflow");
+                if (inspect_bfsqri_table(in, payload_begin, payload_bytes, header_end_local,
+                                         table_offset, local_table_absolute, location, path))
+                {
+                    return;
+                }
+            }
+            if (table_offset < payload_begin)
+                return;
+            const std::uint64_t absolute_table_local = table_offset - payload_begin;
+            if (!inspect_bfsqri_table(in, payload_begin, payload_bytes, header_end_local,
+                                      absolute_table_local, table_offset, location, path))
+            {
+                return;
+            }
+
+            std::vector<BfsqriSectionRebaseEntry> rebased_sections;
+            rebased_sections.reserve(static_cast<std::size_t>(location.section_count));
+            seekp(out, table_field_local, path);
+            write_u64(out, location.local_offset, path);
+            for (std::uint64_t section = 0; section != location.section_count; ++section)
+            {
+                const std::uint64_t entry_absolute =
+                    checked_add(location.absolute_offset,
+                                checked_add(bfsqri_table_header_size,
+                                            checked_mul(section, bfsqri_table_entry_size, path,
+                                                        "embedded BFSQRI table entry overflow"),
+                                            path, "embedded BFSQRI table entry overflow"),
+                                path, "embedded BFSQRI table entry overflow");
+                seekg(in, entry_absolute, path);
+                BfsqriSectionRebaseEntry rebased;
+                rebased.id = read_u32(in, path, "cannot read embedded BFSQRI section id");
+                rebased.codec = read_u8(in, path, "cannot read embedded BFSQRI section codec");
+                (void)read_u8(in, path, "cannot read embedded BFSQRI section flags");
+                (void)read_u16(in, path, "cannot read embedded BFSQRI section reserved");
+                rebased.absolute_offset =
+                    read_u64(in, path, "cannot read embedded BFSQRI section offset");
+                rebased.encoded_size =
+                    read_u64(in, path, "cannot read embedded BFSQRI section size");
+                rebased.decoded_size =
+                    read_u64(in, path, "cannot read embedded BFSQRI decoded size");
+                if (rebased.absolute_offset < payload_begin + header_end_local ||
+                    rebased.absolute_offset > location.absolute_offset ||
+                    rebased.encoded_size > location.absolute_offset - rebased.absolute_offset)
+                {
+                    throw error(path, "invalid embedded BFSQRI section offset");
+                }
+                rebased.local_offset = rebased.absolute_offset - payload_begin;
+                const std::uint64_t output_offset_field = checked_add(
+                    location.local_offset,
+                    checked_add(bfsqri_table_header_size,
+                                checked_mul(section, bfsqri_table_entry_size, path,
+                                            "embedded BFSQRI output table entry overflow"),
+                                path, "embedded BFSQRI output table entry overflow"),
+                    path, "embedded BFSQRI output table entry overflow");
+                seekp(out,
+                      checked_add(output_offset_field, bfsqri_section_offset_entry_offset, path,
+                                  "embedded BFSQRI output offset field overflow"),
+                      path);
+                write_u64(out, rebased.local_offset, path);
+                rebased_sections.push_back(rebased);
+            }
+            for (const BfsqriSectionRebaseEntry &section : rebased_sections)
+            {
+                if (section.id == bfsqri_section_id_zstd_chunk_directory && section.codec == 0u)
+                {
+                    rebase_embedded_zstd_chunk_directory(in, section, payload_begin, payload_bytes,
+                                                         out, path);
+                }
+            }
+            seekp(out, payload_bytes, path);
+        }
+
     }
 
     void detail::require_injective_mapping(const std::uint64_t *values, std::uint64_t count,
@@ -855,6 +1192,26 @@ namespace spqr_partition_index
         sections_.push_back(descriptor);
     }
 
+    void Writer::patch(std::uint64_t offset, const void *data, std::uint64_t size)
+    {
+        if (finished_)
+            throw error(path_, "cannot patch a finished partition index");
+        if (size != 0 && data == nullptr)
+            throw error(path_, "cannot patch from null data");
+        const std::uint64_t end = tellp(output_, path_);
+        if (offset > end || size > end - offset)
+        {
+            throw error(path_, "partition index patch is outside written payload");
+        }
+        seekp(output_, offset, path_);
+        if (size != 0)
+        {
+            write_bytes(output_, static_cast<const char *>(data), size, path_,
+                        "cannot patch partition index");
+        }
+        seekp(output_, end, path_);
+    }
+
     void Writer::set_global_counts(GlobalCounts counts)
     {
         if (finished_)
@@ -1082,10 +1439,12 @@ namespace spqr_partition_index
         std::ifstream in = open_input(path_);
         const std::uint64_t mapping_count = validate_shard_header(in, descriptor, version_, path_);
         validate_mapping(in, descriptor, mapping_count, global_counts_, path_);
-        seekg(in, payload_offset(descriptor, mapping_count, path_), path_);
+        const std::uint64_t begin = payload_offset(descriptor, mapping_count, path_);
+        const std::uint64_t size = payload_size(descriptor, mapping_count, path_);
+        seekg(in, begin, path_);
 
         std::array<char, copy_buffer_size> buffer{};
-        std::uint64_t remaining = payload_size(descriptor, mapping_count, path_);
+        std::uint64_t remaining = size;
         while (remaining != 0)
         {
             const std::uint64_t chunk = std::min<std::uint64_t>(remaining, buffer.size());
@@ -1093,6 +1452,7 @@ namespace spqr_partition_index
             write_bytes(out, buffer.data(), chunk, path_, "cannot copy shard payload");
             remaining -= chunk;
         }
+        rebase_embedded_bfsqri_payload(in, begin, size, out, path_);
     }
 
     void Reader::copy_section(std::uint64_t section_index, std::ostream &out) const

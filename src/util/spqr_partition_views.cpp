@@ -1,0 +1,2548 @@
+// Reads the parts of a .spqri file in place with mmap, without copying them into memory.
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <ostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <type_traits>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include "util/spqr_partition_views.hpp"
+
+// Writes and reads the index section that stores the SPQR tree of each block as packed arrays.
+namespace spqr_partition_index::spqr_view
+{
+    namespace
+    {
+
+        constexpr std::uint64_t kAlignment = 8;
+        constexpr std::size_t kIoChunk = 1u << 20;
+
+        bool is_little_endian() noexcept
+        {
+            const std::uint16_t one = 1;
+            return *reinterpret_cast<const std::uint8_t *>(&one) == 1;
+        }
+
+        [[noreturn]] void fail(std::string_view message)
+        {
+            throw std::runtime_error(std::string("invalid SPQRVIEW: ") + std::string(message));
+        }
+
+        std::uint64_t add(std::uint64_t left, std::uint64_t right, std::string_view what)
+        {
+            if (left > std::numeric_limits<std::uint64_t>::max() - right)
+                fail(what);
+            return left + right;
+        }
+
+        std::uint64_t multiply(std::uint64_t left, std::uint64_t right, std::string_view what)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                fail(what);
+            }
+            return left * right;
+        }
+
+        std::uint64_t count(std::size_t value, std::string_view what)
+        {
+            if (value > static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))
+            {
+                fail(what);
+            }
+            return static_cast<std::uint64_t>(value);
+        }
+
+        std::uint64_t align(std::uint64_t value, std::string_view what)
+        {
+            const std::uint64_t remainder = value % kAlignment;
+            return remainder == 0 ? value : add(value, kAlignment - remainder, what);
+        }
+
+        std::size_t array_index(SpqrBlockArray array)
+        {
+            const std::size_t index = static_cast<std::size_t>(array);
+            if (index >= spqr_block_array_count)
+                fail("block array index");
+            return index;
+        }
+
+        void write_bytes(std::ostream &out, const void *source, std::uint64_t bytes)
+        {
+            const auto *data = static_cast<const char *>(source);
+            while (bytes != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(bytes, kIoChunk);
+                out.write(data, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    throw std::runtime_error("cannot write SPQRVIEW");
+                data += static_cast<std::size_t>(chunk);
+                bytes -= chunk;
+            }
+        }
+
+        void write_zeroes(std::ostream &out, std::uint64_t bytes)
+        {
+            std::array<char, kAlignment> zeroes{};
+            while (bytes != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(bytes, zeroes.size());
+                write_bytes(out, zeroes.data(), chunk);
+                bytes -= chunk;
+            }
+        }
+
+        std::uint64_t output_offset(std::ostream &out)
+        {
+            const std::streampos position = out.tellp();
+            if (position == std::streampos(-1))
+            {
+                throw std::runtime_error("cannot tell SPQRVIEW output position");
+            }
+            const std::streamoff offset = static_cast<std::streamoff>(position);
+            if (offset < 0)
+                throw std::runtime_error("invalid SPQRVIEW output position");
+            return static_cast<std::uint64_t>(offset);
+        }
+
+        void seek_output(std::ostream &out, std::uint64_t offset)
+        {
+            if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            {
+                throw std::runtime_error("SPQRVIEW output offset does not fit stream");
+            }
+            out.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!out)
+                throw std::runtime_error("cannot seek SPQRVIEW output");
+        }
+
+        struct Column
+        {
+            SpqrBlockArray array = SpqrBlockArray::node_types;
+            const void *data = nullptr;
+            std::uint64_t values = 0;
+            std::uint64_t stride = 0;
+        };
+
+        template <class T> Column column(SpqrBlockArray array, const std::vector<T> &values)
+        {
+            static_assert(std::is_trivially_copyable<T>::value,
+                          "SPQRVIEW columns must be trivially copyable");
+            return {array, values.empty() ? nullptr : values.data(),
+                    count(values.size(), "column count"), sizeof(T)};
+        }
+
+        using BlockColumns = std::array<Column, spqr_block_array_count>;
+
+        BlockColumns columns(const SpqrTreeBlockData &data)
+        {
+            return {{column(SpqrBlockArray::node_types, data.node_types),
+                     column(SpqrBlockArray::node_parents, data.node_parents),
+                     column(SpqrBlockArray::skeleton_node_counts, data.skeleton_node_counts),
+                     column(SpqrBlockArray::child_offsets, data.child_offsets),
+                     column(SpqrBlockArray::children, data.children),
+                     column(SpqrBlockArray::skeleton_offsets, data.skeleton_offsets),
+                     column(SpqrBlockArray::skeleton_edges, data.skeleton_edges),
+                     column(SpqrBlockArray::mapping_offsets, data.mapping_offsets),
+                     column(SpqrBlockArray::mappings, data.mappings),
+                     column(SpqrBlockArray::skeleton_csr_ranges, data.skeleton_csr_ranges),
+                     column(SpqrBlockArray::skeleton_csr_offsets, data.skeleton_csr_offsets),
+                     column(SpqrBlockArray::skeleton_csr_incidences, data.skeleton_csr_incidences),
+                     column(SpqrBlockArray::edge_to_tree_node, data.edge_to_tree_node),
+                     column(SpqrBlockArray::sp_reduction_nodes, data.sp_reduction_nodes),
+                     column(SpqrBlockArray::sp_reduction_children, data.sp_reduction_children),
+                     column(SpqrBlockArray::sp_reduction_core_edges, data.sp_reduction_core_edges),
+                     column(SpqrBlockArray::sp_reduction_core_nodes, data.sp_reduction_core_nodes),
+                     column(SpqrBlockArray::sp_reduction_input_endpoints,
+                            data.sp_reduction_input_endpoints),
+                     column(SpqrBlockArray::sp_reduction_input_edge_ids,
+                            data.sp_reduction_input_edge_ids),
+                     column(SpqrBlockArray::sp_reduction_core_node_inv,
+                            data.sp_reduction_core_node_inv),
+                     column(SpqrBlockArray::sp_reduction_stats, data.sp_reduction_stats),
+                     column(SpqrBlockArray::sp_reduction_core_tree_header,
+                            data.sp_reduction_core_tree_header),
+                     column(SpqrBlockArray::sp_reduction_core_tree_node_types,
+                            data.sp_reduction_core_tree_node_types),
+                     column(SpqrBlockArray::sp_reduction_core_tree_node_parents,
+                            data.sp_reduction_core_tree_node_parents),
+                     column(SpqrBlockArray::sp_reduction_core_tree_child_offsets,
+                            data.sp_reduction_core_tree_child_offsets),
+                     column(SpqrBlockArray::sp_reduction_core_tree_children,
+                            data.sp_reduction_core_tree_children),
+                     column(SpqrBlockArray::sp_reduction_core_tree_skeleton_offsets,
+                            data.sp_reduction_core_tree_skeleton_offsets),
+                     column(SpqrBlockArray::sp_reduction_core_tree_skeleton_edges,
+                            data.sp_reduction_core_tree_skeleton_edges),
+                     column(SpqrBlockArray::sp_reduction_core_tree_mapping_offsets,
+                            data.sp_reduction_core_tree_mapping_offsets),
+                     column(SpqrBlockArray::sp_reduction_core_tree_mappings,
+                            data.sp_reduction_core_tree_mappings),
+                     column(SpqrBlockArray::sp_reduction_core_tree_skeleton_node_counts,
+                            data.sp_reduction_core_tree_skeleton_node_counts)}};
+        }
+
+        bool has_sp_reduction_snapshot(const SpqrTreeBlockData &tree)
+        {
+            return !tree.sp_reduction_nodes.empty() || !tree.sp_reduction_children.empty() ||
+                   !tree.sp_reduction_core_edges.empty() || !tree.sp_reduction_core_nodes.empty() ||
+                   !tree.sp_reduction_input_endpoints.empty() ||
+                   !tree.sp_reduction_input_edge_ids.empty() ||
+                   !tree.sp_reduction_core_node_inv.empty() || !tree.sp_reduction_stats.empty() ||
+                   !tree.sp_reduction_core_tree_header.empty() ||
+                   !tree.sp_reduction_core_tree_node_types.empty() ||
+                   !tree.sp_reduction_core_tree_node_parents.empty() ||
+                   !tree.sp_reduction_core_tree_child_offsets.empty() ||
+                   !tree.sp_reduction_core_tree_children.empty() ||
+                   !tree.sp_reduction_core_tree_skeleton_offsets.empty() ||
+                   !tree.sp_reduction_core_tree_skeleton_edges.empty() ||
+                   !tree.sp_reduction_core_tree_mapping_offsets.empty() ||
+                   !tree.sp_reduction_core_tree_mappings.empty() ||
+                   !tree.sp_reduction_core_tree_skeleton_node_counts.empty();
+        }
+
+        bool is_empty_tree(const SpqrTreeBlockData &tree)
+        {
+            return tree.root == invalid_id && tree.input_edge_count == 0 &&
+                   tree.node_types.empty() && tree.node_parents.empty() &&
+                   tree.skeleton_node_counts.empty() && tree.child_offsets.empty() &&
+                   tree.children.empty() && tree.skeleton_offsets.empty() &&
+                   tree.skeleton_edges.empty() && tree.mapping_offsets.empty() &&
+                   tree.mappings.empty() && tree.skeleton_csr_ranges.empty() &&
+                   tree.skeleton_csr_offsets.empty() && tree.skeleton_csr_incidences.empty() &&
+                   tree.edge_to_tree_node.empty() && !has_sp_reduction_snapshot(tree);
+        }
+
+        void validate_prefix(const std::vector<std::uint32_t> &offsets, std::uint64_t payload_count,
+                             std::string_view what)
+        {
+            if (offsets.empty())
+                fail(what);
+            if (offsets.front() != 0 || offsets.back() != payload_count)
+                fail(what);
+            for (std::size_t i = 1; i != offsets.size(); ++i)
+            {
+                if (offsets[i - 1u] > offsets[i] || offsets[i] > payload_count)
+                {
+                    fail(what);
+                }
+            }
+        }
+
+        void validate_csr(const SpqrTreeBlockData &tree, std::uint64_t tree_nodes,
+                          std::uint64_t skeleton_edges)
+        {
+            const std::uint64_t csr_ranges =
+                count(tree.skeleton_csr_ranges.size(), "skeleton csr ranges");
+            const std::uint64_t csr_offsets =
+                count(tree.skeleton_csr_offsets.size(), "skeleton csr offsets");
+            const std::uint64_t csr_incidences =
+                count(tree.skeleton_csr_incidences.size(), "skeleton csr incidences");
+
+            if (csr_ranges != add(tree_nodes, 1, "skeleton csr range count"))
+            {
+                fail("skeleton csr ranges");
+            }
+            validate_prefix(tree.skeleton_csr_ranges, csr_offsets, "skeleton csr ranges");
+
+            if (csr_offsets == 0)
+                fail("skeleton csr offsets");
+            if (tree.skeleton_csr_offsets.front() != 0 ||
+                tree.skeleton_csr_offsets.back() != csr_incidences)
+            {
+                fail("skeleton csr offsets");
+            }
+            for (std::size_t i = 1; i != tree.skeleton_csr_offsets.size(); ++i)
+            {
+                if (tree.skeleton_csr_offsets[i - 1u] > tree.skeleton_csr_offsets[i] ||
+                    tree.skeleton_csr_offsets[i] > csr_incidences)
+                {
+                    fail("skeleton csr offsets");
+                }
+            }
+
+            for (std::uint64_t local_node = 0; local_node != tree_nodes; ++local_node)
+            {
+                const std::uint64_t range_begin =
+                    tree.skeleton_csr_ranges[static_cast<std::size_t>(local_node)];
+                const std::uint64_t range_end =
+                    tree.skeleton_csr_ranges[static_cast<std::size_t>(local_node + 1u)];
+                const std::uint64_t skeleton_node_count =
+                    tree.skeleton_node_counts[static_cast<std::size_t>(local_node)];
+                if (range_end - range_begin !=
+                    add(skeleton_node_count, 1, "skeleton csr node range"))
+                {
+                    fail("skeleton csr ranges");
+                }
+
+                const std::uint64_t skeleton_edge_begin =
+                    tree.skeleton_offsets[static_cast<std::size_t>(local_node)];
+                const std::uint64_t skeleton_edge_end =
+                    tree.skeleton_offsets[static_cast<std::size_t>(local_node + 1u)];
+                const std::uint64_t local_skeleton_edges = skeleton_edge_end - skeleton_edge_begin;
+                if (skeleton_edge_end > skeleton_edges)
+                    fail("skeleton csr edge range");
+
+                for (std::uint64_t skeleton_node = 0; skeleton_node != skeleton_node_count;
+                     ++skeleton_node)
+                {
+                    const std::uint64_t offset_index =
+                        add(range_begin, skeleton_node, "skeleton csr offset index");
+                    const std::uint64_t incidence_begin =
+                        tree.skeleton_csr_offsets[static_cast<std::size_t>(offset_index)];
+                    const std::uint64_t incidence_end =
+                        tree.skeleton_csr_offsets[static_cast<std::size_t>(offset_index + 1u)];
+                    for (std::uint64_t incidence = incidence_begin; incidence != incidence_end;
+                         ++incidence)
+                    {
+                        const std::uint32_t local_edge =
+                            tree.skeleton_csr_incidences[static_cast<std::size_t>(incidence)];
+                        if (local_edge >= local_skeleton_edges)
+                            fail("skeleton csr incidence");
+                        const SpqrSkeletonEdgeRecord &edge =
+                            tree.skeleton_edges[static_cast<std::size_t>(skeleton_edge_begin +
+                                                                         local_edge)];
+                        if (edge.source != skeleton_node && edge.target != skeleton_node)
+                        {
+                            fail("skeleton csr incidence endpoint");
+                        }
+                    }
+                }
+            }
+        }
+
+        bool sp_reduction_child_ref_ok(std::uint64_t child, std::uint64_t edge_count,
+                                       std::uint64_t node_count) noexcept
+        {
+            constexpr std::uint64_t tag = 0x8000000000000000ull;
+            constexpr std::uint64_t mask = 0x7fffffffffffffffull;
+            const std::uint64_t payload = child & mask;
+            return (child & tag) != 0 ? payload < node_count : payload < edge_count;
+        }
+
+        void validate_sp_reduction_snapshot(const SpqrTreeBlockData &tree)
+        {
+            if (!has_sp_reduction_snapshot(tree))
+                return;
+
+            const std::uint64_t nodes = count(tree.sp_reduction_nodes.size(), "compression nodes");
+            const std::uint64_t children =
+                count(tree.sp_reduction_children.size(), "compression children");
+            const std::uint64_t core_edges =
+                count(tree.sp_reduction_core_edges.size(), "compression core edges");
+            const std::uint64_t core_nodes =
+                count(tree.sp_reduction_core_nodes.size(), "compression core nodes");
+            const std::uint64_t input_endpoints =
+                count(tree.sp_reduction_input_endpoints.size(), "compression input endpoints");
+            const std::uint64_t input_edge_ids =
+                count(tree.sp_reduction_input_edge_ids.size(), "compression input edge ids");
+            const std::uint64_t stats = count(tree.sp_reduction_stats.size(), "compression stats");
+            const std::uint64_t core_headers =
+                count(tree.sp_reduction_core_tree_header.size(), "compression core tree header");
+
+            if (stats != 1)
+                fail("SP-reduction snapshot stats");
+            const auto &snapshot_stats = tree.sp_reduction_stats.front();
+            if (snapshot_stats.fully_sp_reducible > 1u || snapshot_stats.reserved[0] != 0 ||
+                snapshot_stats.reserved[1] != 0 || snapshot_stats.reserved[2] != 0)
+            {
+                fail("SP-reduction stats flags");
+            }
+            if (snapshot_stats.input_edges != tree.input_edge_count)
+            {
+                fail("SP-reduction stats input edge count");
+            }
+            if (input_edge_ids != tree.input_edge_count)
+            {
+                fail("SP-reduction input edge id width");
+            }
+            if (input_endpoints != 2u * tree.input_edge_count)
+            {
+                fail("SP-reduction input endpoint width");
+            }
+            if (snapshot_stats.macro_count != nodes)
+            {
+                fail("SP-reduction stats macro count");
+            }
+            if (snapshot_stats.core_nodes != core_nodes)
+            {
+                fail("SP-reduction stats core node count");
+            }
+            if (snapshot_stats.core_edges_count != core_edges)
+            {
+                fail("SP-reduction stats core edge count");
+            }
+            if (snapshot_stats.core_nodes > snapshot_stats.input_nodes ||
+                snapshot_stats.macro_series > snapshot_stats.macro_count ||
+                snapshot_stats.macro_parallel > snapshot_stats.macro_count)
+            {
+                fail("SP-reduction stats consistency");
+            }
+            if (tree.sp_reduction_core_node_inv.size() != snapshot_stats.input_nodes)
+            {
+                fail("SP-reduction core-node inverse width");
+            }
+
+            for (const auto &node : tree.sp_reduction_nodes)
+            {
+                if (node.kind != 1u && node.kind != 2u)
+                    fail("SP-reduction node kind");
+                if (node.reserved[0] != 0 || node.reserved[1] != 0 || node.reserved[2] != 0 ||
+                    node.left >= snapshot_stats.input_nodes ||
+                    node.right >= snapshot_stats.input_nodes)
+                {
+                    fail("SP-reduction node endpoints");
+                }
+                if (node.children_offset > children ||
+                    node.children_count > children - node.children_offset)
+                {
+                    fail("SP-reduction node children");
+                }
+            }
+            for (const std::uint64_t child : tree.sp_reduction_children)
+            {
+                if (!sp_reduction_child_ref_ok(child, tree.input_edge_count, nodes))
+                {
+                    fail("SP-reduction child ref");
+                }
+            }
+            for (const auto &edge : tree.sp_reduction_core_edges)
+            {
+                if (edge.source >= snapshot_stats.input_nodes ||
+                    edge.target >= snapshot_stats.input_nodes ||
+                    !sp_reduction_child_ref_ok(edge.child, tree.input_edge_count, nodes))
+                {
+                    fail("SP-reduction core edge");
+                }
+            }
+            for (const std::uint32_t edge_id : tree.sp_reduction_input_edge_ids)
+            {
+                if (edge_id == invalid_id)
+                    fail("SP-reduction input edge id");
+            }
+            for (const std::uint32_t endpoint : tree.sp_reduction_input_endpoints)
+            {
+                if (endpoint >= snapshot_stats.input_nodes)
+                {
+                    fail("SP-reduction input endpoint");
+                }
+            }
+            for (std::size_t i = 0; i != tree.sp_reduction_core_nodes.size(); ++i)
+            {
+                const std::uint32_t node = tree.sp_reduction_core_nodes[i];
+                if (node >= snapshot_stats.input_nodes)
+                    fail("SP-reduction core node");
+                if (tree.sp_reduction_core_node_inv[static_cast<std::size_t>(node)] != i)
+                {
+                    fail("SP-reduction core-node inverse");
+                }
+            }
+            for (std::size_t i = 0; i != tree.sp_reduction_core_node_inv.size(); ++i)
+            {
+                const std::uint32_t inv = tree.sp_reduction_core_node_inv[i];
+                if (inv == invalid_id)
+                    continue;
+                if (inv >= core_nodes || tree.sp_reduction_core_nodes[inv] != i)
+                {
+                    fail("SP-reduction core-node inverse");
+                }
+            }
+
+            if (core_headers == 0)
+            {
+                if (snapshot_stats.core_edges_count != 0 && snapshot_stats.fully_sp_reducible == 0)
+                {
+                    fail("SP-reduction core tree missing");
+                }
+                return;
+            }
+            if (core_headers != 1)
+                fail("SP-reduction core tree header count");
+            const auto &header = tree.sp_reduction_core_tree_header.front();
+            const std::uint64_t n = header.node_count;
+            if (n == 0)
+                fail("SP-reduction core tree empty header");
+            if (header.root >= n)
+                fail("SP-reduction core tree root");
+            if (snapshot_stats.core_nodes == 0)
+                fail("SP-reduction core tree without core nodes");
+            if (tree.sp_reduction_core_tree_node_types.size() != n ||
+                tree.sp_reduction_core_tree_node_parents.size() != n ||
+                tree.sp_reduction_core_tree_skeleton_node_counts.size() != n ||
+                tree.sp_reduction_core_tree_child_offsets.size() != n + 1u ||
+                tree.sp_reduction_core_tree_skeleton_offsets.size() != n + 1u ||
+                tree.sp_reduction_core_tree_mapping_offsets.size() != n + 1u)
+            {
+                fail("SP-reduction core tree column widths");
+            }
+            validate_prefix(tree.sp_reduction_core_tree_child_offsets,
+                            tree.sp_reduction_core_tree_children.size(),
+                            "SP-reduction core tree child offsets");
+            validate_prefix(tree.sp_reduction_core_tree_skeleton_offsets,
+                            tree.sp_reduction_core_tree_skeleton_edges.size(),
+                            "SP-reduction core tree skeleton offsets");
+            validate_prefix(tree.sp_reduction_core_tree_mapping_offsets,
+                            tree.sp_reduction_core_tree_mappings.size(),
+                            "SP-reduction core tree mapping offsets");
+            if (tree.sp_reduction_core_tree_node_parents[header.root] != invalid_id)
+            {
+                fail("SP-reduction core tree root parent");
+            }
+            for (const std::uint32_t parent : tree.sp_reduction_core_tree_node_parents)
+            {
+                if (parent != invalid_id && parent >= n)
+                    fail("SP-reduction core tree parent");
+            }
+            for (const std::uint32_t child : tree.sp_reduction_core_tree_children)
+            {
+                if (child >= n)
+                    fail("SP-reduction core tree child");
+            }
+            for (const std::uint32_t mapped : tree.sp_reduction_core_tree_mappings)
+            {
+                if (mapped >= snapshot_stats.input_nodes)
+                {
+                    fail("SP-reduction core tree mapping");
+                }
+            }
+
+            for (std::uint64_t local_node = 0; local_node != n; ++local_node)
+            {
+                const std::uint64_t skeleton_begin =
+                    tree.sp_reduction_core_tree_skeleton_offsets[static_cast<std::size_t>(
+                        local_node)];
+                const std::uint64_t skeleton_end =
+                    tree.sp_reduction_core_tree_skeleton_offsets[static_cast<std::size_t>(
+                        local_node + 1u)];
+                const std::uint64_t skeleton_node_count =
+                    tree.sp_reduction_core_tree_skeleton_node_counts[static_cast<std::size_t>(
+                        local_node)];
+                if (skeleton_end > tree.sp_reduction_core_tree_skeleton_edges.size())
+                {
+                    fail("SP-reduction core tree skeleton range");
+                }
+                for (std::uint64_t edge_index = skeleton_begin; edge_index != skeleton_end;
+                     ++edge_index)
+                {
+                    const std::uint64_t local_edge_index = edge_index - skeleton_begin;
+                    const SpqrSkeletonEdgeRecord &edge =
+                        tree.sp_reduction_core_tree_skeleton_edges[static_cast<std::size_t>(
+                            edge_index)];
+                    if (edge.source >= skeleton_node_count || edge.target >= skeleton_node_count)
+                    {
+                        fail("SP-reduction core tree skeleton endpoint");
+                    }
+                    if (edge.real_edge != invalid_id)
+                    {
+                        if (edge.real_edge >= snapshot_stats.core_edges_count)
+                        {
+                            fail("SP-reduction core tree real edge");
+                        }
+                        if (edge.twin_tree_node != invalid_id || edge.twin_edge_index != invalid_id)
+                        {
+                            fail("SP-reduction core tree real-edge twin");
+                        }
+                        continue;
+                    }
+                    if (edge.twin_tree_node == invalid_id || edge.twin_tree_node >= n ||
+                        edge.twin_edge_index == invalid_id)
+                    {
+                        fail("SP-reduction core tree virtual twin");
+                    }
+                    const std::uint64_t twin_node = edge.twin_tree_node;
+                    const std::uint64_t twin_begin =
+                        tree.sp_reduction_core_tree_skeleton_offsets[static_cast<std::size_t>(
+                            twin_node)];
+                    const std::uint64_t twin_end =
+                        tree.sp_reduction_core_tree_skeleton_offsets[static_cast<std::size_t>(
+                            twin_node + 1u)];
+                    if (edge.twin_edge_index >= twin_end - twin_begin ||
+                        local_edge_index >= invalid_id)
+                    {
+                        fail("SP-reduction core tree virtual twin index");
+                    }
+                    const SpqrSkeletonEdgeRecord &twin =
+                        tree.sp_reduction_core_tree_skeleton_edges[static_cast<std::size_t>(
+                            twin_begin + edge.twin_edge_index)];
+                    if (twin.twin_tree_node != static_cast<std::uint32_t>(local_node) ||
+                        twin.twin_edge_index != static_cast<std::uint32_t>(local_edge_index))
+                    {
+                        fail("SP-reduction core tree virtual twin reciprocity");
+                    }
+                }
+            }
+        }
+
+        void validate_tree_block(const SpqrTreeBlockData &tree, bool has_previous,
+                                 std::uint32_t previous_block)
+        {
+            if (tree.block == invalid_id)
+                fail("tree block id");
+            if (has_previous && tree.block <= previous_block)
+                fail("block catalogue order");
+
+            if (is_empty_tree(tree))
+                return;
+
+            const std::uint64_t tree_nodes = count(tree.node_types.size(), "tree nodes");
+            const std::uint64_t child_offsets = count(tree.child_offsets.size(), "child offsets");
+            const std::uint64_t children = count(tree.children.size(), "children");
+            const std::uint64_t skeleton_offsets =
+                count(tree.skeleton_offsets.size(), "skeleton offsets");
+            const std::uint64_t skeleton_edges =
+                count(tree.skeleton_edges.size(), "skeleton edges");
+            const std::uint64_t mapping_offsets =
+                count(tree.mapping_offsets.size(), "mapping offsets");
+            const std::uint64_t mappings = count(tree.mappings.size(), "mappings");
+            const std::uint64_t skeleton_node_counts =
+                count(tree.skeleton_node_counts.size(), "skeleton node counts");
+            const std::uint64_t edge_owners = count(tree.edge_to_tree_node.size(), "edge owners");
+
+            if (tree_nodes == 0)
+            {
+                if (!tree.node_parents.empty() || !tree.skeleton_node_counts.empty() ||
+                    !tree.child_offsets.empty() || !tree.children.empty() ||
+                    !tree.skeleton_offsets.empty() || !tree.skeleton_edges.empty() ||
+                    !tree.mapping_offsets.empty() || !tree.mappings.empty() ||
+                    !tree.skeleton_csr_ranges.empty() || !tree.skeleton_csr_offsets.empty() ||
+                    !tree.skeleton_csr_incidences.empty() || !tree.edge_to_tree_node.empty())
+                {
+                    fail("snapshot-only tree static columns");
+                }
+                if (tree.root != invalid_id)
+                    fail("snapshot-only tree root");
+                validate_sp_reduction_snapshot(tree);
+                if (has_sp_reduction_snapshot(tree))
+                    return;
+                fail("empty tree columns");
+            }
+            if (tree.node_parents.size() != tree.node_types.size() ||
+                tree.skeleton_node_counts.size() != tree.node_types.size())
+            {
+                fail("tree node columns");
+            }
+            if (tree_nodes > std::numeric_limits<std::uint32_t>::max())
+            {
+                fail("tree too large for u32 local references");
+            }
+            if (tree.root >= tree_nodes)
+                fail("tree root");
+            if (edge_owners != tree.input_edge_count)
+                fail("edge owner width");
+            for (const std::uint32_t owner : tree.edge_to_tree_node)
+            {
+                if (owner != invalid_id && owner >= tree_nodes)
+                    fail("edge owner");
+            }
+
+            const std::uint64_t prefix_count = add(tree_nodes, 1, "tree prefix count");
+            if (child_offsets != prefix_count || skeleton_offsets != prefix_count ||
+                mapping_offsets != prefix_count || skeleton_node_counts != tree_nodes)
+            {
+                fail("tree range widths");
+            }
+
+            validate_prefix(tree.child_offsets, children, "child offset prefix");
+            validate_prefix(tree.skeleton_offsets, skeleton_edges, "skeleton offset prefix");
+            validate_prefix(tree.mapping_offsets, mappings, "mapping offset prefix");
+            validate_csr(tree, tree_nodes, skeleton_edges);
+            validate_sp_reduction_snapshot(tree);
+
+            if (tree.node_parents[static_cast<std::size_t>(tree.root)] != invalid_id)
+            {
+                fail("tree root parent");
+            }
+            for (const std::uint32_t parent : tree.node_parents)
+            {
+                if (parent != invalid_id && parent >= tree_nodes)
+                    fail("tree parent");
+            }
+            for (const std::uint32_t child : tree.children)
+            {
+                if (child >= tree_nodes)
+                    fail("tree child");
+            }
+
+            const auto skeleton_offset_at = [&](std::uint64_t local_node) -> std::uint64_t
+            { return tree.skeleton_offsets[static_cast<std::size_t>(local_node)]; };
+
+            for (std::uint64_t local_node = 0; local_node != tree_nodes; ++local_node)
+            {
+                const std::uint64_t node_skeleton_begin = skeleton_offset_at(local_node);
+                const std::uint64_t node_skeleton_end = skeleton_offset_at(local_node + 1u);
+                const std::uint64_t skeleton_node_count =
+                    tree.skeleton_node_counts[static_cast<std::size_t>(local_node)];
+
+                for (std::uint64_t edge_index = node_skeleton_begin;
+                     edge_index != node_skeleton_end; ++edge_index)
+                {
+                    const std::uint64_t local_edge_index = edge_index - node_skeleton_begin;
+                    const SpqrSkeletonEdgeRecord &edge =
+                        tree.skeleton_edges[static_cast<std::size_t>(edge_index)];
+                    if (edge.source >= skeleton_node_count || edge.target >= skeleton_node_count)
+                    {
+                        fail("skeleton edge endpoint");
+                    }
+
+                    if (edge.real_edge != invalid_id)
+                    {
+                        if (edge.real_edge >= tree.input_edge_count)
+                            fail("skeleton real edge");
+                        const std::uint32_t owner =
+                            tree.edge_to_tree_node[static_cast<std::size_t>(edge.real_edge)];
+                        if (owner != static_cast<std::uint32_t>(local_node))
+                        {
+                            fail("real edge owner");
+                        }
+                        if (edge.twin_tree_node != invalid_id || edge.twin_edge_index != invalid_id)
+                        {
+                            fail("real edge twin");
+                        }
+                        continue;
+                    }
+
+                    if (edge.twin_tree_node == invalid_id)
+                    {
+                        fail("skeleton virtual twin");
+                    }
+                    if (edge.twin_tree_node >= tree_nodes)
+                        fail("skeleton twin tree node");
+                    if (edge.twin_edge_index == invalid_id)
+                        fail("skeleton twin edge index");
+
+                    const std::uint64_t twin_node = edge.twin_tree_node;
+                    const std::uint64_t twin_skeleton_begin = skeleton_offset_at(twin_node);
+                    const std::uint64_t twin_skeleton_end = skeleton_offset_at(twin_node + 1u);
+                    const std::uint64_t twin_skeleton_length =
+                        twin_skeleton_end - twin_skeleton_begin;
+                    if (edge.twin_edge_index >= twin_skeleton_length)
+                    {
+                        fail("skeleton twin edge index");
+                    }
+                    if (local_edge_index >= invalid_id)
+                        fail("skeleton twin reciprocity");
+
+                    const std::uint64_t twin_edge_index =
+                        add(twin_skeleton_begin, edge.twin_edge_index, "twin skeleton edge index");
+                    const SpqrSkeletonEdgeRecord &twin =
+                        tree.skeleton_edges[static_cast<std::size_t>(twin_edge_index)];
+                    if (twin.twin_tree_node != static_cast<std::uint32_t>(local_node) ||
+                        twin.twin_edge_index != static_cast<std::uint32_t>(local_edge_index))
+                    {
+                        fail("skeleton twin reciprocity");
+                    }
+                }
+            }
+        }
+
+        struct LayoutBlock
+        {
+            SpqrTreeBlockRecord record{};
+            SpqrTreeBlockBlobHeaderV2Disk blob{};
+            BlockColumns columns{};
+            bool empty = true;
+        };
+
+        std::uint64_t layout_block(LayoutBlock &block, std::uint64_t cursor)
+        {
+            if (block.empty)
+                return cursor;
+            cursor = align(cursor, "block blob alignment");
+            block.record.blob_offset = cursor;
+
+            std::uint64_t blob_cursor =
+                align(sizeof(SpqrTreeBlockBlobHeaderV2Disk), "block header size");
+            for (const Column &column : block.columns)
+            {
+                blob_cursor = align(blob_cursor, "block column alignment");
+                block.blob.arrays[array_index(column.array)] = {blob_cursor, column.values};
+                blob_cursor =
+                    add(blob_cursor, multiply(column.values, column.stride, "block column bytes"),
+                        "block column end");
+            }
+            block.record.blob_size = align(blob_cursor, "block blob size");
+            return add(cursor, block.record.blob_size, "block blob end");
+        }
+
+    }
+
+    void validate_spqr_view_data(const SpqrViewData &data)
+    {
+        if (!is_little_endian())
+        {
+            throw std::runtime_error("SPQRVIEW requires a little-endian host");
+        }
+        if (data.shard_index == std::numeric_limits<std::uint64_t>::max())
+        {
+            fail("missing shard binding");
+        }
+        count(data.tree_blocks.size(), "tree block count");
+        bool has_previous = false;
+        std::uint32_t previous_block = 0;
+        for (const SpqrTreeBlockData &tree : data.tree_blocks)
+        {
+            validate_tree_block(tree, has_previous, previous_block);
+            previous_block = tree.block;
+            has_previous = true;
+        }
+    }
+
+    SpqrViewStreamWriter::SpqrViewStreamWriter(std::ostream &out, std::uint64_t shard_index,
+                                               std::uint64_t shard_offset, std::uint64_t shard_size,
+                                               std::uint64_t expected_tree_blocks)
+        : out_(&out), expected_tree_blocks_(expected_tree_blocks)
+    {
+        if (!is_little_endian())
+        {
+            throw std::runtime_error("SPQRVIEW requires a little-endian host");
+        }
+        if (shard_index == std::numeric_limits<std::uint64_t>::max())
+        {
+            fail("missing shard binding");
+        }
+
+        const std::uint64_t section_begin = output_offset(out);
+        header_file_offset_ =
+            align(add(section_begin, sizeof(SpqrViewPreambleDisk), "stream header begin"),
+                  "stream header alignment");
+        const std::uint64_t header_offset = header_file_offset_ - section_begin;
+        if (header_offset > std::numeric_limits<std::uint32_t>::max())
+        {
+            fail("stream header offset");
+        }
+
+        SpqrViewPreambleDisk preamble{};
+        preamble.magic = magic;
+        preamble.version = current_format_version;
+        preamble.header_offset = static_cast<std::uint32_t>(header_offset);
+
+        header_.magic = magic;
+        header_.version = current_format_version;
+        header_.header_bytes = sizeof(SpqrViewHeaderDisk);
+        header_.shard_index = shard_index;
+        header_.shard_offset = shard_offset;
+        header_.shard_size = shard_size;
+        header_.tree_block_count = expected_tree_blocks_;
+        header_.flags = has_static_tree_flag;
+        cursor_ = align(sizeof(SpqrViewHeaderDisk), "stream header size");
+        header_.block_catalog = {cursor_, expected_tree_blocks_};
+        cursor_ = add(cursor_,
+                      multiply(expected_tree_blocks_, sizeof(SpqrTreeBlockRecord),
+                               "stream block catalog bytes"),
+                      "stream block catalog end");
+
+        write_bytes(out, &preamble, sizeof(preamble));
+        write_zeroes(out, header_offset - sizeof(preamble));
+        write_bytes(out, &header_, sizeof(header_));
+        const std::uint64_t header_written = sizeof(SpqrViewHeaderDisk);
+        if (header_.block_catalog.offset < header_written)
+            fail("stream block catalog order");
+        write_zeroes(out, cursor_ - header_written);
+    }
+
+    void SpqrViewStreamWriter::append(const SpqrTreeBlockData &tree)
+    {
+        if (finished_)
+            fail("append after stream finish");
+        if (appended_tree_blocks_ >= expected_tree_blocks_)
+            fail("too many stream blocks");
+        validate_tree_block(tree, has_previous_block_, previous_block_);
+
+        LayoutBlock block{};
+        block.record.block = tree.block;
+        block.empty = is_empty_tree(tree);
+        if (!block.empty)
+        {
+            block.blob.root = tree.root;
+            block.blob.tree_node_count = count(tree.node_types.size(), "tree nodes");
+            block.blob.input_edge_count = tree.input_edge_count;
+            block.columns = columns(tree);
+        }
+
+        const std::uint64_t before = cursor_;
+        cursor_ = layout_block(block, cursor_);
+        if (!block.empty)
+        {
+            if (block.record.blob_offset < before)
+                fail("stream block blob order");
+            write_zeroes(*out_, block.record.blob_offset - before);
+            write_bytes(*out_, &block.blob, sizeof(block.blob));
+            std::uint64_t blob_written = sizeof(SpqrTreeBlockBlobHeaderV2Disk);
+            for (const Column &column : block.columns)
+            {
+                const SpqrViewArrayRefDisk &ref = block.blob.arrays[array_index(column.array)];
+                if (ref.offset < blob_written)
+                    fail("stream block column order");
+                write_zeroes(*out_, ref.offset - blob_written);
+                const std::uint64_t column_bytes =
+                    multiply(column.values, column.stride, "stream block column write size");
+                if (column.values != 0)
+                    write_bytes(*out_, column.data, column_bytes);
+                blob_written = add(ref.offset, column_bytes, "stream block column write end");
+            }
+            if (block.record.blob_size < blob_written)
+                fail("stream block blob size");
+            write_zeroes(*out_, block.record.blob_size - blob_written);
+        }
+
+        const std::uint64_t record_offset =
+            add(header_.block_catalog.offset,
+                multiply(appended_tree_blocks_, sizeof(SpqrTreeBlockRecord),
+                         "stream block record offset"),
+                "stream block record end");
+        const std::uint64_t end_offset = add(header_file_offset_, cursor_, "stream end offset");
+        seek_output(*out_,
+                    add(header_file_offset_, record_offset, "stream record absolute offset"));
+        write_bytes(*out_, &block.record, sizeof(block.record));
+        seek_output(*out_, end_offset);
+
+        previous_block_ = tree.block;
+        has_previous_block_ = true;
+        ++appended_tree_blocks_;
+    }
+
+    void SpqrViewStreamWriter::finish()
+    {
+        if (finished_)
+            fail("stream already finished");
+        if (appended_tree_blocks_ != expected_tree_blocks_)
+            fail("stream block count");
+        header_.total_bytes = cursor_;
+        const std::uint64_t end_offset = add(header_file_offset_, cursor_, "stream finish offset");
+        seek_output(*out_, header_file_offset_);
+        write_bytes(*out_, &header_, sizeof(header_));
+        seek_output(*out_, end_offset);
+        finished_ = true;
+    }
+
+    SpqrViewHeaderDisk SpqrViewStreamWriter::bound_header(std::uint64_t shard_offset,
+                                                          std::uint64_t shard_size) const
+    {
+        if (!finished_)
+            fail("bind unfinished stream");
+        SpqrViewHeaderDisk bound = header_;
+        bound.shard_offset = shard_offset;
+        bound.shard_size = shard_size;
+        return bound;
+    }
+
+    void write_spqr_view(std::ostream &out, const SpqrViewData &data)
+    {
+        // plain ostreams can't seek. Only the partition Writer may patch its file in place
+        validate_spqr_view_data(data);
+        const std::uint64_t section_begin = output_offset(out);
+        const std::uint64_t header_begin = align(
+            add(section_begin, sizeof(SpqrViewPreambleDisk), "header begin"), "header alignment");
+        const std::uint64_t header_offset = header_begin - section_begin;
+        if (header_offset > std::numeric_limits<std::uint32_t>::max())
+            fail("header offset");
+
+        SpqrViewPreambleDisk preamble{};
+        preamble.magic = magic;
+        preamble.version = current_format_version;
+        preamble.header_offset = static_cast<std::uint32_t>(header_offset);
+
+        SpqrViewHeaderDisk header{};
+        header.magic = magic;
+        header.version = current_format_version;
+        header.header_bytes = sizeof(SpqrViewHeaderDisk);
+        header.shard_index = data.shard_index;
+        header.shard_offset = data.shard_offset;
+        header.shard_size = data.shard_size;
+        header.tree_block_count = count(data.tree_blocks.size(), "tree block count");
+        header.flags = has_static_tree_flag;
+
+        std::vector<LayoutBlock> blocks;
+        blocks.reserve(data.tree_blocks.size());
+        for (const SpqrTreeBlockData &tree : data.tree_blocks)
+        {
+            LayoutBlock block{};
+            block.record.block = tree.block;
+            block.empty = is_empty_tree(tree);
+            if (!block.empty)
+            {
+                block.blob.root = tree.root;
+                block.blob.tree_node_count = count(tree.node_types.size(), "tree nodes");
+                block.blob.input_edge_count = tree.input_edge_count;
+                block.columns = columns(tree);
+            }
+            blocks.push_back(block);
+        }
+
+        std::uint64_t cursor = align(sizeof(SpqrViewHeaderDisk), "header size");
+        header.block_catalog = {cursor, header.tree_block_count};
+        cursor = add(
+            cursor,
+            multiply(header.tree_block_count, sizeof(SpqrTreeBlockRecord), "block catalog bytes"),
+            "block catalog end");
+        for (LayoutBlock &block : blocks)
+        {
+            cursor = layout_block(block, cursor);
+        }
+        header.total_bytes = cursor;
+
+        write_bytes(out, &preamble, sizeof(preamble));
+        write_zeroes(out, header_offset - sizeof(preamble));
+        write_bytes(out, &header, sizeof(header));
+
+        std::uint64_t written = sizeof(SpqrViewHeaderDisk);
+        if (header.block_catalog.offset < written)
+            fail("block catalog order");
+        write_zeroes(out, header.block_catalog.offset - written);
+        for (const LayoutBlock &block : blocks)
+        {
+            write_bytes(out, &block.record, sizeof(block.record));
+        }
+        written = add(header.block_catalog.offset,
+                      multiply(header.block_catalog.count, sizeof(SpqrTreeBlockRecord),
+                               "block catalog write bytes"),
+                      "block catalog write end");
+
+        for (const LayoutBlock &block : blocks)
+        {
+            if (block.empty)
+                continue;
+            if (block.record.blob_offset < written)
+                fail("block blob order");
+            write_zeroes(out, block.record.blob_offset - written);
+            write_bytes(out, &block.blob, sizeof(block.blob));
+            std::uint64_t blob_written = sizeof(SpqrTreeBlockBlobHeaderV2Disk);
+            for (const Column &column : block.columns)
+            {
+                const SpqrViewArrayRefDisk &ref = block.blob.arrays[array_index(column.array)];
+                if (ref.offset < blob_written)
+                    fail("block column order");
+                write_zeroes(out, ref.offset - blob_written);
+                const std::uint64_t column_bytes =
+                    multiply(column.values, column.stride, "block column write size");
+                if (column.values != 0)
+                {
+                    write_bytes(out, column.data, column_bytes);
+                }
+                blob_written = add(ref.offset, column_bytes, "block column write end");
+            }
+            if (block.record.blob_size < blob_written)
+                fail("block blob size");
+            write_zeroes(out, block.record.blob_size - blob_written);
+            written = add(block.record.blob_offset, block.record.blob_size, "block blob write end");
+        }
+        if (written != cursor)
+            fail("section layout");
+    }
+
+    // Reads an SPQR tree straight from a mapped file without copying it.
+    namespace
+    {
+
+        [[noreturn]] void borrowed_fail(const char *detail)
+        {
+            throw std::runtime_error(std::string("invalid borrowed SPQRVIEW tree: ") + detail);
+        }
+
+        template <class T> BorrowedSpqrSpan<T> as_span(MappedColumn<T> column) noexcept
+        {
+            return {column.data, column.size};
+        }
+
+        template <class T>
+        void require_prefix(const BorrowedSpqrSpan<T> &offsets, std::uint64_t expected_size,
+                            std::uint64_t payload_size, const char *detail)
+        {
+            if (offsets.size() != expected_size || offsets.empty() || offsets.at(0) != 0 ||
+                offsets.at(expected_size - 1u) != payload_size)
+            {
+                borrowed_fail(detail);
+            }
+        }
+
+        template <class T>
+        BorrowedSpqrSpan<T> checked_slice(const BorrowedSpqrSpan<T> &values,
+                                          std::uint64_t begin_index, std::uint64_t end_index,
+                                          const char *detail)
+        {
+            if (begin_index > end_index || end_index > values.size())
+                borrowed_fail(detail);
+            return values.subspan(begin_index, end_index);
+        }
+
+    }
+
+    BorrowedSpqrTree BorrowedSpqrTree::bind(const SpqrBlockView &block)
+    {
+        if (!block.valid() || block.empty())
+            borrowed_fail("requires a non-empty block");
+
+        BorrowedSpqrTree result;
+        result.block_ = block;
+        result.root_ = block.root();
+        result.input_edge_count_ = block.input_edge_count();
+
+        const std::uint64_t tree_nodes = block.tree_node_count();
+        if (tree_nodes == 0 || tree_nodes > std::numeric_limits<std::uint32_t>::max())
+        {
+            borrowed_fail("tree node count");
+        }
+        result.tree_node_count_ = static_cast<std::uint32_t>(tree_nodes);
+        if (result.root_ == invalid_id || result.root_ >= result.tree_node_count_)
+        {
+            borrowed_fail("tree root");
+        }
+
+        result.node_types_ = as_span(block.node_types());
+        result.node_parents_ = as_span(block.node_parents());
+        result.skeleton_node_counts_ = as_span(block.skeleton_node_counts());
+        result.child_offsets_ = as_span(block.child_offsets());
+        result.children_ = as_span(block.children());
+        result.skeleton_offsets_ = as_span(block.skeleton_offsets());
+        result.skeleton_edges_ = as_span(block.skeleton_edges());
+        result.mapping_offsets_ = as_span(block.mapping_offsets());
+        result.mappings_ = as_span(block.mappings());
+        result.skeleton_csr_ranges_ = as_span(block.skeleton_csr_ranges());
+        result.skeleton_csr_offsets_ = as_span(block.skeleton_csr_offsets());
+        result.skeleton_csr_incidences_ = as_span(block.skeleton_csr_incidences());
+        result.edge_to_tree_node_ = as_span(block.edge_to_tree_node());
+
+        const std::uint64_t prefix_count = tree_nodes + 1u;
+        if (result.node_types_.size() != tree_nodes || result.node_parents_.size() != tree_nodes ||
+            result.skeleton_node_counts_.size() != tree_nodes ||
+            result.edge_to_tree_node_.size() != result.input_edge_count_)
+        {
+            borrowed_fail("tree column width");
+        }
+        require_prefix(result.child_offsets_, prefix_count, result.children_.size(),
+                       "child offsets");
+        require_prefix(result.skeleton_offsets_, prefix_count, result.skeleton_edges_.size(),
+                       "skeleton offsets");
+        require_prefix(result.mapping_offsets_, prefix_count, result.mappings_.size(),
+                       "mapping offsets");
+        require_prefix(result.skeleton_csr_ranges_, prefix_count,
+                       result.skeleton_csr_offsets_.size(), "skeleton CSR ranges");
+        if (result.skeleton_csr_offsets_.empty() || result.skeleton_csr_offsets_.at(0) != 0 ||
+            result.skeleton_csr_offsets_.at(result.skeleton_csr_offsets_.size() - 1u) !=
+                result.skeleton_csr_incidences_.size())
+        {
+            borrowed_fail("skeleton CSR offsets");
+        }
+        if (result.node_parents_.at(result.root_) != invalid_id)
+        {
+            borrowed_fail("tree root parent");
+        }
+
+        return result;
+    }
+
+    bool BorrowedSpqrTree::valid() const noexcept
+    {
+        return block_.valid() && tree_node_count_ != 0;
+    }
+
+    std::uint32_t BorrowedSpqrTree::block() const noexcept
+    {
+        return block_.valid() ? block_.block() : invalid_id;
+    }
+
+    void BorrowedSpqrTree::require_tree_node(std::uint32_t tree_node) const
+    {
+        if (!valid() || tree_node >= tree_node_count_)
+            borrowed_fail("tree node index");
+    }
+
+    std::uint8_t BorrowedSpqrTree::node_type(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        return node_types_.at(tree_node);
+    }
+
+    std::uint32_t BorrowedSpqrTree::raw_parent(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        const std::uint32_t parent = node_parents_.at(tree_node);
+        if (parent != invalid_id && parent >= tree_node_count_)
+            borrowed_fail("tree parent");
+        return parent;
+    }
+
+    std::uint32_t BorrowedSpqrTree::dp_parent(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        if (tree_node == root_)
+            return root_;
+        const std::uint32_t parent = raw_parent(tree_node);
+        if (parent == invalid_id)
+            borrowed_fail("non-root parent");
+        return parent;
+    }
+
+    BorrowedSpqrSpan<std::uint32_t> BorrowedSpqrTree::children(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        return checked_slice(children_, child_offsets_.at(tree_node),
+                             child_offsets_.at(static_cast<std::uint64_t>(tree_node) + 1u),
+                             "child range");
+    }
+
+    BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>
+    BorrowedSpqrTree::skeleton_edges_for(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        return checked_slice(skeleton_edges_, skeleton_offsets_.at(tree_node),
+                             skeleton_offsets_.at(static_cast<std::uint64_t>(tree_node) + 1u),
+                             "skeleton edge range");
+    }
+
+    BorrowedSpqrSpan<std::uint32_t> BorrowedSpqrTree::mapping_for(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        return checked_slice(mappings_, mapping_offsets_.at(tree_node),
+                             mapping_offsets_.at(static_cast<std::uint64_t>(tree_node) + 1u),
+                             "mapping range");
+    }
+
+    BorrowedSpqrSkeleton BorrowedSpqrTree::skeleton(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+
+        const std::uint32_t node_count = skeleton_node_counts_.at(tree_node);
+        const auto mapping = mapping_for(tree_node);
+        if (mapping.size() != node_count)
+            borrowed_fail("mapping node count");
+
+        const std::uint64_t csr_begin = skeleton_csr_ranges_.at(tree_node);
+        const std::uint64_t csr_end =
+            skeleton_csr_ranges_.at(static_cast<std::uint64_t>(tree_node) + 1u);
+        if (csr_end < csr_begin ||
+            csr_end - csr_begin != static_cast<std::uint64_t>(node_count) + 1u)
+        {
+            borrowed_fail("skeleton CSR node range");
+        }
+
+        return {
+            tree_node,
+            node_count,
+            skeleton_edges_for(tree_node),
+            mapping,
+            checked_slice(skeleton_csr_offsets_, csr_begin, csr_end, "skeleton CSR offset range"),
+            skeleton_csr_incidences_,
+            skeleton_offsets_,
+            skeleton_edges_,
+            tree_node_count_};
+    }
+
+    BorrowedSpqrTree::TreeArc BorrowedSpqrTree::arc_between(std::uint32_t first,
+                                                            std::uint32_t second) const
+    {
+        require_tree_node(first);
+        require_tree_node(second);
+
+        if (raw_parent(first) == second)
+            return {second, first};
+        if (raw_parent(second) == first)
+            return {first, second};
+        return {};
+    }
+
+    BorrowedSpqrTree::TreeArc
+    BorrowedSpqrTree::arc_for_virtual(std::uint32_t tree_node,
+                                      std::uint32_t local_skeleton_edge) const
+    {
+        const BorrowedSpqrSkeleton::VirtualTwin twin =
+            skeleton(tree_node).virtual_twin(local_skeleton_edge);
+        const TreeArc arc = arc_between(tree_node, twin.tree_node);
+        if (!arc.valid())
+            borrowed_fail("virtual twin tree arc");
+        return arc;
+    }
+
+    std::uint32_t BorrowedSpqrTree::edge_owner(std::uint64_t input_edge) const
+    {
+        if (!valid() || input_edge >= input_edge_count_)
+            borrowed_fail("input edge index");
+        const std::uint32_t owner = edge_to_tree_node_.at(input_edge);
+        if (owner != invalid_id && owner >= tree_node_count_)
+            borrowed_fail("input edge owner");
+        return owner;
+    }
+
+    std::uint32_t BorrowedSpqrSkeleton::original(std::uint32_t local_node) const
+    {
+        if (!valid() || local_node >= node_count_)
+            borrowed_fail("skeleton node index");
+        return mapping_.at(local_node);
+    }
+
+    const SpqrSkeletonEdgeRecord &BorrowedSpqrSkeleton::edge(std::uint32_t local_edge) const
+    {
+        if (!valid())
+            borrowed_fail("unbound skeleton");
+        return edges_.at(local_edge);
+    }
+
+    bool BorrowedSpqrSkeleton::is_virtual(std::uint32_t local_edge) const
+    {
+        return edge(local_edge).real_edge == invalid_id;
+    }
+
+    std::uint32_t BorrowedSpqrSkeleton::real_edge(std::uint32_t local_edge) const
+    {
+        return edge(local_edge).real_edge;
+    }
+
+    std::uint32_t BorrowedSpqrSkeleton::virtual_id(std::uint32_t local_edge) const
+    {
+        return edge(local_edge).virtual_id;
+    }
+
+    BorrowedSpqrSkeleton::VirtualTwin BorrowedSpqrSkeleton::twin(std::uint32_t local_edge) const
+    {
+        const SpqrSkeletonEdgeRecord &current = edge(local_edge);
+        if (current.real_edge != invalid_id)
+            borrowed_fail("real edge has no virtual twin");
+        if (current.twin_tree_node == invalid_id || current.twin_tree_node >= tree_node_count_ ||
+            current.twin_edge_index == invalid_id)
+        {
+            borrowed_fail("virtual twin");
+        }
+
+        const std::uint64_t twin_begin = skeleton_offsets_.at(current.twin_tree_node);
+        const std::uint64_t twin_end =
+            skeleton_offsets_.at(static_cast<std::uint64_t>(current.twin_tree_node) + 1u);
+        if (twin_end < twin_begin || current.twin_edge_index >= twin_end - twin_begin)
+        {
+            borrowed_fail("virtual twin edge index");
+        }
+
+        const SpqrSkeletonEdgeRecord &reciprocal =
+            all_skeleton_edges_.at(twin_begin + current.twin_edge_index);
+        if (reciprocal.real_edge != invalid_id || reciprocal.twin_tree_node != tree_node_ ||
+            reciprocal.twin_edge_index != local_edge)
+        {
+            borrowed_fail("virtual twin reciprocity");
+        }
+
+        return {current.twin_tree_node, current.twin_edge_index};
+    }
+
+    BorrowedSpqrSpan<std::uint32_t> BorrowedSpqrSkeleton::incidences(std::uint32_t local_node) const
+    {
+        if (!valid() || local_node >= node_count_)
+            borrowed_fail("skeleton node index");
+        return checked_slice(csr_incidences_, csr_offsets_.at(local_node),
+                             csr_offsets_.at(static_cast<std::uint64_t>(local_node) + 1u),
+                             "skeleton CSR incidence range");
+    }
+
+    // Gives the tree code access to the saved SP compression data of one part of the index,
+    // mapped or loaded in memory.
+    namespace
+    {
+
+        static_assert(sizeof(SpReductionNodeRecord) == sizeof(SpCompressNode),
+                      "SPQRVIEW SP-reduction node layout must match SpCompressNode");
+        static_assert(alignof(SpReductionNodeRecord) == alignof(SpCompressNode),
+                      "SPQRVIEW SP-reduction node alignment must match SpCompressNode");
+        static_assert(sizeof(SpReductionCoreEdgeRecord) == sizeof(SpCompressCoreEdge),
+                      "SPQRVIEW SP-reduction core edge layout must match SpCompressCoreEdge");
+        static_assert(alignof(SpReductionCoreEdgeRecord) == alignof(SpCompressCoreEdge),
+                      "SPQRVIEW SP-reduction core edge alignment must match SpCompressCoreEdge");
+        static_assert(sizeof(SpqrSkeletonEdgeRecord) == sizeof(SkeletonEdge),
+                      "SPQRVIEW skeleton-edge layout must match SkeletonEdge");
+        static_assert(alignof(SpqrSkeletonEdgeRecord) == alignof(SkeletonEdge),
+                      "SPQRVIEW skeleton-edge alignment must match SkeletonEdge");
+
+        bool reduction_fail(std::string *error, const char *detail)
+        {
+            if (error)
+                *error = detail;
+            return false;
+        }
+
+        std::uint32_t require_u32(std::uint64_t value, std::string *error, const char *detail,
+                                  bool &ok)
+        {
+            if (value > std::numeric_limits<std::uint32_t>::max())
+            {
+                reduction_fail(error, detail);
+                ok = false;
+                return 0;
+            }
+            return static_cast<std::uint32_t>(value);
+        }
+
+        template <class T>
+        bool require_column(const MappedColumn<T> &column, std::uint64_t expected,
+                            std::string *error, const char *detail)
+        {
+            if (column.size != expected)
+                return reduction_fail(error, detail);
+            if (expected != 0 && column.data == nullptr)
+                return reduction_fail(error, detail);
+            return true;
+        }
+
+        template <class T>
+        bool require_nonnull_if_present(const MappedColumn<T> &column, std::string *error,
+                                        const char *detail)
+        {
+            if (column.size != 0 && column.data == nullptr)
+                return reduction_fail(error, detail);
+            return true;
+        }
+
+        bool reduction_require_prefix(const MappedColumn<std::uint32_t> &offsets,
+                                      std::uint64_t expected_len, std::uint64_t payload_len,
+                                      std::string *error, const char *detail, bool deep = true)
+        {
+            if (!require_column(offsets, expected_len, error, detail))
+                return false;
+            if (expected_len == 0)
+                return reduction_fail(error, detail);
+            if (offsets.data[0] != 0 || offsets.data[expected_len - 1u] != payload_len)
+            {
+                return reduction_fail(error, detail);
+            }
+            if (!deep)
+                return true;
+            for (std::uint64_t i = 1; i < expected_len; ++i)
+            {
+                if (offsets.data[i - 1u] > offsets.data[i] || offsets.data[i] > payload_len)
+                {
+                    return reduction_fail(error, detail);
+                }
+            }
+            return true;
+        }
+
+        bool child_ref_ok(std::uint64_t child, std::uint64_t edge_count,
+                          std::uint64_t macro_count) noexcept
+        {
+            const std::uint64_t payload = child & SP_COMPRESS_PAYLOAD_MASK;
+            return (child & SP_COMPRESS_TAG_BIT) != 0 ? payload < macro_count
+                                                      : payload < edge_count;
+        }
+
+        SpCompressStats convert_stats(const SpReductionStatsRecord &in) noexcept
+        {
+            SpCompressStats out{};
+            out.input_nodes = in.input_nodes;
+            out.input_edges = in.input_edges;
+            out.core_nodes = in.core_nodes;
+            out.core_edges_count = in.core_edges_count;
+            out.macro_count = in.macro_count;
+            out.macro_series = in.macro_series;
+            out.macro_parallel = in.macro_parallel;
+            out.series_reductions = in.series_reductions;
+            out.parallel_reductions = in.parallel_reductions;
+            out.iterations = in.iterations;
+            out.fully_sp_reducible = in.fully_sp_reducible;
+            return out;
+        }
+
+    }
+
+    bool has_mapped_sp_reduction_snapshot(const SpqrBlockView &block)
+    {
+        return block.valid() && !block.empty() && block.has_sp_reduction_snapshot();
+    }
+
+    bool bind_mapped_sp_reduction_snapshot(const SpqrBlockView &block,
+                                           MappedSpReductionSnapshot &out, std::string *error)
+    {
+        out = MappedSpReductionSnapshot{};
+        if (!block.valid())
+            return reduction_fail(error, "block is not bound");
+        if (block.empty())
+            return reduction_fail(error, "block is empty");
+        if (!block.has_sp_reduction_snapshot())
+        {
+            return reduction_fail(error, "SP-reduction snapshot is absent");
+        }
+
+        const auto nodes = block.sp_reduction_nodes();
+        const auto children = block.sp_reduction_children();
+        const auto core_edges = block.sp_reduction_core_edges();
+        const auto core_nodes = block.sp_reduction_core_nodes();
+        const auto input_endpoints = block.sp_reduction_input_endpoints();
+        const auto input_edge_ids = block.sp_reduction_input_edge_ids();
+        const auto core_node_inv = block.sp_reduction_core_node_inv();
+        const auto stats_column = block.sp_reduction_stats();
+        const auto core_header = block.sp_reduction_core_tree_header();
+
+        if (!require_nonnull_if_present(nodes, error, "SP-reduction nodes pointer") ||
+            !require_nonnull_if_present(children, error, "SP-reduction children pointer") ||
+            !require_nonnull_if_present(core_edges, error, "SP-reduction core edge pointer") ||
+            !require_nonnull_if_present(core_nodes, error, "SP-reduction core node pointer") ||
+            !require_nonnull_if_present(input_endpoints, error, "SP-reduction endpoint pointer") ||
+            !require_nonnull_if_present(input_edge_ids, error,
+                                        "SP-reduction input edge-id pointer") ||
+            !require_nonnull_if_present(core_node_inv, error,
+                                        "SP-reduction core inverse pointer") ||
+            !require_column(stats_column, 1, error, "SP-reduction stats count"))
+        {
+            return false;
+        }
+
+        if (input_edge_ids.size != block.input_edge_count())
+        {
+            return reduction_fail(error, "SP-reduction input edge-id count disagrees with block");
+        }
+        if (input_endpoints.size != 2u * block.input_edge_count())
+        {
+            return reduction_fail(error, "SP-reduction endpoint count disagrees with block");
+        }
+
+        const SpReductionStatsRecord &stats = stats_column.data[0];
+        const bool trust_snapshot = std::getenv("BF_TRUST_MAPPED_SP_REDUCTION_SNAPSHOT") != nullptr;
+        if (stats.input_edges != block.input_edge_count())
+        {
+            return reduction_fail(error,
+                                  "SP-reduction stats input edge count disagrees with block");
+        }
+        if (stats.macro_count != nodes.size || stats.core_nodes != core_nodes.size ||
+            stats.core_edges_count != core_edges.size)
+        {
+            return reduction_fail(error, "SP-reduction stats disagree with snapshot column widths");
+        }
+        if (stats.fully_sp_reducible != 0 && stats.fully_sp_reducible != 1)
+        {
+            return reduction_fail(error, "SP-reduction fully-reducible flag is invalid");
+        }
+
+        if (!trust_snapshot)
+        {
+            for (std::uint64_t i = 0; i < nodes.size; ++i)
+            {
+                const auto &node = nodes.data[i];
+                if (node.kind != SP_COMPRESS_KIND_SERIES && node.kind != SP_COMPRESS_KIND_PARALLEL)
+                {
+                    return reduction_fail(error, "SP-reduction node kind is invalid");
+                }
+                if (node.children_offset > children.size ||
+                    node.children_count > children.size - node.children_offset)
+                {
+                    return reduction_fail(error, "SP-reduction node child range is invalid");
+                }
+            }
+            for (std::uint64_t i = 0; i < children.size; ++i)
+            {
+                if (!child_ref_ok(children.data[i], block.input_edge_count(), nodes.size))
+                {
+                    return reduction_fail(error, "SP-reduction child reference is invalid");
+                }
+            }
+            for (std::uint64_t i = 0; i < core_edges.size; ++i)
+            {
+                if (!child_ref_ok(core_edges.data[i].child, block.input_edge_count(), nodes.size))
+                {
+                    return reduction_fail(error,
+                                          "SP-reduction core edge child reference is invalid");
+                }
+            }
+            for (std::uint64_t i = 0; i < input_edge_ids.size; ++i)
+            {
+                if (input_edge_ids.data[i] == invalid_id)
+                {
+                    return reduction_fail(error, "SP-reduction input edge id is invalid");
+                }
+            }
+        }
+
+        bool ok = true;
+        out.tree.macros_ptr = reinterpret_cast<const SpCompressNode *>(nodes.data);
+        out.tree.macros_len = nodes.size;
+        out.tree.children_ptr = reinterpret_cast<const SpCompressChildRef *>(children.data);
+        out.tree.children_len = children.size;
+        out.tree.core_edges_ptr = reinterpret_cast<const SpCompressCoreEdge *>(core_edges.data);
+        out.tree.core_edges_len = core_edges.size;
+        out.tree.core_nodes_ptr = core_nodes.data;
+        out.tree.core_nodes_len = core_nodes.size;
+        out.tree.input_endpoints_ptr = input_endpoints.data;
+        out.tree.input_endpoints_len = input_endpoints.size;
+        out.tree.stats = convert_stats(stats);
+
+        out.core_node_inv = core_node_inv.data;
+        out.core_node_inv_len = require_u32(core_node_inv.size, error,
+                                            "SP-reduction core inverse count exceeds u32", ok);
+        if (!ok)
+            return false;
+
+        if (core_header.size > 1)
+        {
+            return reduction_fail(error, "SP-reduction core tree has multiple headers");
+        }
+        if (core_header.size == 1)
+        {
+            if (core_header.data == nullptr)
+            {
+                return reduction_fail(error, "SP-reduction core tree header pointer");
+            }
+            const auto core_types = block.sp_reduction_core_tree_node_types();
+            const auto core_parents = block.sp_reduction_core_tree_node_parents();
+            const auto core_child_offsets = block.sp_reduction_core_tree_child_offsets();
+            const auto core_children = block.sp_reduction_core_tree_children();
+            const auto core_skel_offsets = block.sp_reduction_core_tree_skeleton_offsets();
+            const auto core_skel_edges = block.sp_reduction_core_tree_skeleton_edges();
+            const auto core_map_offsets = block.sp_reduction_core_tree_mapping_offsets();
+            const auto core_mapping = block.sp_reduction_core_tree_mappings();
+            const auto core_skel_node_counts = block.sp_reduction_core_tree_skeleton_node_counts();
+
+            const std::uint32_t n = core_header.data[0].node_count;
+            if (n == 0)
+                return reduction_fail(error, "SP-reduction core tree is empty");
+            if (core_header.data[0].root >= n)
+            {
+                return reduction_fail(error, "SP-reduction core tree root is invalid");
+            }
+            if (!require_column(core_types, n, error, "SP-reduction core node types") ||
+                !require_column(core_parents, n, error, "SP-reduction core parents") ||
+                !require_column(core_skel_node_counts, n, error,
+                                "SP-reduction core skeleton node counts") ||
+                !reduction_require_prefix(core_child_offsets, static_cast<std::uint64_t>(n) + 1u,
+                                          core_children.size, error,
+                                          "SP-reduction core child offsets", !trust_snapshot) ||
+                !reduction_require_prefix(core_skel_offsets, static_cast<std::uint64_t>(n) + 1u,
+                                          core_skel_edges.size, error,
+                                          "SP-reduction core skeleton offsets", !trust_snapshot) ||
+                !reduction_require_prefix(core_map_offsets, static_cast<std::uint64_t>(n) + 1u,
+                                          core_mapping.size, error,
+                                          "SP-reduction core mapping offsets", !trust_snapshot))
+            {
+                return false;
+            }
+
+            out.core_spqr.root = core_header.data[0].root;
+            out.core_spqr.node_count = n;
+            out.core_spqr.node_types_ptr = core_types.data;
+            out.core_spqr.node_parents_ptr = core_parents.data;
+            out.core_spqr.children_offsets_ptr = core_child_offsets.data;
+            out.core_spqr.children_offsets_len = n + 1u;
+            out.core_spqr.children_ptr = core_children.data;
+            out.core_spqr.children_len = require_u32(
+                core_children.size, error, "SP-reduction core child count exceeds u32", ok);
+            out.core_spqr.skeleton_offsets_ptr = core_skel_offsets.data;
+            out.core_spqr.skeleton_offsets_len = n + 1u;
+            out.core_spqr.skeleton_edges_ptr =
+                reinterpret_cast<const SkeletonEdge *>(core_skel_edges.data);
+            out.core_spqr.skeleton_edges_len =
+                require_u32(core_skel_edges.size, error,
+                            "SP-reduction core skeleton edge count exceeds u32", ok);
+            out.core_spqr.node_mapping_offsets_ptr = core_map_offsets.data;
+            out.core_spqr.node_mapping_offsets_len = n + 1u;
+            out.core_spqr.node_mapping_ptr = core_mapping.data;
+            out.core_spqr.node_mapping_len = require_u32(
+                core_mapping.size, error, "SP-reduction core mapping count exceeds u32", ok);
+            out.core_spqr.skeleton_num_nodes_ptr = core_skel_node_counts.data;
+            out.core_spqr.skeleton_num_nodes_len = n;
+            if (!ok)
+                return false;
+            out.has_core_spqr = true;
+        }
+
+        if (stats.fully_sp_reducible == 0 && stats.core_edges_count != 0 && !out.has_core_spqr)
+        {
+            return reduction_fail(error, "SP-reduction residual core tree is missing");
+        }
+        if (stats.fully_sp_reducible == 0 && stats.core_nodes != 0 &&
+            (out.core_node_inv == nullptr || out.core_node_inv_len == 0))
+        {
+            return reduction_fail(error, "SP-reduction residual core inverse is missing");
+        }
+
+        out.snapshot.macros_ptr = out.tree.macros_ptr;
+        out.snapshot.macros_len = out.tree.macros_len;
+        out.snapshot.children_ptr = out.tree.children_ptr;
+        out.snapshot.children_len = out.tree.children_len;
+        out.snapshot.core_edges_ptr = out.tree.core_edges_ptr;
+        out.snapshot.core_edges_len = out.tree.core_edges_len;
+        out.snapshot.core_nodes_ptr = out.tree.core_nodes_ptr;
+        out.snapshot.core_nodes_len = out.tree.core_nodes_len;
+        out.snapshot.input_endpoints_ptr = out.tree.input_endpoints_ptr;
+        out.snapshot.input_endpoints_len = out.tree.input_endpoints_len;
+        out.snapshot.stats = out.tree.stats;
+        out.snapshot.core_spqr = out.has_core_spqr ? &out.core_spqr : nullptr;
+        out.snapshot.core_node_inv_ptr = out.core_node_inv;
+        out.snapshot.core_node_inv_len = out.core_node_inv_len;
+
+        return true;
+    }
+
+}
+
+// Opens a partition index file with mmap and gives views of its sections.
+namespace spqr_partition_index
+{
+    namespace
+    {
+
+        constexpr std::array<char, 8> file_magic = {'B', 'F', 'S', 'P', 'Q', 'R', 'P', 'I'};
+        constexpr std::array<char, 8> directory_magic = {'B', 'F', 'S', 'P', 'D', 'I', 'R', 'X'};
+        constexpr std::uint32_t outer_v4 = format_version;
+        constexpr std::uint32_t header_size = 72;
+        constexpr std::uint32_t directory_header_size = 40;
+        constexpr std::uint32_t shard_header_size = 16;
+        constexpr std::uint32_t shard_entry_size = 48;
+        constexpr std::uint32_t section_entry_size = 24;
+
+        static_assert(outer_v4 == 4, "MappedOuterV4Index is tied to outer-v4 partition files");
+
+        std::runtime_error error(const std::string &path, std::string_view what)
+        {
+            return std::runtime_error(std::string(what) + ": " + path);
+        }
+
+        std::runtime_error system_error(const std::string &path, std::string_view what)
+        {
+            return std::runtime_error(std::string(what) + ": " + path + ": " +
+                                      std::strerror(errno));
+        }
+
+        bool is_little_endian() noexcept
+        {
+            const std::uint16_t value = 1;
+            return *reinterpret_cast<const std::uint8_t *>(&value) == 1;
+        }
+
+        std::uint64_t checked_add(std::uint64_t left, std::uint64_t right, const std::string &path,
+                                  std::string_view what)
+        {
+            if (left > std::numeric_limits<std::uint64_t>::max() - right)
+            {
+                throw error(path, what);
+            }
+            return left + right;
+        }
+
+        std::uint64_t checked_mul(std::uint64_t left, std::uint64_t right, const std::string &path,
+                                  std::string_view what)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                throw error(path, what);
+            }
+            return left * right;
+        }
+
+        std::size_t as_size(std::uint64_t value, const std::string &path, std::string_view what)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                throw error(path, what);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        void require_span(std::uint64_t whole_size, std::uint64_t offset, std::uint64_t size,
+                          const std::string &path, std::string_view what)
+        {
+            if (offset > whole_size || size > whole_size - offset)
+            {
+                throw error(path, what);
+            }
+        }
+
+        std::uint32_t read_u32_at(const std::uint8_t *data, std::uint64_t whole_size,
+                                  std::uint64_t offset, const std::string &path,
+                                  std::string_view what)
+        {
+            require_span(whole_size, offset, sizeof(std::uint32_t), path, what);
+            const std::uint8_t *bytes = data + static_cast<std::size_t>(offset);
+            return static_cast<std::uint32_t>(bytes[0]) |
+                   (static_cast<std::uint32_t>(bytes[1]) << 8u) |
+                   (static_cast<std::uint32_t>(bytes[2]) << 16u) |
+                   (static_cast<std::uint32_t>(bytes[3]) << 24u);
+        }
+
+        std::uint64_t read_u64_at(const std::uint8_t *data, std::uint64_t whole_size,
+                                  std::uint64_t offset, const std::string &path,
+                                  std::string_view what)
+        {
+            require_span(whole_size, offset, sizeof(std::uint64_t), path, what);
+            const std::uint8_t *bytes = data + static_cast<std::size_t>(offset);
+            std::uint64_t value = 0;
+            for (std::size_t i = 0; i != sizeof(std::uint64_t); ++i)
+            {
+                value |= static_cast<std::uint64_t>(bytes[i]) << (i * 8u);
+            }
+            return value;
+        }
+
+        ShardCounts read_counts_at(const std::uint8_t *data, std::uint64_t whole_size,
+                                   std::uint64_t offset, const std::string &path,
+                                   std::string_view what)
+        {
+            ShardCounts counts;
+            counts.nodes = read_u64_at(data, whole_size, offset, path, what);
+            counts.edges = read_u64_at(data, whole_size, offset + 8u, path, what);
+            counts.components = read_u64_at(data, whole_size, offset + 16u, path, what);
+            counts.blocks = read_u64_at(data, whole_size, offset + 24u, path, what);
+            return counts;
+        }
+
+        bool magic_equals(const std::uint8_t *data, std::uint64_t whole_size, std::uint64_t offset,
+                          const std::array<char, 8> &magic, const std::string &path,
+                          std::string_view what)
+        {
+            require_span(whole_size, offset, magic.size(), path, what);
+            return std::memcmp(data + static_cast<std::size_t>(offset), magic.data(),
+                               magic.size()) == 0;
+        }
+
+        std::uint64_t shard_total_size(std::uint64_t mapping_count, std::uint64_t payload_size,
+                                       const std::string &path)
+        {
+            const std::uint64_t mapping_size =
+                checked_mul(mapping_count, sizeof(std::uint64_t), path,
+                            "partition index mapping size overflow");
+            return checked_add(checked_add(shard_header_size, mapping_size, path,
+                                           "partition index shard size overflow"),
+                               payload_size, path, "partition index shard size overflow");
+        }
+
+        struct PayloadRange
+        {
+            std::uint64_t offset = 0;
+            std::uint64_t size = 0;
+        };
+
+        std::runtime_error mapped_views_error(const std::string &path, std::string_view what)
+        {
+            return std::runtime_error(std::string("invalid mapped partition views: ") +
+                                      std::string(what) + ": " + path);
+        }
+
+        template <class T>
+        T load_pod(MappedOuterV4Index::ByteSpan payload, std::uint64_t offset,
+                   const std::string &path, std::string_view what)
+        {
+            require_span(payload.size, offset, sizeof(T), path, what);
+            T value{};
+            std::memcpy(&value, payload.data + as_size(offset, path, what), sizeof(value));
+            return value;
+        }
+
+        void require_aligned(const void *pointer, std::size_t alignment, const std::string &path,
+                             std::string_view what)
+        {
+            if (reinterpret_cast<std::uintptr_t>(pointer) % alignment != 0)
+            {
+                throw mapped_views_error(path, what);
+            }
+        }
+
+        bool read_spqr_view_shard_index(const std::string &path,
+                                        const MappedOuterV4Index::MappedSection &,
+                                        MappedOuterV4Index::ByteSpan payload,
+                                        std::uint64_t &shard_index)
+        {
+            using namespace spqr_view;
+            const auto preamble =
+                load_pod<SpqrViewPreambleDisk>(payload, 0, path, "SPQRVIEW preamble bounds");
+            if (preamble.magic != magic || preamble.version != spqr_view::format_version)
+            {
+                throw mapped_views_error(path, "SPQRVIEW preamble");
+            }
+            if (preamble.header_offset < sizeof(SpqrViewPreambleDisk) ||
+                preamble.header_offset > payload.size ||
+                payload.size - preamble.header_offset < sizeof(SpqrViewHeaderDisk))
+            {
+                throw mapped_views_error(path, "SPQRVIEW header bounds");
+            }
+            const std::uint8_t *header_bytes =
+                payload.data + as_size(preamble.header_offset, path, "SPQRVIEW header offset");
+            require_aligned(header_bytes, alignof(SpqrViewHeaderDisk), path,
+                            "SPQRVIEW header alignment");
+            const auto header = load_pod<SpqrViewHeaderDisk>(payload, preamble.header_offset, path,
+                                                             "SPQRVIEW header bounds");
+            if (header.magic != magic || header.version != spqr_view::format_version ||
+                header.header_bytes != sizeof(SpqrViewHeaderDisk))
+            {
+                throw mapped_views_error(path, "SPQRVIEW header");
+            }
+            if (checked_add(preamble.header_offset, header.total_bytes, path,
+                            "SPQRVIEW total size overflow") != payload.size)
+            {
+                throw mapped_views_error(path, "SPQRVIEW total size");
+            }
+            shard_index = header.shard_index;
+            return true;
+        }
+
+        bool read_topology_view_shard_index(const std::string &path,
+                                            const MappedOuterV4Index::MappedSection &,
+                                            MappedOuterV4Index::ByteSpan payload,
+                                            std::uint64_t &shard_index)
+        {
+            using namespace topology_view;
+            struct TopologyViewHeaderPrefix
+            {
+                std::array<char, 8> magic{};
+                std::uint32_t version = 0;
+                std::uint32_t header_bytes = 0;
+                std::uint64_t total_bytes = 0;
+                std::uint64_t shard_index = 0;
+            };
+            const auto preamble =
+                load_pod<TopologyViewPreambleDisk>(payload, 0, path, "TOPOLOGY preamble bounds");
+            const bool supported_version = preamble.version == topology_view::format_version ||
+                                           preamble.version == topology_view::format_version_v1;
+            if (preamble.magic != magic || !supported_version)
+            {
+                throw mapped_views_error(path, "TOPOLOGY preamble");
+            }
+            if (preamble.header_offset < sizeof(TopologyViewPreambleDisk) ||
+                preamble.header_offset > payload.size ||
+                payload.size - preamble.header_offset < sizeof(TopologyViewHeaderPrefix))
+            {
+                throw mapped_views_error(path, "TOPOLOGY header bounds");
+            }
+            const std::uint8_t *header_bytes =
+                payload.data + as_size(preamble.header_offset, path, "TOPOLOGY header offset");
+            require_aligned(header_bytes, alignof(TopologyViewHeaderDisk), path,
+                            "TOPOLOGY header alignment");
+            const auto header = load_pod<TopologyViewHeaderPrefix>(
+                payload, preamble.header_offset, path, "TOPOLOGY header prefix bounds");
+            if (header.magic != magic || header.version != preamble.version ||
+                header.total_bytes != payload.size ||
+                header.header_bytes > payload.size - preamble.header_offset ||
+                header.header_bytes < sizeof(TopologyViewHeaderPrefix))
+            {
+                throw mapped_views_error(path, "TOPOLOGY header");
+            }
+            if (preamble.version == topology_view::format_version &&
+                header.header_bytes != sizeof(TopologyViewHeaderDisk))
+            {
+                throw mapped_views_error(path, "TOPOLOGY header");
+            }
+            shard_index = header.shard_index;
+            return true;
+        }
+
+        spqr_view::SpqrView bind_spqr_view_for_shard(
+            const MappedOuterV4Index &index, const MappedOuterV4Index::MappedSection &section,
+            const MappedOuterV4Index::MappedShard &shard, std::uint64_t expected_shard_index)
+        {
+            const auto payload = index.section_payload(section);
+            std::uint64_t observed_shard_index = 0;
+            read_spqr_view_shard_index(index.path(), section, payload, observed_shard_index);
+            if (observed_shard_index != expected_shard_index)
+            {
+                throw mapped_views_error(index.path(), "SPQRVIEW shard index mismatch");
+            }
+            spqr_view::SpqrView view =
+                spqr_view::SpqrView::bind_shallow(payload.data, payload.size);
+            const auto &header = view.header();
+            if (header.shard_offset != shard.descriptor.offset ||
+                header.shard_size != shard.descriptor.size ||
+                header.tree_block_count != shard.descriptor.counts.blocks ||
+                (header.flags & ~spqr_view::has_static_tree_flag) != 0)
+            {
+                throw mapped_views_error(index.path(), "SPQRVIEW shard binding");
+            }
+            return view;
+        }
+
+    }
+
+    std::uint8_t MappedOuterV4Index::ByteSpan::at(std::uint64_t index) const
+    {
+        if (data == nullptr || index >= size)
+        {
+            throw std::out_of_range("mapped outer-v4 byte span index");
+        }
+        return data[static_cast<std::size_t>(index)];
+    }
+
+    std::uint64_t MappedOuterV4Index::U64Span::at(std::uint64_t index) const
+    {
+        if (bytes == nullptr || index >= size)
+        {
+            throw std::out_of_range("mapped outer-v4 u64 span index");
+        }
+        if (index > std::numeric_limits<std::uint64_t>::max() / sizeof(std::uint64_t))
+        {
+            throw std::out_of_range("mapped outer-v4 u64 span byte offset");
+        }
+        std::uint64_t value = 0;
+        std::memcpy(&value, bytes + static_cast<std::size_t>(index * sizeof(std::uint64_t)),
+                    sizeof(value));
+        return value;
+    }
+
+    MappedOuterV4Index::MappedOuterV4Index(const std::string &path) : path_(path)
+    {
+        if (!is_little_endian())
+        {
+            throw error(path_, "partition mmap reader requires a little-endian host");
+        }
+
+        int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        fd_ = ::open(path_.c_str(), flags);
+        if (fd_ == -1)
+            throw system_error(path_, "cannot open partition index for mmap");
+
+        try
+        {
+            const int current_fd_flags = ::fcntl(fd_, F_GETFD);
+            if (current_fd_flags == -1 ||
+                ::fcntl(fd_, F_SETFD, current_fd_flags | FD_CLOEXEC) == -1)
+            {
+                throw system_error(path_, "cannot set close-on-exec on partition index");
+            }
+
+            struct stat st;
+            if (::fstat(fd_, &st) != 0)
+            {
+                throw system_error(path_, "cannot stat partition index for mmap");
+            }
+            if (!S_ISREG(st.st_mode))
+            {
+                throw error(path_, "partition index is not a regular file");
+            }
+            if (st.st_size < 0)
+            {
+                throw error(path_, "partition index has invalid size");
+            }
+            file_size_ = static_cast<std::uint64_t>(st.st_size);
+            mapping_size_ = as_size(file_size_, path_, "partition index is too large to map");
+            if (mapping_size_ == 0)
+                throw error(path_, "partition index is empty");
+
+            void *mapped = ::mmap(nullptr, mapping_size_, PROT_READ, MAP_SHARED, fd_, 0);
+            if (mapped == MAP_FAILED)
+            {
+                throw system_error(path_, "cannot mmap partition index");
+            }
+            data_ = static_cast<const std::uint8_t *>(mapped);
+            parse_outer_v4();
+        }
+        catch (...)
+        {
+            close();
+            throw;
+        }
+    }
+
+    MappedOuterV4Index::~MappedOuterV4Index()
+    {
+        close();
+    }
+
+    MappedOuterV4Index::MappedOuterV4Index(MappedOuterV4Index &&other) noexcept
+    {
+        *this = std::move(other);
+    }
+
+    MappedOuterV4Index &MappedOuterV4Index::operator=(MappedOuterV4Index &&other) noexcept
+    {
+        if (this == &other)
+            return *this;
+        close();
+        path_ = std::move(other.path_);
+        fd_ = other.fd_;
+        data_ = other.data_;
+        mapping_size_ = other.mapping_size_;
+        file_size_ = other.file_size_;
+        directory_offset_ = other.directory_offset_;
+        global_counts_ = other.global_counts_;
+        shards_ = std::move(other.shards_);
+        sections_ = std::move(other.sections_);
+
+        other.fd_ = -1;
+        other.data_ = nullptr;
+        other.mapping_size_ = 0;
+        other.file_size_ = 0;
+        other.directory_offset_ = 0;
+        other.global_counts_ = {};
+        return *this;
+    }
+
+    void MappedOuterV4Index::close() noexcept
+    {
+        if (data_ != nullptr)
+        {
+            ::munmap(const_cast<std::uint8_t *>(data_), mapping_size_);
+            data_ = nullptr;
+        }
+        mapping_size_ = 0;
+        file_size_ = 0;
+        directory_offset_ = 0;
+        global_counts_ = {};
+        shards_.clear();
+        sections_.clear();
+        if (fd_ != -1)
+        {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    std::uint64_t MappedOuterV4Index::shard_count() const noexcept
+    {
+        return static_cast<std::uint64_t>(shards_.size());
+    }
+
+    std::uint64_t MappedOuterV4Index::section_count() const noexcept
+    {
+        return static_cast<std::uint64_t>(sections_.size());
+    }
+
+    const MappedOuterV4Index::MappedShard &
+    MappedOuterV4Index::shard(std::uint64_t shard_index) const
+    {
+        if (shard_index >= shards_.size())
+        {
+            throw error(path_, "partition index shard is outside table");
+        }
+        return shards_[static_cast<std::size_t>(shard_index)];
+    }
+
+    const MappedOuterV4Index::MappedSection &
+    MappedOuterV4Index::section(std::uint64_t section_index) const
+    {
+        if (section_index >= sections_.size())
+        {
+            throw error(path_, "partition index section is outside directory");
+        }
+        return sections_[static_cast<std::size_t>(section_index)];
+    }
+
+    MappedOuterV4Index::U64Span MappedOuterV4Index::shard_mapping(std::uint64_t shard_index) const
+    {
+        return shard_mapping(shard(shard_index));
+    }
+
+    MappedOuterV4Index::U64Span MappedOuterV4Index::shard_mapping(const MappedShard &shard) const
+    {
+        require_open();
+        if (shard.mapping_count == 0)
+            return {};
+        span_at(shard.mapping_offset, checked_mul(shard.mapping_count, sizeof(std::uint64_t), path_,
+                                                  "partition index mapping size overflow"));
+        return {data_ + static_cast<std::size_t>(shard.mapping_offset), shard.mapping_count};
+    }
+
+    MappedOuterV4Index::ByteSpan MappedOuterV4Index::shard_payload(std::uint64_t shard_index) const
+    {
+        return shard_payload(shard(shard_index));
+    }
+
+    MappedOuterV4Index::ByteSpan MappedOuterV4Index::shard_payload(const MappedShard &shard) const
+    {
+        return span_at(shard.payload_offset, shard.payload_size);
+    }
+
+    MappedOuterV4Index::ByteSpan
+    MappedOuterV4Index::section_payload(std::uint64_t section_index) const
+    {
+        return section_payload(section(section_index));
+    }
+
+    MappedOuterV4Index::ByteSpan
+    MappedOuterV4Index::section_payload(const MappedSection &section) const
+    {
+        return span_at(section.descriptor.offset, section.descriptor.size);
+    }
+
+    const MappedOuterV4Index::MappedSection *
+    MappedOuterV4Index::find_unique_section(const SectionType &type) const
+    {
+        const MappedSection *found = nullptr;
+        for (const MappedSection &section : sections_)
+        {
+            if (section.descriptor.type != type)
+                continue;
+            if (found != nullptr)
+            {
+                throw error(path_, "partition index has duplicate section type");
+            }
+            found = &section;
+        }
+        return found;
+    }
+
+    const MappedOuterV4Index::MappedSection *MappedOuterV4Index::find_section_for_shard(
+        const SectionType &type, std::uint64_t shard_index,
+        const SectionShardIndexCallback &read_shard_index) const
+    {
+        if (!read_shard_index)
+        {
+            throw std::invalid_argument("mapped outer-v4 section shard-index callback is empty");
+        }
+        if (shard_index >= shards_.size())
+        {
+            throw error(path_, "requested section shard index is outside shard table");
+        }
+
+        const MappedSection *found = nullptr;
+        for (const MappedSection &section : sections_)
+        {
+            if (section.descriptor.type != type)
+                continue;
+            std::uint64_t section_shard = 0;
+            if (!read_shard_index(section, section_payload(section), section_shard))
+                continue;
+            if (section_shard >= shards_.size())
+            {
+                throw error(path_, "partition index section shard index is outside shard table");
+            }
+            if (section_shard != shard_index)
+                continue;
+            if (found != nullptr)
+            {
+                throw error(path_, "partition index has duplicate section for shard");
+            }
+            found = &section;
+        }
+        return found;
+    }
+
+    std::uint32_t MappedOuterV4Index::read_u32(ByteSpan bytes, std::uint64_t offset,
+                                               const char *context)
+    {
+        const std::string label = context == nullptr ? "mapped outer-v4 u32" : context;
+        if (bytes.data == nullptr || offset > bytes.size ||
+            sizeof(std::uint32_t) > bytes.size - offset)
+        {
+            throw std::runtime_error(label + ": out-of-bounds u32 read");
+        }
+        return read_u32_at(bytes.data, bytes.size, offset, label, "mapped outer-v4 u32 read");
+    }
+
+    std::uint64_t MappedOuterV4Index::read_u64(ByteSpan bytes, std::uint64_t offset,
+                                               const char *context)
+    {
+        const std::string label = context == nullptr ? "mapped outer-v4 u64" : context;
+        if (bytes.data == nullptr || offset > bytes.size ||
+            sizeof(std::uint64_t) > bytes.size - offset)
+        {
+            throw std::runtime_error(label + ": out-of-bounds u64 read");
+        }
+        return read_u64_at(bytes.data, bytes.size, offset, label, "mapped outer-v4 u64 read");
+    }
+
+    void MappedOuterV4Index::parse_outer_v4()
+    {
+        if (file_size_ < checked_add(header_size, directory_header_size, path_,
+                                     "partition index minimum size overflow"))
+        {
+            throw error(path_, "partition index is too short");
+        }
+        if (!magic_equals(data_, file_size_, 0, file_magic, path_,
+                          "cannot read partition index header"))
+        {
+            throw error(path_, "not an outer-v4 partitioned .spqri file");
+        }
+        const std::uint32_t version =
+            read_u32_at(data_, file_size_, 8, path_, "cannot read partition index version");
+        if (version != outer_v4)
+        {
+            throw error(path_, "unsupported partition index outer version");
+        }
+        const std::uint32_t observed_header_size =
+            read_u32_at(data_, file_size_, 12, path_, "cannot read partition index header size");
+        if (observed_header_size != header_size)
+        {
+            throw error(path_, "unsupported partition index header");
+        }
+
+        global_counts_.nodes =
+            read_u64_at(data_, file_size_, 16, path_, "cannot read global node count");
+        global_counts_.edges =
+            read_u64_at(data_, file_size_, 24, path_, "cannot read global edge count");
+        global_counts_.components =
+            read_u64_at(data_, file_size_, 32, path_, "cannot read global component count");
+        global_counts_.blocks =
+            read_u64_at(data_, file_size_, 40, path_, "cannot read global block count");
+        const std::uint64_t shard_count =
+            read_u64_at(data_, file_size_, 48, path_, "cannot read shard count");
+        const std::uint64_t section_count =
+            read_u64_at(data_, file_size_, 56, path_, "cannot read section count");
+        directory_offset_ = read_u64_at(data_, file_size_, 64, path_,
+                                        "cannot read partition index directory offset");
+
+        if (directory_offset_ < header_size || directory_offset_ > file_size_)
+        {
+            throw error(path_, "partition index directory is outside file");
+        }
+
+        const std::uint64_t shard_entries_size = checked_mul(
+            shard_count, shard_entry_size, path_, "partition index shard directory size overflow");
+        const std::uint64_t section_entries_size =
+            checked_mul(section_count, section_entry_size, path_,
+                        "partition index section directory size overflow");
+        const std::uint64_t directory_size =
+            checked_add(directory_header_size,
+                        checked_add(shard_entries_size, section_entries_size, path_,
+                                    "partition index directory size overflow"),
+                        path_, "partition index directory size overflow");
+        if (checked_add(directory_offset_, directory_size, path_,
+                        "partition index directory bounds overflow") != file_size_)
+        {
+            throw error(path_, "partition index directory does not end at file end");
+        }
+
+        if (!magic_equals(data_, file_size_, directory_offset_, directory_magic, path_,
+                          "cannot read partition index directory"))
+        {
+            throw error(path_, "invalid partition index directory");
+        }
+        if (read_u32_at(data_, file_size_, directory_offset_ + 8u, path_,
+                        "cannot read partition index directory version") != outer_v4)
+        {
+            throw error(path_, "unsupported partition index directory version");
+        }
+        if (read_u32_at(data_, file_size_, directory_offset_ + 12u, path_,
+                        "cannot read partition index directory header size") !=
+            directory_header_size)
+        {
+            throw error(path_, "unsupported partition index directory header");
+        }
+        if (read_u32_at(data_, file_size_, directory_offset_ + 16u, path_,
+                        "cannot read shard directory entry size") != shard_entry_size)
+        {
+            throw error(path_, "unsupported partition index shard directory entry");
+        }
+        if (read_u32_at(data_, file_size_, directory_offset_ + 20u, path_,
+                        "cannot read section directory entry size") != section_entry_size)
+        {
+            throw error(path_, "unsupported partition index section directory entry");
+        }
+        if (read_u64_at(data_, file_size_, directory_offset_ + 24u, path_,
+                        "cannot read shard directory count") != shard_count)
+        {
+            throw error(path_, "partition index shard count mismatch");
+        }
+        if (read_u64_at(data_, file_size_, directory_offset_ + 32u, path_,
+                        "cannot read section directory count") != section_count)
+        {
+            throw error(path_, "partition index section count mismatch");
+        }
+
+        shards_.reserve(as_size(shard_count, path_, "too many shards"));
+        sections_.reserve(as_size(section_count, path_, "too many sections"));
+
+        std::uint64_t cursor = checked_add(directory_offset_, directory_header_size, path_,
+                                           "partition index directory cursor overflow");
+        for (std::uint64_t i = 0; i != shard_count; ++i)
+        {
+            require_span(file_size_, cursor, shard_entry_size, path_,
+                         "cannot read shard directory entry");
+            MappedShard shard;
+            shard.descriptor.offset =
+                read_u64_at(data_, file_size_, cursor, path_, "cannot read shard offset");
+            shard.descriptor.size =
+                read_u64_at(data_, file_size_, cursor + 8u, path_, "cannot read shard size");
+            shard.descriptor.counts =
+                read_counts_at(data_, file_size_, cursor + 16u, path_, "cannot read shard counts");
+            const std::uint64_t shard_end =
+                checked_add(shard.descriptor.offset, shard.descriptor.size, path_,
+                            "partition index shard bounds overflow");
+            if (shard_end > directory_offset_)
+            {
+                throw error(path_, "partition index shard is outside payload area");
+            }
+            if (shard.descriptor.size < shard_header_size)
+            {
+                throw error(path_, "partition index shard is too short");
+            }
+
+            shard.mapping_count = read_u64_at(data_, file_size_, shard.descriptor.offset, path_,
+                                              "cannot read shard mapping count");
+            shard.payload_size = read_u64_at(data_, file_size_, shard.descriptor.offset + 8u, path_,
+                                             "cannot read shard payload size");
+            if (shard.mapping_count != shard.descriptor.counts.nodes && shard.mapping_count != 0)
+            {
+                throw error(path_, "partition index shard mapping count mismatch");
+            }
+            if (shard.mapping_count == 0)
+            {
+                if (shard.descriptor.counts.nodes > global_counts_.nodes)
+                {
+                    throw error(path_, "identity shard is outside global node range");
+                }
+                shard.identity_mapping = true;
+            }
+            else if (shard.mapping_count > global_counts_.nodes)
+            {
+                throw error(path_, "local-to-global mapping exceeds global node count");
+            }
+            if (shard.descriptor.size !=
+                shard_total_size(shard.mapping_count, shard.payload_size, path_))
+            {
+                throw error(path_, "partition index shard size mismatch");
+            }
+            shard.mapping_offset = checked_add(shard.descriptor.offset, shard_header_size, path_,
+                                               "partition index mapping offset overflow");
+            const std::uint64_t mapping_size =
+                checked_mul(shard.mapping_count, sizeof(std::uint64_t), path_,
+                            "partition index mapping size overflow");
+            shard.payload_offset = checked_add(shard.mapping_offset, mapping_size, path_,
+                                               "partition index payload offset overflow");
+            if (checked_add(shard.payload_offset, shard.payload_size, path_,
+                            "partition index payload bounds overflow") != shard_end)
+            {
+                throw error(path_, "partition index shard payload bounds mismatch");
+            }
+
+            shards_.push_back(shard);
+            cursor = checked_add(cursor, shard_entry_size, path_,
+                                 "partition index directory cursor overflow");
+        }
+
+        for (std::uint64_t i = 0; i != section_count; ++i)
+        {
+            require_span(file_size_, cursor, section_entry_size, path_,
+                         "cannot read section directory entry");
+            MappedSection section;
+            std::memcpy(section.descriptor.type.data(), data_ + static_cast<std::size_t>(cursor),
+                        section.descriptor.type.size());
+            section.descriptor.offset = read_u64_at(data_, file_size_, cursor + 8u, path_,
+                                                    "cannot read partition index section offset");
+            section.descriptor.size = read_u64_at(data_, file_size_, cursor + 16u, path_,
+                                                  "cannot read partition index section size");
+            const std::uint64_t section_end =
+                checked_add(section.descriptor.offset, section.descriptor.size, path_,
+                            "partition index section bounds overflow");
+            if (section_end > directory_offset_)
+            {
+                throw error(path_, "partition index section is outside payload area");
+            }
+            sections_.push_back(section);
+            cursor = checked_add(cursor, section_entry_size, path_,
+                                 "partition index directory cursor overflow");
+        }
+        if (cursor != file_size_)
+        {
+            throw error(path_, "partition index directory cursor mismatch");
+        }
+
+        std::vector<PayloadRange> ranges;
+        ranges.reserve(as_size(checked_add(shard_count, section_count, path_,
+                                           "partition index payload range count overflow"),
+                               path_, "too many partition index payload ranges"));
+        for (const MappedShard &shard : shards_)
+        {
+            ranges.push_back({shard.descriptor.offset, shard.descriptor.size});
+        }
+        for (const MappedSection &section : sections_)
+        {
+            ranges.push_back({section.descriptor.offset, section.descriptor.size});
+        }
+        std::sort(ranges.begin(), ranges.end(),
+                  [](const PayloadRange &left, const PayloadRange &right)
+                  {
+                      if (left.offset != right.offset)
+                          return left.offset < right.offset;
+                      return left.size < right.size;
+                  });
+
+        std::uint64_t expected_offset = header_size;
+        for (const PayloadRange &range : ranges)
+        {
+            if (range.offset != expected_offset)
+            {
+                throw error(path_, "partition index payload area is not contiguous");
+            }
+            expected_offset = checked_add(range.offset, range.size, path_,
+                                          "partition index payload bounds overflow");
+        }
+        if (expected_offset != directory_offset_)
+        {
+            throw error(path_, "partition index payload area has a gap");
+        }
+    }
+
+    void MappedOuterV4Index::require_open() const
+    {
+        if (data_ == nullptr)
+            throw error(path_, "partition mmap reader is closed");
+    }
+
+    MappedOuterV4Index::ByteSpan MappedOuterV4Index::span_at(std::uint64_t offset,
+                                                             std::uint64_t size) const
+    {
+        require_open();
+        require_span(file_size_, offset, size, path_, "mapped outer-v4 span is outside file");
+        return {data_ + static_cast<std::size_t>(offset), size};
+    }
+
+    MappedPartitionViews::MappedPartitionViews(const std::string &path) : index_(path) {}
+
+    const MappedOuterV4Index::MappedSection *
+    MappedPartitionViews::find_spqr_view_section(std::uint64_t shard_index) const
+    {
+        return index_.find_section_for_shard(
+            spqr_view::spqr_view_section_type, shard_index,
+            [this](const MappedOuterV4Index::MappedSection &section,
+                   MappedOuterV4Index::ByteSpan section_payload, std::uint64_t &section_shard) {
+                return read_spqr_view_shard_index(index_.path(), section, section_payload,
+                                                  section_shard);
+            });
+    }
+
+    const MappedOuterV4Index::MappedSection *
+    MappedPartitionViews::find_topology_section(std::uint64_t shard_index) const
+    {
+        return index_.find_section_for_shard(
+            topology_view::topology_section_type, shard_index,
+            [this](const MappedOuterV4Index::MappedSection &section,
+                   MappedOuterV4Index::ByteSpan section_payload, std::uint64_t &section_shard) {
+                return read_topology_view_shard_index(index_.path(), section, section_payload,
+                                                      section_shard);
+            });
+    }
+
+    MappedPartitionViews::ShardViews
+    MappedPartitionViews::bind_shard(std::uint64_t shard_index) const
+    {
+        const auto &shard = index_.shard(shard_index);
+        const MappedOuterV4Index::MappedSection *spqr_section = find_spqr_view_section(shard_index);
+        if (spqr_section == nullptr)
+        {
+            throw mapped_views_error(index_.path(), "missing SPQRVIEW section for shard");
+        }
+        const MappedOuterV4Index::MappedSection *topology_section =
+            find_topology_section(shard_index);
+        if (topology_section == nullptr)
+        {
+            throw mapped_views_error(index_.path(), "missing TOPOLOGY section for shard");
+        }
+
+        ShardViews views;
+        views.shard = &shard;
+        views.spqr_section = spqr_section;
+        views.topology_section = topology_section;
+        views.spqr = bind_spqr_view_for_shard(index_, *spqr_section, shard, shard_index);
+        const auto mapped = index_.mapped_bytes();
+        views.topology = topology_view::MappedTopologyView::bind(
+            mapped.data, mapped.size, topology_section->descriptor, shard.descriptor, shard_index);
+        return views;
+    }
+
+    std::optional<MappedPartitionViews::ShardViews>
+    MappedPartitionViews::try_bind_shard(std::uint64_t shard_index) const
+    {
+        index_.shard(shard_index);
+        const MappedOuterV4Index::MappedSection *spqr_section = find_spqr_view_section(shard_index);
+        const MappedOuterV4Index::MappedSection *topology_section =
+            find_topology_section(shard_index);
+        if (spqr_section == nullptr || topology_section == nullptr)
+            return std::nullopt;
+        return bind_shard(shard_index);
+    }
+
+}

@@ -28,6 +28,7 @@ struct SectionLoadPlan
     bool graph_edge_tables = true;
     bool graph_components = false;
     bool haplotypes = false;
+    bool snarl_ready = false;
     bool eager_graph_node_name_lookup = false;
     bool eager_block_hash_lookup = false;
 };
@@ -388,6 +389,7 @@ SectionLoadPlan build_section_load_plan(const LoadOptions &options) const
     plan.graph_edge_tables = load_graph_edge_tables;
     plan.graph_components = options.load_graph_components;
     plan.haplotypes = options.load_haplotypes;
+    plan.snarl_ready = options.load_snarl_ready;
     const bool eager_lookup_allowed = eager_lookup_view_matches(options.eager_lookup_view_filter);
     plan.eager_graph_node_name_lookup =
         options.eager_graph_node_name_lookup && eager_lookup_allowed;
@@ -410,6 +412,24 @@ SectionLoadPlan build_section_load_plan(const LoadOptions &options) const
         plan.graph_edge_tables = load_graph_edge_tables;
         plan.eager_block_hash_lookup = false;
         return plan;
+    }
+
+    if (options.skip_spqr_tree_tables)
+    {
+        plan.tree_node_original_nodes = false;
+        plan.tree_nodes = false;
+        plan.tree_node_types = false;
+        plan.virtual_edges = false;
+        plan.real_edges = false;
+        plan.block_to_tree_nodes = false;
+        plan.tree_node_real_edges = false;
+        plan.tree_node_virtual_edges = false;
+        plan.real_edge_types = false;
+        plan.eager_block_hash_lookup = false;
+    }
+    if (options.skip_block_input_edges)
+    {
+        plan.block_input_edges = false;
     }
 
     return plan;
@@ -696,7 +716,8 @@ enum SectionId : std::uint32_t
     section_id_block_input_edges = 129u,
     section_id_block_input_edge_orientations = 130u,
     section_id_block_input_edge_local_endpoints = 131u,
-    section_id_haplotypes = 132u
+    section_id_haplotypes = 132u,
+    section_id_snarl_ready = 133u
 };
 
 enum GraphComponentFlag : std::uint32_t
@@ -2732,13 +2753,14 @@ static bool is_current_strict_linear_section_id(std::uint32_t id) noexcept
     case section_id_block_input_edge_orientations:
     case section_id_block_input_edge_local_endpoints:
     case section_id_haplotypes:
+    case section_id_snarl_ready:
         return true;
     default:
         return false;
     }
 }
 
-static constexpr std::uint64_t current_strict_linear_section_count = 29u;
+static constexpr std::uint64_t current_strict_linear_section_count = 30u;
 
 template <typename Fn>
 static auto schedule_section_task(Fn &&fn) -> std::future<std::invoke_result_t<Fn>>
@@ -2826,12 +2848,30 @@ static SectionEntryDisk write_section_payload_with_codec(
     return section;
 }
 
+static SectionEntryDisk physical_section_entry(SectionEntryDisk section, std::uint64_t offset_bias,
+                                               const std::string &path, const char *what)
+{
+    if (offset_bias != 0)
+    {
+        if (section.offset > std::numeric_limits<std::uint64_t>::max() - offset_bias)
+        {
+            throw std::runtime_error(
+                std::string("SPQR section physical offset overflow while reading ") + what +
+                " in " + path);
+        }
+        section.offset += offset_bias;
+    }
+    return section;
+}
+
 template <typename ReadFn>
 static void read_section_payload_from_file(const std::string &path, const SectionEntryDisk &section,
                                            const char *what, std::size_t chunk_prefetch,
-                                           ReadFn &&read_payload)
+                                           ReadFn &&read_payload, std::uint64_t offset_bias = 0)
 {
     (void)chunk_prefetch;
+    const SectionEntryDisk physical_section =
+        physical_section_entry(section, offset_bias, path, what);
     if (section.codec == static_cast<std::uint8_t>(SectionCodec::Raw))
     {
         if (section.encoded_size != section.decoded_size)
@@ -2839,7 +2879,7 @@ static void read_section_payload_from_file(const std::string &path, const Sectio
             throw std::runtime_error(std::string("raw SPQR section size mismatch while reading ") +
                                      what + " in " + path);
         }
-        RawSectionInputBuf raw_buf(path, section.offset, section.encoded_size, what);
+        RawSectionInputBuf raw_buf(path, physical_section.offset, section.encoded_size, what);
         std::istream section_in(&raw_buf);
         read_payload(section_in);
         if (raw_buf.consumed() != section.encoded_size)
@@ -2855,7 +2895,7 @@ static void read_section_payload_from_file(const std::string &path, const Sectio
     {
         throw std::runtime_error("cannot open binary SPQR index: " + path);
     }
-    seekg_u64(in, section.offset, what);
+    seekg_u64(in, physical_section.offset, what);
 
     if (section.codec == static_cast<std::uint8_t>(SectionCodec::Zstd))
     {
@@ -2876,7 +2916,7 @@ static void read_section_payload_from_file(const std::string &path, const Sectio
     else if (section.codec == static_cast<std::uint8_t>(SectionCodec::ZstdChunked))
     {
 #if BF_HAVE_ZSTD
-        ZstdChunkedInputBuf zstd_buf(path, section, chunk_prefetch);
+        ZstdChunkedInputBuf zstd_buf(path, physical_section, chunk_prefetch);
         std::istream section_in(&zstd_buf);
         read_payload(section_in);
         drain_stream(section_in, "chunked zstd SPQR section", path, what);
@@ -2900,7 +2940,8 @@ static void read_section_payload_from_file(const std::string &path, const Sectio
 static std::vector<char> read_section_payload_bytes_from_file(const std::string &path,
                                                               const SectionEntryDisk &section,
                                                               const char *what,
-                                                              std::size_t chunk_prefetch)
+                                                              std::size_t chunk_prefetch,
+                                                              std::uint64_t offset_bias = 0)
 {
     (void)chunk_prefetch;
     if (section.decoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
@@ -2909,6 +2950,8 @@ static std::vector<char> read_section_payload_bytes_from_file(const std::string 
                                  what + " in " + path);
     }
     std::vector<char> bytes(static_cast<std::size_t>(section.decoded_size));
+    const SectionEntryDisk physical_section =
+        physical_section_entry(section, offset_bias, path, what);
 
     if (section.codec == static_cast<std::uint8_t>(SectionCodec::Raw))
     {
@@ -2920,7 +2963,7 @@ static std::vector<char> read_section_payload_bytes_from_file(const std::string 
         if (!bytes.empty())
         {
             PreadFile file(path);
-            file.read_exact(section.offset, bytes.data(), bytes.size(), what);
+            file.read_exact(physical_section.offset, bytes.data(), bytes.size(), what);
         }
         return bytes;
     }
@@ -2938,7 +2981,7 @@ static std::vector<char> read_section_payload_bytes_from_file(const std::string 
         if (!encoded.empty())
         {
             PreadFile file(path);
-            file.read_exact(section.offset, encoded.data(), encoded.size(), what);
+            file.read_exact(physical_section.offset, encoded.data(), encoded.size(), what);
         }
         if (!bytes.empty())
         {
@@ -2967,7 +3010,7 @@ static std::vector<char> read_section_payload_bytes_from_file(const std::string 
     {
 #if BF_HAVE_ZSTD
         const std::shared_ptr<const ZstdChunkTableData> table =
-            ZstdChunkedInputBuf::load_cached_chunk_table(path, section);
+            ZstdChunkedInputBuf::load_cached_chunk_table(path, physical_section);
         const std::shared_ptr<const PreadFile> file = std::make_shared<PreadFile>(path);
         std::vector<std::future<void>> futures;
         auto chunk_output = [&](const ZstdChunkEntryDisk &chunk)
@@ -3039,7 +3082,8 @@ write_zstd_chunk_directory_payload(std::ostream &out,
 }
 
 static void preload_zstd_chunk_directory(const std::string &path,
-                                         const std::vector<SectionEntryDisk> &sections)
+                                         const std::vector<SectionEntryDisk> &sections,
+                                         std::uint64_t offset_bias = 0)
 {
 #if BF_HAVE_ZSTD
     const SectionEntryDisk *directory = find_section(sections, section_id_zstd_chunk_directory);
@@ -3168,9 +3212,20 @@ static void preload_zstd_chunk_directory(const std::string &path,
                         "zstd chunk directory references an unknown section in " + path);
                 }
                 section.codec = table_section->codec;
-                ZstdChunkedInputBuf::cache_chunk_table(path, section, std::move(table));
+                SectionEntryDisk physical_section = physical_section_entry(
+                    section, offset_bias, path, "zstd chunk directory record");
+                for (ZstdChunkEntryDisk &chunk : table.chunks)
+                {
+                    if (chunk.offset > std::numeric_limits<std::uint64_t>::max() - offset_bias)
+                    {
+                        throw std::runtime_error("zstd chunk physical offset overflow in " + path);
+                    }
+                    chunk.offset += offset_bias;
+                }
+                ZstdChunkedInputBuf::cache_chunk_table(path, physical_section, std::move(table));
             }
-        });
+        },
+        offset_bias);
 #else
     (void)path;
     (void)sections;
@@ -3209,18 +3264,36 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
     const std::uint64_t table_offset =
         detail::read_scalar<std::uint64_t>(in, "section table offset");
 
+    const std::uint64_t offset_bias = options.binary_file_offset_bias;
     const std::streampos header_position = in.tellg();
     if (header_position < 0)
     {
         throw std::runtime_error("cannot determine section table position while reading " + path);
     }
-    in.seekg(0, std::ios::end);
-    const std::streampos end_position = in.tellg();
-    if (end_position < 0)
+    const std::uint64_t header_position_physical = static_cast<std::uint64_t>(header_position);
+    if (header_position_physical < offset_bias)
     {
-        throw std::runtime_error("cannot determine binary SPQR index size while reading " + path);
+        throw std::runtime_error("embedded binary SPQR header precedes its payload base in " +
+                                 path);
     }
-    const std::uint64_t file_size = static_cast<std::uint64_t>(end_position);
+    const std::uint64_t header_position_logical = header_position_physical - offset_bias;
+    std::uint64_t file_size = options.binary_logical_file_size;
+    if (file_size == 0)
+    {
+        in.seekg(0, std::ios::end);
+        const std::streampos end_position = in.tellg();
+        if (end_position < 0)
+        {
+            throw std::runtime_error("cannot determine binary SPQR index size while reading " +
+                                     path);
+        }
+        const std::uint64_t end_physical = static_cast<std::uint64_t>(end_position);
+        if (end_physical < offset_bias)
+        {
+            throw std::runtime_error("binary SPQR input ends before its payload base in " + path);
+        }
+        file_size = end_physical - offset_bias;
+    }
     in.seekg(header_position, std::ios::beg);
     if (!in)
     {
@@ -3228,14 +3301,14 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
     }
     constexpr std::uint64_t table_header_size = 16u;
     constexpr std::uint64_t section_entry_size = 40u;
-    if (table_offset < static_cast<std::uint64_t>(header_position) || table_offset > file_size ||
+    if (table_offset < header_position_logical || table_offset > file_size ||
         file_size - table_offset < table_header_size ||
         table_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
     {
         throw std::runtime_error("invalid binary SPQR section table bounds in " + path);
     }
 
-    seekg_u64(in, table_offset, "section table");
+    seekg_u64(in, offset_bias + table_offset, "section table");
     const std::uint32_t table_magic = detail::read_scalar<std::uint32_t>(in, "section table magic");
     if (table_magic != section_table_magic)
     {
@@ -3280,8 +3353,7 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
                 throw std::runtime_error("strict direct SPQR input has an unknown section id in " +
                                          path);
             }
-            if (section.offset < static_cast<std::uint64_t>(header_position) ||
-                section.offset > table_offset ||
+            if (section.offset < header_position_logical || section.offset > table_offset ||
                 section.encoded_size > table_offset - section.offset)
             {
                 throw std::runtime_error(
@@ -3332,6 +3404,14 @@ static constexpr bool direct_record_size =
 
 static_assert(direct_record_size<GraphEdgeRecord, 8u>,
               "GraphEdgeRecord must remain an eight-byte direct-readable record");
+static_assert(direct_record_size<SnarlReadyComponentEdgeRecord, 16u>,
+              "SnarlReadyComponentEdgeRecord must remain a 16-byte direct-readable record");
+static_assert(direct_record_size<SnarlReadyBlockRecord, 24u>,
+              "SnarlReadyBlockRecord must remain a 24-byte direct-readable record");
+static_assert(direct_record_size<SnarlReadyCutRecord, 32u>,
+              "SnarlReadyCutRecord must remain a 32-byte direct-readable record");
+static_assert(direct_record_size<SnarlReadyCutIncidenceRecord, 8u>,
+              "SnarlReadyCutIncidenceRecord must remain an eight-byte direct-readable record");
 static_assert(direct_record_size<HaplotypePathRecord, 48u>,
               "HaplotypePathRecord must remain a compact direct-readable record");
 static_assert(direct_record_size<HaplotypeStepRecord, 8u>,
@@ -5464,6 +5544,615 @@ void write_macro_tree_cache_payload(std::ostream &out) const
     write_trivial_vector64(out, macro_cache_core_tree_skeleton_num_nodes);
 }
 
+struct SnarlReadyStructuralPayload
+{
+    std::uint64_t node_count = 0;
+    std::uint64_t edge_count = 0;
+    std::uint32_t flags = 0;
+    std::vector<SnarlReadyBlockRecord> blocks;
+    std::vector<std::uint32_t> block_nodes;
+    std::vector<SnarlReadyCutRecord> cuts;
+    std::vector<SnarlReadyCutIncidenceRecord> cut_incidences;
+};
+
+static std::uint8_t snarl_ready_visit_bit_from_stored(std::uint8_t stored)
+{
+    if (stored == 1u)
+        return 2u;
+    if (stored == 2u)
+        return 1u;
+    return 0u;
+}
+
+bool can_write_snarl_ready_structural_payload() const
+{
+    const std::uint32_t blocks_n = block_count();
+    return graph_profile_is_raw_or_parallel_subdivided(graph_view) && !graph_edges.empty() &&
+           graph_edge_type_pairs.size() == graph_edges.size() &&
+           block_input_edge_offsets.size() == static_cast<std::size_t>(blocks_n) + 1u &&
+           !block_input_edge_offsets.empty() &&
+           block_input_edge_offsets.back() == block_input_edges.size() &&
+           block_input_edge_local_endpoints.size() == block_input_edges.size() &&
+           (block_input_edge_orientations.empty() ||
+            block_input_edge_orientations.size() == block_input_edges.size());
+}
+
+SnarlReadyStructuralPayload build_snarl_ready_structural_payload(
+    const NodeRemapTable &node_remap, const GraphComponentsPayload &components_payload,
+    const std::vector<GraphEdgeRecord> *compact_edges = nullptr) const
+{
+    if (!can_write_snarl_ready_structural_payload())
+    {
+        throw std::runtime_error("SPQR snarl-ready structural payload prerequisites are missing");
+    }
+    const std::uint32_t node_count = graph_node_count();
+    const std::uint32_t edge_count =
+        graph_index::require_spqr_count_size(graph_edges.size(), "snarl-ready graph edge count");
+    if (components_payload.node_count != node_count || components_payload.edge_count != edge_count)
+    {
+        throw std::runtime_error("SPQR snarl-ready graph-component payload count mismatch");
+    }
+    const std::uint32_t block_total = block_count();
+
+    SnarlReadyStructuralPayload payload;
+    payload.node_count = node_count;
+    payload.edge_count = edge_count;
+    if ((components_payload.flags & graph_component_nodes_identity_flag) != 0u)
+    {
+        payload.flags |= snarl_ready_component_nodes_identity_flag;
+    }
+    if ((components_payload.flags & graph_component_edges_identity_flag) != 0u)
+    {
+        payload.flags |= snarl_ready_component_edges_identity_flag;
+    }
+
+    const bool nodes_identity = (payload.flags & snarl_ready_component_nodes_identity_flag) != 0u;
+
+    auto compact_edge_at = [&](std::uint32_t edge_id) -> GraphEdgeRecord
+    {
+        if (edge_id >= edge_count)
+        {
+            throw std::runtime_error("SPQR snarl-ready graph edge id out of range");
+        }
+        if (compact_edges != nullptr)
+            return (*compact_edges)[edge_id];
+        const auto &edge = graph_edges[edge_id];
+        return GraphEdgeRecord{
+            remap_graph_node_id(node_remap, edge.src, "snarl-ready graph edge src"),
+            remap_graph_node_id(node_remap, edge.dst, "snarl-ready graph edge dst")};
+    };
+    auto component_node_at = [&](const GraphComponentRecord &rec,
+                                 std::uint32_t local) -> std::uint32_t
+    {
+        if (local >= rec.node_end - rec.node_begin)
+        {
+            throw std::runtime_error("SPQR snarl-ready component node offset out of range");
+        }
+        return nodes_identity ? rec.node_begin + local
+                              : components_payload.nodes[rec.node_begin + local];
+    };
+
+    std::vector<std::uint32_t> graph_node_to_component(node_count, invalid_id);
+    std::vector<std::uint32_t> graph_node_to_local(node_count, invalid_id);
+    for (std::uint32_t cid = 0; cid < components_payload.records.size(); ++cid)
+    {
+        const auto &rec = components_payload.records[cid];
+        if (rec.node_begin > rec.node_end || rec.edge_begin > rec.edge_end)
+        {
+            throw std::runtime_error("SPQR snarl-ready component range is invalid");
+        }
+        for (std::uint32_t local = 0; local < rec.node_end - rec.node_begin; ++local)
+        {
+            const std::uint32_t node = component_node_at(rec, local);
+            if (node >= node_count || graph_node_to_component[node] != invalid_id)
+            {
+                throw std::runtime_error("SPQR snarl-ready component node mapping is invalid");
+            }
+            graph_node_to_component[node] = cid;
+            graph_node_to_local[node] = local;
+        }
+    }
+
+    payload.blocks.reserve(block_total);
+    std::vector<std::uint32_t> block_incidence_count(node_count, 0u);
+    for (std::uint32_t bi = 0; bi < block_total; ++bi)
+    {
+        const auto block = block_at(bi);
+        if (block.node_begin > block.node_end || block.node_end > block_nodes.size())
+        {
+            throw std::runtime_error("SPQR snarl-ready block node range is invalid");
+        }
+        const std::uint32_t out_node_begin = graph_index::require_spqr_count_size(
+            payload.block_nodes.size(), "snarl-ready block node begin");
+        std::uint32_t component = invalid_id;
+        for (std::uint32_t p = block.node_begin; p < block.node_end; ++p)
+        {
+            const std::uint32_t node =
+                remap_graph_node_id(node_remap, block_nodes[p], "snarl-ready block node");
+            if (node >= node_count || graph_node_to_component[node] == invalid_id)
+            {
+                throw std::runtime_error("SPQR snarl-ready block node is outside graph components");
+            }
+            if (component == invalid_id)
+                component = graph_node_to_component[node];
+            else if (component != graph_node_to_component[node])
+            {
+                throw std::runtime_error("SPQR snarl-ready block spans multiple components");
+            }
+            payload.block_nodes.push_back(node);
+            ++block_incidence_count[node];
+        }
+        payload.blocks.push_back(
+            SnarlReadyBlockRecord{bi, component, out_node_begin,
+                                  graph_index::require_spqr_count_size(
+                                      payload.block_nodes.size(), "snarl-ready block node end"),
+                                  block_input_edge_offsets[bi], block_input_edge_offsets[bi + 1u]});
+    }
+
+    std::vector<std::uint32_t> cut_index(node_count, invalid_id);
+    std::uint64_t incidence_total = 0;
+    for (std::uint32_t node = 0; node < node_count; ++node)
+    {
+        const std::uint32_t count = block_incidence_count[node];
+        if (count <= 1u)
+            continue;
+        const std::uint32_t component = graph_node_to_component[node];
+        if (component == invalid_id)
+        {
+            throw std::runtime_error("SPQR snarl-ready cut node has no component");
+        }
+        cut_index[node] =
+            graph_index::require_spqr_count_size(payload.cuts.size(), "snarl-ready cut count");
+        payload.cuts.push_back(SnarlReadyCutRecord{
+            component, node, graph_node_to_local[node],
+            graph_index::require_spqr_count(incidence_total, "snarl-ready cut incidence begin"),
+            count, snarl_ready_cut_is_cut_flag | snarl_ready_cut_good_flag, 0u, invalid_id});
+        incidence_total += count;
+    }
+    payload.cut_incidences.resize(
+        graph_index::require_spqr_count(incidence_total, "snarl-ready cut incidence count"));
+    std::vector<std::uint32_t> cut_cursor;
+    cut_cursor.reserve(payload.cuts.size());
+    for (const auto &cut : payload.cuts)
+        cut_cursor.push_back(cut.first_incidence);
+    for (const auto &block : payload.blocks)
+    {
+        for (std::uint32_t local = 0; local < block.node_end - block.node_begin; ++local)
+        {
+            const std::uint32_t node = payload.block_nodes[block.node_begin + local];
+            const std::uint32_t ci = cut_index[node];
+            if (ci == invalid_id)
+                continue;
+            const std::uint32_t pos = cut_cursor[ci]++;
+            payload.cut_incidences[pos] = SnarlReadyCutIncidenceRecord{block.block, local};
+        }
+    }
+
+    std::vector<std::uint8_t> block_node_flags;
+    for (const auto &block : payload.blocks)
+    {
+        const std::uint32_t n_block = block.node_end - block.node_begin;
+        block_node_flags.assign(n_block, 0u);
+        for (std::uint32_t p = block.input_edge_begin; p < block.input_edge_end; ++p)
+        {
+            if (p >= block_input_edges.size() || p >= block_input_edge_local_endpoints.size())
+            {
+                throw std::runtime_error("SPQR snarl-ready block input-edge range is invalid");
+            }
+            const std::uint32_t edge_id = block_input_edges[p];
+            const auto endpoints = block_input_edge_local_endpoints[p];
+            if (endpoints.src >= n_block || endpoints.dst >= n_block)
+            {
+                throw std::runtime_error("SPQR snarl-ready block input-edge endpoint is invalid");
+            }
+            const GraphEdgeRecord edge = compact_edge_at(edge_id);
+            const std::uint32_t src_name = payload.block_nodes[block.node_begin + endpoints.src];
+            const std::uint32_t dst_name = payload.block_nodes[block.node_begin + endpoints.dst];
+            std::uint32_t src_local = endpoints.src;
+            std::uint32_t dst_local = endpoints.dst;
+            if (edge.src == dst_name && edge.dst == src_name)
+            {
+                src_local = endpoints.dst;
+                dst_local = endpoints.src;
+            }
+            else if (edge.src != src_name || edge.dst != dst_name)
+            {
+                throw std::runtime_error(
+                    "SPQR snarl-ready block input-edge endpoints mismatch graph edge");
+            }
+            const std::uint8_t type_pair = graph_edge_type_pairs[edge_id];
+            const std::uint8_t src_type = static_cast<std::uint8_t>((type_pair >> 4u) & 0x0fu);
+            const std::uint8_t dst_type = static_cast<std::uint8_t>(type_pair & 0x0fu);
+            block_node_flags[src_local] |= snarl_ready_visit_bit_from_stored(src_type);
+            block_node_flags[dst_local] |= snarl_ready_visit_bit_from_stored(dst_type);
+        }
+        for (std::uint32_t local = 0; local < n_block; ++local)
+        {
+            if ((block_node_flags[local] & 3u) != 3u)
+                continue;
+            const std::uint32_t node = payload.block_nodes[block.node_begin + local];
+            const std::uint32_t ci = cut_index[node];
+            if (ci == invalid_id)
+                continue;
+            auto &cut = payload.cuts[ci];
+            cut.flags &= ~snarl_ready_cut_good_flag;
+            cut.flags |= snarl_ready_cut_is_cut_flag | snarl_ready_cut_bad_here_flag;
+            ++cut.bad_count;
+            cut.last_bad_block = block.block;
+        }
+    }
+    return payload;
+}
+
+void write_snarl_ready_component_edge_records(
+    std::ostream &out, const GraphComponentsPayload &components_payload,
+    const NodeRemapTable &node_remap,
+    const std::vector<GraphEdgeRecord> *compact_edges = nullptr) const
+{
+    const std::uint32_t node_count = graph_node_count();
+    const std::uint32_t edge_count =
+        graph_index::require_spqr_count_size(graph_edges.size(), "snarl-ready graph edge count");
+    if (components_payload.node_count != node_count || components_payload.edge_count != edge_count)
+    {
+        throw std::runtime_error("SPQR snarl-ready graph-component payload count mismatch");
+    }
+    const bool edges_identity =
+        (components_payload.flags & graph_component_edges_identity_flag) != 0u;
+    std::uint64_t record_count = 0;
+    for (const auto &rec : components_payload.records)
+    {
+        if (rec.node_begin > rec.node_end || rec.edge_begin > rec.edge_end ||
+            rec.edge_end > edge_count ||
+            (!edges_identity && rec.edge_end > components_payload.edges.size()))
+        {
+            throw std::runtime_error("SPQR snarl-ready component range is invalid");
+        }
+        const std::uint64_t width = rec.edge_end - rec.edge_begin;
+        if (width > std::numeric_limits<std::uint64_t>::max() - record_count)
+        {
+            throw std::runtime_error("SPQR snarl-ready component edge count overflows");
+        }
+        record_count += width;
+    }
+    if (record_count > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::runtime_error("SPQR snarl-ready component edge count exceeds u32");
+    }
+    if (compact_edges != nullptr && compact_edges->size() != edge_count)
+    {
+        throw std::runtime_error("SPQR snarl-ready compact graph edge count mismatch");
+    }
+
+    std::size_t component_index = 0;
+    std::uint64_t component_flat_begin = 0;
+    write_compact_records<SnarlReadyComponentEdgeRecord>(
+        out, record_count,
+        [&](std::uint32_t ordinal) -> SnarlReadyComponentEdgeRecord
+        {
+            while (component_index < components_payload.records.size())
+            {
+                const auto &rec = components_payload.records[component_index];
+                const std::uint64_t width = rec.edge_end - rec.edge_begin;
+                if (static_cast<std::uint64_t>(ordinal) < component_flat_begin + width)
+                {
+                    const std::uint32_t local = static_cast<std::uint32_t>(
+                        static_cast<std::uint64_t>(ordinal) - component_flat_begin);
+                    const std::uint32_t edge_id =
+                        edges_identity ? rec.edge_begin + local
+                                       : components_payload.edges[rec.edge_begin + local];
+                    if (edge_id >= edge_count)
+                    {
+                        throw std::runtime_error("SPQR snarl-ready component edge id out of range");
+                    }
+                    const GraphEdgeRecord edge =
+                        compact_edges != nullptr
+                            ? (*compact_edges)[edge_id]
+                            : GraphEdgeRecord{
+                                  remap_graph_node_id(node_remap, graph_edges[edge_id].src,
+                                                      "snarl-ready graph edge src"),
+                                  remap_graph_node_id(node_remap, graph_edges[edge_id].dst,
+                                                      "snarl-ready graph edge dst")};
+                    const std::uint8_t type_pair = graph_edge_type_pairs[edge_id];
+                    const std::uint8_t src_type =
+                        static_cast<std::uint8_t>((type_pair >> 4u) & 0x0fu);
+                    const std::uint8_t dst_type = static_cast<std::uint8_t>(type_pair & 0x0fu);
+                    if (edge.src >= node_count || edge.dst >= node_count ||
+                        snarl_ready_visit_bit_from_stored(src_type) == 0u ||
+                        snarl_ready_visit_bit_from_stored(dst_type) == 0u)
+                    {
+                        throw std::runtime_error(
+                            "SPQR snarl-ready component edge record is invalid");
+                    }
+                    return SnarlReadyComponentEdgeRecord{
+                        edge.src, edge.dst, edge_id, type_pair, {}};
+                }
+                component_flat_begin += width;
+                ++component_index;
+            }
+            throw std::runtime_error("SPQR snarl-ready component edge stream is incomplete");
+        });
+}
+
+void write_snarl_ready_payload(std::ostream &out, const NodeRemapTable &node_remap,
+                               const std::vector<GraphEdgeRecord> *compact_edges = nullptr,
+                               const GraphComponentsPayload *precomputed_components = nullptr) const
+{
+    write_column_payload_header(out, section_id_snarl_ready);
+    if (!can_write_snarl_ready_structural_payload())
+    {
+        detail::write_scalar<std::uint32_t>(out, 1u);
+        detail::write_scalar<std::uint32_t>(out, 0u);
+        write_trivial_vector64(out, snarl_ready_nodes);
+        return;
+    }
+    GraphComponentsPayload local_components_payload;
+    const GraphComponentsPayload *components_payload = precomputed_components;
+    if (components_payload == nullptr)
+    {
+        local_components_payload = build_graph_components_payload(node_remap, compact_edges);
+        components_payload = &local_components_payload;
+    }
+    const SnarlReadyStructuralPayload payload =
+        build_snarl_ready_structural_payload(node_remap, *components_payload, compact_edges);
+    detail::write_scalar<std::uint32_t>(out, 2u);
+    detail::write_scalar<std::uint32_t>(out, 0u);
+    write_trivial_vector64(out, snarl_ready_nodes);
+    detail::write_scalar<std::uint64_t>(out, payload.node_count);
+    detail::write_scalar<std::uint64_t>(out, payload.edge_count);
+    detail::write_scalar<std::uint32_t>(out, block_count());
+    detail::write_scalar<std::uint32_t>(out, payload.flags);
+    write_trivial_vector64(out, components_payload->records);
+    write_u32_vector(out, components_payload->nodes);
+    write_u32_vector(out, components_payload->edges);
+    write_snarl_ready_component_edge_records(out, *components_payload, node_remap, compact_edges);
+    write_trivial_vector64(out, payload.blocks);
+    write_u32_vector(out, payload.block_nodes);
+    write_u32_vector(out, block_input_edge_offsets);
+    write_u32_vector(out, block_input_edges);
+    write_u8_vector(out, block_input_edge_orientations);
+    write_trivial_vector64(out, block_input_edge_local_endpoints);
+    write_trivial_vector64(out, payload.cuts);
+    write_trivial_vector64(out, payload.cut_incidences);
+}
+
+void validate_snarl_ready_nodes(std::uint32_t expected_graph_nodes, std::uint32_t expected_blocks,
+                                const std::string &path)
+{
+    std::uint32_t previous = invalid_id;
+    for (std::size_t i = 0; i < snarl_ready_nodes.size(); ++i)
+    {
+        const auto &rec = snarl_ready_nodes[i];
+        if (rec.node >= expected_graph_nodes)
+        {
+            throw std::runtime_error("SPQR snarl-ready node id out of range in " + path);
+        }
+        if (i != 0 && rec.node <= previous)
+        {
+            throw std::runtime_error("SPQR snarl-ready nodes are not strictly sorted in " + path);
+        }
+        previous = rec.node;
+        constexpr std::uint8_t allowed = snarl_ready_tip_flag | snarl_ready_cut_flag |
+                                         snarl_ready_good_cut_flag |
+                                         snarl_ready_last_bad_valid_flag;
+        if ((rec.flags & ~allowed) != 0u)
+        {
+            throw std::runtime_error("SPQR snarl-ready node flags are invalid in " + path);
+        }
+        if ((rec.flags & snarl_ready_last_bad_valid_flag) != 0u)
+        {
+            if (rec.last_bad_block >= expected_blocks)
+            {
+                throw std::runtime_error("SPQR snarl-ready last-bad block out of range in " + path);
+            }
+        }
+        else if (rec.last_bad_block != invalid_id)
+        {
+            throw std::runtime_error("SPQR snarl-ready last-bad block set without flag in " + path);
+        }
+        if ((rec.flags & snarl_ready_cut_flag) == 0u &&
+            (rec.bad_cut_count != 0u || (rec.flags & snarl_ready_good_cut_flag) != 0u ||
+             (rec.flags & snarl_ready_last_bad_valid_flag) != 0u))
+        {
+            throw std::runtime_error("SPQR snarl-ready non-cut node has cut metadata in " + path);
+        }
+        if ((rec.flags & snarl_ready_good_cut_flag) != 0u && rec.bad_cut_count != 0u)
+        {
+            throw std::runtime_error("SPQR snarl-ready good cut has bad-cut count in " + path);
+        }
+    }
+}
+
+void read_snarl_ready_payload(std::istream &in, std::uint32_t expected_graph_nodes,
+                              std::uint32_t expected_graph_edges, std::uint32_t expected_blocks,
+                              const std::string &path)
+{
+    const std::uint32_t version =
+        detail::read_scalar<std::uint32_t>(in, "SPQR snarl-ready index version");
+    if (version != 1u && version != 2u)
+    {
+        throw std::runtime_error("unsupported SPQR snarl-ready index version in " + path);
+    }
+    (void)detail::read_scalar<std::uint32_t>(in, "SPQR snarl-ready index flags");
+    read_trivial_vector64(in, snarl_ready_nodes, "SPQR snarl-ready node records");
+    validate_snarl_ready_nodes(expected_graph_nodes, expected_blocks, path);
+    if (version == 1u)
+        return;
+
+    const std::uint64_t node_count =
+        detail::read_scalar<std::uint64_t>(in, "SPQR snarl-ready graph node count");
+    const std::uint64_t edge_count =
+        detail::read_scalar<std::uint64_t>(in, "SPQR snarl-ready graph edge count");
+    const std::uint32_t block_count_disk =
+        detail::read_scalar<std::uint32_t>(in, "SPQR snarl-ready block count");
+    if (node_count != expected_graph_nodes || edge_count != expected_graph_edges ||
+        block_count_disk != expected_blocks)
+    {
+        throw std::runtime_error("SPQR snarl-ready structural count mismatch in " + path);
+    }
+    const std::uint32_t structural_flags =
+        detail::read_scalar<std::uint32_t>(in, "SPQR snarl-ready structural flags");
+    const std::uint32_t allowed_flags =
+        snarl_ready_component_nodes_identity_flag | snarl_ready_component_edges_identity_flag;
+    if ((structural_flags & ~allowed_flags) != 0u)
+    {
+        throw std::runtime_error("SPQR snarl-ready structural flags are invalid in " + path);
+    }
+    snarl_ready_component_nodes_identity =
+        (structural_flags & snarl_ready_component_nodes_identity_flag) != 0u;
+    snarl_ready_component_edges_identity =
+        (structural_flags & snarl_ready_component_edges_identity_flag) != 0u;
+    read_trivial_vector64(in, snarl_ready_components, "SPQR snarl-ready component records");
+    read_u32_vector(in, snarl_ready_component_nodes, "SPQR snarl-ready component nodes");
+    read_u32_vector(in, snarl_ready_component_edges, "SPQR snarl-ready component edges");
+    read_trivial_vector64(in, snarl_ready_component_edge_records,
+                          "SPQR snarl-ready component edge records");
+    read_trivial_vector64(in, snarl_ready_blocks, "SPQR snarl-ready block records");
+    read_u32_vector(in, snarl_ready_block_nodes, "SPQR snarl-ready block nodes");
+    read_u32_vector(in, snarl_ready_block_input_edge_offsets,
+                    "SPQR snarl-ready block input-edge offsets");
+    read_u32_vector(in, snarl_ready_block_input_edges, "SPQR snarl-ready block input edges");
+    read_u8_vector(in, snarl_ready_block_input_edge_orientations,
+                   "SPQR snarl-ready block input-edge orientations");
+    read_trivial_vector64(in, snarl_ready_block_input_edge_local_endpoints,
+                          "SPQR snarl-ready block input-edge local endpoints");
+    read_trivial_vector64(in, snarl_ready_cuts, "SPQR snarl-ready cut records");
+    read_trivial_vector64(in, snarl_ready_cut_incidences, "SPQR snarl-ready cut incidences");
+
+    const std::size_t node_table_size = snarl_ready_component_nodes_identity
+                                            ? static_cast<std::size_t>(expected_graph_nodes)
+                                            : snarl_ready_component_nodes.size();
+    const std::size_t edge_table_size = snarl_ready_component_edge_records.size();
+    if (snarl_ready_component_nodes_identity && !snarl_ready_component_nodes.empty())
+    {
+        throw std::runtime_error(
+            "SPQR snarl-ready identity component nodes section is non-empty in " + path);
+    }
+    if (!snarl_ready_component_nodes_identity &&
+        snarl_ready_component_nodes.size() != expected_graph_nodes)
+    {
+        throw std::runtime_error("SPQR snarl-ready component node table size mismatch in " + path);
+    }
+    if (snarl_ready_component_edges_identity && !snarl_ready_component_edges.empty())
+    {
+        throw std::runtime_error(
+            "SPQR snarl-ready identity component edges section is non-empty in " + path);
+    }
+    if (!snarl_ready_component_edges_identity &&
+        snarl_ready_component_edges.size() != expected_graph_edges)
+    {
+        throw std::runtime_error("SPQR snarl-ready component edge table size mismatch in " + path);
+    }
+    if (edge_table_size != expected_graph_edges || snarl_ready_blocks.size() != expected_blocks ||
+        snarl_ready_block_input_edge_offsets.size() !=
+            static_cast<std::size_t>(expected_blocks) + 1u ||
+        snarl_ready_block_input_edge_offsets.back() != snarl_ready_block_input_edges.size() ||
+        snarl_ready_block_input_edge_local_endpoints.size() != snarl_ready_block_input_edges.size())
+    {
+        throw std::runtime_error("SPQR snarl-ready structural table size mismatch in " + path);
+    }
+    if (!snarl_ready_block_input_edge_orientations.empty() &&
+        snarl_ready_block_input_edge_orientations.size() != snarl_ready_block_input_edges.size())
+    {
+        throw std::runtime_error("SPQR snarl-ready block input-edge orientation size mismatch in " +
+                                 path);
+    }
+    for (const auto &rec : snarl_ready_components)
+    {
+        if (rec.node_begin > rec.node_end || rec.edge_begin > rec.edge_end ||
+            rec.node_end > node_table_size || rec.edge_end > edge_table_size)
+        {
+            throw std::runtime_error("SPQR snarl-ready component range out of bounds in " + path);
+        }
+    }
+    for (std::uint32_t node : snarl_ready_component_nodes)
+    {
+        if (node >= expected_graph_nodes)
+        {
+            throw std::runtime_error("SPQR snarl-ready component node out of range in " + path);
+        }
+    }
+    for (std::uint32_t edge : snarl_ready_component_edges)
+    {
+        if (edge >= expected_graph_edges)
+        {
+            throw std::runtime_error("SPQR snarl-ready component edge id out of range in " + path);
+        }
+    }
+    for (const auto &edge : snarl_ready_component_edge_records)
+    {
+        const std::uint8_t src_type = static_cast<std::uint8_t>((edge.type_pair >> 4u) & 0x0fu);
+        const std::uint8_t dst_type = static_cast<std::uint8_t>(edge.type_pair & 0x0fu);
+        if (edge.src >= expected_graph_nodes || edge.dst >= expected_graph_nodes ||
+            edge.edge >= expected_graph_edges ||
+            snarl_ready_visit_bit_from_stored(src_type) == 0u ||
+            snarl_ready_visit_bit_from_stored(dst_type) == 0u)
+        {
+            throw std::runtime_error("SPQR snarl-ready component edge record out of range in " +
+                                     path);
+        }
+    }
+    for (const auto &block : snarl_ready_blocks)
+    {
+        if (block.block >= expected_blocks ||
+            (block.component != invalid_id && block.component >= snarl_ready_components.size()) ||
+            block.node_begin > block.node_end || block.node_end > snarl_ready_block_nodes.size() ||
+            block.input_edge_begin > block.input_edge_end ||
+            block.input_edge_end > snarl_ready_block_input_edges.size())
+        {
+            throw std::runtime_error("SPQR snarl-ready block record out of range in " + path);
+        }
+        const std::uint32_t n_block = block.node_end - block.node_begin;
+        for (std::uint32_t p = block.input_edge_begin; p < block.input_edge_end; ++p)
+        {
+            const auto ep = snarl_ready_block_input_edge_local_endpoints[p];
+            if (snarl_ready_block_input_edges[p] >= expected_graph_edges || ep.src >= n_block ||
+                ep.dst >= n_block)
+            {
+                throw std::runtime_error("SPQR snarl-ready block input edge out of range in " +
+                                         path);
+            }
+        }
+    }
+    for (std::uint32_t node : snarl_ready_block_nodes)
+    {
+        if (node >= expected_graph_nodes)
+        {
+            throw std::runtime_error("SPQR snarl-ready block node out of range in " + path);
+        }
+    }
+    constexpr std::uint32_t allowed_cut_flags =
+        snarl_ready_cut_is_cut_flag | snarl_ready_cut_good_flag | snarl_ready_cut_bad_here_flag;
+    for (const auto &cut : snarl_ready_cuts)
+    {
+        if ((cut.flags & ~allowed_cut_flags) != 0u ||
+            (cut.flags & snarl_ready_cut_is_cut_flag) == 0u ||
+            cut.component >= snarl_ready_components.size() || cut.node >= expected_graph_nodes ||
+            cut.first_incidence > snarl_ready_cut_incidences.size() ||
+            cut.incidence_count > snarl_ready_cut_incidences.size() - cut.first_incidence ||
+            ((cut.flags & snarl_ready_cut_bad_here_flag) == 0u &&
+             cut.last_bad_block != invalid_id) ||
+            ((cut.flags & snarl_ready_cut_bad_here_flag) != 0u &&
+             cut.last_bad_block >= expected_blocks))
+        {
+            throw std::runtime_error("SPQR snarl-ready cut record out of range in " + path);
+        }
+    }
+    for (const auto &incidence : snarl_ready_cut_incidences)
+    {
+        if (incidence.block >= expected_blocks)
+        {
+            throw std::runtime_error("SPQR snarl-ready cut incidence block out of range in " +
+                                     path);
+        }
+        const auto &block = snarl_ready_blocks[incidence.block];
+        if (incidence.block_local >= block.node_end - block.node_begin)
+        {
+            throw std::runtime_error("SPQR snarl-ready cut incidence local node out of range in " +
+                                     path);
+        }
+    }
+}
+
 void read_macro_tree_cache_payload(std::istream &in, const std::string &path)
 {
     const std::uint32_t version =
@@ -5659,19 +6348,21 @@ void write_columnar_sectioned_runtime_binary(std::ostream &out) const
                 })
                 .share();
     }
-    std::future<GraphComponentsPayload> graph_components_future;
+    std::shared_future<GraphComponentsPayload> graph_components_future;
     if (external_graph_edge_tables && parallel_graph_tables)
     {
-        graph_components_future = schedule_section_task(
-            [this, &shared_node_remap, compact_graph_edges_future]() mutable
-            {
-                std::shared_ptr<std::vector<GraphEdgeRecord>> compact_edges;
-                if (compact_graph_edges_future.valid())
+        graph_components_future =
+            schedule_section_task(
+                [this, &shared_node_remap, compact_graph_edges_future]() mutable
                 {
-                    compact_edges = compact_graph_edges_future.get();
-                }
-                return build_graph_components_payload(shared_node_remap, compact_edges.get());
-            });
+                    std::shared_ptr<std::vector<GraphEdgeRecord>> compact_edges;
+                    if (compact_graph_edges_future.valid())
+                    {
+                        compact_edges = compact_graph_edges_future.get();
+                    }
+                    return build_graph_components_payload(shared_node_remap, compact_edges.get());
+                })
+                .share();
     }
 
     const bool omit_graph_node_names_section = has_numeric_lookup_plan;
@@ -5959,6 +6650,25 @@ void write_columnar_sectioned_runtime_binary(std::ostream &out) const
             section_id_macro_tree_cache, "columnar SPQR macro-tree/core-SPQR cache section",
             [&](std::ostream &section_out) { write_macro_tree_cache_payload(section_out); });
     }
+    if (!snarl_ready_nodes.empty() || can_write_snarl_ready_structural_payload())
+    {
+        write_column(section_id_snarl_ready, "columnar SPQR snarl-ready index section",
+                     [&, compact_graph_edges_future](std::ostream &section_out) mutable
+                     {
+                         std::shared_ptr<std::vector<GraphEdgeRecord>> compact_edges;
+                         if (compact_graph_edges_future.valid())
+                         {
+                             compact_edges = compact_graph_edges_future.get();
+                         }
+                         const GraphComponentsPayload *components_payload = nullptr;
+                         if (graph_components_future.valid())
+                         {
+                             components_payload = &graph_components_future.get();
+                         }
+                         write_snarl_ready_payload(section_out, shared_node_remap,
+                                                   compact_edges.get(), components_payload);
+                     });
+    }
 
     if (external_graph_edge_tables)
     {
@@ -5987,8 +6697,7 @@ void write_columnar_sectioned_runtime_binary(std::ostream &out) const
             {
                 if (graph_components_future.valid())
                 {
-                    const GraphComponentsPayload payload = graph_components_future.get();
-                    write_graph_components_payload(section_out, payload);
+                    write_graph_components_payload(section_out, graph_components_future.get());
                 }
                 else
                 {
@@ -6046,18 +6755,20 @@ void read_columnar_runtime_binary(const std::string &path,
                                   const std::vector<SectionEntryDisk> &sections,
                                   const LoadOptions &options)
 {
-    preload_zstd_chunk_directory(path, sections);
+    const std::uint64_t offset_bias = options.binary_file_offset_bias;
+    preload_zstd_chunk_directory(path, sections, offset_bias);
 
     ColumnarRuntimeHeaderDisk header;
     const SectionEntryDisk header_section =
         require_section(sections, section_id_runtime_header, path, "the columnar runtime header");
-    read_section_payload_from_file(path, header_section, "columnar SPQR runtime header", 1,
-                                   [&](std::istream &section_in)
-                                   {
-                                       read_column_payload_header(section_in,
-                                                                  section_id_runtime_header, path);
-                                       header = read_runtime_header_payload(section_in);
-                                   });
+    read_section_payload_from_file(
+        path, header_section, "columnar SPQR runtime header", 1,
+        [&](std::istream &section_in)
+        {
+            read_column_payload_header(section_in, section_id_runtime_header, path);
+            header = read_runtime_header_payload(section_in);
+        },
+        offset_bias);
 
     const std::uint32_t expected_graph_nodes =
         graph_index::require_spqr_count(header.graph_node_count, "columnar SPQR graph node count");
@@ -6092,11 +6803,11 @@ void read_columnar_runtime_binary(const std::string &path,
             require_section(sections, section_id_tree_node_real_edges, path,
                             "the columnar tree-node real-edge section");
         tree_node_real_edges_payload_future = schedule_section_task(
-            [path, tree_real_section]()
+            [path, tree_real_section, offset_bias]()
             {
                 return read_section_payload_bytes_from_file(
                     path, tree_real_section, "columnar SPQR tree-node real-edge section",
-                    selected_zstd_chunk_prefetch(4));
+                    selected_zstd_chunk_prefetch(4), offset_bias);
             });
     }
 
@@ -6104,15 +6815,17 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = require_section(sections, id, path, what);
         return schedule_section_task(
-            [path, section, id, what, read_payload]() mutable
+            [path, section, id, what, read_payload, offset_bias]() mutable
             {
                 IndexedSpqrTree tmp;
-                read_section_payload_from_file(path, section, what, selected_zstd_chunk_prefetch(4),
-                                               [&](std::istream &section_in)
-                                               {
-                                                   read_column_payload_header(section_in, id, path);
-                                                   read_payload(tmp, section_in);
-                                               });
+                read_section_payload_from_file(
+                    path, section, what, selected_zstd_chunk_prefetch(4),
+                    [&](std::istream &section_in)
+                    {
+                        read_column_payload_header(section_in, id, path);
+                        read_payload(tmp, section_in);
+                    },
+                    offset_bias);
                 return tmp;
             });
     };
@@ -6132,7 +6845,7 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *graph_node_numeric_lookup_section;
         graph_node_numeric_lookup_future = schedule_section_task(
-            [path, section, expected_graph_nodes]()
+            [path, section, expected_graph_nodes, offset_bias]()
             {
                 IndexedSpqrTree tmp;
                 read_section_payload_from_file(
@@ -6144,7 +6857,8 @@ void read_columnar_runtime_binary(const std::string &path,
                                                    path);
                         tmp.read_graph_node_numeric_lookup_payload(section_in, expected_graph_nodes,
                                                                    path);
-                    });
+                    },
+                    offset_bias);
                 return tmp;
             });
     }
@@ -6170,7 +6884,8 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *graph_edge_section;
         graph_edge_future = schedule_section_task(
-            [path, section]() { return load_graph_edge_tables_section_from_file(path, section); });
+            [path, section, offset_bias]()
+            { return load_graph_edge_tables_section_from_file(path, section, offset_bias); });
     }
 
     std::future<IndexedSpqrTree> graph_components_future;
@@ -6180,10 +6895,10 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *graph_components_section;
         graph_components_future = schedule_section_task(
-            [path, section, expected_graph_nodes, expected_graph_edges]()
+            [path, section, expected_graph_nodes, expected_graph_edges, offset_bias]()
             {
                 return load_graph_components_section_from_file(path, section, expected_graph_nodes,
-                                                               expected_graph_edges);
+                                                               expected_graph_edges, offset_bias);
             });
     }
 
@@ -6193,11 +6908,35 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *haplotypes_section;
         haplotypes_future = schedule_section_task(
-            [path, section, expected_graph_nodes,
+            [path, section, expected_graph_nodes, offset_bias,
              preserve_local_string_ids = options.strict_linear_direct]()
             {
                 return load_haplotypes_section_from_file(path, section, expected_graph_nodes,
-                                                         preserve_local_string_ids);
+                                                         preserve_local_string_ids, offset_bias);
+            });
+    }
+
+    std::future<IndexedSpqrTree> snarl_ready_future;
+    const SectionEntryDisk *snarl_ready_section = find_section(sections, section_id_snarl_ready);
+    if (plan.snarl_ready && snarl_ready_section != nullptr)
+    {
+        const SectionEntryDisk section = *snarl_ready_section;
+        snarl_ready_future = schedule_section_task(
+            [path, section, expected_graph_nodes, expected_graph_edges, expected_blocks,
+             offset_bias]()
+            {
+                IndexedSpqrTree tmp;
+                read_section_payload_from_file(
+                    path, section, "columnar SPQR snarl-ready index section",
+                    selected_zstd_chunk_prefetch(4),
+                    [&](std::istream &section_in)
+                    {
+                        read_column_payload_header(section_in, section_id_snarl_ready, path);
+                        tmp.read_snarl_ready_payload(section_in, expected_graph_nodes,
+                                                     expected_graph_edges, expected_blocks, path);
+                    },
+                    offset_bias);
+                return tmp;
             });
     }
 
@@ -6226,6 +6965,32 @@ void read_columnar_runtime_binary(const std::string &path,
             graph_component_nodes_identity = graph_components_tmp.graph_component_nodes_identity;
             graph_component_edges_identity = graph_components_tmp.graph_component_edges_identity;
         }
+    };
+
+    auto load_requested_snarl_ready = [&]()
+    {
+        if (!snarl_ready_future.valid())
+            return;
+        IndexedSpqrTree snarl_ready_tmp = snarl_ready_future.get();
+        snarl_ready_nodes = std::move(snarl_ready_tmp.snarl_ready_nodes);
+        snarl_ready_components = std::move(snarl_ready_tmp.snarl_ready_components);
+        snarl_ready_component_nodes = std::move(snarl_ready_tmp.snarl_ready_component_nodes);
+        snarl_ready_component_edges = std::move(snarl_ready_tmp.snarl_ready_component_edges);
+        snarl_ready_component_edge_records =
+            std::move(snarl_ready_tmp.snarl_ready_component_edge_records);
+        snarl_ready_component_nodes_identity = snarl_ready_tmp.snarl_ready_component_nodes_identity;
+        snarl_ready_component_edges_identity = snarl_ready_tmp.snarl_ready_component_edges_identity;
+        snarl_ready_blocks = std::move(snarl_ready_tmp.snarl_ready_blocks);
+        snarl_ready_block_nodes = std::move(snarl_ready_tmp.snarl_ready_block_nodes);
+        snarl_ready_block_input_edge_offsets =
+            std::move(snarl_ready_tmp.snarl_ready_block_input_edge_offsets);
+        snarl_ready_block_input_edges = std::move(snarl_ready_tmp.snarl_ready_block_input_edges);
+        snarl_ready_block_input_edge_orientations =
+            std::move(snarl_ready_tmp.snarl_ready_block_input_edge_orientations);
+        snarl_ready_block_input_edge_local_endpoints =
+            std::move(snarl_ready_tmp.snarl_ready_block_input_edge_local_endpoints);
+        snarl_ready_cuts = std::move(snarl_ready_tmp.snarl_ready_cuts);
+        snarl_ready_cut_incidences = std::move(snarl_ready_tmp.snarl_ready_cut_incidences);
     };
 
     auto load_requested_haplotypes = [&]()
@@ -6392,6 +7157,7 @@ void read_columnar_runtime_binary(const std::string &path,
 
         runtime_indices_ready = true;
         load_requested_graph_node_lookup();
+        load_requested_snarl_ready();
         load_requested_haplotypes();
         apply_eager_load_plan_indexes(plan);
         return;
@@ -6578,7 +7344,7 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *block_input_edges_section;
         block_input_edges_future = schedule_section_task(
-            [path, section, expected_blocks]()
+            [path, section, expected_blocks, offset_bias]()
             {
                 IndexedSpqrTree tmp;
                 read_section_payload_from_file(
@@ -6591,7 +7357,8 @@ void read_columnar_runtime_binary(const std::string &path,
                                         "columnar block input-edge offsets");
                         read_u32_vector(section_in, tmp.block_input_edges,
                                         "columnar block input-edge order");
-                    });
+                    },
+                    offset_bias);
                 if (!tmp.block_input_edge_offsets.empty() &&
                     tmp.block_input_edge_offsets.size() !=
                         static_cast<std::size_t>(expected_blocks) + 1u)
@@ -6625,7 +7392,7 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *block_input_orientations_section;
         block_input_orientations_future = schedule_section_task(
-            [path, section]()
+            [path, section, offset_bias]()
             {
                 IndexedSpqrTree tmp;
                 read_section_payload_from_file(
@@ -6637,7 +7404,8 @@ void read_columnar_runtime_binary(const std::string &path,
                                                    section_id_block_input_edge_orientations, path);
                         read_u8_vector(section_in, tmp.block_input_edge_orientations,
                                        "columnar block input-edge orientations");
-                    });
+                    },
+                    offset_bias);
                 for (std::uint8_t orientation : tmp.block_input_edge_orientations)
                 {
                     if (orientation > 1u)
@@ -6657,7 +7425,7 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *block_input_local_endpoints_section;
         block_input_local_endpoints_future = schedule_section_task(
-            [path, section]()
+            [path, section, offset_bias]()
             {
                 IndexedSpqrTree tmp;
                 read_section_payload_from_file(
@@ -6670,7 +7438,8 @@ void read_columnar_runtime_binary(const std::string &path,
                         read_trivial_vector64<GraphEdgeRecord>(
                             section_in, tmp.block_input_edge_local_endpoints,
                             "columnar block input-edge local endpoints");
-                    });
+                    },
+                    offset_bias);
                 return tmp;
             });
     }
@@ -6726,7 +7495,7 @@ void read_columnar_runtime_binary(const std::string &path,
     {
         const SectionEntryDisk section = *macro_tree_cache_section;
         macro_tree_cache_future = schedule_section_task(
-            [path, section]()
+            [path, section, offset_bias]()
             {
                 IndexedSpqrTree tmp;
                 read_section_payload_from_file(
@@ -6736,7 +7505,8 @@ void read_columnar_runtime_binary(const std::string &path,
                     {
                         read_column_payload_header(section_in, section_id_macro_tree_cache, path);
                         tmp.read_macro_tree_cache_payload(section_in, path);
-                    });
+                    },
+                    offset_bias);
                 return tmp;
             });
     }
@@ -6960,6 +7730,7 @@ void read_columnar_runtime_binary(const std::string &path,
 
     runtime_indices_ready = true;
     load_requested_graph_node_lookup();
+    load_requested_snarl_ready();
     load_requested_haplotypes();
     apply_eager_load_plan_indexes(plan);
 }
@@ -7308,6 +8079,15 @@ void write_tree_node_real_edge_firsts(std::ostream &out) const
 void write_tree_node_real_edge_index(std::ostream &out) const
 {
     const std::uint32_t logical_count = tree_node_real_index_count();
+    const bool identity =
+        tree_node_real_edges_identity || (tree_node_real_edges.size() == logical_count &&
+                                          is_identity_u32_vector(tree_node_real_edges));
+    if (identity)
+    {
+        detail::write_scalar<std::uint8_t>(out, 1u);
+        detail::write_scalar<std::uint64_t>(out, logical_count);
+        return;
+    }
     if (can_encode_tree_node_real_edge_ranges())
     {
         detail::write_scalar<std::uint8_t>(out, 2u);
@@ -7316,10 +8096,7 @@ void write_tree_node_real_edge_index(std::ostream &out) const
         return;
     }
 
-    const bool identity =
-        tree_node_real_edges_identity || (tree_node_real_edges.size() == logical_count &&
-                                          is_identity_u32_vector(tree_node_real_edges));
-    detail::write_scalar<std::uint8_t>(out, identity ? 1u : 0u);
+    detail::write_scalar<std::uint8_t>(out, 0u);
     if (identity)
     {
         detail::write_scalar<std::uint64_t>(out, logical_count);

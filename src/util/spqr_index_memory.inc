@@ -46,9 +46,28 @@ std::vector<std::uint32_t> graph_component_nodes;
 std::vector<std::uint32_t> graph_component_edges;
 bool graph_component_nodes_identity = false;
 bool graph_component_edges_identity = false;
+
+std::vector<GraphComponentRecord> snarl_ready_components;
+std::vector<std::uint32_t> snarl_ready_component_nodes;
+std::vector<std::uint32_t> snarl_ready_component_edges;
+std::vector<SnarlReadyComponentEdgeRecord> snarl_ready_component_edge_records;
+bool snarl_ready_component_nodes_identity = false;
+bool snarl_ready_component_edges_identity = false;
+std::vector<SnarlReadyBlockRecord> snarl_ready_blocks;
+std::vector<std::uint32_t> snarl_ready_block_nodes;
+std::vector<std::uint32_t> snarl_ready_block_input_edge_offsets;
+std::vector<std::uint32_t> snarl_ready_block_input_edges;
+std::vector<std::uint8_t> snarl_ready_block_input_edge_orientations;
+std::vector<GraphEdgeRecord> snarl_ready_block_input_edge_local_endpoints;
+std::vector<SnarlReadyCutRecord> snarl_ready_cuts;
+std::vector<SnarlReadyCutIncidenceRecord> snarl_ready_cut_incidences;
+std::vector<SnarlReadyNodeRecord> snarl_ready_nodes;
 std::vector<BubbleEdgeTypeRecord> bubble_edge_types;
 std::uint64_t bubble_edge_type_count_hint = 0;
 std::uint64_t graph_edge_count_hint = 0;
+const spqr_partition_index::topology_view::TopologyEdgeRecord *borrowed_graph_edge_records =
+    nullptr;
+std::uint64_t borrowed_graph_edge_record_count = 0;
 
 // Optional haplotype data. Every path uses a range in the shared step list.
 //   haplotype_paths[i] -> haplotype_steps[step_begin ... step_end)
@@ -104,6 +123,9 @@ std::vector<MacroCacheSkeletonEdgeRecord> macro_cache_core_tree_skeleton_edges;
 std::vector<std::uint32_t> macro_cache_core_tree_mapping_offsets;
 std::vector<std::uint32_t> macro_cache_core_tree_mapping;
 std::vector<std::uint32_t> macro_cache_core_tree_skeleton_num_nodes;
+mutable std::vector<std::uint32_t> macro_cache_block_lookup;
+mutable std::vector<std::uint64_t> macro_cache_input_edge_id_begin_by_record;
+mutable bool macro_cache_block_lookup_ready = false;
 
 std::unordered_map<std::string, std::uint32_t> string_to_id;
 std::unordered_map<std::uint32_t, std::uint32_t> component_by_name;
@@ -158,9 +180,114 @@ void drop_graph_edge_tables()
     {
         graph_edge_count_hint = graph_edges.size();
     }
+    else if (borrowed_graph_edge_records != nullptr)
+    {
+        graph_edge_count_hint = borrowed_graph_edge_record_count;
+    }
     std::vector<GraphEdgeRecord>().swap(graph_edges);
     std::vector<std::uint8_t>().swap(graph_edge_type_pairs);
     std::vector<std::uint8_t>().swap(graph_edge_multi_flags);
+    borrowed_graph_edge_records = nullptr;
+    borrowed_graph_edge_record_count = 0;
+}
+
+static std::uint8_t
+graph_edge_type_pair_from_topology_orientation(std::uint8_t orientation) noexcept
+{
+    const std::uint8_t source_type = (orientation & 1u) == 0u ? 1u : 2u;
+    const std::uint8_t target_type = (orientation & 2u) == 0u ? 2u : 1u;
+    return static_cast<std::uint8_t>((source_type << 4u) | target_type);
+}
+
+void borrow_topology_graph_edges(spqr_partition_index::topology_view::MappedColumn<
+                                 spqr_partition_index::topology_view::TopologyEdgeRecord>
+                                     edges)
+{
+    if (!graph_edges.empty() || !graph_edge_type_pairs.empty())
+    {
+        throw std::runtime_error(
+            "cannot borrow mapped graph edges over materialized graph-edge tables");
+    }
+    borrowed_graph_edge_records = edges.data;
+    borrowed_graph_edge_record_count = edges.size;
+    graph_edge_count_hint = edges.size;
+}
+
+bool has_borrowed_graph_edge_records() const noexcept
+{
+    return borrowed_graph_edge_records != nullptr;
+}
+
+std::uint64_t graph_edge_record_count() const
+{
+    if (!graph_edges.empty())
+        return graph_edges.size();
+    if (borrowed_graph_edge_records != nullptr)
+        return borrowed_graph_edge_record_count;
+    return 0;
+}
+
+bool has_complete_graph_edge_records() const
+{
+    return graph_edge_record_count() == graph_edge_count();
+}
+
+std::uint64_t graph_edge_type_pair_count() const
+{
+    if (!graph_edge_type_pairs.empty())
+        return graph_edge_type_pairs.size();
+    if (borrowed_graph_edge_records != nullptr)
+        return borrowed_graph_edge_record_count;
+    return 0;
+}
+
+bool has_complete_graph_edge_type_pairs() const
+{
+    return graph_edge_type_pair_count() == graph_edge_record_count();
+}
+
+GraphEdgeRecord graph_edge_record_at(std::uint64_t i) const
+{
+    if (!graph_edges.empty())
+    {
+        if (i >= graph_edges.size())
+        {
+            throw std::out_of_range("SPQR index graph edge id out of range");
+        }
+        return graph_edges[static_cast<std::size_t>(i)];
+    }
+    if (borrowed_graph_edge_records != nullptr)
+    {
+        if (i >= borrowed_graph_edge_record_count)
+        {
+            throw std::out_of_range("SPQR index borrowed graph edge id out of range");
+        }
+        const auto &edge = borrowed_graph_edge_records[static_cast<std::size_t>(i)];
+        return GraphEdgeRecord{edge.source, edge.target};
+    }
+    throw std::out_of_range("SPQR index graph edge table is not loaded");
+}
+
+std::uint8_t graph_edge_type_pair_at(std::uint64_t i) const
+{
+    if (!graph_edge_type_pairs.empty())
+    {
+        if (i >= graph_edge_type_pairs.size())
+        {
+            throw std::out_of_range("SPQR index graph edge type id out of range");
+        }
+        return graph_edge_type_pairs[static_cast<std::size_t>(i)];
+    }
+    if (borrowed_graph_edge_records != nullptr)
+    {
+        if (i >= borrowed_graph_edge_record_count)
+        {
+            throw std::out_of_range("SPQR index borrowed graph edge type id out of range");
+        }
+        const auto &edge = borrowed_graph_edge_records[static_cast<std::size_t>(i)];
+        return graph_edge_type_pair_from_topology_orientation(edge.orientation);
+    }
+    throw std::out_of_range("SPQR index graph edge type table is not loaded");
 }
 
 bool has_graph_components() const
@@ -197,6 +324,8 @@ std::uint64_t graph_edge_count() const
 {
     if (!graph_edges.empty())
         return graph_edges.size();
+    if (borrowed_graph_edge_records != nullptr)
+        return borrowed_graph_edge_record_count;
     return graph_edge_count_hint;
 }
 
@@ -752,6 +881,15 @@ void build_indices()
         throw std::runtime_error(
             "cannot rebuild full SPQR runtime indices from compact endpoint-only real edges");
     }
+    std::vector<std::uint8_t> precomputed_real_edge_type_pairs;
+    if (!real_edge_type_pairs.empty())
+    {
+        if (real_edge_type_pairs.size() != real_edges.size())
+        {
+            throw std::runtime_error("precomputed SPQR real-edge type table size mismatch");
+        }
+        precomputed_real_edge_type_pairs = std::move(real_edge_type_pairs);
+    }
     real_edge_endpoints.clear();
     block_to_tree_nodes.clear();
     tree_node_real_edges.clear();
@@ -798,6 +936,9 @@ void build_indices()
     graph_node_numeric_lookup_ready = false;
     block_node_hash_lookup_ready = false;
     block_tree_edge_counts_ready = false;
+    macro_cache_block_lookup.clear();
+    macro_cache_input_edge_id_begin_by_record.clear();
+    macro_cache_block_lookup_ready = false;
 
     component_by_name.reserve(components.size());
     for (std::uint32_t i = 0; i < components.size(); ++i)
@@ -945,8 +1086,14 @@ void build_indices()
     auto block_cursor = block_offsets;
     auto tree_cursor = tree_offsets;
     std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
-    for (auto &re : real_edges)
+    std::vector<std::uint8_t> canonical_real_edge_type_pairs;
+    if (!precomputed_real_edge_type_pairs.empty())
     {
+        canonical_real_edge_type_pairs.assign(real_edges.size(), 0);
+    }
+    for (std::uint32_t i = 0; i < real_edges.size(); ++i)
+    {
+        auto &re = real_edges[i];
         std::uint32_t position = invalid_id;
         switch (re.container_kind)
         {
@@ -967,8 +1114,19 @@ void build_indices()
             throw std::runtime_error("SPQR canonical real-edge position is out of range");
         }
         canonical_real_edges[position] = std::move(re);
+        if (!precomputed_real_edge_type_pairs.empty())
+        {
+            canonical_real_edge_type_pairs[position] = precomputed_real_edge_type_pairs[i];
+        }
     }
     real_edges = std::move(canonical_real_edges);
+    if (!canonical_real_edge_type_pairs.empty())
+    {
+        bubble_edge_type_count_hint = static_cast<std::uint64_t>(std::count_if(
+            canonical_real_edge_type_pairs.begin(), canonical_real_edge_type_pairs.end(),
+            [](std::uint8_t v) { return v != 0; }));
+        real_edge_type_pairs = std::move(canonical_real_edge_type_pairs);
+    }
     for (std::uint32_t owner = 0; owner < components.size(); ++owner)
     {
         components[owner].real_edge_begin = component_offsets[owner];
@@ -1006,14 +1164,259 @@ void build_indices()
 
     build_virtual_index();
     populate_block_tree_edge_counts();
-    build_bubble_edge_type_index();
+    if (precomputed_real_edge_type_pairs.empty())
+    {
+        build_bubble_edge_type_index();
+    }
+    else
+    {
+        bubble_edge_types.clear();
+    }
     build_block_node_signature_index();
+    runtime_indices_ready = true;
+}
+
+void finalize_direct_preindexed()
+{
+    runtime_indices_ready = false;
+    cut_count_hint = cuts.size();
+    component_count_hint = components.size();
+    block_count_hint = blocks.size();
+    tree_node_count_hint = tree_nodes.size();
+    virtual_edge_count_hint = virtual_edges.size();
+    graph_edge_count_hint = graph_edges.size();
+
+    if (compact_graph_node_count == 0 && !graph_edges.empty())
+    {
+        throw std::runtime_error("preindexed direct SPQR graph has edges but no nodes");
+    }
+    if (!real_edge_endpoints.empty() && real_edges.empty())
+    {
+        throw std::runtime_error("preindexed direct SPQR cannot mix endpoint-only real edges with "
+                                 "direct construction");
+    }
+
+    std::vector<std::uint8_t> precomputed_real_edge_type_pairs;
+    if (!real_edge_type_pairs.empty())
+    {
+        if (real_edge_type_pairs.size() != real_edges.size())
+        {
+            throw std::runtime_error("preindexed direct SPQR real-edge type table size mismatch");
+        }
+        precomputed_real_edge_type_pairs = std::move(real_edge_type_pairs);
+    }
+
+    component_by_name.clear();
+    block_by_name.clear();
+    tree_node_by_name.clear();
+    node_ordinal_by_name.clear();
+    real_edge_endpoints.clear();
+    block_to_tree_nodes.clear();
+    tree_node_real_edges.clear();
+    tree_node_real_edge_firsts.clear();
+    tree_node_virtual_edges.clear();
+    block_to_tree_nodes_identity = false;
+    tree_node_real_edges_identity = false;
+    tree_node_real_edges_range = false;
+    real_edge_type_pairs.clear();
+    block_node_hashes.clear();
+    blocks_by_node_hash.clear();
+    graph_node_by_name.clear();
+    graph_node_by_numeric_name.clear();
+    graph_node_by_dense_numeric_name.clear();
+    graph_node_numeric_lookup_dense = false;
+    graph_node_numeric_lookup_dense_domain = false;
+    graph_node_numeric_lookup_base = 0;
+    graph_node_name_lookup_ready = false;
+    graph_node_numeric_lookup_ready = false;
+    block_node_hash_lookup_ready = false;
+    block_tree_edge_counts_ready = false;
+    macro_cache_block_lookup.clear();
+    macro_cache_input_edge_id_begin_by_record.clear();
+    macro_cache_block_lookup_ready = false;
+
+    for (auto &component : components)
+    {
+        component.real_edge_begin = component.real_edge_end = 0;
+    }
+    for (auto &block : blocks)
+    {
+        block.spqr_begin = block.spqr_end = 0;
+        block.real_edge_begin = block.real_edge_end = 0;
+        block.tree_real_edge_count = 0;
+        block.tree_virtual_edge_count = 0;
+    }
+    for (auto &tree_node : tree_nodes)
+    {
+        if (tree_node.block_index == invalid_id || tree_node.block_index >= blocks.size())
+        {
+            throw std::runtime_error("preindexed direct SPQR tree node has invalid block owner");
+        }
+        tree_node.real_edge_begin = tree_node.real_edge_end = 0;
+        tree_node.virtual_edge_begin = tree_node.virtual_edge_end = 0;
+    }
+    for (const auto &edge : virtual_edges)
+    {
+        if (edge.node1_index == invalid_id || edge.node2_index == invalid_id ||
+            edge.node1_index >= tree_nodes.size() || edge.node2_index >= tree_nodes.size())
+        {
+            throw std::runtime_error("preindexed direct SPQR virtual edge has invalid endpoint");
+        }
+    }
+
+    const std::uint32_t real_edge_total = graph_index::require_spqr_count_size(
+        real_edges.size(), "preindexed direct SPQR real-edge ownership");
+    std::vector<std::uint32_t> component_counts(components.size(), 0u);
+    std::vector<std::uint32_t> block_counts(blocks.size(), 0u);
+    std::vector<std::uint32_t> tree_counts(tree_nodes.size(), 0u);
+    for (const auto &re : real_edges)
+    {
+        std::vector<std::uint32_t> *counts = nullptr;
+        switch (re.container_kind)
+        {
+        case ContainerKind::Component:
+            counts = &component_counts;
+            break;
+        case ContainerKind::Block:
+            counts = &block_counts;
+            break;
+        case ContainerKind::SpqrNode:
+            counts = &tree_counts;
+            break;
+        default:
+            throw std::runtime_error("preindexed direct SPQR real edge has no owner category");
+        }
+        if (re.container_index >= counts->size() ||
+            (*counts)[re.container_index] == std::numeric_limits<std::uint32_t>::max())
+        {
+            throw std::runtime_error("preindexed direct SPQR real-edge owner is out of range");
+        }
+        ++(*counts)[re.container_index];
+    }
+
+    auto owner_offsets =
+        [](const std::vector<std::uint32_t> &counts, std::uint32_t base, const char *what)
+    {
+        std::vector<std::uint32_t> offsets(counts.size() + 1u, base);
+        std::uint64_t next = base;
+        for (std::size_t owner = 0; owner < counts.size(); ++owner)
+        {
+            next += counts[owner];
+            offsets[owner + 1u] = graph_index::require_spqr_count(next, what);
+        }
+        return offsets;
+    };
+    const auto component_offsets =
+        owner_offsets(component_counts, 0u, "preindexed direct SPQR component real edges");
+    const auto block_offsets = owner_offsets(block_counts, component_offsets.back(),
+                                             "preindexed direct SPQR block real edges");
+    const auto tree_offsets =
+        owner_offsets(tree_counts, block_offsets.back(), "preindexed direct SPQR tree real edges");
+    if (tree_offsets.back() != real_edge_total)
+    {
+        throw std::runtime_error("preindexed direct SPQR real-edge ownership is incomplete");
+    }
+
+    auto component_cursor = component_offsets;
+    auto block_cursor = block_offsets;
+    auto tree_cursor = tree_offsets;
+    std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
+    std::vector<std::uint8_t> canonical_real_edge_type_pairs;
+    if (!precomputed_real_edge_type_pairs.empty())
+    {
+        canonical_real_edge_type_pairs.assign(real_edges.size(), 0u);
+    }
+    for (std::uint32_t i = 0; i < real_edges.size(); ++i)
+    {
+        auto &re = real_edges[i];
+        std::uint32_t position = invalid_id;
+        switch (re.container_kind)
+        {
+        case ContainerKind::Component:
+            position = component_cursor[re.container_index]++;
+            break;
+        case ContainerKind::Block:
+            position = block_cursor[re.container_index]++;
+            break;
+        case ContainerKind::SpqrNode:
+            position = tree_cursor[re.container_index]++;
+            break;
+        default:
+            throw std::runtime_error("preindexed direct SPQR real edge lost its owner");
+        }
+        if (position >= canonical_real_edges.size())
+        {
+            throw std::runtime_error(
+                "preindexed direct SPQR canonical real-edge position is out of range");
+        }
+        canonical_real_edges[position] = std::move(re);
+        if (!precomputed_real_edge_type_pairs.empty())
+        {
+            canonical_real_edge_type_pairs[position] = precomputed_real_edge_type_pairs[i];
+        }
+    }
+    real_edges = std::move(canonical_real_edges);
+    if (!canonical_real_edge_type_pairs.empty())
+    {
+        bubble_edge_type_count_hint = static_cast<std::uint64_t>(std::count_if(
+            canonical_real_edge_type_pairs.begin(), canonical_real_edge_type_pairs.end(),
+            [](std::uint8_t v) { return v != 0; }));
+        real_edge_type_pairs = std::move(canonical_real_edge_type_pairs);
+        bubble_edge_types.clear();
+    }
+    else
+    {
+        if (!bubble_edge_types.empty())
+        {
+            throw std::runtime_error("preindexed direct SPQR cannot resolve named BubbleFinder "
+                                     "edge-type records");
+        }
+        bubble_edge_type_count_hint = 0;
+    }
+
+    for (std::uint32_t owner = 0; owner < components.size(); ++owner)
+    {
+        components[owner].real_edge_begin = component_offsets[owner];
+        components[owner].real_edge_end = component_offsets[owner + 1u];
+    }
+    for (std::uint32_t owner = 0; owner < blocks.size(); ++owner)
+    {
+        blocks[owner].real_edge_begin = block_offsets[owner];
+        blocks[owner].real_edge_end = block_offsets[owner + 1u];
+    }
+
+    build_owner_index(
+        blocks.size(), tree_nodes.size(),
+        [&](std::uint32_t i) { return tree_nodes[i].block_index; }, block_to_tree_nodes,
+        [&](std::uint32_t owner, std::uint32_t begin, std::uint32_t end)
+        {
+            blocks[owner].spqr_begin = begin;
+            blocks[owner].spqr_end = end;
+        });
+
+    build_owner_index(
+        tree_nodes.size(), real_edges.size(),
+        [&](std::uint32_t i)
+        {
+            return real_edges[i].container_kind == ContainerKind::SpqrNode
+                       ? real_edges[i].container_index
+                       : invalid_id;
+        },
+        tree_node_real_edges,
+        [&](std::uint32_t owner, std::uint32_t begin, std::uint32_t end)
+        {
+            tree_nodes[owner].real_edge_begin = begin;
+            tree_nodes[owner].real_edge_end = end;
+        });
+
+    build_virtual_index();
+    populate_block_tree_edge_counts();
     runtime_indices_ready = true;
 }
 
 void finalize_preindexed()
 {
-    if (compact_graph_node_count == 0 && !graph_edges.empty())
+    if (compact_graph_node_count == 0 && graph_edge_record_count() != 0)
     {
         throw std::runtime_error("preindexed SPQR graph has edges but no nodes");
     }
@@ -1021,11 +1424,15 @@ void finalize_preindexed()
     {
         throw std::runtime_error("preindexed SPQR real-edge table is inconsistent");
     }
-    if (block_to_tree_nodes.size() != tree_node_count())
+    if (!block_to_tree_nodes_identity && block_to_tree_nodes.size() != tree_node_count())
     {
         throw std::runtime_error("preindexed SPQR block/tree index is incomplete");
     }
-    if (!graph_edge_type_pairs.empty() && graph_edge_type_pairs.size() != graph_edges.size())
+    if (block_to_tree_nodes_identity)
+    {
+        drop_storage(block_to_tree_nodes);
+    }
+    if (!graph_edge_type_pairs.empty() && graph_edge_type_pairs.size() != graph_edge_record_count())
     {
         throw std::runtime_error("preindexed SPQR graph-edge types are incomplete");
     }
@@ -1093,6 +1500,67 @@ std::uint32_t find_block_by_sorted_node_names(const std::vector<std::uint32_t> &
             return bi;
     }
     return invalid_id;
+}
+
+void prepare_macro_cache_block_lookup() const
+{
+    if (macro_cache_block_lookup_ready)
+        return;
+    auto *self = const_cast<IndexedSpqrTree *>(this);
+    const std::uint32_t count = block_count();
+    self->macro_cache_block_lookup.assign(count, invalid_id);
+    self->macro_cache_input_edge_id_begin_by_record.assign(macro_cache_blocks.size(), 0);
+    std::uint64_t edge_id_prefix = 0;
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(macro_cache_blocks.size()); ++i)
+    {
+        const auto &rec = macro_cache_blocks[i];
+        self->macro_cache_input_edge_id_begin_by_record[i] = edge_id_prefix;
+        const std::uint64_t endpoint_count = rec.input_endpoint_end >= rec.input_endpoint_begin
+                                                 ? rec.input_endpoint_end - rec.input_endpoint_begin
+                                                 : 0;
+        edge_id_prefix += endpoint_count / 2u;
+        if (rec.block < count)
+        {
+            self->macro_cache_block_lookup[rec.block] = i;
+        }
+    }
+    self->macro_cache_block_lookup_ready = true;
+}
+
+const MacroCacheBlockRecord *
+find_macro_cache_block(std::uint32_t block, std::uint64_t *input_edge_id_begin = nullptr,
+                       std::uint64_t *input_edge_id_count = nullptr) const
+{
+    if (!macro_cache_block_lookup_ready)
+    {
+        const_cast<IndexedSpqrTree *>(this)->prepare_macro_cache_block_lookup();
+    }
+    if (block >= macro_cache_block_lookup.size())
+        return nullptr;
+    const std::uint32_t rec_index = macro_cache_block_lookup[block];
+    if (rec_index == invalid_id || rec_index >= macro_cache_blocks.size())
+    {
+        return nullptr;
+    }
+    const auto &rec = macro_cache_blocks[rec_index];
+    if (rec.block != block)
+        return nullptr;
+    const std::uint64_t endpoint_count = rec.input_endpoint_end >= rec.input_endpoint_begin
+                                             ? rec.input_endpoint_end - rec.input_endpoint_begin
+                                             : 0;
+    if ((endpoint_count & 1u) != 0)
+        return nullptr;
+    if (input_edge_id_begin)
+    {
+        *input_edge_id_begin = rec_index < macro_cache_input_edge_id_begin_by_record.size()
+                                   ? macro_cache_input_edge_id_begin_by_record[rec_index]
+                                   : 0;
+    }
+    if (input_edge_id_count)
+    {
+        *input_edge_id_count = endpoint_count / 2u;
+    }
+    return &rec;
 }
 
 // load and save for .spqr and .spqri files
@@ -1177,6 +1645,30 @@ static IndexedSpqrTree load_binary(const std::string &path,
         throw std::runtime_error("cannot open binary SPQR index: " + path);
     IndexedSpqrTree idx;
     idx.read_binary(in, path, options);
+    return idx;
+}
+
+static IndexedSpqrTree load_binary_region(const std::string &path, std::uint64_t offset,
+                                          std::uint64_t size,
+                                          const LoadOptions &options = LoadOptions{})
+{
+    if (size == 0)
+        throw std::runtime_error("empty embedded binary SPQR index: " + path);
+    if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+    {
+        throw std::runtime_error("embedded binary SPQR index offset is too large: " + path);
+    }
+    std::ifstream in(path, std::ios::in | std::ios::binary);
+    if (!in)
+        throw std::runtime_error("cannot open binary SPQR index: " + path);
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!in)
+        throw std::runtime_error("cannot seek embedded binary SPQR index: " + path);
+    LoadOptions region_options = options;
+    region_options.binary_file_offset_bias = offset;
+    region_options.binary_logical_file_size = size;
+    IndexedSpqrTree idx;
+    idx.read_binary(in, path, region_options);
     return idx;
 }
 

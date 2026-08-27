@@ -248,57 +248,16 @@ namespace secure_temp
     // A process of the same user can still change files here
     inline std::string trusted_directory(const std::string &directory, const std::string &purpose)
     {
-        using ResolvedPath = std::unique_ptr<char, decltype(&std::free)>;
-        ResolvedPath resolved(::realpath(directory.c_str(), nullptr), &std::free);
-        if (!resolved)
+        // Parent folders are often shared and group writable, so checking them would reject a good TMPDIR
+        // Only the last folder must belong to us and not be shared
+        PrivateDirectory direct(directory, purpose);
+        if (::access(direct.path().c_str(), W_OK | X_OK) != 0)
         {
             const int error = errno;
-            throw std::runtime_error("cannot resolve " + purpose + " directory '" + directory +
+            throw std::runtime_error("cannot use " + purpose + " directory '" + direct.path() +
                                      "': " + std::strerror(error));
         }
-
-        const std::string canonical(resolved.get());
-        const uid_t uid = ::geteuid();
-        const mode_t writable_by_others = S_IWGRP | S_IWOTH;
-        std::string component = canonical;
-        while (true)
-        {
-            struct stat status
-            {
-            };
-            if (::lstat(component.c_str(), &status) != 0)
-            {
-                const int error = errno;
-                throw std::runtime_error("cannot inspect " + purpose + " directory '" + component +
-                                         "': " + std::strerror(error));
-            }
-            if (!S_ISDIR(status.st_mode))
-            {
-                throw std::runtime_error("unsafe " + purpose + " directory '" + component +
-                                         "': not a directory");
-            }
-            if (status.st_uid != uid && status.st_uid != 0)
-            {
-                throw std::runtime_error("unsafe " + purpose + " directory '" + component +
-                                         "': it is not owned by this user or root");
-            }
-            if ((status.st_mode & writable_by_others) != 0 && (status.st_mode & S_ISVTX) == 0)
-            {
-                throw std::runtime_error("unsafe " + purpose + " directory '" + component +
-                                         "': a non-sticky group- or world-writable directory");
-            }
-            if (component == "/")
-                break;
-            const std::size_t slash = component.find_last_of('/');
-            component.resize(slash == 0 ? 1 : slash);
-        }
-        if (::access(canonical.c_str(), W_OK | X_OK) != 0)
-        {
-            const int error = errno;
-            throw std::runtime_error("cannot use " + purpose + " directory '" + canonical +
-                                     "': " + std::strerror(error));
-        }
-        return canonical;
+        return direct.path();
     }
 
     inline std::string temporary_directory()

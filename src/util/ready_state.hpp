@@ -46,6 +46,8 @@ namespace bfcore::ready_state
 
     // Make this before parsing, call begin_native() right before readGraphDynamic(),
     // and finish_native() only after all source only data is freed
+    struct ReadyState;
+
     class NativeBuildWindow
     {
       public:

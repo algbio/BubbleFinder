@@ -232,6 +232,7 @@ namespace bfcore::spqr_live
         std::string phase = "starting";
         bool completed = false;
         bool stopped = false;
+        bool external_harness_durability = false;
         bool first_publication = true;
         std::uint64_t published_sequence = 0;
         std::mutex state_mutex;
@@ -248,6 +249,18 @@ namespace bfcore::spqr_live
                 throw std::invalid_argument("invalid SPQR live progress configuration");
             if (std::filesystem::exists(path))
                 throw std::runtime_error("SPQR live sidecar already exists: " + path);
+            const char *const durability = ::getenv("BF_SPQR_PROGRESS_DURABILITY");
+            if (durability != nullptr && *durability != '\0')
+            {
+                if (std::strcmp(durability, "external") != 0)
+                    throw std::invalid_argument(
+                        "BF_SPQR_PROGRESS_DURABILITY must be unset or 'external'");
+                if (metadata.operation != "spqri-create" || metadata.watchdog_mode != "measured")
+                    throw std::invalid_argument(
+                        "external live-progress durability is only valid for measured spqri-create");
+                external_harness_durability = true;
+                metadata.durability_owner = "external_harness";
+            }
             progress_sequence = 1;
             publish();
             thread = std::thread([this] { run(); });
@@ -339,6 +352,8 @@ namespace bfcore::spqr_live
                         ? "null"
                         : "\"" + json_escape(metadata.durability_owner) + "\"")
                 << ",\n"
+                << "  \"intermediate_updates_durable\": "
+                << (external_harness_durability ? "false" : "true") << ",\n"
                 << "  \"completed\": " << (completed ? "true" : "false") << "\n}\n";
             return out.str();
         }
@@ -368,7 +383,7 @@ namespace bfcore::spqr_live
             try
             {
                 write_all(fd, payload);
-                if (::fsync(fd) != 0)
+                if (!external_harness_durability && ::fsync(fd) != 0)
                     throw std::runtime_error("cannot fsync SPQR live sidecar");
                 if (::close(fd) != 0)
                     throw std::runtime_error("cannot close SPQR live sidecar");
@@ -405,14 +420,17 @@ namespace bfcore::spqr_live
             }
             first_publication = false;
             published_sequence = sequence;
-            const int directory_fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
-            if (directory_fd < 0 || ::fsync(directory_fd) != 0)
+            if (!external_harness_durability)
             {
-                if (directory_fd >= 0)
-                    (void)::close(directory_fd);
-                throw std::runtime_error("cannot fsync SPQR live sidecar directory");
+                const int directory_fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+                if (directory_fd < 0 || ::fsync(directory_fd) != 0)
+                {
+                    if (directory_fd >= 0)
+                        (void)::close(directory_fd);
+                    throw std::runtime_error("cannot fsync SPQR live sidecar directory");
+                }
+                (void)::close(directory_fd);
             }
-            (void)::close(directory_fd);
         }
 
         void mark_progress()
