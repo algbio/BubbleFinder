@@ -438,6 +438,11 @@ struct ParseState {
     NameMap  names;
     uint32_t next_id = 0;
     std::vector<BiLink> links;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
+    std::vector<BiHaplotypePath> haplotype_paths;
+    std::vector<BiHaplotypeStep> haplotype_steps;
+    std::uint64_t next_path_ordinal = 0;
 
     ParseState() { names.init(1 << 20); }
 
@@ -480,6 +485,61 @@ struct ParseState {
                 links.push_back({uid, vid, o1, o2});
                 p = skip_line(p, end);
             }
+            else if (*p == 'P' && p+1 < end && p[1] == '\t') {
+                p += 2;
+                const StringView name = take_field(p, end, true);
+                const StringView segments = take_field(p, end, true);
+                const StringView overlaps = take_field(p, end, false);
+                if (!valid_gfa_segment_name(name) || segments.len == 0 ||
+                    (overlaps.len == 0 && p < end && *p == '\t')) {
+                    throw std::runtime_error("invalid GFA P path record");
+                }
+                BiHaplotypePath path;
+                path.kind = 'P';
+                path.input_ordinal = next_path_ordinal++;
+                path.name.assign(name.ptr, name.len);
+                path.metadata.assign(overlaps.ptr, overlaps.len);
+                path.step_begin = haplotype_steps.size();
+                append_oriented_list(segments);
+                path.step_end = haplotype_steps.size();
+                if (path.step_begin == path.step_end)
+                    throw std::runtime_error("GFA P path has no steps");
+                haplotype_paths.push_back(std::move(path));
+                p = skip_line(p, end);
+            }
+            else if (*p == 'W' && p+1 < end && p[1] == '\t') {
+                p += 2;
+                const StringView sample = take_field(p, end, true);
+                const StringView haplotype = take_field(p, end, true);
+                const StringView seqid = take_field(p, end, true);
+                const StringView start = take_field(p, end, true);
+                const StringView end_position = take_field(p, end, true);
+                const StringView walk = take_field(p, end, false);
+                if (!valid_gfa_segment_name(sample) ||
+                    !valid_gfa_segment_name(seqid) || walk.len == 0) {
+                    throw std::runtime_error("invalid GFA W path record");
+                }
+                BiHaplotypePath path;
+                path.kind = 'W';
+                path.input_ordinal = next_path_ordinal++;
+                path.sample.assign(sample.ptr, sample.len);
+                path.locus.assign(seqid.ptr, seqid.len);
+                path.name = path.sample + ":" + path.locus;
+                path.haplotype = parse_optional_u64(haplotype, "W haplotype");
+                path.range_begin = parse_optional_u64(start, "W start");
+                path.range_end = parse_optional_u64(end_position, "W end");
+                path.step_begin = haplotype_steps.size();
+                append_walk(walk);
+                path.step_end = haplotype_steps.size();
+                path.metadata.assign(walk.ptr, walk.len);
+                if (path.step_begin == path.step_end)
+                    throw std::runtime_error("GFA W path has no steps");
+                haplotype_paths.push_back(std::move(path));
+                p = skip_line(p, end);
+            }
+            else if (*p == 'S' || *p == 'L' || *p == 'P' || *p == 'W') {
+                throw std::runtime_error("invalid GFA record delimiter");
+            }
             else {
                 p = skip_line(p, end);
             }
@@ -491,6 +551,8 @@ struct ParseState {
         bg.n_nodes    = next_id;
         bg.node_names = names.to_names();
         bg.links      = std::move(links);
+        bg.haplotype_paths = std::move(haplotype_paths);
+        bg.haplotype_steps = std::move(haplotype_steps);
         return bg;
     }
 };

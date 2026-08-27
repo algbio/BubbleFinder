@@ -70,7 +70,11 @@
 #include "util/spqr_partition_index.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/certificates.hpp"
+#include "util/ready_state.hpp"
+#include "util/run_reports.hpp"
 #include "util/haplobubble.hpp"
+#include "util/haplobubble_pairs.hpp"
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
 #include "util/spqr_stats_io.hpp"
 #endif
@@ -604,7 +608,7 @@ void readArgs(int argc, char **argv)
     else
     {
         std::cerr << "Error: unknown command '" << cmd
-                  << "'. Expected one of: superbubbles, snarls, isobubble, allobubble, all, ultrabubbles, spqr-tree, spqr-index.\n\n";
+                  << "'. Expected one of: superbubbles, snarls, isobubble, allobubble, all, ultrabubbles, spqr-tree, spqri-create, spqr-index.\n\n";
         usage(args[0].c_str(), 1);
     }
 
@@ -922,6 +926,78 @@ void readArgs(int argc, char **argv)
         std::cerr << "Error: missing -o <outputFile>.\n\n";
         usage(args[0].c_str(), 1);
     }
+    const auto validSha256 = [](const std::string& value) {
+        return value.size() == 64u && std::all_of(value.begin(), value.end(),
+            [](unsigned char ch) { return std::isdigit(ch) || (ch >= 'a' && ch <= 'f'); });
+    };
+    if (C.explicitBinarySpqriOutput)
+    {
+        if (C.spqrProgressSidecarPath.empty() || !C.spqrWatchdogModeExplicit ||
+            !C.spqrWatchdogCeilingExplicit ||
+            !validSha256(C.spqriSourceSha256))
+        {
+            std::cerr << "Error: spqri-create requires --progress-sidecar, an explicit "
+                         "watchdog mode/ceiling, and --source-sha256.\n";
+            std::exit(1);
+        }
+    }
+    if (C.spqrWatchdogMode == "measured" && !validSha256(C.spqrPilotPolicySha256))
+    {
+        std::cerr << "Error: measured watchdog mode requires --pilot-policy-sha256.\n";
+        std::exit(1);
+    }
+    if (C.spqrWatchdogMode == "measured" &&
+        C.spqrPilotPolicySha256 != bfcore::spqr_live::watchdog_policy_sha256(
+            C.spqrWatchdogCeilingSeconds))
+    {
+        std::cerr << "Error: measured watchdog ceiling differs from the frozen "
+                     "pilot policy SHA-256.\n";
+        std::exit(1);
+    }
+#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
+    if (g_spqr_stats && C.spqrProgressSidecarPath.empty()) {
+        const auto invocationStamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        C.spqrProgressSidecarPath = C.outputPath + ".spqr-rust.live." +
+            std::to_string(static_cast<unsigned long long>(::getpid())) + "." +
+            std::to_string(invocationStamp) + ".json";
+    }
+    if (g_spqr_stats && C.spqrWatchdogMode == "measured" &&
+        (!C.spqrWatchdogModeExplicit || !C.spqrWatchdogCeilingExplicit))
+    {
+        std::cerr << "Error: measured SPQR stats require an explicitly frozen "
+                     "--watchdog-mode and --watchdog-ceiling-seconds.\n";
+        std::exit(1);
+    }
+    if (!g_spqr_stats && g_spqr_stats_backend_explicit)
+    {
+        std::cerr << "Error: --backend is only supported by 'spqr-tree stats'.\n";
+        std::exit(1);
+    }
+    if (g_spqr_stats && C.spqrTreeViewExplicit)
+    {
+        std::cerr << "Error: --spqr-profile is only for normal 'spqr-tree' output; "
+                     "'spqr-tree stats' benchmarks the graph as supplied.\n";
+        std::exit(1);
+    }
+#if !defined(BF_ENABLE_SPQR_STATS_OGDF) || !BF_ENABLE_SPQR_STATS_OGDF
+    if (g_spqr_stats && g_spqr_stats_backend == SpqrStatsBackend::Ogdf)
+    {
+        std::cerr << "Error: the OGDF stats backend was not built; reconfigure with "
+                     "-DBUBBLEFINDER_ENABLE_SPQR_STATS_OGDF=ON.\n";
+        std::exit(1);
+    }
+#endif
+#if !defined(BF_ENABLE_SPQR_STATS_SAGEMATH) || !BF_ENABLE_SPQR_STATS_SAGEMATH
+    if (g_spqr_stats && g_spqr_stats_backend == SpqrStatsBackend::Sage)
+    {
+        std::cerr << "Error: the SageMath stats backend was not built; reconfigure with "
+                     "-DBUBBLEFINDER_ENABLE_SPQR_STATS_SAGEMATH=ON.\n";
+        std::exit(1);
+    }
+#endif
+    if (g_spqr_stats) C.spqrTreeView = "raw";
+#endif
 
     if (C.clsdTrees && C.bubbleType != Context::BubbleType::ULTRABUBBLE)
     {
@@ -15274,24 +15350,8 @@ namespace solver
             if (!graph_index::fits_sp_compress_count_size(blockNodeCount(blk)) ||
                 !graph_index::fits_sp_compress_count_size(blockEdgeCount(blk)))
             {
-                if (strictMacroDirect)
-                {
-                    throw std::runtime_error(
-                        "strict snarl SP-compression input exceeds the 32-bit backend; "
-                        "partition the input before running isobubble, allobubble or all");
-                }
                 return buildBlockSpqrPlain(blk);
             }
-            if (strictMacroDirect &&
-                static_cast<std::uint64_t>(blockEdgeCount(blk)) >
-                    strict_sp_compress_compact_payload_max)
-            {
-                throw std::runtime_error(
-                    "strict snarl SP-compression input exceeds the compact child-ref "
-                    "payload; partition the input before running isobubble, allobubble or all");
-            }
-            const uint32_t n_blk = graph_index::require_spqr_count_size(
-                blockNodeCount(blk), "block SPQR node count");
             std::vector<uint8_t> contractible = buildContractibleMask(blk);
 
             if (mode == Context::SpCompressMode::MacroDirect)
@@ -16522,12 +16582,22 @@ namespace solver
                     "compact haplobubble factors need graph-local node ids below 2^31; "
                     "partition the input before running a compact haplobubble command");
             }
+            const bool standardDirectSnarlOutput =
+                C.bubbleType == Context::BubbleType::SNARL &&
+                C.strictBubbleMode == Context::StrictBubbleMode::None &&
+                !C.haplobubbleCandidateSink &&
+                !hasBlockShardContext() &&
+                (C.spCompressMode == Context::SpCompressMode::Off ||
+                 C.spCompressMode == Context::SpCompressMode::On);
             C.fastSnarlPairsEnabled =
                 ((C.spCompressMode == Context::SpCompressMode::MacroDirect ||
                   C.strictBubbleMode != Context::StrictBubbleMode::None ||
-                  C.haplobubbleCandidateSink) &&
+                  C.haplobubbleCandidateSink ||
+                  standardDirectSnarlOutput) &&
                  fastSnarlOutputPackable &&
-                 (!hasBlockShardContext() || C.haplobubbleCandidateSink));
+                 (!hasBlockShardContext() || C.haplobubbleCandidateSink ||
+                  standardDirectSnarlOutput) &&
+                 !bfcore::native_metrics::active());
             C.fastSnarlPairs.clear();
             C.fastSnarlCliques.clear();
             const bool streamBlockBuildSolve =
@@ -23471,6 +23541,21 @@ static void runWideGraphInMemory(
             for (auto& block : blocks.blocks) {
                 const std::uint64_t source_nodes = block.graph.source_node_count;
                 const std::uint64_t source_edges = block.graph.source_edge_count;
+                if (bfcore::native_metrics::active()) {
+                    bfcore::native_metrics::BlockMetrics metrics;
+                    metrics.input_nodes = source_nodes;
+                    metrics.input_edges = source_edges;
+                    metrics.spqr_edges = block.graph.sources.size();
+                    metrics.largest_block_nodes = source_nodes;
+                    metrics.largest_block_edges = source_edges;
+                    if (C.spCompressMode == Context::SpCompressMode::On) {
+                        // This solver does not contract series chains yet, so record zero reduction
+                        bfcore::native_metrics::record_compressed_block_metrics(
+                            metrics, source_nodes, source_edges, 0, 0, 0);
+                    } else {
+                        bfcore::native_metrics::record_uncompressed_block_metrics(metrics);
+                    }
+                }
                 shard_counts.push_back({source_nodes, source_edges, 1, 1});
                 partitioned_snarls::LoadedShard shard;
                 shard.mapping.nodes = std::move(block.local_to_global);
@@ -23625,6 +23710,9 @@ static void runWideGraphInMemory(
         return;
     }
 
+    if (bfcore::native_metrics::active()) {
+        bfcore::native_metrics::finish_solve();
+    }
     std::ofstream output_file;
     std::ostream* output = &std::cout;
     if (!C.outputPath.empty()) {
@@ -23641,9 +23729,19 @@ static void runWideGraphInMemory(
         if (C.compactOutputChains) {
             records = GraphIO::compactBubbleOutputChains(std::move(records));
         }
+        if (bfcore::native_metrics::active()) {
+            bfcore::native_metrics::begin_scientific_output();
+        }
         *output << records.size() << '\n';
         for (const auto& pair : records) {
+            if (bfcore::native_metrics::active()) {
+                bfcore::native_metrics::record_scientific_pair(
+                    pair.first, pair.second);
+            }
             *output << pair.first << ' ' << pair.second << '\n';
+        }
+        if (bfcore::native_metrics::active()) {
+            bfcore::native_metrics::finish_scientific_output(records.size());
         }
     }
     if (!*output) throw std::runtime_error("cannot write wide in-memory output");
@@ -23671,7 +23769,12 @@ int main(int argc, char **argv)
         TIME_BLOCK("Starting graph reading...");
         logger::init();
 
+        bfcore::haplobubble::preprocess_haplobubble_pairs_cli(argc, argv);
         readArgs(argc, argv);
+        bfcore::haplobubble::configure_haplobubble_pairs_after_parse(ctx());
+        if (ctx().bubbleType == Context::BubbleType::SNARL) {
+            ::spqr_set_canonicalize_root_enabled(ctx().skipCanonicalizeRoot ? 0 : 1);
+        }
 
         std::string err;
 
@@ -23731,11 +23834,24 @@ int main(int argc, char **argv)
         wide_graph = ::GraphIO::readGraphDynamic();
     }
     if (wide_graph) {
+        if (bfcore::native_metrics::active()) {
+            bfcore::native_metrics::begin_solve();
+        }
         runWideGraphInput(*wide_graph);
+        if (bfcore::native_metrics::active()) {
+            bfcore::native_metrics::publish_success();
+        }
         successful_exit();
     }
 
+    if (bfcore::native_metrics::active()) {
+        bfcore::native_metrics::begin_solve();
+    }
+
     solveCurrentGraph();
+    if (bfcore::native_metrics::active()) {
+        bfcore::native_metrics::finish_solve();
+    }
 
     if (ctx().haplobubbleCandidateSink)
     {
