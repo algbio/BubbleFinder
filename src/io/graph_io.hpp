@@ -30,12 +30,11 @@ namespace GraphIO {
 
     void readGraph();
     std::optional<gfa_wide::Graph> readGraphDynamic();
+    BiGraph materializeWideGraphAsLegacy(gfa_wide::Graph&& graph,
+                                         int threads);
     std::string decompressInputToTempFile(const std::string& path,
                                           Context::Compression compression);
     void buildGfaGraph(BiGraph& graph);
-    // Builds the graph data one analysis needs. The shared index is not changed
-    void materializeRawReadySpqrIndex(
-        const std::shared_ptr<spqr_index::IndexedSpqrTree>& index);
     void initializeGraphState();
 
     void readStandard(); // "graph" text format: n m, then m lines u v

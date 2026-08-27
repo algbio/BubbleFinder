@@ -50,20 +50,21 @@ namespace spqr_index
                                                        const gfa_wide::Partition &partition,
                                                        std::size_t component, std::uint32_t threads,
                                                        std::uint64_t *block_count = nullptr,
-                                                       std::string_view profile = "raw");
+                                                       std::string_view profile = "raw",
+                                                       bool macro_tree_cache = false);
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                  const std::string &output_path, std::uint32_t threads,
                                  std::uint32_t max_component_workers = 0,
-                                 std::string_view profile = "raw");
+                                 std::string_view profile = "raw", bool macro_tree_cache = false);
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
-                                 std::string_view profile = "raw");
+                                 std::string_view profile = "raw", bool macro_tree_cache = false);
 
     void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
-                                 std::string_view profile = "raw");
+                                 std::string_view profile = "raw", bool macro_tree_cache = false);
 
     WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                             std::size_t component, std::uint32_t threads);

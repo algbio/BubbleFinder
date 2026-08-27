@@ -165,3 +165,18 @@ namespace bfcore::spqri_fast_verify
     int maybe_run_cli(int argc, char **argv);
 
 }
+
+#ifndef BUBBLEFINDER_SPQRI_SNARL_PREPARATION_CONTRACT_HPP
+#define BUBBLEFINDER_SPQRI_SNARL_PREPARATION_CONTRACT_HPP
+
+// Direct snarl preparation needs a format version that no index has yet,
+// so it's off
+namespace spqri_snarl_contract
+{
+    inline bool has_verified_direct_preparation_contract() noexcept
+    {
+        return false;
+    }
+}
+
+#endif

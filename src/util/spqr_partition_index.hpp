@@ -119,6 +119,9 @@ namespace spqr_partition_index
         void add_section(const SectionType &type,
                          const std::function<void(std::ostream &)> &write_payload);
 
+        // Overwrite bytes already written, and the write position is kept
+        void patch(std::uint64_t offset, const void *data, std::uint64_t size);
+
         void set_global_counts(GlobalCounts counts);
         void finish();
 

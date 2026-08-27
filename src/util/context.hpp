@@ -57,6 +57,7 @@ struct InputHaplotypePath
     std::uint64_t step_end = 0;
 };
 
+
 struct Context
 {
     enum LogLevel
@@ -121,6 +122,8 @@ struct Context
     std::string spqrTreeView = "raw";
     bool spqrTreeViewExplicit = false;
     bool explicitBinarySpqriOutput = false;
+    // Set by batch mode to build the index and keep it in memory without saving it
+    bool retainSpqrReadyState = false;
     std::string spqrProgressSidecarPath = "";
     std::string spqrWatchdogMode = "pilot";
     std::uint64_t spqrWatchdogCeilingSeconds = 3600;
@@ -265,6 +268,12 @@ struct Context
     Context();
     Context(const Context &) = delete;
     Context &operator=(const Context &) = delete;
+
+    std::unique_ptr<spqr_index::IndexedSpqrTree> takeUniqueSpqrIndex() noexcept
+    {
+        return std::move(spqrIndex);
+    }
+
 };
 
 inline EdgePartType storedEndpointTypeToPart(std::uint8_t value)

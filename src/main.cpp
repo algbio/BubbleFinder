@@ -47,9 +47,7 @@
 #include <limits>
 #include <cstdio>
 #include <streambuf>
-#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
 #include <filesystem>
-#endif
 
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -11398,7 +11396,12 @@ namespace solver
             std::vector<spqr_compat::node> flatNodeToOrig;
             std::vector<spqr_compat::node> flatNodeToCc;
             std::vector<spqr_compat::edge> flatEdgeToOrig;
+            bool flatEdgeToOrigRetained{true};
             std::vector<uint8_t> flatEdgeTypes;
+            // Separate source and target arrays let the Rust code read endpoints without one record per edge
+            // flatFfiEdges is kept too, because one mode needs the original edge ids
+            std::vector<uint32_t> flatEdgeSrc;
+            std::vector<uint32_t> flatEdgeDst;
             std::vector<SpCompressInputEdge> flatFfiEdges;
             std::vector<int> flatDegPlus;
             std::vector<int> flatDegMinus;
@@ -11598,20 +11601,29 @@ namespace solver
         inline spqr_compat::node blockEdgeSource(const BlockData &blk, spqr_compat::edge e)
         {
             if (!blk.flatEdges) return blk.Gblk->source(e);
+            if (!blk.flatEdgeSrc.empty()) return spqr_compat::node{blk.flatEdgeSrc[e.idx]};
             if (!blk.flatFfiEdges.empty()) return spqr_compat::node{blk.flatFfiEdges[e.idx].u};
+            SPQR_RUST_ASSERT(blk.macroTreeView.input_endpoints_ptr != nullptr);
             return spqr_compat::node{blk.macroTreeView.input_endpoints_ptr[2 * e.idx]};
         }
 
         inline spqr_compat::node blockEdgeTarget(const BlockData &blk, spqr_compat::edge e)
         {
             if (!blk.flatEdges) return blk.Gblk->target(e);
+            if (!blk.flatEdgeDst.empty()) return spqr_compat::node{blk.flatEdgeDst[e.idx]};
             if (!blk.flatFfiEdges.empty()) return spqr_compat::node{blk.flatFfiEdges[e.idx].v};
+            SPQR_RUST_ASSERT(blk.macroTreeView.input_endpoints_ptr != nullptr);
             return spqr_compat::node{blk.macroTreeView.input_endpoints_ptr[2 * e.idx + 1]};
         }
 
         inline spqr_compat::edge blockEdgeToOrig(const BlockData &blk, spqr_compat::edge e)
         {
-            return blk.flatEdges ? blk.flatEdgeToOrig[e.idx] : blk.edgeToOrig[e];
+            if (!blk.flatEdges) return blk.edgeToOrig[e];
+            if (static_cast<size_t>(e.idx) >= blk.flatEdgeToOrig.size()) {
+                throw std::runtime_error(
+                    "flat block original-edge map is not retained on this route");
+            }
+            return blk.flatEdgeToOrig[e.idx];
         }
 
         inline int blockDegPlus(const BlockData &blk, spqr_compat::node v)
@@ -11731,20 +11743,19 @@ namespace solver
         {
             outEdges.clear();
 
-            for (spqr_compat::edge eCc : cc.bc->hEdges(vB))
-            {
+            cc.bc->forEachHEdge(vB, [&](spqr_compat::edge eCc) {
                 if (cc.Gcc->source(eCc) != uG && cc.Gcc->target(eCc) != uG)
-                    continue;
+                    return;
 
                 spqr_compat::edge eG = cc.edgeToOrig[eCc];
-                if (!eG) continue;
+                if (!eG) return;
 
                 auto outType = getNodeEdgeType(cc.nodeToOrig[uG], eG);
                 if (outType == type)
                 {
                     outEdges.push_back(eCc);
                 }
-            }
+            });
         }
 
         void getAllOutgoingEdgesOfType(const CcData &cc, spqr_compat::node uG, EdgePartType type, std::vector<spqr_compat::adjEntry> &outEdges)
@@ -12024,7 +12035,8 @@ namespace solver
                 const SpCompressTreeView& m_view,
                 BlockData& blk,
                 const std::vector<uint32_t>& parent_macro,
-                const std::vector<uint32_t>& parent_child_idx)
+                const std::vector<uint32_t>& parent_child_idx,
+                const std::vector<uint8_t>* series_parent_filter = nullptr)
             {
                 const uint32_t M = m_view.macros_len;
                 MacroSeriesPathCache cache(M);
@@ -12035,13 +12047,22 @@ namespace solver
                     uint32_t b{SPQR_INVALID};
                 };
 
+                std::vector<PathChild> children;
+                std::vector<std::pair<uint32_t, uint32_t>> incidence;
+                std::vector<uint8_t> visited;
+
                 for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
                     const SpCompressNode& parent = m_view.macros_ptr[parent_id];
                     if (parent.kind != SP_COMPRESS_KIND_SERIES) continue;
+                    if (series_parent_filter &&
+                        (parent_id >= series_parent_filter->size() ||
+                         (*series_parent_filter)[parent_id] == 0)) {
+                        continue;
+                    }
 
                     const uint32_t k = parent.children_count;
-                    std::vector<PathChild> children;
-                    std::vector<std::pair<uint32_t, uint32_t>> incidence;
+                    children.clear();
+                    incidence.clear();
                     children.reserve(k);
                     incidence.reserve(static_cast<size_t>(k) * 2);
 
@@ -12081,7 +12102,7 @@ namespace solver
                         continue;
                     }
 
-                    std::vector<uint8_t> visited(k, 0);
+                    visited.assign(k, 0);
                     std::size_t current_group = groups.left;
                     uint32_t prev_idx = SPQR_INVALID;
 
@@ -12329,11 +12350,15 @@ namespace solver
                     return compute_ori_from_state(series_context_state);
                 };
 
+                static thread_local std::vector<ChildOri> tls_child_oris;
+                tls_child_oris.clear();
+                tls_child_oris.reserve(n_eff);
                 for (uint32_t i = 0; i < n_eff; ++i) {
                     ChildOri o = compute_eff_ori(i);
                     if (o.ambiguous_pole0 || o.ambiguous_pole1) {
                         return 0;
                     }
+                    tls_child_oris.push_back(o);
                 }
 
                 uint32_t emitted = 0;
@@ -12345,7 +12370,7 @@ namespace solver
                         uint32_t part_size = 0;
                         uint32_t single_idx = SPQR_INVALID;
                         for (uint32_t i = 0; i < n_eff; ++i) {
-                            ChildOri o = compute_eff_ori(i);
+                            const ChildOri& o = tls_child_oris[i];
                             const bool in_left = (o.lSign == leftSign);
                             const bool in_right = (o.rSign == rightSign);
                             if (in_left != in_right) {
@@ -12463,11 +12488,42 @@ namespace solver
                     }
                 }
 
-                const MacroSeriesPathCache macro_series_paths =
-                    build_macro_series_path_cache(
-                        m_view, blk, parent_macro, parent_child_idx);
-
                 const bool have_tcore_filter = !absorbed_by_tcore.empty();
+                auto has_macro_down_context = [&](uint32_t m_id) -> bool {
+                    return macro_down_states && macro_has_down_state &&
+                           m_id < macro_down_states->size() &&
+                           m_id < macro_has_down_state->size() &&
+                           (*macro_has_down_state)[m_id] != 0;
+                };
+
+                std::vector<uint8_t> series_parent_needs_path(M, 0);
+                bool need_macro_series_paths = false;
+                for (uint32_t m_id = 0; m_id < M; ++m_id) {
+                    const SpCompressNode &m = m_view.macros_ptr[m_id];
+                    if (m.kind != SP_COMPRESS_KIND_PARALLEL) continue;
+                    if (absorbed[m_id]) continue;
+                    if (have_tcore_filter && absorbed_by_tcore[m_id]) continue;
+                    if (has_macro_down_context(m_id)) continue;
+
+                    const uint32_t parent_id = parent_macro[m_id];
+                    const uint32_t child_idx = parent_child_idx[m_id];
+                    if (parent_id == SPQR_INVALID || parent_id >= M) continue;
+                    const SpCompressNode &parent = m_view.macros_ptr[parent_id];
+                    if (parent.kind == SP_COMPRESS_KIND_SERIES &&
+                        child_idx < parent.children_count) {
+                        series_parent_needs_path[parent_id] = 1;
+                        need_macro_series_paths = true;
+                    }
+                }
+
+                MacroSeriesPathCache macro_series_paths_storage(0);
+                const MacroSeriesPathCache* macro_series_paths = nullptr;
+                if (need_macro_series_paths) {
+                    macro_series_paths_storage = build_macro_series_path_cache(
+                        m_view, blk, parent_macro, parent_child_idx,
+                        &series_parent_needs_path);
+                    macro_series_paths = &macro_series_paths_storage;
+                }
 
                 uint32_t total = 0;
                 uint32_t skipped_absorbed_parent = 0;
@@ -12484,7 +12540,7 @@ namespace solver
 	                        m_id, states, m_view, blk, cc, out_snarls,
 	                        macro_gcc_cuts, macro_down_states, macro_has_down_state,
                         macro_down_gcc_cut_count, macro_down_gcc_cut_idx,
-                        &macro_series_paths,
+                        macro_series_paths,
                         &parent_macro, &parent_child_idx);
                 }
                 return total;
@@ -15413,97 +15469,115 @@ namespace solver
                     }
                 }
 
-                for (auto left : {EdgePartType::PLUS, EdgePartType::MINUS})
+                auto signIndex = [](EdgePartType value) -> int {
+                    if (value == EdgePartType::PLUS) return 0;
+                    if (value == EdgePartType::MINUS) return 1;
+                    return -1;
+                };
+                auto signFromIndex = [](int value) -> EdgePartType {
+                    return value == 0 ? EdgePartType::PLUS : EdgePartType::MINUS;
+                };
+
+                size_t leftCount[2] = {0, 0};
+                size_t rightCount[2] = {0, 0};
+                size_t bothCount[2][2] = {{0, 0}, {0, 0}};
+                spqr_compat::edge firstBoth[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+
+                for (spqr_compat::adjEntry adj : edgeOrdering)
                 {
-                    for (auto right : {EdgePartType::PLUS, EdgePartType::MINUS})
+                    spqr_compat::edge eSkel = adj.theEdge();
+
+                    EdgePartType lSign = EdgePartType::NONE;
+                    EdgePartType rSign = EdgePartType::NONE;
+
+                    if (!skel.isVirtual(eSkel))
                     {
+                        spqr_compat::edge eB = skel.realEdge(eSkel);
+                        lSign = getBlockNodeEdgeType(blk, pole0Blk, eB);
+                        rSign = getBlockNodeEdgeType(blk, pole1Blk, eB);
+                    }
+                    else
+                    {
+                        auto itMap = blk.skel2tree.find(eSkel);
+                        if (itMap == blk.skel2tree.end())
+                            continue;
+                        spqr_compat::edge treeE = itMap->second;
+                        spqr_compat::node B = (T.source(treeE) == pNode ? T.target(treeE) : T.source(treeE));
 
-                        std::vector<spqr_compat::edge> leftPart, rightPart;
+                        EdgeDP &dpVal = edge_dp[treeE];
+                        EdgeDPState &st = (blk.parent[pNode] == B ? dpVal.up : dpVal.down);
 
-                        for (spqr_compat::adjEntry adj : edgeOrdering)
+                        if (st.s == pole0Blk)
                         {
-                            spqr_compat::edge eSkel = adj.theEdge();
-
-                            EdgePartType lSign = EdgePartType::NONE;
-                            EdgePartType rSign = EdgePartType::NONE;
-
-                            if (!skel.isVirtual(eSkel))
-                            {
-                                spqr_compat::edge eB = skel.realEdge(eSkel);
-                                lSign = getBlockNodeEdgeType(blk, pole0Blk, eB);
-                                rSign = getBlockNodeEdgeType(blk, pole1Blk, eB);
-                            }
+                            bool hasPlus = (st.localPlusS > 0);
+                            bool hasMinus = (st.localMinusS > 0);
+                            if (hasPlus && !hasMinus)
+                                lSign = EdgePartType::PLUS;
+                            else if (!hasPlus && hasMinus)
+                                lSign = EdgePartType::MINUS;
                             else
-                            {
-                                auto itMap = blk.skel2tree.find(eSkel);
-                                if (itMap == blk.skel2tree.end())
-                                    continue;
-                                spqr_compat::edge treeE = itMap->second;
-                                spqr_compat::node B = (T.source(treeE) == pNode ? T.target(treeE) : T.source(treeE));
-
-                                EdgeDP &dpVal = edge_dp[treeE];
-                                EdgeDPState &st = (blk.parent[pNode] == B ? dpVal.up : dpVal.down);
-
-                                if (st.s == pole0Blk)
-                                {
-                                    bool hasPlus = (st.localPlusS > 0);
-                                    bool hasMinus = (st.localMinusS > 0);
-                                    if (hasPlus && !hasMinus)
-                                        lSign = EdgePartType::PLUS;
-                                    else if (!hasPlus && hasMinus)
-                                        lSign = EdgePartType::MINUS;
-                                    else
-                                        lSign = EdgePartType::NONE;
-                                }
-                                else
-                                {
-                                    bool hasPlus = (st.localPlusT > 0);
-                                    bool hasMinus = (st.localMinusT > 0);
-                                    if (hasPlus && !hasMinus)
-                                        lSign = EdgePartType::PLUS;
-                                    else if (!hasPlus && hasMinus)
-                                        lSign = EdgePartType::MINUS;
-                                    else
-                                        lSign = EdgePartType::NONE;
-                                }
-
-                                if (st.s == pole1Blk)
-                                {
-                                    bool hasPlus = (st.localPlusS > 0);
-                                    bool hasMinus = (st.localMinusS > 0);
-                                    if (hasPlus && !hasMinus)
-                                        rSign = EdgePartType::PLUS;
-                                    else if (!hasPlus && hasMinus)
-                                        rSign = EdgePartType::MINUS;
-                                    else
-                                        rSign = EdgePartType::NONE;
-                                }
-                                else
-                                {
-                                    bool hasPlus = (st.localPlusT > 0);
-                                    bool hasMinus = (st.localMinusT > 0);
-                                    if (hasPlus && !hasMinus)
-                                        rSign = EdgePartType::PLUS;
-                                    else if (!hasPlus && hasMinus)
-                                        rSign = EdgePartType::MINUS;
-                                    else
-                                        rSign = EdgePartType::NONE;
-                                }
-                            }
-
-                            if (lSign == left)
-                                leftPart.push_back(eSkel);
-                            if (rSign == right)
-                                rightPart.push_back(eSkel);
+                                lSign = EdgePartType::NONE;
+                        }
+                        else
+                        {
+                            bool hasPlus = (st.localPlusT > 0);
+                            bool hasMinus = (st.localMinusT > 0);
+                            if (hasPlus && !hasMinus)
+                                lSign = EdgePartType::PLUS;
+                            else if (!hasPlus && hasMinus)
+                                lSign = EdgePartType::MINUS;
+                            else
+                                lSign = EdgePartType::NONE;
                         }
 
-                        if (leftPart.empty() || leftPart != rightPart)
+                        if (st.s == pole1Blk)
+                        {
+                            bool hasPlus = (st.localPlusS > 0);
+                            bool hasMinus = (st.localMinusS > 0);
+                            if (hasPlus && !hasMinus)
+                                rSign = EdgePartType::PLUS;
+                            else if (!hasPlus && hasMinus)
+                                rSign = EdgePartType::MINUS;
+                            else
+                                rSign = EdgePartType::NONE;
+                        }
+                        else
+                        {
+                            bool hasPlus = (st.localPlusT > 0);
+                            bool hasMinus = (st.localMinusT > 0);
+                            if (hasPlus && !hasMinus)
+                                rSign = EdgePartType::PLUS;
+                            else if (!hasPlus && hasMinus)
+                                rSign = EdgePartType::MINUS;
+                            else
+                                rSign = EdgePartType::NONE;
+                        }
+                    }
+
+                    const int li = signIndex(lSign);
+                    const int ri = signIndex(rSign);
+                    if (li >= 0) ++leftCount[li];
+                    if (ri >= 0) ++rightCount[ri];
+                    if (li >= 0 && ri >= 0) {
+                        if (bothCount[li][ri] == 0) {
+                            firstBoth[li][ri] = eSkel;
+                        }
+                        ++bothCount[li][ri];
+                    }
+                }
+
+                for (int li = 0; li < 2; ++li)
+                {
+                    for (int ri = 0; ri < 2; ++ri)
+                    {
+                        const size_t shared = bothCount[li][ri];
+                        if (shared == 0 || leftCount[li] != shared || rightCount[ri] != shared)
                             continue;
 
                         bool ok = true;
-                        if (leftPart.size() == 1)
+                        if (shared == 1)
                         {
-                            spqr_compat::edge eSkel = leftPart[0];
+                            spqr_compat::edge eSkel = firstBoth[li][ri];
                             if (skel.isVirtual(eSkel))
                             {
                                 spqr_compat::node B = skel.twinTreeNode(eSkel);
@@ -15522,6 +15596,9 @@ namespace solver
                         }
                         if (!ok)
                             continue;
+
+                        const EdgePartType left = signFromIndex(li);
+                        const EdgePartType right = signFromIndex(ri);
                         VLOG << "[DEBUG][solveP]  addSnarlTagged P: "
                              << C.node2name[cc.nodeToOrig[pole0Gcc]]
                              << (left == EdgePartType::PLUS ? "+" : "-")
@@ -15535,6 +15612,7 @@ namespace solver
                             cc.nodeToOrig[pole1Gcc], right);
                     }
                 }
+
             }
 
             void solveRR(spqr_compat::edge rrEdge,
@@ -15853,7 +15931,7 @@ namespace solver
 
                 if (blk.spCompressHandle)
                 {
-                    if (!blk.Gblk || blockNodeCount(blk) < 3)
+                    if (blockNodeCount(blk) < 3)
                         return;
 
                     const SpCompressTreeView &m_view = blk.macroTreeView;
@@ -16863,10 +16941,9 @@ namespace solver
             for (uint32_t bIdx = 0; bIdx < numB; ++bIdx)
             {
                 spqr_compat::node bNode{bIdx};
-                for (spqr_compat::edge eCc : cc.bc->hEdges(bNode))
-                {
+                cc.bc->forEachHEdge(bNode, [&](spqr_compat::edge eCc) {
                     edge2block[eCc] = bIdx;
-                }
+                });
             }
 
             // A cut vertex can touch many blocks, so index by block and reset only touched ones
@@ -17116,14 +17193,16 @@ namespace solver
             }
             for (uint32_t i = 0; i < blk.flatEdgeCount; ++i)
             {
-                const SpCompressInputEdge &ie = blk.flatFfiEdges[i];
+                const spqr_compat::edge flatEdge{i};
                 spqr_compat::edge e = blk.Gblk->newEdge(
-                    spqr_compat::node{ie.u},
-                    spqr_compat::node{ie.v});
+                    blockEdgeSource(blk, flatEdge),
+                    blockEdgeTarget(blk, flatEdge));
                 blk.edgeToOrig[e] = blk.flatEdgeToOrig[i];
             }
             blk.flatEdgeToOrig.clear();
             blk.flatEdgeTypes.clear();
+            blk.flatEdgeSrc.clear();
+            blk.flatEdgeDst.clear();
             blk.flatFfiEdges.clear();
             blk.flatDegPlus.clear();
             blk.flatDegMinus.clear();
@@ -17745,6 +17824,7 @@ namespace solver
                 return true;
             }
 
+            const auto mode = ctx().spCompressMode;
             if (mode != Context::SpCompressMode::On &&
                 mode != Context::SpCompressMode::MacroDirect)
             {
@@ -17764,15 +17844,32 @@ namespace solver
             if (!graph_index::fits_sp_compress_count_size(blockNodeCount(blk)) ||
                 !graph_index::fits_sp_compress_count_size(blockEdgeCount(blk)))
             {
-
+                if (strictMacroDirect)
+                {
+                    throw std::runtime_error(
+                        "strict snarl SP-compression input exceeds the 32-bit backend; "
+                        "partition the input before running isobubble, allobubble or all");
+                }
                 if (bfcore::native_metrics::active()) {
                     throw std::runtime_error(
                         "compression-statistics SP-compress block exceeds the exact 32-bit backend; "
                         "alternate uncompressed execution is forbidden");
                 }
+                if (mode == Context::SpCompressMode::On) {
+                    throw std::runtime_error(
+                        "--sp-compress on input exceeds the direct compression backend; "
+                        "StaticSPQR fallback is forbidden");
+                }
                 return buildBlockSpqrPlain(blk);
             }
-
+            if (strictMacroDirect &&
+                static_cast<std::uint64_t>(blockEdgeCount(blk)) >
+                    strict_sp_compress_compact_payload_max)
+            {
+                throw std::runtime_error(
+                    "strict snarl SP-compression input exceeds the compact child-ref "
+                    "payload; partition the input before running isobubble, allobubble or all");
+            }
             const uint32_t n_blk = graph_index::require_spqr_count_size(
                 blockNodeCount(blk), "block SPQR node count");
             // One per thread, reused across millions of tiny blocks, so no new vector each time
@@ -17784,10 +17881,19 @@ namespace solver
                 mode == Context::SpCompressMode::On;
             if (consumeCompressedDirectly)
             {
+                const bool indexedFlatOn =
+                    mode == Context::SpCompressMode::On && blk.flatEdges;
+                if (indexedFlatOn &&
+                    (blk.flatEdgeSrc.size() != blk.flatEdgeCount ||
+                     blk.flatEdgeDst.size() != blk.flatEdgeCount))
+                {
+                    throw std::runtime_error(
+                        "--sp-compress on flat block is missing indexed endpoints");
+                }
                 std::vector<SpCompressInputEdge> ffi_edges_storage;
                 const SpCompressInputEdge *ffi_edges_ptr = nullptr;
                 uint32_t ffi_edges_len = 0;
-                if (blk.flatEdges)
+                if (blk.flatEdges && !indexedFlatOn)
                 {
                     ffi_edges_ptr = blk.flatFfiEdges.empty() ? nullptr : blk.flatFfiEdges.data();
                     ffi_edges_len = static_cast<uint32_t>(blk.flatFfiEdges.size());
@@ -17822,6 +17928,17 @@ namespace solver
                     raw_handle = sp_compress_graph_ffi(
                         blk.Gblk->raw().raw(), contractible.data(), n_blk, 1);
                 }
+                else if (indexedFlatOn)
+                {
+                    raw_handle = sp_compress_indexed_ffi(
+                        n_blk,
+                        blk.flatEdgeSrc.empty() ? nullptr : blk.flatEdgeSrc.data(),
+                        blk.flatEdgeDst.empty() ? nullptr : blk.flatEdgeDst.data(),
+                        blk.flatEdgeCount,
+                        contractible.data(),
+                        n_blk,
+                        1);
+                }
                 else
                 {
                     raw_handle = sp_compress_ffi(
@@ -17837,11 +17954,11 @@ namespace solver
                 if (!raw_handle || sp_compress_success(raw_handle) == 0)
                 {
                     if (raw_handle) sp_compress_free(raw_handle);
-                    if (strictMacroDirect)
+
+                    if (mode == Context::SpCompressMode::On)
                     {
                         throw std::runtime_error(
-                            "strict snarl SP-compression failed; refusing the "
-                            "non-linear StaticSPQR fallback");
+                            "--sp-compress on failed; StaticSPQR fallback is forbidden");
                     }
                     return buildBlockSpqrPlain(blk);
                 }
@@ -17852,9 +17969,14 @@ namespace solver
                 blk.coreNodeInv = sp_compress_core_node_inv(raw_handle, &blk.coreNodeInvLen);
 
                 // Only blocks made only of series and parallel parts use the direct DP. Others rebuild the SPQR tree
+                const bool fullySpReducible =
+                    blk.macroTreeView.stats.fully_sp_reducible != 0;
+                const bool directCoreAvailable =
+                    blk.coreSpqrTree && blk.coreNodeInv &&
+                    blk.coreNodeInvLen != 0;
                 const bool directOnAccepted =
                     mode != Context::SpCompressMode::On ||
-                    blk.macroTreeView.stats.fully_sp_reducible != 0;
+                    fullySpReducible || directCoreAvailable;
                 if (directOnAccepted && mode == Context::SpCompressMode::On &&
                     bfcore::native_metrics::active())
                 {
@@ -17871,15 +17993,40 @@ namespace solver
                         stats.parallel_reductions);
                 }
 
-                if (directOnAccepted && blk.flatEdges)
+                if (directOnAccepted && blk.flatEdges &&
+                    mode == Context::SpCompressMode::On)
+                {
+                    // Free the temporary edge arrays once the compressed tree keeps every input endpoint
+                    std::vector<SpCompressInputEdge>().swap(blk.flatFfiEdges);
+                    const uint64_t neededEndpoints =
+                        static_cast<uint64_t>(blk.flatEdgeCount) * 2u;
+                    if (blk.macroTreeView.input_endpoints_ptr != nullptr &&
+                        blk.macroTreeView.input_endpoints_len >= neededEndpoints)
+                    {
+                        std::vector<uint32_t>().swap(blk.flatEdgeSrc);
+                        std::vector<uint32_t>().swap(blk.flatEdgeDst);
+                    }
+                    if (!blk.flatEdgeToOrigRetained)
+                    {
+                        std::vector<spqr_compat::edge>().swap(blk.flatEdgeToOrig);
+                    }
+                }
+                else if (directOnAccepted && blk.flatEdges &&
+                         mode != Context::SpCompressMode::On)
                 {
                     std::vector<SpCompressInputEdge>().swap(blk.flatFfiEdges);
                 }
                 if (directOnAccepted)
                     return false;
 
-                // The handle kept from SP compression already holds the compressed tree and the SPQR tree
-                // of what is left, so rebuild from it instead of compressing again
+                if (mode == Context::SpCompressMode::On)
+                {
+                    throw std::runtime_error(
+                        "--sp-compress on produced no direct core; "
+                        "StaticSPQR fallback is forbidden");
+                }
+
+                // Not for --sp-compress on. Use the kept handle to rebuild a StaticSPQRTree
                 const SpCompressStats retainedStats = blk.macroTreeView.stats;
                 SpqrResult *reconstructed =
                     sp_compress_handle_reconstruct_graph_ffi(
@@ -17891,6 +18038,7 @@ namespace solver
                 blk.coreNodeInvLen = 0;
                 if (reconstructed)
                 {
+                    materializeFlatEdges(blk);
                     auto ownedResult =
                         std::make_unique<spqr_rust::RustSPQRResult>(reconstructed);
                     blk.spqr = std::make_unique<spqr_compat::StaticSPQRTree>(
@@ -17913,7 +18061,13 @@ namespace solver
                     }
                     return true;
                 }
-                // if the kept handle is rejected, build from scratch. Only this case compresses twice
+                // If the saved compression handle is unusable, start over. Only this rare case compresses twice
+            }
+
+            if (mode == Context::SpCompressMode::On) {
+                throw std::runtime_error(
+                    "--sp-compress on reached StaticSPQR constructor path; "
+                    "fallback is forbidden");
             }
 
             if (bfcore::native_metrics::active()) {
@@ -17998,32 +18152,65 @@ namespace solver
             blk.blkDegPlus.init(*blk.Gblk, 0);
             blk.blkDegMinus.init(*blk.Gblk, 0);
 
-            const std::vector<spqr_compat::edge> hEdgesForBlock =
-                cc.bc->hEdges(blk.bNode);
-            const size_t hEdgeCount = hEdgesForBlock.size();
+            uint32_t rawHEdgeCount = 0;
+            const uint32_t *rawHEdges =
+                cc.bc->hEdgesRaw(blk.bNode, &rawHEdgeCount);
+            const size_t hEdgeCount = rawHEdgeCount;
+            auto hEdgeAt = [&](size_t i) -> spqr_compat::edge {
+                if (i >= hEdgeCount || (hEdgeCount != 0 && rawHEdges == nullptr))
+                {
+                    throw std::runtime_error(
+                        "BCTree raw block-edge view is unavailable");
+                }
+                return spqr_compat::edge{rawHEdges[i]};
+            };
 
             auto &C = ctx();
             const bool useFlatEdges =
-                C.spCompressMode == Context::SpCompressMode::MacroDirect &&
+                (C.spCompressMode == Context::SpCompressMode::MacroDirect ||
+                 C.spCompressMode == Context::SpCompressMode::On) &&
                 hEdgeCount >= 1000000;
             blk.flatEdges = useFlatEdges;
             blk.flatNodes = useFlatEdges;
+            blk.flatEdgeToOrigRetained = !useFlatEdges ||
+                C.spCompressMode != Context::SpCompressMode::On;
             if (useFlatEdges)
             {
-                blk.flatEdgeToOrig.reserve(hEdgeCount);
+                if (blk.flatEdgeToOrigRetained)
+                    blk.flatEdgeToOrig.reserve(hEdgeCount);
                 blk.flatEdgeTypes.reserve(hEdgeCount);
-                blk.flatFfiEdges.reserve(hEdgeCount);
+                if (C.spCompressMode == Context::SpCompressMode::On)
+                {
+                    blk.flatEdgeSrc.reserve(hEdgeCount);
+                    blk.flatEdgeDst.reserve(hEdgeCount);
+                }
+                else
+                {
+                    blk.flatFfiEdges.reserve(hEdgeCount);
+                }
             }
             auto addBlockEdge = [&](spqr_compat::edge eCc, spqr_compat::node uB, spqr_compat::node vB) {
                 spqr_compat::edge eOrig = cc.edgeToOrig[eCc];
+                const auto edgeTypes = edgePartTypes(C, eOrig);
+                EdgePartType tU = edgeTypes.first;
+                EdgePartType tV = edgeTypes.second;
                 if (blk.flatEdges)
                 {
                     uint32_t fid = blk.flatEdgeCount++;
-                    blk.flatEdgeToOrig.push_back(eOrig);
-                    blk.flatFfiEdges.push_back(SpCompressInputEdge{
-                        static_cast<uint32_t>(uB.idx),
-                        static_cast<uint32_t>(vB.idx),
-                        fid});
+                    if (blk.flatEdgeToOrigRetained)
+                        blk.flatEdgeToOrig.push_back(eOrig);
+                    if (C.spCompressMode == Context::SpCompressMode::On)
+                    {
+                        blk.flatEdgeSrc.push_back(static_cast<uint32_t>(uB.idx));
+                        blk.flatEdgeDst.push_back(static_cast<uint32_t>(vB.idx));
+                    }
+                    else
+                    {
+                        blk.flatFfiEdges.push_back(SpCompressInputEdge{
+                            static_cast<uint32_t>(uB.idx),
+                            static_cast<uint32_t>(vB.idx),
+                            fid});
+                    }
                 }
                 else
                 {
@@ -18031,9 +18218,6 @@ namespace solver
                     blk.edgeToOrig[eB] = eOrig;
                 }
 
-                const auto edgeTypes = edgePartTypes(C, eOrig);
-                EdgePartType tU = edgeTypes.first;
-                EdgePartType tV = edgeTypes.second;
                 if (blk.flatEdges)
                     blk.flatEdgeTypes.push_back(packEdgePartTypes(tU, tV));
 
@@ -18093,8 +18277,9 @@ namespace solver
                     return vB;
                 };
 
-                for (spqr_compat::edge hE : hEdgesForBlock)
+                for (size_t i = 0; i < hEdgeCount; ++i)
                 {
+                    spqr_compat::edge hE = hEdgeAt(i);
                     spqr_compat::edge eCc = cc.bc->original(hE);
                     const spqr_compat::node vB =
                         getBlockNode(cc.Gcc->target(eCc));
@@ -18139,7 +18324,7 @@ namespace solver
                     for (size_t i = 0; i < hEdgeCount; ++i)
                     {
                         const spqr_compat::edge eCc =
-                            cc.bc->original(hEdgesForBlock[i]);
+                            cc.bc->original(hEdgeAt(i));
                         vertexKeys[2 * i] = cc.Gcc->source(eCc).idx;
                         vertexKeys[2 * i + 1] = cc.Gcc->target(eCc).idx;
                         incidenceOrder[2 * i] = 2 * i;
@@ -18195,7 +18380,7 @@ namespace solver
                         for (size_t i = 0; i < hEdgeCount; ++i)
                         {
                             const spqr_compat::edge eCc =
-                                cc.bc->original(hEdgesForBlock[i]);
+                                cc.bc->original(hEdgeAt(i));
                             addBlockEdge(eCc,
                                          blockEndpoints[2 * i],
                                          blockEndpoints[2 * i + 1]);
@@ -18238,7 +18423,7 @@ namespace solver
                         for (size_t i = 0; i < hEdgeCount; ++i)
                         {
                             const spqr_compat::edge eCc =
-                                cc.bc->original(hEdgesForBlock[i]);
+                                cc.bc->original(hEdgeAt(i));
                             const spqr_compat::node vB = blockNodeAt(2 * i + 1);
                             const spqr_compat::node uB = blockNodeAt(2 * i);
                             addBlockEdge(eCc, uB, vB);
@@ -18254,9 +18439,10 @@ namespace solver
                         spqr_compat::node vC;
                     };
                     std::vector<EdgeRec> edges_vec;
-                    edges_vec.reserve(hEdgesForBlock.size());
-                    for (spqr_compat::edge hE : hEdgesForBlock)
+                    edges_vec.reserve(hEdgeCount);
+                    for (size_t i = 0; i < hEdgeCount; ++i)
                     {
+                        spqr_compat::edge hE = hEdgeAt(i);
                         spqr_compat::edge eCc = cc.bc->original(hE);
                         edges_vec.push_back(
                             {eCc, cc.Gcc->source(eCc), cc.Gcc->target(eCc)});
@@ -18859,7 +19045,7 @@ namespace solver
                     } else {
                         prepRef.treeWeight = 0;
                     }
-                    prepRef.edgeWeight = (blk.Gblk ? blockEdgeCount(blk) : 0);
+                    prepRef.edgeWeight = ((blk.Gblk || blk.flatEdges) ? blockEdgeCount(blk) : 0);
                     prepRef.logicWeight = prepRef.treeWeight + prepRef.edgeWeight;
                 }
 
@@ -19168,7 +19354,9 @@ namespace solver
             C.fastSnarlCliques.clear();
             const bool streamBlockBuildSolve =
                 C.threads <= 1 ||
-                C.spCompressMode == Context::SpCompressMode::MacroDirect;
+                C.spCompressMode == Context::SpCompressMode::MacroDirect ||
+                (standardDirectSnarlOutput &&
+                 C.spCompressMode == Context::SpCompressMode::On);
 
             Graph &G = C.G;
             if (hasBlockShardContext() &&
@@ -19652,10 +19840,11 @@ namespace solver
                                     } else {
                                         prep.treeWeight = 0;
                                     }
-                                    prep.edgeWeight = (blk.Gblk ? blockEdgeCount(blk) : 0);
+                                    prep.edgeWeight = ((blk.Gblk || blk.flatEdges) ? blockEdgeCount(blk) : 0);
                                     prep.logicWeight = prep.treeWeight + prep.edgeWeight;
 
-                                    if (blk.Gblk && blockNodeCount(blk) >= 3)
+                                    if ((blk.Gblk || blk.spCompressHandle || blk.flatEdges) &&
+                                        blockNodeCount(blk) >= 3)
                                     {
                                         const int blockPlanThreads =
                                             (blk.spCompressHandle &&
@@ -19795,7 +19984,8 @@ namespace solver
                                     BlockPrep &prep = blockPreps[bid];
                                     if (prep.blk) {
                                         BlockData &blk = *prep.blk;
-                                        if (blk.Gblk && blockNodeCount(blk) >= 3) {
+                                        if ((blk.Gblk || blk.spCompressHandle || blk.flatEdges) &&
+                                            blockNodeCount(blk) >= 3) {
                                             IntraPlan plan;
                                             plan.critical = true;
                                             plan.quantum = Q;
@@ -19840,7 +20030,8 @@ namespace solver
                                 BlockPrep &prep = blockPreps[bid];
                                 if (!prep.blk) continue;
                                 BlockData &blk = *prep.blk;
-                                if (blk.Gblk && blockNodeCount(blk) >= 3) {
+                                if ((blk.Gblk || blk.spCompressHandle || blk.flatEdges) &&
+                                    blockNodeCount(blk) >= 3) {
                                     IntraPlan plan;
                                     plan.critical = false;
                                     plan.quantum = Q;
@@ -19980,7 +20171,8 @@ namespace solver
                 }
 
                 if (C.retainSpqrReadyState) {
-                    std::cerr << "[spqr-tree] Output: retained in-memory ready state\n";
+                    std::cerr
+                        << "[spqr-tree] Output: retained in-memory ready state\n";
                 } else {
                     std::cerr << "[spqr-tree] Output: " << C.outputPath
                               << " (direct .spqri index)\n";
@@ -28016,6 +28208,7 @@ static int maybeRunSpqriCertificateCli(int argc, char **argv)
     }
     return 0;
 }
+
 
 int main(int argc, char **argv)
 {
