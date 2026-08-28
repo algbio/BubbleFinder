@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iosfwd>
 #include <istream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -67,6 +68,7 @@ namespace haplobubble
     // Each segment name is stored once, and path steps keep only integer ids
     CompactEvidence parse_gfa_compact_evidence(std::istream &input,
                                                const std::string &source_name = "<stream>");
+    // Numeric names are used as ids, and others get dense ids and keep their name for output
     CompactEvidence read_gfa_compact_evidence(const std::filesystem::path &path);
 
     // Sorts bubbles into isobubbles and allobubbles, using the haplotype paths that visit their two ends.
@@ -86,6 +88,7 @@ namespace haplobubble
         TopologySnarl = 1u << 0,
         TopologySuperbubble = 1u << 1,
         TopologyUltrabubble = 1u << 2,
+        TopologyTwoSep = 1u << 3,
     };
 
     struct CandidatePair
@@ -116,22 +119,11 @@ namespace haplobubble
         std::size_t excluded_path_count = 0;
     };
 
-    // Sorts records into the fixed output order. Writers that drop records
-    // can sort after dropping them
-    void sort_bubble_records(std::vector<BubbleRecord> &records);
-
-    // finds the haplotypes at both ends in one scan of the paths, and the two nodes are unordered
-    // a path that visits either node more than once is left out and counted as ambiguous
-    std::vector<BubbleRecord> classify_bubbles(const std::vector<EvidencePath> &paths,
-                                               const std::vector<CandidatePair> &candidates,
-                                               bool sort_result = true);
-
-    const char *strength_class_name(StrengthClass value) noexcept;
-
     // Index of bubble candidates and the haplotype paths that visit their ends.
     // Each node name is stored once, because names repeat millions of times.
 
     using NameId = std::uint32_t;
+    using CompactPathId = std::uint32_t;
 
     struct CompactSide
     {
@@ -150,6 +142,9 @@ namespace haplobubble
     struct CompactEvidence
     {
         std::vector<std::string> names;
+        bool dense_numeric_names = false;
+        std::uint64_t dense_numeric_base = 0;
+        std::uint64_t dense_numeric_count = 0;
         std::vector<CompactEvidencePath> paths;
         std::vector<NameId> steps;
     };
@@ -201,8 +196,8 @@ namespace haplobubble
     struct CompactEndpointProfile
     {
         std::string name;
-        std::vector<std::uint64_t> single_paths;
-        std::vector<std::uint64_t> multivisit_paths;
+        std::vector<CompactPathId> single_paths;
+        std::vector<CompactPathId> multivisit_paths;
     };
 
     struct CompactCliqueRecord
@@ -250,7 +245,13 @@ namespace haplobubble
     // Writes isobubble, allobubble or all results to a versioned binary file.
     // Workers of a split run also send results to each other in this format
     void write_compact_index(std::FILE *output, const CompactIndex &index);
+    void write_compact_index(std::FILE *output, const CompactEvidence &evidence,
+                             const CompactIdCandidates &candidates, CompactSelection selection,
+                             bool include_trivial, bool include_superbubbles,
+                             bool include_ultrabubbles);
     CompactIndex read_compact_index(std::istream &input);
+
+    void write_compact_tsv(std::FILE *output, const CompactIndex &index);
 
     void write_compact_candidates(std::ostream &output, const CompactCandidates &candidates);
     CompactCandidates read_compact_candidates(std::istream &input);
@@ -276,6 +277,14 @@ namespace haplobubble
     // The position in the vector is the GBWT path id
     std::vector<Path> extract_gbz_paths(const gbwtgraph::GBZ &gbz);
     CompactEvidence extract_gbz_compact_evidence(const gbwtgraph::GBZ &gbz);
+
+    // Builds the index from GBZ paths for the given candidate pairs. Only forward paths are read
+    CompactIndex build_gbz_compact_index_targeted(const gbwtgraph::GBZ &gbz,
+                                                  CompactIdCandidates candidates,
+                                                  CompactSelection selection, bool include_trivial,
+                                                  bool include_superbubbles,
+                                                  bool include_ultrabubbles,
+                                                  bool presence_only_for_tsv = false);
 
     std::vector<Path> read_gbz_paths(const std::filesystem::path &path);
 
@@ -308,6 +317,10 @@ namespace haplobubble
 
 // Reads the haplotype paths before the graph is built and keeps them for the isobubble and allobubble output.
 struct Context;
+namespace gbwtgraph
+{
+    class GBZ;
+}
 
 namespace haplobubble
 {
@@ -319,6 +332,10 @@ namespace haplobubble
 
     // Paths and graph come from the same loaded GBZ, so they always match
     void store_prepared_direct_compact_evidence(const Context &context, CompactEvidence evidence);
+
+    // Keep the loaded GBZ so it is not read a second time
+    void store_prepared_direct_gbz_source(const Context &context,
+                                          std::shared_ptr<gbwtgraph::GBZ> source);
 
     CompactEvidence take_prepared_direct_compact_evidence(const Context &context);
 

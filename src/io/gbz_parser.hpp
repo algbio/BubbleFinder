@@ -78,13 +78,14 @@ public:
 
     // Keeps the paths it already read and frees the length table early, so the GBWT is loaded only once
     static StreamedParseResult parse_dynamic_streamed_file(
-        const std::string& path, int threads = 1, bool direct_u32_only = false) {
+        const std::string& path, int threads = 1,
+        bool direct_u32_only = false, bool keep_path_metadata = true) {
         StreamedParseResult result;
         result.path_source = std::make_shared<gbwtgraph::GBZ>();
         std::ifstream in(path, std::ios::binary);
         if (!in) throw std::runtime_error("Cannot open GBZ file: " + path);
         load_gbz_topology_only(
-            *result.path_source, in, threads, false, true, true);
+            *result.path_source, in, threads, false, true, keep_path_metadata);
         result.graph = parse_loaded_gbz(
             *result.path_source, threads, false, direct_u32_only);
         release_graph_sequence_lengths(result.path_source->graph);
@@ -94,11 +95,23 @@ public:
     static StrictDirectResult parse_strict_direct_file(
         const std::string& path, int threads = 1) {
         gbwtgraph::GBZ gbz =
-            load_topology_file(path, threads, false, true);
+            load_topology_file(path, threads, false, false);
         StrictDirectResult result;
         result.evidence = haplobubble::extract_gbz_compact_evidence(gbz);
         result.graph = parse_loaded_gbz(gbz, threads, false, true);
         return result;
+    }
+
+    static haplobubble::CompactIndex build_strict_compact_index_file(
+        const std::string& path, int threads,
+        haplobubble::CompactIdCandidates candidates,
+        haplobubble::CompactSelection selection, bool include_trivial,
+        bool include_superbubbles, bool include_ultrabubbles,
+        bool presence_only_for_tsv = false) {
+        gbwtgraph::GBZ gbz = load_path_file(path, threads);
+        return haplobubble::build_gbz_compact_index_targeted(
+            gbz, std::move(candidates), selection, include_trivial,
+            include_superbubbles, include_ultrabubbles, presence_only_for_tsv);
     }
 
     static bfcore::metrics_topology::StreamedHaplotypeStats
@@ -142,7 +155,7 @@ private:
         auto& graph = gbz.graph;
         BiGraph bg;
 
-        if (graph.has_segment_names()) {
+        if (has_segment_names) {
             build_from_segments(graph, bg, map_entries, edge_count, threads, load_haplotypes);
         } else {
             build_from_nodes(graph, bg, edge_count, threads, load_haplotypes);
@@ -884,6 +897,35 @@ private:
             if (!graph.has_node(first)) continue;
             function(segment_id, first, last);
         }
+    }
+
+    static std::size_t count_segment_boundary_edges(gbwtgraph::GBWTGraph& graph) {
+        std::size_t edge_count = 0;
+        gbwt::CachedGBWT cache = graph.get_single_cache();
+        for_each_segment(graph, [&](gbwt::size_type, handlegraph::nid_t first,
+                                    handlegraph::nid_t last) {
+            const handlegraph::handle_t tail = graph.get_handle(last - 1, false);
+            graph.cached_follow_edges(cache, tail, false,
+                [&](const handlegraph::handle_t& next) {
+                    if (graph.get_id(next) >= last - 1) {
+                        edge_count = checked_size_add(
+                            edge_count, 1, "GBZ has too many links");
+                    }
+                    return true;
+                });
+            const handlegraph::handle_t head = graph.get_handle(first, true);
+            graph.cached_follow_edges(cache, head, false,
+                [&](const handlegraph::handle_t& next) {
+                    const handlegraph::nid_t next_id = graph.get_id(next);
+                    if (next_id > first ||
+                        (next_id == first && !graph.get_is_reverse(next))) {
+                        edge_count = checked_size_add(
+                            edge_count, 1, "GBZ has too many links");
+                    }
+                    return true;
+                });
+        });
+        return edge_count;
     }
 
     static void store_wide_segment_names(gbwtgraph::GBWTGraph& graph,

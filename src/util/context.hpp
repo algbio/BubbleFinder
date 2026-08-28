@@ -170,6 +170,8 @@ struct Context
     bool compactOutputChains = false;
     bool spqrWeakUltrabubbles = false;
     bool weakSuperbubbles = false;
+    // Set only for buildSnarlGraph() output. Parallel links are already split
+    bool snarlGraphNoNonLoopMultiedges = false;
     StrictBubbleMode strictBubbleMode = StrictBubbleMode::None;
     bool allIncludeSuperbubbles = false;
     bool allIncludeUltrabubbles = false;

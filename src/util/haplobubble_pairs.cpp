@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <istream>
@@ -34,6 +37,7 @@
 #include "util/context.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/haplobubble_pairs.hpp"
+#include "io/gbz_parser.hpp"
 #include "util/safe_files.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
 
@@ -1028,7 +1032,15 @@ namespace haplobubble
         return result;
     }
 
-    // Finds snarl candidates for haplotype bubbles and builds their cliques and pairs.
+}
+
+// Finds snarl candidates for haplotype bubbles and builds their cliques and pairs.
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+namespace haplobubble
+{
     namespace
     {
 
@@ -1077,6 +1089,37 @@ namespace haplobubble
             std::size_t depth = 0;
         };
 
+        template <class Storage> void release_storage(Storage &values)
+        {
+            Storage empty;
+            values.swap(empty);
+        }
+
+        void release_graph_storage_after_unique_neighbors(const Context &context)
+        {
+            Context &C = const_cast<Context &>(context);
+            C.G.clear();
+            C.inDeg.clear();
+            C.outDeg.clear();
+            C.isEntry.clear();
+            C.isExit.clear();
+            C._edge2types.clear();
+            C._edge2cnt.clear();
+            C._goodCutVertices.clear();
+            release_storage(C._edges);
+            release_storage(C.directSpqrGraphEdgeTypePairs);
+            release_storage(C.directSpqrGraphComponents);
+            release_storage(C.directSpqrGraphComponentNodes);
+            release_storage(C.directSpqrGraphComponentEdges);
+            release_storage(C.mixedSelfLoopByNodeIndex);
+            release_storage(C.mixedSelfLoopAdjacencyOffsets);
+            release_storage(C.mixedSelfLoopAdjacency);
+            release_storage(C.nodeByGlobalId);
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
+        }
+
         struct IndexedStringName
         {
             std::uint32_t node = 0;
@@ -1113,56 +1156,6 @@ namespace haplobubble
                     scratch[offsets[byte]++] = value;
                 }
                 values.swap(scratch);
-            }
-        }
-
-        std::uint16_t name_radix_byte(std::string_view value, std::size_t depth) noexcept
-        {
-            if (depth == value.size())
-                return 0u;
-            return static_cast<std::uint16_t>(static_cast<unsigned char>(value[depth])) + 1u;
-        }
-
-        void radix_sort_resolved_names(std::vector<IndexedResolvedName> &values)
-        {
-            if (values.size() < 2u)
-                return;
-            std::vector<IndexedResolvedName> scratch(values.size());
-            std::vector<NameSortRange> pending{{0u, values.size(), 0u}};
-            while (!pending.empty())
-            {
-                const NameSortRange range = pending.back();
-                pending.pop_back();
-                if (range.end - range.begin < 2u)
-                    continue;
-                std::array<std::size_t, 257u> counts{};
-                for (std::size_t i = range.begin; i < range.end; ++i)
-                {
-                    ++counts[name_radix_byte(values[i].name, range.depth)];
-                }
-                std::array<std::size_t, 257u> offsets{};
-                std::size_t offset = range.begin;
-                for (std::size_t byte = 0u; byte < counts.size(); ++byte)
-                {
-                    offsets[byte] = offset;
-                    offset += counts[byte];
-                }
-                std::array<std::size_t, 257u> next = offsets;
-                for (std::size_t i = range.begin; i < range.end; ++i)
-                {
-                    scratch[next[name_radix_byte(values[i].name, range.depth)]++] = values[i];
-                }
-                std::copy(scratch.begin() + static_cast<std::ptrdiff_t>(range.begin),
-                          scratch.begin() + static_cast<std::ptrdiff_t>(range.end),
-                          values.begin() + static_cast<std::ptrdiff_t>(range.begin));
-                for (std::size_t byte = 1u; byte < counts.size(); ++byte)
-                {
-                    if (counts[byte] > 1u)
-                    {
-                        pending.push_back(
-                            {offsets[byte], offsets[byte] + counts[byte], range.depth + 1u});
-                    }
-                }
             }
         }
 
@@ -1289,76 +1282,137 @@ namespace haplobubble
             return result;
         }
 
+        bool haplobubble_detail_timing_enabled()
+        {
+            return std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr;
+        }
+
+        std::chrono::steady_clock::time_point haplobubble_now()
+        {
+            return std::chrono::steady_clock::now();
+        }
+
+        double haplobubble_elapsed_ms(std::chrono::steady_clock::time_point start)
+        {
+            return std::chrono::duration<double, std::milli>(haplobubble_now() - start).count();
+        }
+
+        struct UniqueNeighborBuildStats
+        {
+            std::size_t node_count = 0;
+            std::size_t active_count = 0;
+            std::size_t needed_trash_count = 0;
+            bool sparse_active_route = false;
+        };
+
+        constexpr std::uint32_t invalid_unique_neighbor() noexcept
+        {
+            return std::numeric_limits<std::uint32_t>::max();
+        }
+
+        struct TrashNeighbors
+        {
+            std::uint32_t first = invalid_unique_neighbor();
+            std::uint32_t second = invalid_unique_neighbor();
+            std::uint32_t third = invalid_unique_neighbor();
+        };
+
+        std::size_t build_trash_node_flags(const Context &context, std::size_t node_count,
+                                           std::vector<std::uint8_t> &is_trash)
+        {
+            is_trash.assign(node_count, 0u);
+            const std::size_t compact_trash_count =
+                std::min(is_trash.size(), context.isTrashNodeByIndex.size());
+            std::copy_n(context.isTrashNodeByIndex.begin(), compact_trash_count, is_trash.begin());
+            std::size_t trash_count = 0u;
+            for (std::uint8_t flag : is_trash)
+            {
+                if (flag != 0u)
+                    ++trash_count;
+            }
+            for (const auto &item : context.node2name)
+            {
+                if (item.first.idx < node_count && item.second == "_trash" &&
+                    is_trash[item.first.idx] == 0u)
+                {
+                    is_trash[item.first.idx] = 1u;
+                    ++trash_count;
+                }
+            }
+            return trash_count;
+        }
+
+        void add_unique_neighbor_candidate(std::uint8_t &count, spqr_compat::node &slot,
+                                           spqr_compat::node candidate)
+        {
+            if (count > 1u)
+                return;
+            if (count == 0u || slot == candidate)
+            {
+                slot = candidate;
+                if (count == 0u)
+                    ++count;
+            }
+            else
+            {
+                ++count;
+            }
+        }
+
+        void add_trash_neighbor(TrashNeighbors &neighbors, std::uint32_t candidate)
+        {
+            const std::uint32_t invalid = invalid_unique_neighbor();
+            if (candidate == neighbors.first || candidate == neighbors.second ||
+                candidate == neighbors.third)
+            {
+                return;
+            }
+            if (neighbors.first == invalid)
+            {
+                neighbors.first = candidate;
+            }
+            else if (neighbors.second == invalid)
+            {
+                neighbors.second = candidate;
+            }
+            else if (neighbors.third == invalid)
+            {
+                // Three are enough because removing the current node still leaves two
+                neighbors.third = candidate;
+            }
+        }
+
         void build_unique_real_neighbors(const Context &context,
                                          std::vector<std::uint32_t> &unique_plus,
                                          std::vector<std::uint32_t> &unique_minus)
         {
-            std::size_t max_idx = 0;
-            bool has_nodes = false;
-            for (spqr_compat::node node : context.G.nodes)
-            {
-                max_idx = std::max(max_idx, static_cast<std::size_t>(node.idx));
-                has_nodes = true;
-            }
-            if (!has_nodes)
+            const std::size_t node_count = context.G.numberOfNodes();
+            const std::uint32_t invalid = invalid_unique_neighbor();
+            if (node_count == 0u)
             {
                 unique_plus.clear();
                 unique_minus.clear();
                 return;
             }
 
-            const std::size_t invalid = std::numeric_limits<std::uint32_t>::max();
-            unique_plus.assign(max_idx + 1, static_cast<std::uint32_t>(invalid));
-            unique_minus.assign(max_idx + 1, static_cast<std::uint32_t>(invalid));
-            std::vector<std::uint8_t> is_trash(max_idx + 1, 0);
-            const std::size_t compact_trash_count =
-                std::min(is_trash.size(), context.isTrashNodeByIndex.size());
-            std::copy_n(context.isTrashNodeByIndex.begin(), compact_trash_count, is_trash.begin());
-            for (const auto &item : context.node2name)
-            {
-                if (item.first.idx <= max_idx && item.second == "_trash")
-                {
-                    is_trash[item.first.idx] = 1;
-                }
-            }
+            unique_plus.assign(node_count, invalid);
+            unique_minus.assign(node_count, invalid);
+            std::vector<std::uint8_t> is_trash;
+            build_trash_node_flags(context, node_count, is_trash);
 
-            struct TrashNeighbors
-            {
-                std::uint32_t first = invalid;
-                std::uint32_t second = invalid;
-                std::uint32_t third = invalid;
-            };
-            std::vector<TrashNeighbors> trash_neighbors(max_idx + 1);
+            std::vector<TrashNeighbors> trash_neighbors(node_count);
             for (spqr_compat::node trash : context.G.nodes)
             {
-                if (is_trash[trash.idx] == 0)
+                if (is_trash[trash.idx] == 0u)
                     continue;
                 TrashNeighbors &neighbors = trash_neighbors[trash.idx];
                 context.G.forEachAdj(trash,
                                      [&](spqr_compat::node other, spqr_compat::edge)
                                      {
                                          const std::uint32_t candidate = other.idx;
-                                         if (is_trash[candidate] != 0u)
+                                         if (candidate >= node_count || is_trash[candidate] != 0u)
                                              return;
-                                         if (candidate == neighbors.first ||
-                                             candidate == neighbors.second ||
-                                             candidate == neighbors.third)
-                                         {
-                                             return;
-                                         }
-                                         if (neighbors.first == invalid)
-                                         {
-                                             neighbors.first = candidate;
-                                         }
-                                         else if (neighbors.second == invalid)
-                                         {
-                                             neighbors.second = candidate;
-                                         }
-                                         else if (neighbors.third == invalid)
-                                         {
-                                             // Three are enough because removing the current node still leaves two
-                                             neighbors.third = candidate;
-                                         }
+                                         add_trash_neighbor(neighbors, candidate);
                                      });
             }
 
@@ -1366,25 +1420,8 @@ namespace haplobubble
             {
                 spqr_compat::node nbr_plus{nullptr};
                 spqr_compat::node nbr_minus{nullptr};
-                std::uint8_t count_plus = 0;
-                std::uint8_t count_minus = 0;
-
-                const auto add_neighbor =
-                    [](std::uint8_t &count, spqr_compat::node &slot, spqr_compat::node candidate)
-                {
-                    if (count > 1)
-                        return;
-                    if (count == 0 || slot == candidate)
-                    {
-                        slot = candidate;
-                        if (count == 0)
-                            ++count;
-                    }
-                    else
-                    {
-                        ++count;
-                    }
-                };
+                std::uint8_t count_plus = 0u;
+                std::uint8_t count_minus = 0u;
 
                 context.G.forEachAdj(
                     u,
@@ -1410,10 +1447,10 @@ namespace haplobubble
                             return;
                         }
 
-                        if (*count > 1)
+                        if (*count > 1u)
                             return;
                         const bool other_is_trash =
-                            other.idx < is_trash.size() && is_trash[other.idx] != 0;
+                            other.idx < is_trash.size() && is_trash[other.idx] != 0u;
                         if (other_is_trash)
                         {
                             const TrashNeighbors &neighbors = trash_neighbors[other.idx];
@@ -1421,7 +1458,8 @@ namespace haplobubble
                             {
                                 if (candidate == invalid || candidate == u.idx)
                                     return;
-                                add_neighbor(*count, *slot, spqr_compat::node{candidate});
+                                add_unique_neighbor_candidate(*count, *slot,
+                                                              spqr_compat::node{candidate});
                             };
                             add_from_trash(neighbors.first);
                             add_from_trash(neighbors.second);
@@ -1429,15 +1467,220 @@ namespace haplobubble
                         }
                         else
                         {
-                            add_neighbor(*count, *slot, other);
+                            add_unique_neighbor_candidate(*count, *slot, other);
                         }
                     });
 
-                if (count_plus == 1)
+                if (count_plus == 1u)
                     unique_plus[u.idx] = nbr_plus.idx;
-                if (count_minus == 1)
+                if (count_minus == 1u)
                     unique_minus[u.idx] = nbr_minus.idx;
             }
+        }
+
+        std::vector<std::uint32_t> collect_active_snarl_nodes(const Context &context,
+                                                              std::size_t node_count)
+        {
+            std::vector<std::uint8_t> active(node_count, 0u);
+            std::vector<std::uint32_t> active_nodes;
+            const auto mark_side = [&](std::uint32_t side)
+            {
+                const std::uint32_t node = side >> 1u;
+                if (node >= node_count)
+                {
+                    throw std::runtime_error(
+                        "haplobubble packed snarl endpoint is outside the graph");
+                }
+                if (active[node] == 0u)
+                {
+                    active[node] = 1u;
+                    active_nodes.push_back(node);
+                }
+            };
+            for (const std::uint64_t pair : context.fastSnarlPairs)
+            {
+                mark_side(static_cast<std::uint32_t>(pair >> 32u));
+                mark_side(static_cast<std::uint32_t>(pair));
+            }
+            for (const auto &clique : context.fastSnarlCliques)
+            {
+                if (clique.size() < 2u)
+                    continue;
+                for (const std::uint32_t side : clique)
+                    mark_side(side);
+            }
+            return active_nodes;
+        }
+
+        std::size_t build_unique_real_neighbors_for_active_nodes(
+            const Context &context, const std::vector<std::uint32_t> &active_nodes,
+            std::vector<std::uint32_t> &unique_plus, std::vector<std::uint32_t> &unique_minus)
+        {
+            const std::size_t node_count = context.G.numberOfNodes();
+            const std::uint32_t invalid = invalid_unique_neighbor();
+            unique_plus.assign(node_count, invalid);
+            unique_minus.assign(node_count, invalid);
+            if (node_count == 0u || active_nodes.empty())
+                return 0u;
+
+            std::vector<std::uint8_t> is_trash;
+            const std::size_t trash_count = build_trash_node_flags(context, node_count, is_trash);
+
+            std::vector<std::uint32_t> needed_trash_nodes;
+            if (trash_count != 0u)
+            {
+                std::vector<std::uint8_t> needed_trash(node_count, 0u);
+                for (const std::uint32_t u_idx : active_nodes)
+                {
+                    if (u_idx >= node_count || is_trash[u_idx] != 0u)
+                        continue;
+                    context.G.forEachAdj(spqr_compat::node{u_idx},
+                                         [&](spqr_compat::node other, spqr_compat::edge)
+                                         {
+                                             if (other.idx < node_count &&
+                                                 is_trash[other.idx] != 0u &&
+                                                 needed_trash[other.idx] == 0u)
+                                             {
+                                                 needed_trash[other.idx] = 1u;
+                                                 needed_trash_nodes.push_back(other.idx);
+                                             }
+                                         });
+                }
+            }
+
+            std::vector<std::uint32_t> trash_slot;
+            std::vector<TrashNeighbors> trash_neighbors;
+            if (!needed_trash_nodes.empty())
+            {
+                trash_slot.assign(node_count, invalid);
+                trash_neighbors.resize(needed_trash_nodes.size());
+                for (std::size_t i = 0u; i < needed_trash_nodes.size(); ++i)
+                {
+                    trash_slot[needed_trash_nodes[i]] = static_cast<std::uint32_t>(i);
+                }
+                for (std::size_t i = 0u; i < needed_trash_nodes.size(); ++i)
+                {
+                    const std::uint32_t trash_idx = needed_trash_nodes[i];
+                    TrashNeighbors &neighbors = trash_neighbors[i];
+                    context.G.forEachAdj(spqr_compat::node{trash_idx},
+                                         [&](spqr_compat::node other, spqr_compat::edge)
+                                         {
+                                             const std::uint32_t candidate = other.idx;
+                                             if (candidate >= node_count ||
+                                                 is_trash[candidate] != 0u)
+                                                 return;
+                                             add_trash_neighbor(neighbors, candidate);
+                                         });
+                }
+            }
+
+            for (const std::uint32_t u_idx : active_nodes)
+            {
+                if (u_idx >= node_count || is_trash[u_idx] != 0u)
+                    continue;
+                spqr_compat::node nbr_plus{nullptr};
+                spqr_compat::node nbr_minus{nullptr};
+                std::uint8_t count_plus = 0u;
+                std::uint8_t count_minus = 0u;
+                const spqr_compat::node u{u_idx};
+
+                context.G.forEachAdj(
+                    u,
+                    [&](spqr_compat::node other, spqr_compat::edge edge)
+                    {
+                        const auto types = edgePartTypes(context, edge);
+                        const EdgePartType type_at_u =
+                            context.G.source(edge) == u ? types.first : types.second;
+                        std::uint8_t *count = nullptr;
+                        spqr_compat::node *slot = nullptr;
+                        if (type_at_u == EdgePartType::PLUS)
+                        {
+                            count = &count_plus;
+                            slot = &nbr_plus;
+                        }
+                        else if (type_at_u == EdgePartType::MINUS)
+                        {
+                            count = &count_minus;
+                            slot = &nbr_minus;
+                        }
+                        else
+                        {
+                            return;
+                        }
+
+                        if (*count > 1u)
+                            return;
+                        const bool other_is_trash =
+                            other.idx < is_trash.size() && is_trash[other.idx] != 0u;
+                        if (other_is_trash)
+                        {
+                            if (trash_slot.empty() || other.idx >= trash_slot.size())
+                                return;
+                            const std::uint32_t slot_index = trash_slot[other.idx];
+                            if (slot_index == invalid || slot_index >= trash_neighbors.size())
+                                return;
+                            const TrashNeighbors &neighbors = trash_neighbors[slot_index];
+                            const auto add_from_trash = [&](std::uint32_t candidate)
+                            {
+                                if (candidate == invalid || candidate == u_idx)
+                                    return;
+                                add_unique_neighbor_candidate(*count, *slot,
+                                                              spqr_compat::node{candidate});
+                            };
+                            add_from_trash(neighbors.first);
+                            add_from_trash(neighbors.second);
+                            add_from_trash(neighbors.third);
+                        }
+                        else
+                        {
+                            add_unique_neighbor_candidate(*count, *slot, other);
+                        }
+                    });
+
+                if (count_plus == 1u)
+                    unique_plus[u_idx] = nbr_plus.idx;
+                if (count_minus == 1u)
+                    unique_minus[u_idx] = nbr_minus.idx;
+            }
+            return needed_trash_nodes.size();
+        }
+
+        UniqueNeighborBuildStats
+        build_unique_real_neighbors_adaptive(const Context &context,
+                                             std::vector<std::uint32_t> &unique_plus,
+                                             std::vector<std::uint32_t> &unique_minus)
+        {
+            UniqueNeighborBuildStats stats;
+            stats.node_count = context.G.numberOfNodes();
+            if (stats.node_count == 0u)
+            {
+                unique_plus.clear();
+                unique_minus.clear();
+                return stats;
+            }
+            std::vector<std::uint32_t> active_nodes =
+                collect_active_snarl_nodes(context, stats.node_count);
+            stats.active_count = active_nodes.size();
+            if (active_nodes.empty())
+            {
+                const std::uint32_t invalid = invalid_unique_neighbor();
+                unique_plus.assign(stats.node_count, invalid);
+                unique_minus.assign(stats.node_count, invalid);
+                return stats;
+            }
+
+            // If snarls touch most nodes, one full pass is cheaper than sparse side data
+            stats.sparse_active_route = active_nodes.size() * 4u < stats.node_count * 3u;
+            if (stats.sparse_active_route)
+            {
+                stats.needed_trash_count = build_unique_real_neighbors_for_active_nodes(
+                    context, active_nodes, unique_plus, unique_minus);
+            }
+            else
+            {
+                build_unique_real_neighbors(context, unique_plus, unique_minus);
+            }
+            return stats;
         }
 
         template <class Parsed, class SameName>
@@ -1553,6 +1796,16 @@ namespace haplobubble
             return position < names.size() && names[position].first == node
                        ? &names[position].second
                        : nullptr;
+        }
+
+        const std::string *
+        spqr_string_name_lookup(const std::vector<std::pair<std::uint32_t, std::string>> &names,
+                                std::uint32_t node)
+        {
+            const auto found = std::lower_bound(names.begin(), names.end(), node,
+                                                [](const auto &item, std::uint32_t value)
+                                                { return item.first < value; });
+            return found != names.end() && found->first == node ? &found->second : nullptr;
         }
 
         std::string resolve_packed_node_name(const Context &context, std::uint32_t node,
@@ -1746,73 +1999,6 @@ namespace haplobubble
             return resolved;
         }
 
-        std::vector<ParsedIdEndpoint>
-        resolve_packed_id_endpoints(const Context &context,
-                                    const std::vector<std::uint32_t> &unique_plus,
-                                    CompactIdCandidates &result)
-        {
-            const std::size_t endpoint_count = packed_endpoint_count(context);
-            std::vector<ParsedIdEndpoint> resolved(endpoint_count);
-            std::vector<ResolvedPackedNode> nodes;
-            nodes.reserve(endpoint_count);
-            std::vector<PackedEndpointRequest> requests = resolve_packed_endpoint_groups(
-                context, unique_plus, endpoint_count,
-                [&](const std::vector<PackedEndpointRequest> &, std::size_t, std::size_t,
-                    std::uint32_t node, std::string &&name)
-                {
-                    nodes.push_back({node, std::move(name), 0u, false});
-                    nodes.back().trash = nodes.back().name == "_trash";
-                });
-
-            std::vector<IndexedResolvedName> names;
-            names.reserve(nodes.size());
-            for (std::size_t i = 0u; i < nodes.size(); ++i)
-            {
-                if (!nodes[i].trash)
-                    names.push_back({nodes[i].name, i});
-            }
-            radix_sort_resolved_names(names);
-            for (std::size_t begin = 0u; begin < names.size();)
-            {
-                std::size_t end = begin + 1u;
-                while (end < names.size() && names[end].name == names[begin].name)
-                    ++end;
-                if (result.names.size() >
-                    static_cast<std::size_t>(std::numeric_limits<NameId>::max()))
-                {
-                    throw std::length_error("too many distinct haplobubble candidate names");
-                }
-                const NameId name_id = static_cast<NameId>(result.names.size());
-                result.names.emplace_back(names[begin].name);
-                for (std::size_t i = begin; i < end; ++i)
-                {
-                    nodes[names[i].resolved_index].name_id = name_id;
-                }
-                begin = end;
-            }
-
-            std::size_t node_position = 0u;
-            for (const PackedEndpointRequest &request : requests)
-            {
-                while (node_position < nodes.size() && nodes[node_position].node < request.node)
-                {
-                    ++node_position;
-                }
-                if (node_position == nodes.size() || nodes[node_position].node != request.node)
-                {
-                    throw std::logic_error("haplobubble packed endpoint name resolution changed");
-                }
-                const ResolvedPackedNode &node = nodes[node_position];
-                ParsedIdEndpoint &endpoint = resolved[request.original_index];
-                endpoint.side = {node.name_id, (request.side & 1u) != 0u};
-                endpoint.node = request.node;
-                endpoint.sign = static_cast<std::uint8_t>(request.side & 1u);
-                endpoint.resolvable = !node.trash;
-                endpoint.trash = node.trash;
-            }
-            return resolved;
-        }
-
         void append_compact_id_clique(CompactIdCandidates &result,
                                       std::vector<ParsedIdEndpoint> endpoints,
                                       const std::vector<std::uint32_t> &unique_plus,
@@ -1839,6 +2025,114 @@ namespace haplobubble
                                  [](const ParsedIdEndpoint &left, const ParsedIdEndpoint &right)
                                  { return left.side.name == right.side.name; });
             result.snarls.push_back(std::move(clique));
+        }
+
+        NameId ensure_lazy_packed_name_id(const Context &context, std::uint32_t node,
+                                          CompactIdCandidates &result,
+                                          std::vector<NameId> &node_name_ids,
+                                          std::vector<std::uint8_t> &node_trash)
+        {
+            constexpr NameId invalid_name = std::numeric_limits<NameId>::max();
+            if (node >= node_name_ids.size())
+            {
+                throw std::runtime_error("haplobubble packed snarl endpoint is outside the graph");
+            }
+            if (node_name_ids[node] != invalid_name || node_trash[node] != 0u)
+            {
+                return node_name_ids[node];
+            }
+
+            const std::string *direct_name = nullptr;
+            const auto direct_found = context.node2name.find(spqr_compat::node{node});
+            if (direct_found != context.node2name.end())
+            {
+                direct_name = &direct_found->second;
+            }
+            const std::string *sparse_name = context.sparseNodeNameAt(node);
+            const std::string *spqr_sparse_name = nullptr;
+            if (context.spqrIndex)
+            {
+                spqr_sparse_name =
+                    spqr_string_name_lookup(context.spqrIndex->graph_node_string_names, node);
+            }
+            std::string name =
+                resolve_packed_node_name(context, node, direct_name, sparse_name, spqr_sparse_name);
+            if (name == "_trash")
+            {
+                node_trash[node] = 1u;
+                return invalid_name;
+            }
+            if (result.names.size() >= static_cast<std::size_t>(std::numeric_limits<NameId>::max()))
+            {
+                throw std::length_error("too many distinct haplobubble candidate names");
+            }
+            const NameId id = static_cast<NameId>(result.names.size());
+            result.names.push_back(std::move(name));
+            node_name_ids[node] = id;
+            return id;
+        }
+
+        std::uint64_t packed_pair_unoriented_node_key(std::uint64_t pair)
+        {
+            std::uint32_t first = static_cast<std::uint32_t>(pair >> 32u) >> 1u;
+            std::uint32_t second = static_cast<std::uint32_t>(pair) >> 1u;
+            if (second < first)
+                std::swap(first, second);
+            return (static_cast<std::uint64_t>(first) << 32u) | static_cast<std::uint64_t>(second);
+        }
+
+        ParsedIdEndpoint lazy_packed_id_endpoint(const Context &context, std::uint32_t side,
+                                                 CompactIdCandidates &result,
+                                                 std::vector<NameId> &node_name_ids,
+                                                 std::vector<std::uint8_t> &node_trash)
+        {
+            constexpr NameId invalid_name = std::numeric_limits<NameId>::max();
+            const std::uint32_t node = side >> 1u;
+            const NameId id =
+                ensure_lazy_packed_name_id(context, node, result, node_name_ids, node_trash);
+            ParsedIdEndpoint endpoint;
+            endpoint.node = node;
+            endpoint.sign = static_cast<std::uint8_t>(side & 1u);
+            endpoint.trash = id == invalid_name;
+            endpoint.resolvable = !endpoint.trash;
+            endpoint.side = {endpoint.trash ? 0u : id, (side & 1u) != 0u};
+            return endpoint;
+        }
+
+        void append_compact_id_pair(CompactIdCandidates &result, const ParsedIdEndpoint &first,
+                                    const ParsedIdEndpoint &second,
+                                    const std::vector<std::uint32_t> &unique_plus,
+                                    const std::vector<std::uint32_t> &unique_minus,
+                                    std::uint8_t topology_mask = TopologySnarl,
+                                    bool force_nontrivial = false)
+        {
+            if (first.trash || second.trash)
+                return;
+            // Keep two endpoint snarls as a CompactIdPair, not a heap vector per pair
+            if (first.side.name == second.side.name)
+                return;
+
+            bool nontrivial = true;
+            if (!force_nontrivial && first.resolvable && second.resolvable &&
+                first.node < unique_plus.size() && second.node < unique_plus.size())
+            {
+                const auto neighbor_of = [&](const ParsedIdEndpoint &endpoint) {
+                    return endpoint.sign == 0u ? unique_plus[endpoint.node]
+                                               : unique_minus[endpoint.node];
+                };
+                const std::uint32_t first_neighbor = neighbor_of(first);
+                if (first_neighbor == second.node && neighbor_of(second) == first.node)
+                {
+                    nontrivial = false;
+                }
+            }
+
+            CompactIdPair pair;
+            pair.first = first.side;
+            pair.second = second.side;
+            pair.topology_mask = topology_mask;
+            pair.nontrivial_topology_mask = nontrivial ? topology_mask : 0u;
+            result.explicit_pairs.push_back(pair);
         }
 
         template <class Parsed, class Append>
@@ -1990,12 +2284,6 @@ namespace haplobubble
             throw std::logic_error(
                 "haplobubble ID-only snarl extraction is reserved for the strict route");
         }
-        if (!context.node2name.empty())
-        {
-            throw std::runtime_error(
-                "haplobubble strict direct route reached non-compact node-name storage; "
-                "rebuild the graph with compact name tables");
-        }
         if (!context.snarls.empty())
         {
             throw std::runtime_error(
@@ -2003,26 +2291,198 @@ namespace haplobubble
                 "the compact SPQR factor stream is incomplete");
         }
 
+        CompactIdCandidates result;
+        const std::size_t fast_pair_count = context.fastSnarlPairs.size();
+        const std::size_t fast_clique_count = context.fastSnarlCliques.size();
+        std::vector<std::uint64_t> unique_two_sep_storage;
+        const std::vector<std::uint64_t> *unique_two_sep_pairs = nullptr;
+        if (!context.fastTwoSepPairs.empty())
+        {
+            if (context.fastTwoSepPairsSortedUnique)
+            {
+                unique_two_sep_pairs = &context.fastTwoSepPairs;
+            }
+            else
+            {
+                unique_two_sep_storage = context.fastTwoSepPairs;
+                std::sort(unique_two_sep_storage.begin(), unique_two_sep_storage.end());
+                unique_two_sep_storage.erase(
+                    std::unique(unique_two_sep_storage.begin(), unique_two_sep_storage.end()),
+                    unique_two_sep_storage.end());
+                unique_two_sep_pairs = &unique_two_sep_storage;
+            }
+            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr)
+            {
+                std::cerr << "[HAPLOBUBBLE_DETAIL] two_sep_candidates raw="
+                          << context.fastTwoSepPairs.size()
+                          << " unique=" << unique_two_sep_pairs->size()
+                          << " presorted=" << (context.fastTwoSepPairsSortedUnique ? 1 : 0) << "\n";
+            }
+        }
+        const std::size_t fast_two_sep_pair_count =
+            unique_two_sep_pairs == nullptr ? 0u : unique_two_sep_pairs->size();
+        const bool use_two_sep_universe = context.fastTwoSepPairsEnabled;
+        // In 2 separation mode the candidates are the 2 separation pairs, so no pair means no result
+        if (use_two_sep_universe && fast_two_sep_pair_count == 0u)
+            return result;
+        if (!use_two_sep_universe && fast_pair_count == 0u && fast_clique_count == 0u &&
+            fast_two_sep_pair_count == 0u)
+        {
+            return result;
+        }
+
         std::vector<std::uint32_t> unique_plus;
         std::vector<std::uint32_t> unique_minus;
-        build_unique_real_neighbors(context, unique_plus, unique_minus);
-
-        CompactIdCandidates result;
-        if (unique_plus.size() > std::numeric_limits<std::size_t>::max() / 2u)
+        const bool debug_timing = haplobubble_detail_timing_enabled();
+        const auto unique_start = haplobubble_now();
+        const UniqueNeighborBuildStats unique_stats =
+            build_unique_real_neighbors_adaptive(context, unique_plus, unique_minus);
+        if (debug_timing)
         {
-            throw std::runtime_error("haplobubble graph has too many oriented endpoints");
+            std::cerr << "[HAPLOBUBBLE_DETAIL] unique_real_neighbors ms="
+                      << haplobubble_elapsed_ms(unique_start)
+                      << " nodes=" << unique_stats.node_count
+                      << " active=" << unique_stats.active_count
+                      << " sparse=" << (unique_stats.sparse_active_route ? 1 : 0)
+                      << " needed_trash=" << unique_stats.needed_trash_count << "\n";
         }
-        std::vector<std::int64_t> side_positions(unique_plus.size() * 2u, -1);
+        release_graph_storage_after_unique_neighbors(context);
+
+        const std::size_t explicit_pair_reserve = use_two_sep_universe
+                                                      ? fast_two_sep_pair_count
+                                                      : fast_pair_count + fast_two_sep_pair_count;
+        if (explicit_pair_reserve > result.explicit_pairs.max_size() ||
+            (!use_two_sep_universe && fast_clique_count > result.snarls.max_size()))
+        {
+            throw std::length_error("too many compact haplobubble topology factors");
+        }
+        result.explicit_pairs.reserve(explicit_pair_reserve);
+        if (!use_two_sep_universe)
+            result.snarls.reserve(fast_clique_count);
+
+        std::vector<std::int64_t> side_positions;
         std::vector<std::size_t> touched_sides;
-        std::vector<ParsedIdEndpoint> packed_endpoints =
-            resolve_packed_id_endpoints(context, unique_plus, result);
-        consume_packed_endpoint_batches(context, packed_endpoints,
-                                        [&](std::vector<ParsedIdEndpoint> endpoints)
-                                        {
-                                            append_compact_id_clique(result, std::move(endpoints),
-                                                                     unique_plus, unique_minus,
-                                                                     side_positions, touched_sides);
-                                        });
+        if (fast_clique_count != 0u)
+        {
+            if (unique_plus.size() > std::numeric_limits<std::size_t>::max() / 2u)
+            {
+                throw std::runtime_error("haplobubble graph has too many oriented endpoints");
+            }
+            side_positions.assign(unique_plus.size() * 2u, -1);
+        }
+        constexpr NameId invalid_name = std::numeric_limits<NameId>::max();
+        std::vector<NameId> node_name_ids(unique_plus.size(), invalid_name);
+        std::vector<std::uint8_t> node_trash(unique_plus.size(), 0u);
+
+        std::vector<std::uint64_t> snarl_pair_node_keys;
+        if (use_two_sep_universe && (!context.fastSnarlPairs.empty() || fast_clique_count != 0u))
+        {
+            std::vector<std::uint64_t> two_sep_node_keys;
+            if (fast_clique_count != 0u)
+            {
+                two_sep_node_keys.reserve(unique_two_sep_pairs->size());
+                for (const std::uint64_t pair : *unique_two_sep_pairs)
+                {
+                    two_sep_node_keys.push_back(packed_pair_unoriented_node_key(pair));
+                }
+                std::sort(two_sep_node_keys.begin(), two_sep_node_keys.end());
+                two_sep_node_keys.erase(
+                    std::unique(two_sep_node_keys.begin(), two_sep_node_keys.end()),
+                    two_sep_node_keys.end());
+            }
+            const auto in_two_sep_universe = [&](std::uint64_t key)
+            {
+                return two_sep_node_keys.empty() ||
+                       std::binary_search(two_sep_node_keys.begin(), two_sep_node_keys.end(), key);
+            };
+            const auto append_snarl_key = [&](std::uint32_t first_side, std::uint32_t second_side)
+            {
+                const std::uint64_t packed = (static_cast<std::uint64_t>(first_side) << 32u) |
+                                             static_cast<std::uint64_t>(second_side);
+                const std::uint64_t key = packed_pair_unoriented_node_key(packed);
+                if (in_two_sep_universe(key))
+                    snarl_pair_node_keys.push_back(key);
+            };
+            snarl_pair_node_keys.reserve(std::min<std::size_t>(
+                fast_two_sep_pair_count, context.fastSnarlPairs.size() + 1024u));
+            for (const std::uint64_t pair : context.fastSnarlPairs)
+            {
+                append_snarl_key(static_cast<std::uint32_t>(pair >> 32u),
+                                 static_cast<std::uint32_t>(pair));
+            }
+            for (const auto &clique : context.fastSnarlCliques)
+            {
+                for (std::size_t i = 0u; i < clique.size(); ++i)
+                {
+                    for (std::size_t j = i + 1u; j < clique.size(); ++j)
+                    {
+                        append_snarl_key(clique[i], clique[j]);
+                    }
+                }
+            }
+            std::sort(snarl_pair_node_keys.begin(), snarl_pair_node_keys.end());
+            snarl_pair_node_keys.erase(
+                std::unique(snarl_pair_node_keys.begin(), snarl_pair_node_keys.end()),
+                snarl_pair_node_keys.end());
+            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr)
+            {
+                std::cerr << "[HAPLOBUBBLE_DETAIL] snarl_pair_node_keys unique="
+                          << snarl_pair_node_keys.size()
+                          << " from_pairs=" << context.fastSnarlPairs.size()
+                          << " from_cliques=" << fast_clique_count << "\n";
+            }
+        }
+
+        if (!use_two_sep_universe)
+        {
+            for (const std::uint64_t pair : context.fastSnarlPairs)
+            {
+                ParsedIdEndpoint first =
+                    lazy_packed_id_endpoint(context, static_cast<std::uint32_t>(pair >> 32u),
+                                            result, node_name_ids, node_trash);
+                ParsedIdEndpoint second = lazy_packed_id_endpoint(
+                    context, static_cast<std::uint32_t>(pair), result, node_name_ids, node_trash);
+                append_compact_id_pair(result, first, second, unique_plus, unique_minus);
+            }
+        }
+        if (unique_two_sep_pairs != nullptr && !unique_two_sep_pairs->empty())
+        {
+            for (const std::uint64_t pair : *unique_two_sep_pairs)
+            {
+                ParsedIdEndpoint first =
+                    lazy_packed_id_endpoint(context, static_cast<std::uint32_t>(pair >> 32u),
+                                            result, node_name_ids, node_trash);
+                ParsedIdEndpoint second = lazy_packed_id_endpoint(
+                    context, static_cast<std::uint32_t>(pair), result, node_name_ids, node_trash);
+                std::uint8_t topology_mask = TopologyTwoSep;
+                if (!snarl_pair_node_keys.empty() &&
+                    std::binary_search(snarl_pair_node_keys.begin(), snarl_pair_node_keys.end(),
+                                       packed_pair_unoriented_node_key(pair)))
+                {
+                    topology_mask = static_cast<std::uint8_t>(topology_mask | TopologySnarl);
+                }
+                append_compact_id_pair(result, first, second, unique_plus, unique_minus,
+                                       topology_mask, true);
+            }
+        }
+        if (!use_two_sep_universe)
+        {
+            for (const auto &clique : context.fastSnarlCliques)
+            {
+                const std::size_t size = clique.size();
+                if (size < 2u)
+                    continue;
+                std::vector<ParsedIdEndpoint> endpoints;
+                endpoints.reserve(size);
+                for (const std::uint32_t side : clique)
+                {
+                    endpoints.push_back(
+                        lazy_packed_id_endpoint(context, side, result, node_name_ids, node_trash));
+                }
+                append_compact_id_clique(result, std::move(endpoints), unique_plus, unique_minus,
+                                         side_positions, touched_sides);
+            }
+        }
         return result;
     }
 
@@ -2112,6 +2572,46 @@ namespace haplobubble
                    left.ctime_nanoseconds == right.ctime_nanoseconds;
         }
 
+        bool haplobubble_debug_timing_enabled()
+        {
+            const char *value = std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }
+
+        bool haplobubble_async_gfa_evidence_enabled()
+        {
+            const char *value = std::getenv("BF_HAPLOBUBBLE_ASYNC_GFA_EVIDENCE");
+            if (value == nullptr)
+                return true;
+            return value[0] != '\0' && value[0] != '0';
+        }
+
+        class ScopedHaplobubbleTimer
+        {
+          public:
+            explicit ScopedHaplobubbleTimer(const char *label)
+                : label_(label), enabled_(haplobubble_debug_timing_enabled()),
+                  start_(std::chrono::steady_clock::now())
+            {
+                if (enabled_)
+                    std::cerr << "[HAPLOBUBBLE_TIMING] start " << label_ << "\n";
+            }
+
+            ~ScopedHaplobubbleTimer()
+            {
+                if (!enabled_)
+                    return;
+                const auto end = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(end - start_).count();
+                std::cerr << "[HAPLOBUBBLE_TIMING] end " << label_ << " ms=" << ms << "\n";
+            }
+
+          private:
+            const char *label_;
+            bool enabled_;
+            std::chrono::steady_clock::time_point start_;
+        };
+
         SourceIdentity source_identity(const std::string &path)
         {
             struct stat metadata
@@ -2148,6 +2648,10 @@ namespace haplobubble
             SourceIdentity source;
             CompactEvidence evidence;
             bool evidence_ready = false;
+            bool defer_gfa_compact_evidence = false;
+            bool defer_gbz_compact_evidence = false;
+            std::future<CompactEvidence> async_gfa_compact_evidence;
+            GBZParser::StreamedPathSource gbz_source;
         };
 
         // Kept here as a static, so Context does not need a new field
@@ -2157,10 +2661,105 @@ namespace haplobubble
             return cache;
         }
 
+        void release_direct_solve_state_after_extraction(const Context &context)
+        {
+            // Free the solver buffers before build_compact_index to lower peak memory
+            Context &C = const_cast<Context &>(context);
+
+            C.G.clear();
+            C.inDeg.clear();
+            C.outDeg.clear();
+            C.isEntry.clear();
+            C.isExit.clear();
+            C._edge2types.clear();
+            C._edge2cnt.clear();
+            C._goodCutVertices.clear();
+            release_storage(C._edges);
+
+            C.spqrIndex.reset();
+            C.spqrIndexBubbleEdgeTypesChecked = false;
+            C.spqrIndexHasCompleteBubbleEdgeTypes = false;
+            C.spqrIndexInputLoaded = false;
+            C.directSpqrInputGraphEdgesMaterialized = false;
+            release_storage(C.directSpqrGraphEdgeTypePairs);
+            release_storage(C.directSpqrGraphComponents);
+            release_storage(C.directSpqrGraphComponentNodes);
+            release_storage(C.directSpqrGraphComponentEdges);
+
+            release_storage(C.name2node);
+            release_storage(C.node2name);
+            release_storage(C.nodeNamesByIndex);
+            release_storage(C.nodeBpLengthsByIndex);
+            release_storage(C.segmentBpLengthsByName);
+            release_storage(C.nodeNumericNamesByIndex);
+            release_storage(C.nodeNumericNameValidByIndex);
+            release_storage(C.sparseNodeNameOrdinalByIndex);
+            release_storage(C.sparseNodeNames);
+            release_storage(C.isTrashNodeByIndex);
+            release_storage(C.inputHaplotypePaths);
+            release_storage(C.inputHaplotypeSteps);
+            release_storage(C.mixedSelfLoopByNodeIndex);
+            release_storage(C.mixedSelfLoopAdjacencyOffsets);
+            release_storage(C.mixedSelfLoopAdjacency);
+
+            release_storage(C.superbubbles);
+            release_storage(C.snarls);
+            C.fastSnarlPairsEnabled = false;
+            C.fastTwoSepPairsEnabled = false;
+            release_storage(C.fastSnarlPairs);
+            release_storage(C.fastSnarlCliques);
+            release_storage(C.fastTwoSepPairs);
+            C.fastTwoSepPairsSortedUnique = true;
+            release_storage(C.nodeByGlobalId);
+            release_storage(C.ultrabubbleIncidences);
+            release_storage(C.ultrabubbleIncPacked);
+            release_storage(C.ubIsTip);
+            release_storage(C.ubNodeNames);
+            release_storage(C.ubOffset);
+            release_storage(C.ubEdges);
+            release_storage(C.ubClsdText);
+            C.ubNumNodes = 0;
+        }
+
         [[noreturn]] void fail_source_changed(const std::string &path, const char *phase)
         {
             throw std::runtime_error("direct path evidence source changed " + std::string(phase) +
                                      " loading: '" + path + "'");
+        }
+
+        CompactEvidence read_original_gfa_compact_evidence_checked(const std::string &path,
+                                                                   const SourceIdentity &expected)
+        {
+            SourceIdentity before;
+            try
+            {
+                before = source_identity(path);
+            }
+            catch (const std::exception &)
+            {
+                fail_source_changed(path, "before");
+            }
+            if (!(before == expected))
+            {
+                fail_source_changed(path, "before");
+            }
+
+            CompactEvidence evidence = read_gfa_compact_evidence(path);
+
+            SourceIdentity after;
+            try
+            {
+                after = source_identity(path);
+            }
+            catch (const std::exception &)
+            {
+                fail_source_changed(path, "after");
+            }
+            if (!(after == expected))
+            {
+                fail_source_changed(path, "during");
+            }
+            return evidence;
         }
 
         void verify_prepared_source(const PreparedEvidenceCache &cache, const Context &context,
@@ -2259,6 +2858,123 @@ namespace haplobubble
             throw std::logic_error("haplobubble compact output requested without a command mode");
         }
 
+        const char *strict_tsv_default_name(Context::StrictBubbleMode mode)
+        {
+            switch (mode)
+            {
+            case Context::StrictBubbleMode::Iso:
+                return "isobubbles.tsv";
+            case Context::StrictBubbleMode::Allo:
+                return "allobubbles.tsv";
+            case Context::StrictBubbleMode::All:
+                return "bubbles.tsv";
+            case Context::StrictBubbleMode::None:
+                break;
+            }
+            throw std::logic_error("haplobubble TSV output requested without a command mode");
+        }
+
+        bool path_ends_with_separator(const std::string &path)
+        {
+            return !path.empty() && (path.back() == '/' || path.back() == '\\');
+        }
+
+        bool path_is_existing_directory(const std::string &path)
+        {
+            struct stat metadata
+            {
+            };
+            return ::stat(path.c_str(), &metadata) == 0 && S_ISDIR(metadata.st_mode);
+        }
+
+        std::string join_output_path(const std::string &directory, const char *filename)
+        {
+            if (directory.empty() || path_ends_with_separator(directory))
+            {
+                return directory + filename;
+            }
+            return directory + "/" + filename;
+        }
+
+        bool strict_binary_cache_requested(const Context &context)
+        {
+            return has_suffix(context.outputPath, ".bfpairs") &&
+                   !path_ends_with_separator(context.outputPath) &&
+                   !path_is_existing_directory(context.outputPath);
+        }
+
+        std::string strict_visible_output_path(const Context &context)
+        {
+            if (path_ends_with_separator(context.outputPath) ||
+                path_is_existing_directory(context.outputPath))
+            {
+                return join_output_path(context.outputPath,
+                                        strict_tsv_default_name(context.strictBubbleMode));
+            }
+            return context.outputPath;
+        }
+
+        void write_strict_index_output(const Context &context, const CompactIndex &index)
+        {
+            if (strict_binary_cache_requested(context))
+            {
+                atomic_output::write_file(context.outputPath, "haplobubble compact cache output",
+                                          [&](std::FILE *output)
+                                          { write_compact_index(output, index); });
+                return;
+            }
+            const std::string output_path = strict_visible_output_path(context);
+            atomic_output::write_file(output_path, "haplobubble TSV output",
+                                      [&](std::FILE *output) { write_compact_tsv(output, index); });
+        }
+
+        void ensure_direct_compact_evidence_loaded(PreparedEvidenceCache &cache,
+                                                   const Context &context, const char *phase)
+        {
+            verify_prepared_source(cache, context, phase);
+            if (cache.evidence_ready)
+                return;
+            if (!cache.defer_gfa_compact_evidence)
+            {
+                throw std::runtime_error(
+                    "direct compact path evidence was not supplied by the graph reader");
+            }
+
+            CompactEvidence evidence;
+            if (cache.async_gfa_compact_evidence.valid())
+            {
+                evidence = cache.async_gfa_compact_evidence.get();
+                verify_prepared_source(cache, context, "after async compact evidence");
+            }
+            else if (context.compression == Context::Compression::None)
+            {
+                evidence =
+                    read_original_gfa_compact_evidence_checked(context.graphPath, cache.source);
+            }
+            else
+            {
+                MaterializedInput input(context);
+                evidence = read_gfa_compact_evidence(input.path());
+                SourceIdentity after;
+                try
+                {
+                    after = source_identity(context.graphPath);
+                }
+                catch (const std::exception &)
+                {
+                    fail_source_changed(context.graphPath, "after");
+                }
+                if (!(after == cache.source))
+                {
+                    fail_source_changed(context.graphPath, "during");
+                }
+            }
+
+            cache.evidence = std::move(evidence);
+            cache.evidence_ready = true;
+            cache.defer_gfa_compact_evidence = false;
+        }
+
     }
 
     void prepare_direct_path_evidence(const Context &context)
@@ -2295,29 +3011,32 @@ namespace haplobubble
             cache.source_path = context.graphPath;
             cache.source = after;
             cache.ready = true;
+            cache.defer_gbz_compact_evidence = true;
             return;
         }
 
-        MaterializedInput input(context);
-        CompactEvidence evidence = read_gfa_compact_evidence(input.path());
-        SourceIdentity after;
-        try
-        {
-            after = source_identity(context.graphPath);
-        }
-        catch (const std::exception &)
-        {
-            fail_source_changed(context.graphPath, "after");
-        }
-        if (!(before == after))
-        {
-            fail_source_changed(context.graphPath, "during");
-        }
-
         cache.source_path = context.graphPath;
-        cache.source = after;
-        cache.evidence = std::move(evidence);
-        cache.evidence_ready = true;
+        cache.source = before;
+        cache.defer_gfa_compact_evidence = true;
+        if (context.compression == Context::Compression::None &&
+            haplobubble_async_gfa_evidence_enabled())
+        {
+            const std::string path = context.graphPath;
+            const SourceIdentity source = cache.source;
+            try
+            {
+                cache.async_gfa_compact_evidence = std::async(
+                    std::launch::async, [path, source]()
+                    { return read_original_gfa_compact_evidence_checked(path, source); });
+            }
+            catch (const std::system_error &error)
+            {
+                std::cerr << "Warning: could not start async GFA compact "
+                             "evidence loader; falling back to synchronous load: "
+                          << error.what() << "\n";
+                cache.async_gfa_compact_evidence = std::future<CompactEvidence>{};
+            }
+        }
         cache.ready = true;
     }
 
@@ -2331,12 +3050,7 @@ namespace haplobubble
     std::vector<EvidencePath> take_prepared_direct_path_evidence(const Context &context)
     {
         PreparedEvidenceCache &cache = prepared_evidence_cache();
-        verify_prepared_source(cache, context, "before");
-        if (!cache.evidence_ready)
-        {
-            throw std::runtime_error(
-                "direct compact path evidence was not supplied by the graph reader");
-        }
+        ensure_direct_compact_evidence_loaded(cache, context, "before");
         std::vector<EvidencePath> result;
         result.reserve(cache.evidence.paths.size());
         for (std::size_t i = 0u; i < cache.evidence.paths.size(); ++i)
@@ -2364,15 +3078,28 @@ namespace haplobubble
         return result;
     }
 
+    void store_prepared_direct_gbz_source(const Context &context,
+                                          GBZParser::StreamedPathSource source)
+    {
+        if (!source)
+            throw std::logic_error("empty direct GBZ source supplied");
+        PreparedEvidenceCache &cache = prepared_evidence_cache();
+        verify_prepared_source(cache, context, "while loading GBZ source");
+        if (!cache.defer_gbz_compact_evidence)
+        {
+            throw std::logic_error("direct GBZ source supplied for a non-GBZ route");
+        }
+        if (cache.gbz_source)
+        {
+            throw std::logic_error("direct GBZ source was supplied twice");
+        }
+        cache.gbz_source = std::move(source);
+    }
+
     CompactEvidence take_prepared_direct_compact_evidence(const Context &context)
     {
         PreparedEvidenceCache &cache = prepared_evidence_cache();
-        verify_prepared_source(cache, context, "before");
-        if (!cache.evidence_ready)
-        {
-            throw std::runtime_error(
-                "direct compact path evidence was not supplied by the graph reader");
-        }
+        ensure_direct_compact_evidence_loaded(cache, context, "before");
         cache.evidence_ready = false;
         return std::move(cache.evidence);
     }
@@ -2400,14 +3127,11 @@ namespace haplobubble
         }
         if (bfcore::haplobubble::maybe_run_pair_export(context, paths, candidates))
             return;
-        if (bfcore::haplobubble::maybe_run_pair_export(context, paths, candidates))
-            return;
         CompactIndex index = build_compact_index(
             paths, candidates, compact_selection(context.strictBubbleMode), context.includeTrivial,
             context.allIncludeSuperbubbles, context.allIncludeUltrabubbles);
 
-        atomic_output::write_file(context.outputPath, "haplobubble compact output",
-                                  [&](std::FILE *output) { write_compact_index(output, index); });
+        write_strict_index_output(context, index);
     }
 
     void write_direct_snarl_output(const Context &context, CompactCandidates additional)
@@ -2443,10 +3167,56 @@ namespace haplobubble
             throw std::logic_error(
                 "haplobubble strict ID-only output received legacy string factors");
         }
-        CompactIdCandidates candidates = extract_snarl_factors_id(context);
+        CompactIdCandidates candidates;
+        {
+            ScopedHaplobubbleTimer timer("extract_snarl_factors_id");
+            candidates = extract_snarl_factors_id(context);
+        }
+        PreparedEvidenceCache &cache = prepared_evidence_cache();
+        if (context.inputFormat != Context::InputFormat::SpqrIndex &&
+            cache.defer_gbz_compact_evidence)
+        {
+            verify_prepared_source(cache, context, "before targeted GBZ compact evidence");
+            {
+                ScopedHaplobubbleTimer timer("release_direct_solve_state_after_extraction");
+                release_direct_solve_state_after_extraction(context);
+            }
+            CompactIndex index;
+            {
+                ScopedHaplobubbleTimer timer("build_targeted_gbz_compact_index");
+                if (cache.gbz_source)
+                {
+                    index = build_gbz_compact_index_targeted(
+                        *cache.gbz_source, std::move(candidates),
+                        compact_selection(context.strictBubbleMode), context.includeTrivial,
+                        context.allIncludeSuperbubbles, context.allIncludeUltrabubbles,
+                        !strict_binary_cache_requested(context));
+                }
+                else
+                {
+                    index = GBZParser::build_strict_compact_index_file(
+                        context.graphPath, static_cast<int>(context.threads), std::move(candidates),
+                        compact_selection(context.strictBubbleMode), context.includeTrivial,
+                        context.allIncludeSuperbubbles, context.allIncludeUltrabubbles,
+                        !strict_binary_cache_requested(context));
+                }
+            }
+            verify_prepared_source(cache, context, "after targeted GBZ compact evidence");
+            cache.gbz_source.reset();
+            cache.defer_gbz_compact_evidence = false;
+            {
+                ScopedHaplobubbleTimer timer(strict_binary_cache_requested(context)
+                                                 ? "write_compact_index_atomic"
+                                                 : "write_tsv_atomic");
+                write_strict_index_output(context, index);
+            }
+            return;
+        }
+
         CompactEvidence evidence;
         if (context.inputFormat == Context::InputFormat::SpqrIndex)
         {
+            ScopedHaplobubbleTimer timer("load_spqri_compact_evidence");
             verify_direct_input_identity(context, "before compact output");
             evidence = compact_evidence_from_spqri(*context.spqrIndex);
             std::cerr << "Note: direct .spqri compact output uses its embedded "
@@ -2455,6 +3225,7 @@ namespace haplobubble
         }
         else
         {
+            ScopedHaplobubbleTimer timer("take_prepared_direct_compact_evidence");
             evidence = take_prepared_direct_compact_evidence(context);
         }
         const bool had_candidates =
@@ -2464,15 +3235,37 @@ namespace haplobubble
             std::cerr << "Warning: input has no embedded physical path evidence; "
                          "all deferred classifications are unknown.\n";
         }
+        {
+            ScopedHaplobubbleTimer timer("release_direct_solve_state_after_extraction");
+            release_direct_solve_state_after_extraction(context);
+        }
         if (bfcore::haplobubble::maybe_run_pair_export(context, evidence, candidates))
             return;
-        if (bfcore::haplobubble::maybe_run_pair_export(context, evidence, candidates))
-            return;
-        CompactIndex index = build_compact_index(
-            evidence, candidates, compact_selection(context.strictBubbleMode),
-            context.includeTrivial, context.allIncludeSuperbubbles, context.allIncludeUltrabubbles);
-        atomic_output::write_file(context.outputPath, "haplobubble compact output",
-                                  [&](std::FILE *output) { write_compact_index(output, index); });
+        {
+            ScopedHaplobubbleTimer timer(strict_binary_cache_requested(context)
+                                             ? "write_compact_index_atomic"
+                                             : "write_tsv_atomic");
+            if (strict_binary_cache_requested(context))
+            {
+                atomic_output::write_file(
+                    context.outputPath, "haplobubble compact cache output",
+                    [&](std::FILE *output)
+                    {
+                        write_compact_index(output, evidence, candidates,
+                                            compact_selection(context.strictBubbleMode),
+                                            context.includeTrivial, context.allIncludeSuperbubbles,
+                                            context.allIncludeUltrabubbles);
+                    });
+            }
+            else
+            {
+                const CompactIndex index = build_compact_index(
+                    evidence, candidates, compact_selection(context.strictBubbleMode),
+                    context.includeTrivial, context.allIncludeSuperbubbles,
+                    context.allIncludeUltrabubbles);
+                write_strict_index_output(context, index);
+            }
+        }
     }
 
 }
@@ -2546,14 +3339,20 @@ namespace bfcore::haplobubble
         const auto n22 = intersection_size(first.multi_visit_paths, second.multi_visit_paths);
 
         PairSemantics result;
+        const std::uint64_t first_total =
+            static_cast<std::uint64_t>(first.single_visit_paths.size()) +
+            static_cast<std::uint64_t>(first.multi_visit_paths.size());
+        const std::uint64_t second_total =
+            static_cast<std::uint64_t>(second.single_visit_paths.size()) +
+            static_cast<std::uint64_t>(second.multi_visit_paths.size());
+        const std::uint64_t shared_total = n11 + n12 + n21 + n22;
         result.ambiguous = static_cast<std::uint64_t>(first.multi_visit_paths.size()) +
                            static_cast<std::uint64_t>(second.multi_visit_paths.size()) - n22;
-        result.h_first = static_cast<std::uint64_t>(first.single_visit_paths.size()) - n12;
-        result.h_second = static_cast<std::uint64_t>(second.single_visit_paths.size()) - n21;
-        result.shared = n11;
-        result.first_only = static_cast<std::uint64_t>(first.single_visit_paths.size()) - n11 - n12;
-        result.second_only =
-            static_cast<std::uint64_t>(second.single_visit_paths.size()) - n11 - n21;
+        result.h_first = first_total;
+        result.h_second = second_total;
+        result.shared = shared_total;
+        result.first_only = first_total - shared_total;
+        result.second_only = second_total - shared_total;
 
         result.native_class =
             classify_native(result.h_first, result.h_second, result.first_only, result.second_only);
@@ -2563,7 +3362,7 @@ namespace bfcore::haplobubble
     NativeClass classify_native(std::uint64_t h_first, std::uint64_t h_second,
                                 std::uint64_t first_only, std::uint64_t second_only) noexcept
     {
-        if (h_first == 0 && h_second == 0)
+        if (h_first == 0 || h_second == 0)
         {
             return NativeClass::Unknown;
         }
@@ -3182,7 +3981,7 @@ namespace haplobubble
                 throw std::overflow_error("SPQRI haplotype record ordinal overflow");
             }
             if (record.step_begin >= record.step_end || record.step_end > step_count ||
-                record.sense > 2u)
+                record.sense > 2u || (record.flags & ~spqr_index::haplotype_path_known_flags) != 0u)
             {
                 std::ostringstream message;
                 message << "invalid SPQRI haplotype path range/orientation at record "
@@ -3496,7 +4295,9 @@ namespace haplobubble
                                      "must be present together");
         }
         if (!has_paths)
+        {
             return {};
+        }
 
         const std::uint32_t node_count = index.graph_node_count();
         const std::vector<std::uint32_t> sparse_string_name_lookup =
@@ -3593,7 +4394,8 @@ namespace haplobubble
                 result.steps.push_back(node_name_ids[step.node]);
             }
             result.paths.push_back(
-                {output_begin, static_cast<std::uint64_t>(result.steps.size()), true});
+                {output_begin, static_cast<std::uint64_t>(result.steps.size()),
+                 (path.flags & spqr_index::haplotype_path_ineligible_flag) == 0u});
         }
         return result;
     }
@@ -3690,7 +4492,8 @@ namespace bfcore::haplobubble
                                const Resolver &resolve, bool include_trivial,
                                bool include_superbubbles, bool include_ultrabubbles)
         {
-            std::uint8_t allowed = ::haplobubble::TopologySnarl;
+            std::uint8_t allowed = static_cast<std::uint8_t>(::haplobubble::TopologySnarl |
+                                                             ::haplobubble::TopologyTwoSep);
             if (include_superbubbles)
             {
                 allowed = static_cast<std::uint8_t>(allowed | ::haplobubble::TopologySuperbubble);

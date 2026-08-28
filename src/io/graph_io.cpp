@@ -4,6 +4,7 @@
 #include "util/haplobubble_spqri_paths.hpp"
 #include "util/haplobubble.hpp"
 #include "util/spqr_partition_index.hpp"
+#include "util/certificates.hpp"
 #include "util/timer.hpp"
 #include "util/logger.hpp"
 #include "util/profiling_macros.hpp"
@@ -310,10 +311,20 @@ bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal)
 
 bool useCompactSnarlNameTables(const Context &C)
 {
-    if (C.bubbleType != Context::BubbleType::SNARL || C.blockShardContext) {
+    if (C.blockShardContext) {
         return false;
     }
     if (bfcore::native_metrics::active()) {
+        return false;
+    }
+    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
+        return !C.retainSpqrReadyState &&
+               (C.explicitBinarySpqriOutput ||
+                spqr_index::detail::ends_with_case_insensitive(
+                    C.outputPath, ".spqri")) &&
+               spqr_index::graph_profile_is_raw(C.spqrTreeView);
+    }
+    if (C.bubbleType != Context::BubbleType::SNARL) {
         return false;
     }
     if (C.spCompressMode == Context::SpCompressMode::MacroDirect) {
@@ -1127,6 +1138,35 @@ bool hasCompleteRealEdgeTypesForDirectBuild(
 {
     return hasCompleteEndpointTypesForDirectBuild(
         index.real_edge_type_pairs, edge_count, threads, true);
+bool hasDirectSnarlReadySections(
+    const spqr_index::IndexedSpqrTree &index,
+    unsigned threads)
+{
+    const std::string profile =
+        spqr_index::canonical_graph_profile(index.graph_view);
+    const std::uint64_t indexed_graph_edges = index.graph_edge_count();
+    if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(profile) ||
+        index.graph_edges.size() != indexed_graph_edges) {
+        return false;
+    }
+    const bool raw_graph_components_ready =
+        index.has_graph_components() && hasDirectSnarlBlockInputOrder(index);
+    const bool structural_ready =
+        !index.snarl_ready_components.empty() &&
+        !index.snarl_ready_blocks.empty() &&
+        !index.snarl_ready_component_edge_records.empty() &&
+        index.snarl_ready_block_input_edges.size() ==
+            index.snarl_ready_block_input_edge_local_endpoints.size() &&
+        (index.snarl_ready_block_input_edge_orientations.empty() ||
+         index.snarl_ready_block_input_edge_orientations.size() ==
+             index.snarl_ready_block_input_edges.size());
+    if (!raw_graph_components_ready && !structural_ready) {
+        return false;
+    }
+    return hasCompleteGraphEdgeTypesForDirectBuild(
+        index, index.graph_edges.size(), threads);
+}
+
 }
 
 bool addExactGraphEdgesFromSpqrIndex(
@@ -1707,6 +1747,7 @@ void readSpqrIndexGraph()
         !keepDirectInputIndex;
     loadOptions.load_graph_components =
         C.bubbleType == Context::BubbleType::SNARL;
+    loadOptions.load_snarl_ready = snarlDirectInputIndex;
     loadOptions.load_haplotypes =
         C.spqrHaplotypes ||
         C.strictBubbleMode != Context::StrictBubbleMode::None;
@@ -1725,6 +1766,19 @@ void readSpqrIndexGraph()
         C.strictBubbleMode != Context::StrictBubbleMode::None
             ? spqr_index::IndexedSpqrTree::load_binary(C.graphPath, loadOptions)
             : spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
+    if (std::getenv("BF_DEBUG_SPQRI_LOAD")) {
+        std::cerr << "[debug-spqri-load] after load"
+                  << " graph_only=" << (loadOptions.graph_only ? 1 : 0)
+                  << " skip_macro_tree_cache=" << (loadOptions.skip_macro_tree_cache ? 1 : 0)
+                  << " load_snarl_ready=" << (loadOptions.load_snarl_ready ? 1 : 0)
+                  << " macro_cache_blocks=" << loaded->macro_cache_blocks.size()
+                  << " macro_cache_nodes=" << loaded->macro_cache_nodes.size()
+                  << " macro_cache_core_edges=" << loaded->macro_cache_core_edges.size()
+                  << " snarl_ready_nodes=" << loaded->snarl_ready_nodes.size()
+                  << " graph_edges=" << loaded->graph_edges.size()
+                  << " block_input_edges=" << loaded->block_input_edges.size()
+                  << "\n";
+    }
     const std::string loadedProfile =
         spqr_index::canonical_graph_profile(loaded->graph_view);
     if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
@@ -1887,8 +1941,141 @@ void readSpqrIndexGraph()
 
 namespace {
 
-BiGraph parse_graph_input(const std::string& path, int threads) {
-    if (spqr_index::detail::ends_with(path, ".gbz")) {
+BiGraph convertWideGraphToLegacyBiGraph(gfa_wide::Graph&& graph,
+                                            int threads,
+                                            const std::vector<std::uint64_t>* legacy_to_wide = nullptr)
+{
+    const std::uint64_t nodes64 = graph.node_count();
+    const std::uint64_t edges64 = graph.edge_count();
+    gfa_detail::require_gfa_legacy_capacity(
+        nodes64, edges64, "converting forced wide GFA to legacy BiGraph");
+    if (nodes64 > std::numeric_limits<std::uint32_t>::max() ||
+        edges64 > std::numeric_limits<std::size_t>::max()) {
+        throw std::overflow_error("forced wide GFA cannot be represented by legacy BiGraph");
+    }
+    if (graph.edges.source.size() != graph.edges.target.size() ||
+        graph.edges.source.size() != graph.edges.orientation.size()) {
+        throw std::runtime_error("forced wide GFA edge columns are inconsistent");
+    }
+
+    BiGraph bg;
+    bg.n_nodes = static_cast<std::uint32_t>(nodes64);
+    std::vector<std::uint64_t> wide_to_legacy;
+    if (legacy_to_wide != nullptr && !legacy_to_wide->empty()) {
+        if (legacy_to_wide->size() != static_cast<std::size_t>(nodes64)) {
+            throw std::runtime_error("legacy GFA node order has the wrong size");
+        }
+        wide_to_legacy.assign(static_cast<std::size_t>(nodes64),
+                              std::numeric_limits<std::uint64_t>::max());
+        for (std::size_t legacy = 0; legacy < legacy_to_wide->size(); ++legacy) {
+            const std::uint64_t wide = (*legacy_to_wide)[legacy];
+            if (wide >= nodes64 ||
+                wide_to_legacy[static_cast<std::size_t>(wide)] !=
+                    std::numeric_limits<std::uint64_t>::max()) {
+                throw std::runtime_error("legacy GFA node order is not a permutation");
+            }
+            wide_to_legacy[static_cast<std::size_t>(wide)] = legacy;
+        }
+    }
+    const bool remap_nodes = !wide_to_legacy.empty();
+    const auto legacy_to_source = [&](std::uint64_t legacy) -> std::uint64_t {
+        return remap_nodes ? (*legacy_to_wide)[static_cast<std::size_t>(legacy)] : legacy;
+    };
+    const auto source_to_legacy = [&](std::uint64_t source) -> std::uint64_t {
+        return remap_nodes ? wide_to_legacy[static_cast<std::size_t>(source)] : source;
+    };
+
+    if (!graph.node_bp_lengths.empty()) {
+        bg.node_bp_lengths.resize(static_cast<std::size_t>(nodes64));
+        bg.node_bp_length_known.resize(static_cast<std::size_t>(nodes64));
+        #pragma omp parallel for schedule(static) if(threads > 1 && nodes64 > 100000)
+        for (std::int64_t i = 0; i < static_cast<std::int64_t>(nodes64); ++i) {
+            const std::uint64_t source = legacy_to_source(static_cast<std::uint64_t>(i));
+            bg.node_bp_lengths[static_cast<std::size_t>(i)] =
+                graph.node_bp_lengths[static_cast<std::size_t>(source)];
+            bg.node_bp_length_known[static_cast<std::size_t>(i)] =
+                graph.node_bp_length_known[static_cast<std::size_t>(source)];
+        }
+    }
+
+    if (graph.has_numeric_node_names() && graph.named_node_count() == nodes64) {
+        bg.numeric_node_names.resize(static_cast<std::size_t>(nodes64));
+        bg.numeric_node_name_valid.assign(static_cast<std::size_t>(nodes64), 1u);
+        #pragma omp parallel for schedule(static) if(threads > 1 && nodes64 > 100000)
+        for (std::int64_t i = 0; i < static_cast<std::int64_t>(nodes64); ++i) {
+            const std::uint64_t source = legacy_to_source(static_cast<std::uint64_t>(i));
+            bg.numeric_node_names[static_cast<std::size_t>(i)] =
+                graph.numeric_node_name(source);
+        }
+    } else {
+        bg.node_names.resize(static_cast<std::size_t>(nodes64));
+        #pragma omp parallel for schedule(static) if(threads > 1 && nodes64 > 100000)
+        for (std::int64_t i = 0; i < static_cast<std::int64_t>(nodes64); ++i) {
+            const std::uint64_t source = legacy_to_source(static_cast<std::uint64_t>(i));
+            bg.node_names[static_cast<std::size_t>(i)] = graph.node_name_string(source);
+        }
+    }
+
+    const std::size_t edges = static_cast<std::size_t>(edges64);
+    bg.links.resize(edges);
+    #pragma omp parallel for schedule(static) if(threads > 1 && edges > 100000)
+    for (std::int64_t i = 0; i < static_cast<std::int64_t>(edges); ++i) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        const std::uint64_t src64 = source_to_legacy(graph.edges.source[index]);
+        const std::uint64_t dst64 = source_to_legacy(graph.edges.target[index]);
+        if (src64 > std::numeric_limits<std::uint32_t>::max() ||
+            dst64 > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::overflow_error("forced wide GFA endpoint does not fit legacy BiGraph");
+        }
+        const std::uint8_t orient = graph.edges.orientation[index];
+        bg.links[index] = BiLink{
+            static_cast<std::uint32_t>(src64),
+            static_cast<std::uint32_t>(dst64),
+            (orient & 1u) != 0 ? '-' : '+',
+            (orient & 2u) != 0 ? '-' : '+'
+        };
+    }
+    return bg;
+}
+
+bool isTopologicalGfaAnalysis(const Context& C)
+{
+    switch (C.bubbleType) {
+        case Context::BubbleType::SNARL:
+        case Context::BubbleType::SUPERBUBBLE:
+        case Context::BubbleType::ULTRABUBBLE:
+        case Context::BubbleType::SPQR_TREE_ONLY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool requiresGfaHaplotypePaths(const Context& C)
+{
+    // For `isobubbles`, `allobubbles` and `all`, paths are loaded later, so the parser only reads the graph
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+        return false;
+    }
+    return C.spqrHaplotypes;
+}
+
+bool canUseTopologyOnlyGfaParser(const Context& C,
+                                 Context::Compression compression)
+{
+    return (compression == Context::Compression::None ||
+            compression == Context::Compression::Gzip) &&
+           isTopologicalGfaAnalysis(C) &&
+           !requiresGfaHaplotypePaths(C);
+}
+
+std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
+                                                 int threads,
+                                                 BiGraph& bg,
+                                                 bool is_gbz,
+                                                 Context::Compression compression,
+                                                 GBZParser::StreamedPathSource& streamed_source) {
+    if (is_gbz) {
         const auto &C = ctx();
         const bool load_haplotypes =
             C.spqrHaplotypes &&
@@ -1897,10 +2084,11 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
         logger::info("GBZ parser: reading '{}'", path);
         GBZParser::ParsedGraph parsed;
         if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
-            auto direct = GBZParser::parse_strict_direct_file(path, threads);
-            haplobubble::store_prepared_direct_compact_evidence(
-                C, std::move(direct.evidence));
-            parsed = std::move(direct.graph);
+            auto streamed = GBZParser::parse_dynamic_streamed_file(
+                path, threads, true, false);
+            parsed = std::move(streamed.graph);
+            haplobubble::store_prepared_direct_gbz_source(
+                C, std::move(streamed.path_source));
         } else if (bfcore::native_metrics::active() && !load_haplotypes) {
             auto streamed = GBZParser::parse_dynamic_streamed_file(
                 path, threads, false);
@@ -1921,37 +2109,7 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
     }
 
     logger::info("GFA parser: reading '{}'", path);
-    const bool direct_u32_only =
-        ctx().strictBubbleMode != Context::StrictBubbleMode::None;
-    const bool force_wide_snarls =
-        std::getenv("BF_FORCE_WIDE_SNARLS") != nullptr &&
-        compression == Context::Compression::None &&
-        ctx().bubbleType == Context::BubbleType::SNARL &&
-        ctx().strictBubbleMode == Context::StrictBubbleMode::None &&
-        (ctx().spCompressMode == Context::SpCompressMode::Off ||
-         ctx().spCompressMode == Context::SpCompressMode::On) &&
-        ctx().spqrIndexPath.empty() &&
-        !bfcore::native_metrics::active();
-    if (force_wide_snarls) {
-        auto forced = gfa_wide::read_mmap(path, threads, false);
-        logger::info("GFA parser: forced wide-to-legacy snarls backend: {} segments, {} links",
-                     forced.node_count(), forced.edge_count());
-        bg = convertWideGraphToLegacyBiGraph(std::move(forced), threads);
-        logger::info("GFA parser: converted forced wide graph to legacy BiGraph: {} segments, {} links",
-                     bg.n_nodes, bg.links.size());
-        return std::nullopt;
-    }
-    auto wide = compression == Context::Compression::Gzip
-        ? gfa_wide::read_gzip_if_wide(path, threads, direct_u32_only,
-                                      bfcore::native_metrics::active())
-        : gfa_wide::read_mmap_if_wide(path, threads, direct_u32_only,
-                                      bfcore::native_metrics::active());
-    if (wide) {
-        logger::info("GFA parser: {} segments, {} links",
-                     wide->node_count(), wide->edge_count());
-        return wide;
-    }
-    bg = GFAParser::parse_file(path, threads);
+    auto bg = GFAParser::parse_file(path, threads);
     logger::info("GFA parser: {} segments, {} links", bg.n_nodes, bg.links.size());
     return bg;
 }
@@ -2085,6 +2243,7 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
             rec.sense = path_rec.sense;
             rec.range_begin = path_rec.range_begin;
             rec.range_end = path_rec.range_end;
+            rec.eligible = path_rec.eligible;
             rec.step_begin = path_rec.step_begin;
             rec.step_end = path_rec.step_end;
             C.inputHaplotypePaths.push_back(std::move(rec));
@@ -2473,8 +2632,7 @@ void readGraph() {
             C.bubbleType == Context::BubbleType::SNARL &&
             !C.directSpqrInputGraphUsesIndexNames) {
             const bool keep_for_stored_spqr =
-                C.strictBubbleMode != Context::StrictBubbleMode::None ||
-                (C.spCompressMode == Context::SpCompressMode::Off &&
+                C.spCompressMode == Context::SpCompressMode::Off &&
                 spqr_index::graph_profile_is_raw_or_parallel_subdivided(
                     C.spqrIndexInputGraphView);
             if (!keep_for_stored_spqr) {

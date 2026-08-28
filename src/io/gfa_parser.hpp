@@ -499,6 +499,7 @@ struct ParseState {
                 path.input_ordinal = next_path_ordinal++;
                 path.name.assign(name.ptr, name.len);
                 path.metadata.assign(overlaps.ptr, overlaps.len);
+                path.eligible = haplotype_tags_eligible(p, end);
                 path.step_begin = haplotype_steps.size();
                 append_oriented_list(segments);
                 path.step_end = haplotype_steps.size();
@@ -532,6 +533,7 @@ struct ParseState {
                 append_walk(walk);
                 path.step_end = haplotype_steps.size();
                 path.metadata.assign(walk.ptr, walk.len);
+                path.eligible = haplotype_tags_eligible(p, end);
                 if (path.step_begin == path.step_end)
                     throw std::runtime_error("GFA W path has no steps");
                 haplotype_paths.push_back(std::move(path));
