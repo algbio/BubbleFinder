@@ -54,6 +54,7 @@ struct InputHaplotypePath
     std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t step_begin = 0;
     std::uint64_t step_end = 0;
+    bool eligible = true;
 };
 
 
@@ -130,6 +131,8 @@ struct Context
     bool spqrWatchdogCeilingExplicit = false;
     std::string spqrPilotPolicySha256 = "";
     std::string spqriSourceSha256 = "";
+    // Optional cache to rebuild compressed SPQR trees. Off by default, not ready yet
+    bool spqriMacroTreeCache = false;
     bool spqrHaplotypes = false;
     std::unique_ptr<spqr_index::IndexedSpqrTree> spqrIndex;
     bool spqrIndexBubbleEdgeTypesChecked = false;
@@ -248,8 +251,11 @@ struct Context
     std::unordered_set<std::vector<std::string>, VectorStringHash, VectorStringEqual> snarls;
 
     bool fastSnarlPairsEnabled = false;
+    bool fastTwoSepPairsEnabled = false;
     std::vector<std::uint64_t> fastSnarlPairs;
     std::vector<std::vector<std::uint32_t>> fastSnarlCliques;
+    std::vector<std::uint64_t> fastTwoSepPairs;
+    bool fastTwoSepPairsSortedUnique = true;
 
     std::vector<spqr_compat::node> nodeByGlobalId;
 
@@ -306,12 +312,69 @@ storedEndpointTypesToParts(std::uint8_t packed)
     };
 }
 
+inline std::uint64_t directSpqrGraphEdgeRecordCount(const Context &C)
+{
+    return C.spqrIndex ? C.spqrIndex->graph_edge_record_count() : 0;
+}
+
+inline std::uint64_t directSpqrGraphEdgeTypePairCount(const Context &C)
+{
+    if (!C.directSpqrGraphEdgeTypePairs.empty()) {
+        return C.directSpqrGraphEdgeTypePairs.size();
+    }
+    if (C.spqrIndex) {
+        return C.spqrIndex->graph_edge_type_pair_count();
+    }
+    return 0;
+}
+
+inline bool hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(const Context &C)
+{
+    if (C.directSpqrInputGraphEdgesMaterialized || !C.spqrIndex) return false;
+    const std::uint64_t edge_count = C.spqrIndex->graph_edge_count();
+    return C.spqrIndex->graph_edge_record_count() == edge_count &&
+           directSpqrGraphEdgeTypePairCount(C) == edge_count;
+}
+
+inline spqr_index::GraphEdgeRecord directSpqrGraphEdgeRecordAt(
+    const Context &C,
+    std::uint64_t i)
+{
+    if (!C.spqrIndex) {
+        throw std::out_of_range("direct SPQR graph edge requested without an index");
+    }
+    return C.spqrIndex->graph_edge_record_at(i);
+}
+
+inline std::uint8_t directSpqrGraphEdgeTypePairAt(
+    const Context &C,
+    std::uint64_t i)
+{
+    if (!C.directSpqrGraphEdgeTypePairs.empty()) {
+        if (i >= C.directSpqrGraphEdgeTypePairs.size()) {
+            throw std::out_of_range("direct SPQR graph edge type id out of range");
+        }
+        return C.directSpqrGraphEdgeTypePairs[static_cast<std::size_t>(i)];
+    }
+    if (!C.spqrIndex) {
+        throw std::out_of_range("direct SPQR graph edge type requested without an index");
+    }
+    return C.spqrIndex->graph_edge_type_pair_at(i);
+}
+
+inline std::pair<EdgePartType, EdgePartType>
+directSpqrGraphEdgeTypesAt(const Context &C, std::uint64_t i)
+{
+    return storedEndpointTypesToParts(directSpqrGraphEdgeTypePairAt(C, i));
+}
+
 inline std::pair<EdgePartType, EdgePartType>
 edgePartTypes(const Context &C, spqr_compat::edge e)
 {
-    if (!C.directSpqrGraphEdgeTypePairs.empty() &&
-        static_cast<std::size_t>(e.idx) < C.directSpqrGraphEdgeTypePairs.size()) {
-        return storedEndpointTypesToParts(C.directSpqrGraphEdgeTypePairs[e.idx]);
+    if (!C.directSpqrInputGraphEdgesMaterialized &&
+        C.spqrIndex &&
+        static_cast<std::uint64_t>(e.idx) < directSpqrGraphEdgeTypePairCount(C)) {
+        return directSpqrGraphEdgeTypesAt(C, static_cast<std::uint64_t>(e.idx));
     }
     return C._edge2types(e);
 }

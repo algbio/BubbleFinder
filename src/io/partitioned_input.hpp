@@ -223,6 +223,7 @@ namespace gfa_wide
         std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t step_begin = 0;
         std::uint64_t step_end = 0;
+        bool eligible = true;
     };
 
     struct HaplotypeSteps
@@ -253,6 +254,7 @@ namespace gfa_wide
         EdgeColumns edges;
         std::vector<HaplotypePath> haplotype_paths;
         HaplotypeSteps haplotype_steps;
+        bool legacy_node_order_identity = false;
 
         std::uint64_t node_count() const noexcept;
         std::uint64_t edge_count() const noexcept;
@@ -297,6 +299,12 @@ namespace gfa_wide
                     bool retain_source_metadata = false);
     Graph read_gzip(const std::string &path, std::uint32_t threads = 1,
                     bool retain_source_metadata = false);
+    std::vector<std::uint64_t> legacy_first_occurrence_order_mmap(const std::string &path,
+                                                                  const Graph &graph,
+                                                                  std::uint32_t threads = 1);
+    std::vector<std::uint64_t> legacy_first_occurrence_order_gzip(const std::string &path,
+                                                                  const Graph &graph,
+                                                                  std::uint32_t threads = 1);
     inline bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
     {
         const std::uint64_t max = std::numeric_limits<std::uint32_t>::max() >> 1u;

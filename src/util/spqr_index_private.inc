@@ -4032,16 +4032,19 @@ void read_graph_edge_tables_binary(std::istream &in, const std::string &path,
 }
 
 void read_graph_edge_tables_section(std::istream &in, const std::string &path,
-                                    const SectionEntryDisk &section, std::uint32_t expected_count)
+                                    const SectionEntryDisk &section, std::uint32_t expected_count,
+                                    std::uint64_t offset_bias = 0)
 {
     (void)in;
+    const SectionEntryDisk physical_section =
+        physical_section_entry(section, offset_bias, path, "SPQR graph-edge table section");
     if (section.codec == static_cast<std::uint8_t>(SectionCodec::Raw))
     {
         if (section.encoded_size != section.decoded_size)
         {
             throw std::runtime_error("raw SPQR graph-edge table section size mismatch in " + path);
         }
-        RawSectionInputBuf raw_buf(path, section.offset, section.encoded_size,
+        RawSectionInputBuf raw_buf(path, physical_section.offset, section.encoded_size,
                                    "raw SPQR graph-edge table section");
         std::istream section_in(&raw_buf);
         read_graph_edge_tables_binary(section_in, path, expected_count);
@@ -4053,7 +4056,7 @@ void read_graph_edge_tables_section(std::istream &in, const std::string &path,
     else if (section.codec == static_cast<std::uint8_t>(SectionCodec::Zstd))
     {
 #if BF_HAVE_ZSTD
-        seekg_u64(in, section.offset, "SPQR graph-edge table section");
+        seekg_u64(in, physical_section.offset, "SPQR graph-edge table section");
         ZstdInputBuf zstd_buf(in, section.encoded_size, section.decoded_size);
         std::istream section_in(&zstd_buf);
         read_graph_edge_tables_binary(section_in, path, expected_count);
@@ -4069,7 +4072,7 @@ void read_graph_edge_tables_section(std::istream &in, const std::string &path,
     else if (section.codec == static_cast<std::uint8_t>(SectionCodec::ZstdChunked))
     {
 #if BF_HAVE_ZSTD
-        ZstdChunkedInputBuf zstd_buf(path, section, selected_zstd_chunk_prefetch());
+        ZstdChunkedInputBuf zstd_buf(path, physical_section, selected_zstd_chunk_prefetch());
         std::istream section_in(&zstd_buf);
         read_graph_edge_tables_binary(section_in, path, expected_count);
         drain_stream(section_in, "chunked zstd SPQR graph-edge table section", path);
@@ -4097,7 +4100,8 @@ void take_graph_edge_tables(IndexedSpqrTree &src)
 }
 
 static IndexedSpqrTree load_graph_edge_tables_section_from_file(const std::string &path,
-                                                                const SectionEntryDisk &section)
+                                                                const SectionEntryDisk &section,
+                                                                std::uint64_t offset_bias = 0)
 {
     std::ifstream in(path, std::ios::in | std::ios::binary);
     if (!in)
@@ -4105,7 +4109,7 @@ static IndexedSpqrTree load_graph_edge_tables_section_from_file(const std::strin
         throw std::runtime_error("cannot open binary SPQR index: " + path);
     }
     IndexedSpqrTree tmp;
-    tmp.read_graph_edge_tables_section(in, path, section, 0);
+    tmp.read_graph_edge_tables_section(in, path, section, 0, offset_bias);
     return tmp;
 }
 
@@ -4482,13 +4486,15 @@ void read_graph_components_binary(std::istream &in, const std::string &path,
 static IndexedSpqrTree load_graph_components_section_from_file(const std::string &path,
                                                                const SectionEntryDisk &section,
                                                                std::uint32_t expected_nodes,
-                                                               std::uint32_t expected_edges)
+                                                               std::uint32_t expected_edges,
+                                                               std::uint64_t offset_bias = 0)
 {
     IndexedSpqrTree tmp;
     read_section_payload_from_file(
         path, section, "columnar SPQR graph-component section", selected_zstd_chunk_prefetch(4),
         [&](std::istream &section_in)
-        { tmp.read_graph_components_binary(section_in, path, expected_nodes, expected_edges); });
+        { tmp.read_graph_components_binary(section_in, path, expected_nodes, expected_edges); },
+        offset_bias);
     return tmp;
 }
 
@@ -4670,7 +4676,7 @@ void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint
     for (auto &path_rec : haplotype_paths)
     {
         if (path_rec.step_begin > path_rec.step_end || path_rec.step_end > expected_steps ||
-            path_rec.sense > 2u)
+            path_rec.sense > 2u || (path_rec.flags & ~haplotype_path_known_flags) != 0u)
         {
             throw std::runtime_error("binary SPQR haplotype path range is invalid in " + path);
         }
@@ -4696,14 +4702,16 @@ void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint
 static IndexedSpqrTree load_haplotypes_section_from_file(const std::string &path,
                                                          const SectionEntryDisk &section,
                                                          std::uint32_t expected_nodes,
-                                                         bool preserve_local_string_ids = false)
+                                                         bool preserve_local_string_ids = false,
+                                                         std::uint64_t offset_bias = 0)
 {
     IndexedSpqrTree tmp;
     read_section_payload_from_file(
         path, section, "columnar SPQR haplotype path section", selected_zstd_chunk_prefetch(4),
         [&](std::istream &section_in) {
             tmp.read_haplotypes_binary(section_in, path, expected_nodes, preserve_local_string_ids);
-        });
+        },
+        offset_bias);
     return tmp;
 }
 

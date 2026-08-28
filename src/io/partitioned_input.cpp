@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -412,8 +413,13 @@ namespace gfa_wide
             std::uint64_t name_bytes = 0;
             std::uint64_t first_numeric_name = 0;
             std::uint64_t numeric_names = 0;
+            std::size_t first_link_offset = std::numeric_limits<std::size_t>::max();
+            std::size_t last_segment_offset = 0;
             bool all_names_numeric = true;
             bool numeric_names_are_consecutive = true;
+            bool saw_segment = false;
+            bool saw_link = false;
+            bool segment_after_link = false;
         };
 
         struct BufferScan
@@ -437,6 +443,10 @@ namespace gfa_wide
                     if (end - line >= 2 && line[1] == '\t' && line[0] == 'S')
                     {
                         const Token name = segment_name(line, end);
+                        counts.saw_segment = true;
+                        counts.last_segment_offset = static_cast<std::size_t>(line - data);
+                        if (counts.saw_link)
+                            counts.segment_after_link = true;
                         counts.nodes = checked_add(counts.nodes, 1, "too many GFA segments");
                         counts.name_bytes =
                             checked_add(counts.name_bytes, static_cast<std::uint64_t>(name.size()),
@@ -466,7 +476,11 @@ namespace gfa_wide
                     }
                     else if (end - line >= 2 && line[1] == '\t' && line[0] == 'L')
                     {
-                        (void)link_fields(line, end);
+                        if (!counts.saw_link)
+                        {
+                            counts.first_link_offset = static_cast<std::size_t>(line - data);
+                        }
+                        counts.saw_link = true;
                         counts.edges = checked_add(counts.edges, 1, "too many GFA links");
                     }
                 });
@@ -495,6 +509,30 @@ namespace gfa_wide
                 scan.edges = checked_add(scan.edges, count.edges, "too many GFA links");
             }
             return scan;
+        }
+
+        bool segments_precede_links(const std::vector<ChunkCounts> &counts)
+        {
+            std::size_t first_link = std::numeric_limits<std::size_t>::max();
+            std::size_t last_segment = 0;
+            bool saw_segment = false;
+            bool saw_link = false;
+            for (const ChunkCounts &count : counts)
+            {
+                if (count.segment_after_link)
+                    return false;
+                if (count.saw_segment)
+                {
+                    saw_segment = true;
+                    last_segment = std::max(last_segment, count.last_segment_offset);
+                }
+                if (count.saw_link)
+                {
+                    saw_link = true;
+                    first_link = std::min(first_link, count.first_link_offset);
+                }
+            }
+            return !saw_segment || !saw_link || last_segment < first_link;
         }
 
         bool parse_u64(std::string_view token, std::uint64_t &value)
@@ -897,6 +935,9 @@ namespace gfa_wide
                     if (end - line >= 2 && line[0] == 'S' && line[1] == '\t')
                     {
                         const Token name = segment_name(line, end);
+                        counts.saw_segment = true;
+                        if (counts.saw_link)
+                            counts.segment_after_link = true;
                         counts.nodes = checked_add(counts.nodes, 1, "too many GFA segments");
                         counts.name_bytes =
                             checked_add(counts.name_bytes, static_cast<std::uint64_t>(name.size()),
@@ -926,7 +967,7 @@ namespace gfa_wide
                     }
                     else if (end - line >= 2 && line[0] == 'L' && line[1] == '\t')
                     {
-                        (void)link_fields(line, end);
+                        counts.saw_link = true;
                         counts.edges = checked_add(counts.edges, 1, "too many GFA links");
                     }
                 });
@@ -945,6 +986,62 @@ namespace gfa_wide
             if (counts.first_numeric_name == 1)
                 return NodeNameMode::dense_one_based;
             return NodeNameMode::dense_numeric;
+        }
+
+        bool ascii_equal_ci(const char *begin, const char *end, const char *literal)
+        {
+            for (const char *p = begin; p != end; ++p, ++literal)
+            {
+                if (*literal == '\0')
+                    return false;
+                if (std::tolower(static_cast<unsigned char>(*p)) !=
+                    std::tolower(static_cast<unsigned char>(*literal)))
+                {
+                    return false;
+                }
+            }
+            return *literal == '\0';
+        }
+
+        bool haplotype_tags_eligible(const char *p, const char *end)
+        {
+            while (p < end && (*p == '\t' || *p == '\r' || *p == '\n'))
+            {
+                if (*p == '\r' || *p == '\n')
+                    return true;
+                ++p;
+            }
+            while (p < end && *p != '\r' && *p != '\n')
+            {
+                const char *field = p;
+                while (p < end && *p != '\t' && *p != '\r' && *p != '\n')
+                    ++p;
+                const char *field_end = p;
+                if (field_end - field >= 5 && field[0] == 'H' && field[2] == ':' && field[4] == ':')
+                {
+                    const char *value = field + 5;
+                    if (field[1] == 'Q')
+                    {
+                        if (value != field_end && !ascii_equal_ci(value, field_end, "pass"))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (field[1] == 'C')
+                    {
+                        if (ascii_equal_ci(value, field_end, "incomplete") ||
+                            ascii_equal_ci(value, field_end, "partial") ||
+                            ascii_equal_ci(value, field_end, "failed") ||
+                            ascii_equal_ci(value, field_end, "fail"))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if (p < end && *p == '\t')
+                    ++p;
+            }
+            return true;
         }
 
         std::uint64_t path_optional_u64(Token token, const char *what)
@@ -1049,6 +1146,7 @@ namespace gfa_wide
                 }
             }
             path.step_end = graph.haplotype_steps.size();
+            path.eligible = haplotype_tags_eligible(current, end);
             if (path.step_begin == path.step_end)
                 throw std::runtime_error("GFA path has no steps");
             graph.haplotype_paths.push_back(std::move(path));
@@ -1059,6 +1157,8 @@ namespace gfa_wide
         {
             Graph graph;
             graph.nodes = counts.nodes;
+            graph.legacy_node_order_identity =
+                gzip_name_mode(counts) != NodeNameMode::stored && !counts.segment_after_link;
             if (retain_source_metadata)
             {
                 graph.node_bp_lengths.resize(as_size(counts.nodes, "too many GFA segments"), 0);
@@ -1703,6 +1803,7 @@ namespace gfa_wide
 
         Graph graph;
         graph.nodes = node_count;
+        graph.legacy_node_order_identity = dense_numeric && segments_precede_links(counts);
         if (retain_source_metadata)
         {
             graph.node_bp_lengths.resize(as_size(node_count, "too many GFA segments"), 0);
@@ -1836,6 +1937,83 @@ namespace gfa_wide
         }
 
         return graph;
+    }
+
+    template <class ForEachLine>
+    std::vector<std::uint64_t>
+    legacy_first_occurrence_order_from_lines(const Graph &graph, std::uint32_t threads,
+                                             ForEachLine &&for_each_line_in_order)
+    {
+        const std::uint64_t node_count = graph.node_count();
+        const std::uint64_t invalid = std::numeric_limits<std::uint64_t>::max();
+        std::vector<std::uint64_t> wide_to_legacy(as_size(node_count, "too many GFA segments"),
+                                                  invalid);
+        std::vector<std::uint64_t> legacy_to_wide;
+        legacy_to_wide.reserve(as_size(node_count, "too many GFA segments"));
+
+        const std::uint64_t numeric_base =
+            graph.has_numeric_node_names() ? graph.numeric_name_base() : 0;
+        const NameResolver resolver(graph, graph.node_name_mode, numeric_base, threads);
+
+        const auto assign = [&](Token name)
+        {
+            const std::uint64_t wide = resolver.resolve(name);
+            const std::size_t index = as_size(wide, "invalid GFA segment id");
+            if (wide_to_legacy[index] == invalid)
+            {
+                wide_to_legacy[index] = legacy_to_wide.size();
+                legacy_to_wide.push_back(wide);
+            }
+        };
+
+        for_each_line_in_order(
+            [&](const char *line, const char *line_end)
+            {
+                if (line_end - line < 2 || line[1] != '\t')
+                    return;
+                if (line[0] == 'S')
+                {
+                    assign(segment_name(line, line_end));
+                }
+                else if (line[0] == 'L')
+                {
+                    const LinkFields fields = link_fields(line, line_end);
+                    assign(fields.source);
+                    assign(fields.target);
+                }
+            });
+
+        if (legacy_to_wide.size() != as_size(node_count, "too many GFA segments"))
+        {
+            throw std::runtime_error(
+                "GFA legacy first-occurrence scan missed segment declarations");
+        }
+        return legacy_to_wide;
+    }
+
+    std::vector<std::uint64_t> legacy_first_occurrence_order_mmap(const std::string &path,
+                                                                  const Graph &graph,
+                                                                  std::uint32_t threads)
+    {
+        MappedFile file(path);
+        const std::vector<ByteRange> ranges = split_lines(file.data(), file.size());
+        return legacy_first_occurrence_order_from_lines(graph, threads,
+                                                        [&](auto &&observe)
+                                                        {
+                                                            for (const ByteRange range : ranges)
+                                                            {
+                                                                for_each_line(file.data(), range,
+                                                                              observe);
+                                                            }
+                                                        });
+    }
+
+    std::vector<std::uint64_t> legacy_first_occurrence_order_gzip(const std::string &path,
+                                                                  const Graph &graph,
+                                                                  std::uint32_t threads)
+    {
+        return legacy_first_occurrence_order_from_lines(
+            graph, threads, [&](auto &&observe) { for_each_gzip_line(path, threads, observe); });
     }
 
     Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads,

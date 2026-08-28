@@ -2,9 +2,13 @@
 // paths when the input has them.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -15,12 +19,15 @@
 #include <streambuf>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "util/spqri_builder.hpp"
 #include "spqr_tree.h"
+#include "sp_compress.h"
 #include "util/spqr_partition_index.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/index_haplotypes.hpp"
+#include "util/mark_scope.hpp"
 #include "util/spqr_index.hpp"
 #include "util/spqr64_bubbles.hpp"
 #include "util/spqr64_index_reader.hpp"
@@ -32,6 +39,60 @@ namespace spqr_index
 {
     namespace
     {
+
+        namespace spqrv = spqr_partition_index::spqr_view;
+        namespace topov = spqr_partition_index::topology_view;
+
+        bool spqri_create_phase_marks_enabled()
+        {
+            static const bool enabled = []()
+            {
+                const char *value = std::getenv("BF_SPQRI_CREATE_PHASE_MARKS");
+                return value != nullptr && value[0] != '\0' &&
+                       !(value[0] == '0' && value[1] == '\0');
+            }();
+            return enabled;
+        }
+
+        bool env_flag_enabled(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
+        }
+
+        bool spqri_snapshot_only_large_on_enabled()
+        {
+            static const bool enabled = []()
+            { return !env_flag_enabled("BF_SPQRI_DISABLE_SNAPSHOT_ONLY_LARGE_ON"); }();
+            return enabled;
+        }
+
+        bool spqri_keep_legacy_shard_payload()
+        {
+            static const bool keep = []()
+            { return env_flag_enabled("BF_SPQRI_KEEP_LEGACY_SHARD_PAYLOAD"); }();
+            return keep;
+        }
+
+        constexpr std::uint32_t snapshot_only_large_block_edge_threshold = 65536u;
+
+        class OptionalPhaseMemScope
+        {
+          public:
+            explicit OptionalPhaseMemScope(const char *label)
+            {
+                if (spqri_create_phase_marks_enabled())
+                {
+                    scope_ = std::make_unique<mark::Scope>(mark::register_label(label), true);
+                }
+            }
+
+          private:
+            std::unique_ptr<mark::Scope> scope_;
+        };
+
+        using SpqrViewStreamBegin = std::function<void(std::uint64_t)>;
+        using SpqrViewStreamAppend = std::function<void(spqrv::SpqrTreeBlockData &&)>;
 
         struct DraftTreeNode
         {
@@ -54,6 +115,10 @@ namespace spqr_index
             std::vector<std::uint32_t> loose_edges;
             std::vector<DraftTreeNode> tree_nodes;
             std::vector<DraftVirtualEdge> virtual_edges;
+            std::vector<std::uint32_t> input_edges;
+            std::vector<std::uint8_t> input_orientations;
+            std::vector<GraphEdgeRecord> input_local_endpoints;
+            spqrv::SpqrTreeBlockData spqr_view_block;
         };
 
         class VectorBuffer : public std::streambuf
@@ -129,6 +194,142 @@ namespace spqr_index
             std::size_t position_ = 0;
         };
 
+        class RelativeOutputBuffer final : public std::streambuf
+        {
+          public:
+            explicit RelativeOutputBuffer(std::ostream &outer, const char *what)
+                : outer_(outer), what_(what)
+            {
+                const std::streampos position = outer_.tellp();
+                if (position == std::streampos(-1) || position < 0)
+                {
+                    throw std::runtime_error(
+                        std::string("cannot determine payload base while writing ") + what_);
+                }
+                base_ = static_cast<std::uint64_t>(position);
+            }
+
+            void finish() { seek_outer(end_); }
+
+          protected:
+            std::streamsize xsputn(const char *data, std::streamsize size) override
+            {
+                if (size <= 0)
+                    return 0;
+                const std::uint64_t count = static_cast<std::uint64_t>(size);
+                if (position_ > std::numeric_limits<std::uint64_t>::max() - count)
+                {
+                    throw std::overflow_error(
+                        std::string("embedded SPQR payload is too large while writing ") + what_);
+                }
+                seek_outer(position_);
+                outer_.write(data, size);
+                if (!outer_)
+                {
+                    throw std::runtime_error(std::string("cannot write embedded SPQR payload ") +
+                                             what_);
+                }
+                position_ += count;
+                end_ = std::max(end_, position_);
+                return size;
+            }
+
+            int_type overflow(int_type value) override
+            {
+                if (traits_type::eq_int_type(value, traits_type::eof()))
+                {
+                    return traits_type::not_eof(value);
+                }
+                const char byte = traits_type::to_char_type(value);
+                return xsputn(&byte, 1) == 1 ? value : traits_type::eof();
+            }
+
+            int sync() override
+            {
+                outer_.flush();
+                return outer_ ? 0 : -1;
+            }
+
+            pos_type seekoff(off_type offset, std::ios_base::seekdir direction,
+                             std::ios_base::openmode mode) override
+            {
+                if ((mode & std::ios_base::out) == 0)
+                    return pos_type(off_type(-1));
+                std::uint64_t base = 0;
+                if (direction == std::ios_base::cur)
+                {
+                    base = position_;
+                }
+                else if (direction == std::ios_base::end)
+                {
+                    base = end_;
+                }
+                else if (direction != std::ios_base::beg)
+                {
+                    return pos_type(off_type(-1));
+                }
+                std::uint64_t next = 0;
+                if (offset < 0)
+                {
+                    const std::uint64_t magnitude = static_cast<std::uint64_t>(-(offset + 1)) + 1u;
+                    if (magnitude > base)
+                        return pos_type(off_type(-1));
+                    next = base - magnitude;
+                }
+                else
+                {
+                    const std::uint64_t magnitude = static_cast<std::uint64_t>(offset);
+                    if (magnitude > std::numeric_limits<std::uint64_t>::max() - base)
+                    {
+                        return pos_type(off_type(-1));
+                    }
+                    next = base + magnitude;
+                }
+                if (next > end_)
+                    return pos_type(off_type(-1));
+                position_ = next;
+                return pos_type(static_cast<off_type>(position_));
+            }
+
+            pos_type seekpos(pos_type position, std::ios_base::openmode mode) override
+            {
+                if ((mode & std::ios_base::out) == 0 || position < 0)
+                {
+                    return pos_type(off_type(-1));
+                }
+                const std::uint64_t next = static_cast<std::uint64_t>(position);
+                if (next > end_)
+                    return pos_type(off_type(-1));
+                position_ = next;
+                return position;
+            }
+
+          private:
+            void seek_outer(std::uint64_t logical_position)
+            {
+                if (logical_position > std::numeric_limits<std::uint64_t>::max() - base_ ||
+                    base_ + logical_position >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                {
+                    throw std::overflow_error(
+                        std::string("embedded SPQR payload offset is too large while writing ") +
+                        what_);
+                }
+                outer_.seekp(static_cast<std::streamoff>(base_ + logical_position), std::ios::beg);
+                if (!outer_)
+                {
+                    throw std::runtime_error(std::string("cannot seek embedded SPQR payload ") +
+                                             what_);
+                }
+            }
+
+            std::ostream &outer_;
+            const char *what_;
+            std::uint64_t base_ = 0;
+            std::uint64_t position_ = 0;
+            std::uint64_t end_ = 0;
+        };
+
         std::uint32_t checked_u32(std::uint64_t value, const char *what)
         {
             if (value > std::numeric_limits<std::uint32_t>::max())
@@ -171,20 +372,1286 @@ namespace spqr_index
             return value * factor;
         }
 
+        spqrv::SpqrTreeBlockData make_empty_spqr_view_block(std::uint32_t block)
+        {
+            spqrv::SpqrTreeBlockData data;
+            data.block = block;
+            data.root = spqrv::invalid_id;
+            return data;
+        }
+
+        template <class T>
+        void assign_raw_column(std::vector<T> &out, const T *data, std::uint32_t count,
+                               const char *what)
+        {
+            out.clear();
+            if (count == 0)
+                return;
+            if (data == nullptr)
+                throw std::runtime_error(what);
+            out.assign(data, data + count);
+        }
+
+        void build_skeleton_csr(spqrv::SpqrTreeBlockData &data)
+        {
+            const std::uint32_t tree_nodes =
+                checked_u32(data.node_types.size(), "too many SPQRVIEW tree nodes");
+            data.skeleton_csr_ranges.clear();
+            data.skeleton_csr_offsets.clear();
+            data.skeleton_csr_incidences.clear();
+            data.skeleton_csr_ranges.reserve(static_cast<std::size_t>(tree_nodes) + 1u);
+            data.skeleton_csr_ranges.push_back(0u);
+
+            for (std::uint32_t tree_node = 0; tree_node < tree_nodes; ++tree_node)
+            {
+                const std::uint32_t skeleton_node_count = data.skeleton_node_counts[tree_node];
+                const std::uint32_t edge_begin = data.skeleton_offsets[tree_node];
+                const std::uint32_t edge_end = data.skeleton_offsets[tree_node + 1u];
+                if (edge_end < edge_begin || edge_end > data.skeleton_edges.size())
+                {
+                    throw std::runtime_error("invalid SPQRVIEW skeleton edge range");
+                }
+
+                std::vector<std::uint32_t> degree(skeleton_node_count, 0u);
+                const auto add_degree = [&](std::uint32_t skeleton_node)
+                {
+                    if (degree[skeleton_node] == std::numeric_limits<std::uint32_t>::max())
+                    {
+                        throw std::overflow_error("too many SPQRVIEW skeleton CSR incidences");
+                    }
+                    ++degree[skeleton_node];
+                };
+                for (std::uint32_t edge = edge_begin; edge < edge_end; ++edge)
+                {
+                    const auto &skeleton_edge = data.skeleton_edges[edge];
+                    if (skeleton_edge.source >= skeleton_node_count ||
+                        skeleton_edge.target >= skeleton_node_count)
+                    {
+                        throw std::runtime_error("invalid SPQRVIEW skeleton endpoint");
+                    }
+                    add_degree(skeleton_edge.source);
+                    add_degree(skeleton_edge.target);
+                }
+
+                const std::uint32_t range_begin = checked_u32(
+                    data.skeleton_csr_offsets.size(), "too many SPQRVIEW skeleton CSR offsets");
+                if (range_begin != data.skeleton_csr_ranges.back())
+                {
+                    throw std::runtime_error("invalid SPQRVIEW skeleton CSR range state");
+                }
+                std::uint64_t incidence_cursor = data.skeleton_csr_incidences.size();
+                for (std::uint32_t skeleton_node = 0; skeleton_node < skeleton_node_count;
+                     ++skeleton_node)
+                {
+                    data.skeleton_csr_offsets.push_back(
+                        checked_u32(incidence_cursor, "too many SPQRVIEW skeleton CSR incidences"));
+                    incidence_cursor = checked_add(incidence_cursor, degree[skeleton_node],
+                                                   "too many SPQRVIEW skeleton CSR incidences");
+                }
+                data.skeleton_csr_offsets.push_back(
+                    checked_u32(incidence_cursor, "too many SPQRVIEW skeleton CSR incidences"));
+
+                data.skeleton_csr_incidences.resize(
+                    checked_size(incidence_cursor, "too many SPQRVIEW skeleton CSR incidences"));
+                std::vector<std::uint32_t> write_offsets(skeleton_node_count, 0u);
+                for (std::uint32_t skeleton_node = 0; skeleton_node < skeleton_node_count;
+                     ++skeleton_node)
+                {
+                    write_offsets[skeleton_node] =
+                        data.skeleton_csr_offsets[static_cast<std::size_t>(range_begin) +
+                                                  skeleton_node];
+                }
+
+                for (std::uint32_t edge = edge_begin; edge < edge_end; ++edge)
+                {
+                    const auto &skeleton_edge = data.skeleton_edges[edge];
+                    const std::uint32_t local_edge = edge - edge_begin;
+                    data.skeleton_csr_incidences[write_offsets[skeleton_edge.source]++] =
+                        local_edge;
+                    data.skeleton_csr_incidences[write_offsets[skeleton_edge.target]++] =
+                        local_edge;
+                }
+                data.skeleton_csr_ranges.push_back(checked_u32(
+                    data.skeleton_csr_offsets.size(), "too many SPQRVIEW skeleton CSR offsets"));
+            }
+        }
+
+        spqrv::SpqrTreeBlockData make_spqr_view_block_from_tree(std::uint32_t block,
+                                                                std::uint32_t input_edge_count,
+                                                                const SpqrTree *tree,
+                                                                spqrv::SpqrTreeBlockData data = {})
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/spqrview_generic_tree_copy");
+            if (tree == nullptr)
+                return make_empty_spqr_view_block(block);
+
+            std::uint32_t tree_nodes = 0;
+            std::uint32_t root = spqrv::invalid_id;
+            spqr_tree_info(tree, &tree_nodes, &root);
+            if (tree_nodes == 0)
+                return make_empty_spqr_view_block(block);
+            if (tree_nodes == spqrv::invalid_id)
+            {
+                throw std::overflow_error("SPQRVIEW tree has too many nodes");
+            }
+
+            data.skeleton_edges.clear();
+            data.block = block;
+            data.root = root;
+            data.input_edge_count = input_edge_count;
+
+            const std::uint8_t *node_types = spqr_tree_node_types_raw(tree);
+            const std::uint32_t *node_parents = spqr_tree_node_parents_raw(tree);
+            const std::uint32_t *child_offsets = spqr_tree_children_offsets_raw(tree);
+            std::uint32_t children_len = 0;
+            const std::uint32_t *children = spqr_tree_children_raw(tree, &children_len);
+            const std::uint32_t *skeleton_offsets = spqr_tree_skeleton_offsets_raw(tree);
+            std::uint32_t skeleton_edges_len = 0;
+            const SkeletonEdge *skeleton_edges =
+                spqr_tree_skeleton_edges_raw(tree, &skeleton_edges_len);
+            const std::uint32_t *mapping_offsets = nullptr;
+            const std::uint32_t *mappings = nullptr;
+            std::uint32_t mappings_len = 0;
+            spqr_tree_node_mapping_raw(tree, &mapping_offsets, &mappings, &mappings_len);
+            const std::uint32_t *skeleton_node_counts = spqr_tree_skeleton_num_nodes_raw(tree);
+            std::uint32_t edge_owner_len = 0;
+            const std::uint32_t *edge_to_tree_node =
+                spqr_tree_edge_mapping_raw(tree, &edge_owner_len);
+
+            assign_raw_column(data.node_types, node_types, tree_nodes,
+                              "SPQRVIEW node types are missing");
+            assign_raw_column(data.node_parents, node_parents, tree_nodes,
+                              "SPQRVIEW node parents are missing");
+            assign_raw_column(data.skeleton_node_counts, skeleton_node_counts, tree_nodes,
+                              "SPQRVIEW skeleton node counts are missing");
+            assign_raw_column(data.child_offsets, child_offsets, tree_nodes + 1u,
+                              "SPQRVIEW child offsets are missing");
+            assign_raw_column(data.children, children, children_len,
+                              "SPQRVIEW children are missing");
+            assign_raw_column(data.skeleton_offsets, skeleton_offsets, tree_nodes + 1u,
+                              "SPQRVIEW skeleton offsets are missing");
+            assign_raw_column(data.mapping_offsets, mapping_offsets, tree_nodes + 1u,
+                              "SPQRVIEW mapping offsets are missing");
+            assign_raw_column(data.mappings, mappings, mappings_len,
+                              "SPQRVIEW mappings are missing");
+            if (edge_owner_len != input_edge_count)
+            {
+                throw std::runtime_error("SPQRVIEW edge owner map has wrong width");
+            }
+            assign_raw_column(data.edge_to_tree_node, edge_to_tree_node, edge_owner_len,
+                              "SPQRVIEW edge owner map is missing");
+
+            data.skeleton_edges.reserve(skeleton_edges_len);
+            if (skeleton_edges_len != 0 && skeleton_edges == nullptr)
+            {
+                throw std::runtime_error("SPQRVIEW skeleton edges are missing");
+            }
+            for (std::uint32_t edge = 0; edge < skeleton_edges_len; ++edge)
+            {
+                const SkeletonEdge &raw = skeleton_edges[edge];
+                data.skeleton_edges.push_back({raw.src, raw.dst, raw.real_edge, raw.virtual_id,
+                                               raw.twin_tree_node, raw.twin_edge_idx});
+            }
+
+            build_skeleton_csr(data);
+            return data;
+        }
+
+        struct LocalSpCompressHandleDeleter
+        {
+            void operator()(SpCompressHandle *handle) const noexcept
+            {
+                if (handle != nullptr)
+                    sp_compress_free(handle);
+            }
+        };
+
+        std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>
+        make_local_sp_reduction_handle(std::uint32_t node_count,
+                                       const std::vector<GraphEdgeRecord> &input_local_endpoints)
+        {
+            const std::uint32_t edge_count = checked_u32(
+                input_local_endpoints.size(), "too many SPQRVIEW compression input edges");
+            if (node_count < 3 || edge_count < 2)
+                return {};
+
+            std::vector<std::uint8_t> degree(node_count, 0u);
+            std::vector<SpCompressInputEdge> compression_edges;
+            compression_edges.reserve(edge_count);
+            for (std::uint32_t i = 0; i < edge_count; ++i)
+            {
+                const GraphEdgeRecord &endpoint = input_local_endpoints[i];
+                if (endpoint.src >= node_count || endpoint.dst >= node_count)
+                {
+                    throw std::runtime_error("SPQRVIEW compression endpoint is outside its block");
+                }
+                if (degree[endpoint.src] < 255u)
+                    ++degree[endpoint.src];
+                if (degree[endpoint.dst] < 255u)
+                    ++degree[endpoint.dst];
+                compression_edges.push_back(SpCompressInputEdge{endpoint.src, endpoint.dst, i});
+            }
+
+            std::vector<std::uint8_t> contractible(node_count, 0u);
+            for (std::uint32_t node = 0; node < node_count; ++node)
+            {
+                contractible[node] = static_cast<std::uint8_t>(degree[node] == 2u);
+            }
+
+            return std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>(sp_compress_ffi(
+                node_count, compression_edges.empty() ? nullptr : compression_edges.data(),
+                edge_count, edge_count - 1u, contractible.empty() ? nullptr : contractible.data(),
+                node_count, 1));
+        }
+
+        std::uint32_t narrow_spqrview_u64(std::uint64_t value, const char *what)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()))
+            {
+                throw std::overflow_error(what);
+            }
+            return static_cast<std::uint32_t>(value);
+        }
+
+        std::uint32_t narrow_spqrview_invalid_u64(std::uint64_t value, const char *what)
+        {
+            if (value == std::numeric_limits<std::uint64_t>::max() || value == SPQR_INVALID_U64)
+            {
+                return spqrv::invalid_id;
+            }
+            return narrow_spqrview_u64(value, what);
+        }
+
+        void assign_u64_column(std::vector<std::uint32_t> &out, const std::uint64_t *data,
+                               std::uint64_t count, const char *what)
+        {
+            out.clear();
+            if (count == 0)
+                return;
+            if (data == nullptr)
+                throw std::runtime_error(what);
+            out.reserve(checked_size(count, what));
+            for (std::uint64_t i = 0; i < count; ++i)
+            {
+                out.push_back(narrow_spqrview_u64(data[i], what));
+            }
+        }
+
+        void assign_u64_column_with_invalid(std::vector<std::uint32_t> &out,
+                                            const std::uint64_t *data, std::uint64_t count,
+                                            const char *what)
+        {
+            out.clear();
+            if (count == 0)
+                return;
+            if (data == nullptr)
+                throw std::runtime_error(what);
+            out.reserve(checked_size(count, what));
+            for (std::uint64_t i = 0; i < count; ++i)
+            {
+                out.push_back(narrow_spqrview_invalid_u64(data[i], what));
+            }
+        }
+
+        spqrv::SpqrSkeletonEdgeRecord make_spqrview_skeleton_edge64(const SkeletonEdge64 &raw)
+        {
+            spqrv::SpqrSkeletonEdgeRecord out{};
+            out.source = narrow_spqrview_u64(raw.src, "SPQRVIEW core skeleton source");
+            out.target = narrow_spqrview_u64(raw.dst, "SPQRVIEW core skeleton target");
+            out.real_edge =
+                narrow_spqrview_invalid_u64(raw.real_edge, "SPQRVIEW core skeleton real edge");
+            out.virtual_id =
+                narrow_spqrview_invalid_u64(raw.virtual_id, "SPQRVIEW core skeleton virtual id");
+            out.twin_tree_node =
+                narrow_spqrview_invalid_u64(raw.twin_tree_node, "SPQRVIEW core skeleton twin node");
+            out.twin_edge_index =
+                narrow_spqrview_invalid_u64(raw.twin_edge_idx, "SPQRVIEW core skeleton twin edge");
+            return out;
+        }
+
+        spqrv::SpReductionStatsRecord make_sp_reduction_stats(const SpCompressStats64 &stats)
+        {
+            spqrv::SpReductionStatsRecord out{};
+            out.input_nodes =
+                narrow_spqrview_u64(stats.input_nodes, "SPQRVIEW compression input nodes");
+            out.input_edges =
+                narrow_spqrview_u64(stats.input_edges, "SPQRVIEW compression input edges");
+            out.core_nodes =
+                narrow_spqrview_u64(stats.core_nodes, "SPQRVIEW compression core nodes");
+            out.core_edges_count =
+                narrow_spqrview_u64(stats.core_edges_count, "SPQRVIEW compression core edges");
+            out.macro_count =
+                narrow_spqrview_u64(stats.macro_count, "SPQRVIEW compression macro count");
+            out.macro_series =
+                narrow_spqrview_u64(stats.macro_series, "SPQRVIEW compression macro series");
+            out.macro_parallel =
+                narrow_spqrview_u64(stats.macro_parallel, "SPQRVIEW compression macro parallel");
+            out.series_reductions = narrow_spqrview_u64(stats.series_reductions,
+                                                        "SPQRVIEW compression series reductions");
+            out.parallel_reductions = narrow_spqrview_u64(
+                stats.parallel_reductions, "SPQRVIEW compression parallel reductions");
+            out.iterations =
+                narrow_spqrview_u64(stats.iterations, "SPQRVIEW compression iterations");
+            out.fully_sp_reducible = stats.fully_sp_reducible;
+            return out;
+        }
+
+        spqrv::SpReductionStatsRecord make_sp_reduction_stats(const SpCompressStats &stats)
+        {
+            spqrv::SpReductionStatsRecord out{};
+            out.input_nodes = stats.input_nodes;
+            out.input_edges = stats.input_edges;
+            out.core_nodes = stats.core_nodes;
+            out.core_edges_count = stats.core_edges_count;
+            out.macro_count = stats.macro_count;
+            out.macro_series = stats.macro_series;
+            out.macro_parallel = stats.macro_parallel;
+            out.series_reductions = stats.series_reductions;
+            out.parallel_reductions = stats.parallel_reductions;
+            out.iterations = stats.iterations;
+            out.fully_sp_reducible = stats.fully_sp_reducible;
+            return out;
+        }
+
+        void copy_sp_reduction_core_tree(spqrv::SpqrTreeBlockData &data,
+                                         const SpqrTree64 *core_tree)
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/sp_reduction_core_tree_copy64");
+            data.sp_reduction_core_tree_header.clear();
+            data.sp_reduction_core_tree_node_types.clear();
+            data.sp_reduction_core_tree_node_parents.clear();
+            data.sp_reduction_core_tree_child_offsets.clear();
+            data.sp_reduction_core_tree_children.clear();
+            data.sp_reduction_core_tree_skeleton_offsets.clear();
+            data.sp_reduction_core_tree_skeleton_edges.clear();
+            data.sp_reduction_core_tree_mapping_offsets.clear();
+            data.sp_reduction_core_tree_mappings.clear();
+            data.sp_reduction_core_tree_skeleton_node_counts.clear();
+
+            if (core_tree == nullptr)
+                return;
+
+            std::uint64_t node_count64 = 0;
+            std::uint64_t root64 = SPQR_INVALID_U64;
+            spqr_tree_info_u64(core_tree, &node_count64, &root64);
+            if (node_count64 == 0)
+                return;
+            const std::uint32_t node_count =
+                narrow_spqrview_u64(node_count64, "SPQRVIEW compression core tree node count");
+
+            const std::uint8_t *types = spqr_tree_node_types_raw_u64(core_tree);
+            const std::uint64_t *parents = spqr_tree_node_parents_raw_u64(core_tree);
+            const std::uint64_t *child_offsets = spqr_tree_children_offsets_raw_u64(core_tree);
+            std::uint64_t children_len = 0;
+            const std::uint64_t *children = spqr_tree_children_raw_u64(core_tree, &children_len);
+            const std::uint64_t *skeleton_offsets = spqr_tree_skeleton_offsets_raw_u64(core_tree);
+            std::uint64_t skeleton_edges_len = 0;
+            const SkeletonEdge64 *skeleton_edges =
+                spqr_tree_skeleton_edges_raw_u64(core_tree, &skeleton_edges_len);
+            const std::uint64_t *mapping_offsets = nullptr;
+            const std::uint64_t *mappings = nullptr;
+            std::uint64_t mappings_len = 0;
+            spqr_tree_node_mapping_raw_u64(core_tree, &mapping_offsets, &mappings, &mappings_len);
+            const std::uint64_t *skeleton_node_counts =
+                spqr_tree_skeleton_num_nodes_raw_u64(core_tree);
+
+            if (types == nullptr || parents == nullptr || child_offsets == nullptr ||
+                skeleton_offsets == nullptr || mapping_offsets == nullptr ||
+                skeleton_node_counts == nullptr || (children_len != 0 && children == nullptr) ||
+                (skeleton_edges_len != 0 && skeleton_edges == nullptr) ||
+                (mappings_len != 0 && mappings == nullptr))
+            {
+                throw std::runtime_error("SPQRVIEW compression core tree columns are missing");
+            }
+
+            spqrv::SpReductionCoreTreeHeaderRecord header{};
+            header.root = narrow_spqrview_invalid_u64(root64, "SPQRVIEW compression core root");
+            header.node_count = node_count;
+            data.sp_reduction_core_tree_header.push_back(header);
+            data.sp_reduction_core_tree_node_types.assign(types, types + node_count);
+            assign_u64_column_with_invalid(data.sp_reduction_core_tree_node_parents, parents,
+                                           node_count64, "SPQRVIEW compression core parents");
+            assign_u64_column(data.sp_reduction_core_tree_child_offsets, child_offsets,
+                              node_count64 + 1u, "SPQRVIEW compression core child offsets");
+            assign_u64_column(data.sp_reduction_core_tree_children, children, children_len,
+                              "SPQRVIEW compression core children");
+            assign_u64_column(data.sp_reduction_core_tree_skeleton_offsets, skeleton_offsets,
+                              node_count64 + 1u, "SPQRVIEW compression core skeleton offsets");
+            data.sp_reduction_core_tree_skeleton_edges.reserve(
+                checked_size(skeleton_edges_len, "SPQRVIEW compression core skeleton edges"));
+            for (std::uint64_t i = 0; i < skeleton_edges_len; ++i)
+            {
+                data.sp_reduction_core_tree_skeleton_edges.push_back(
+                    make_spqrview_skeleton_edge64(skeleton_edges[checked_size(
+                        i, "SPQRVIEW compression core skeleton edge index")]));
+            }
+            assign_u64_column(data.sp_reduction_core_tree_mapping_offsets, mapping_offsets,
+                              node_count64 + 1u, "SPQRVIEW compression core mapping offsets");
+            assign_u64_column(data.sp_reduction_core_tree_mappings, mappings, mappings_len,
+                              "SPQRVIEW compression core mappings");
+            assign_u64_column(data.sp_reduction_core_tree_skeleton_node_counts,
+                              skeleton_node_counts, node_count64,
+                              "SPQRVIEW compression core skeleton node counts");
+        }
+
+        void copy_sp_reduction_core_tree32(spqrv::SpqrTreeBlockData &data,
+                                           const SpqrTree *core_tree)
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/sp_reduction_core_tree_copy32");
+            data.sp_reduction_core_tree_header.clear();
+            data.sp_reduction_core_tree_node_types.clear();
+            data.sp_reduction_core_tree_node_parents.clear();
+            data.sp_reduction_core_tree_child_offsets.clear();
+            data.sp_reduction_core_tree_children.clear();
+            data.sp_reduction_core_tree_skeleton_offsets.clear();
+            data.sp_reduction_core_tree_skeleton_edges.clear();
+            data.sp_reduction_core_tree_mapping_offsets.clear();
+            data.sp_reduction_core_tree_mappings.clear();
+            data.sp_reduction_core_tree_skeleton_node_counts.clear();
+
+            if (core_tree == nullptr)
+                return;
+
+            std::uint32_t node_count = 0;
+            std::uint32_t root = spqrv::invalid_id;
+            spqr_tree_info(core_tree, &node_count, &root);
+            if (node_count == 0)
+                return;
+
+            const std::uint8_t *types = spqr_tree_node_types_raw(core_tree);
+            const std::uint32_t *parents = spqr_tree_node_parents_raw(core_tree);
+            const std::uint32_t *child_offsets = spqr_tree_children_offsets_raw(core_tree);
+            std::uint32_t children_len = 0;
+            const std::uint32_t *children = spqr_tree_children_raw(core_tree, &children_len);
+            const std::uint32_t *skeleton_offsets = spqr_tree_skeleton_offsets_raw(core_tree);
+            std::uint32_t skeleton_edges_len = 0;
+            const SkeletonEdge *skeleton_edges =
+                spqr_tree_skeleton_edges_raw(core_tree, &skeleton_edges_len);
+            const std::uint32_t *mapping_offsets = nullptr;
+            const std::uint32_t *mappings = nullptr;
+            std::uint32_t mappings_len = 0;
+            spqr_tree_node_mapping_raw(core_tree, &mapping_offsets, &mappings, &mappings_len);
+            const std::uint32_t *skeleton_node_counts = spqr_tree_skeleton_num_nodes_raw(core_tree);
+
+            if (types == nullptr || parents == nullptr || child_offsets == nullptr ||
+                skeleton_offsets == nullptr || mapping_offsets == nullptr ||
+                skeleton_node_counts == nullptr || (children_len != 0 && children == nullptr) ||
+                (skeleton_edges_len != 0 && skeleton_edges == nullptr) ||
+                (mappings_len != 0 && mappings == nullptr))
+            {
+                throw std::runtime_error("SPQRVIEW compression core tree columns are missing");
+            }
+
+            spqrv::SpReductionCoreTreeHeaderRecord header{};
+            header.root = root;
+            header.node_count = node_count;
+            data.sp_reduction_core_tree_header.push_back(header);
+            data.sp_reduction_core_tree_node_types.assign(types, types + node_count);
+            data.sp_reduction_core_tree_node_parents.assign(parents, parents + node_count);
+            data.sp_reduction_core_tree_child_offsets.assign(
+                child_offsets, child_offsets + static_cast<std::size_t>(node_count) + 1u);
+            data.sp_reduction_core_tree_children.assign(children, children + children_len);
+            data.sp_reduction_core_tree_skeleton_offsets.assign(
+                skeleton_offsets, skeleton_offsets + static_cast<std::size_t>(node_count) + 1u);
+            data.sp_reduction_core_tree_skeleton_edges.reserve(skeleton_edges_len);
+            for (std::uint32_t i = 0; i < skeleton_edges_len; ++i)
+            {
+                const SkeletonEdge &edge = skeleton_edges[i];
+                data.sp_reduction_core_tree_skeleton_edges.push_back(
+                    {edge.src, edge.dst, edge.real_edge, edge.virtual_id, edge.twin_tree_node,
+                     edge.twin_edge_idx});
+            }
+            data.sp_reduction_core_tree_mapping_offsets.assign(
+                mapping_offsets, mapping_offsets + static_cast<std::size_t>(node_count) + 1u);
+            data.sp_reduction_core_tree_mappings.assign(mappings, mappings + mappings_len);
+            data.sp_reduction_core_tree_skeleton_node_counts.assign(
+                skeleton_node_counts, skeleton_node_counts + node_count);
+        }
+
+        void clear_sp_reduction_snapshot(spqrv::SpqrTreeBlockData &data)
+        {
+            data.sp_reduction_nodes.clear();
+            data.sp_reduction_children.clear();
+            data.sp_reduction_core_edges.clear();
+            data.sp_reduction_core_nodes.clear();
+            data.sp_reduction_input_endpoints.clear();
+            data.sp_reduction_input_edge_ids.clear();
+            data.sp_reduction_core_node_inv.clear();
+            data.sp_reduction_stats.clear();
+            data.sp_reduction_core_tree_header.clear();
+            data.sp_reduction_core_tree_node_types.clear();
+            data.sp_reduction_core_tree_node_parents.clear();
+            data.sp_reduction_core_tree_child_offsets.clear();
+            data.sp_reduction_core_tree_children.clear();
+            data.sp_reduction_core_tree_skeleton_offsets.clear();
+            data.sp_reduction_core_tree_skeleton_edges.clear();
+            data.sp_reduction_core_tree_mapping_offsets.clear();
+            data.sp_reduction_core_tree_mappings.clear();
+            data.sp_reduction_core_tree_skeleton_node_counts.clear();
+        }
+
+        void clear_static_spqr_tree_columns(spqrv::SpqrTreeBlockData &data)
+        {
+            data.root = spqrv::invalid_id;
+            data.node_types.clear();
+            data.node_parents.clear();
+            data.skeleton_node_counts.clear();
+            data.child_offsets.clear();
+            data.children.clear();
+            data.skeleton_offsets.clear();
+            data.skeleton_edges.clear();
+            data.mapping_offsets.clear();
+            data.mappings.clear();
+            data.skeleton_csr_ranges.clear();
+            data.skeleton_csr_offsets.clear();
+            data.skeleton_csr_incidences.clear();
+            data.edge_to_tree_node.clear();
+        }
+
+        bool add_sp_reduction_snapshot_to_spqr_view(
+            spqrv::SpqrTreeBlockData &data, std::uint32_t node_count,
+            const std::vector<std::uint32_t> &input_edge_ids,
+            const std::vector<GraphEdgeRecord> &input_local_endpoints,
+            const SpCompressHandle *handle)
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/sp_reduction_snapshot_total");
+            const std::uint32_t edge_count =
+                checked_u32(input_edge_ids.size(), "too many SPQRVIEW compression input edges");
+            if (node_count < 3 || edge_count < 2)
+                return false;
+            if (input_local_endpoints.size() != input_edge_ids.size() ||
+                data.input_edge_count != edge_count)
+            {
+                throw std::runtime_error("SPQRVIEW compression input order is inconsistent");
+            }
+
+            if (handle == nullptr || sp_compress_success(handle) == 0)
+                return false;
+
+            const SpCompressTreeView view32 = sp_compress_get_tree(handle);
+            if (view32.macros_len != 0)
+            {
+                const std::uint64_t expected_input_endpoints =
+                    2u * static_cast<std::uint64_t>(edge_count);
+                if ((view32.macros_len != 0 && view32.macros_ptr == nullptr) ||
+                    (view32.children_len != 0 && view32.children_ptr == nullptr) ||
+                    (view32.core_edges_len != 0 && view32.core_edges_ptr == nullptr) ||
+                    (view32.core_nodes_len != 0 && view32.core_nodes_ptr == nullptr))
+                {
+                    throw std::runtime_error("SPQRVIEW compression FFI view is incomplete");
+                }
+
+                data.sp_reduction_nodes.clear();
+                data.sp_reduction_children.clear();
+                data.sp_reduction_core_edges.clear();
+                data.sp_reduction_core_nodes.clear();
+                data.sp_reduction_input_endpoints.clear();
+                data.sp_reduction_input_edge_ids.clear();
+                data.sp_reduction_core_node_inv.clear();
+                data.sp_reduction_stats.clear();
+
+                data.sp_reduction_nodes.reserve(
+                    checked_size(view32.macros_len, "SPQRVIEW compression macro count"));
+                for (std::uint64_t i = 0; i < view32.macros_len; ++i)
+                {
+                    const SpCompressNode &node = view32.macros_ptr[i];
+                    spqrv::SpReductionNodeRecord out{};
+                    out.kind = node.kind;
+                    out.left = node.left;
+                    out.right = node.right;
+                    out.children_offset = node.children_offset;
+                    out.children_count = node.children_count;
+                    data.sp_reduction_nodes.push_back(out);
+                }
+
+                if (view32.children_len != 0)
+                {
+                    data.sp_reduction_children.assign(view32.children_ptr,
+                                                      view32.children_ptr + view32.children_len);
+                }
+
+                data.sp_reduction_core_edges.reserve(
+                    checked_size(view32.core_edges_len, "SPQRVIEW compression core edge count"));
+                for (std::uint64_t i = 0; i < view32.core_edges_len; ++i)
+                {
+                    const SpCompressCoreEdge &edge = view32.core_edges_ptr[i];
+                    spqrv::SpReductionCoreEdgeRecord out{};
+                    out.source = edge.u;
+                    out.target = edge.v;
+                    out.child = edge.child;
+                    data.sp_reduction_core_edges.push_back(out);
+                }
+
+                if (view32.core_nodes_len != 0)
+                {
+                    data.sp_reduction_core_nodes.assign(
+                        view32.core_nodes_ptr, view32.core_nodes_ptr + view32.core_nodes_len);
+                }
+
+                const bool ffi_endpoints_usable =
+                    view32.input_endpoints_ptr != nullptr &&
+                    view32.input_endpoints_len == expected_input_endpoints;
+                data.sp_reduction_input_endpoints.reserve(
+                    checked_size(expected_input_endpoints, "SPQRVIEW compression input endpoints"));
+                if (ffi_endpoints_usable)
+                {
+                    data.sp_reduction_input_endpoints.assign(view32.input_endpoints_ptr,
+                                                             view32.input_endpoints_ptr +
+                                                                 view32.input_endpoints_len);
+                }
+                else
+                {
+                    for (const GraphEdgeRecord &endpoint : input_local_endpoints)
+                    {
+                        data.sp_reduction_input_endpoints.push_back(endpoint.src);
+                        data.sp_reduction_input_endpoints.push_back(endpoint.dst);
+                    }
+                }
+
+                data.sp_reduction_input_edge_ids.assign(input_edge_ids.begin(),
+                                                        input_edge_ids.end());
+
+                std::uint32_t core_inv_len = 0;
+                const std::uint32_t *core_inv = sp_compress_core_node_inv(handle, &core_inv_len);
+                data.sp_reduction_core_node_inv.assign(node_count, spqrv::invalid_id);
+                if (core_inv != nullptr && core_inv_len == node_count)
+                {
+                    data.sp_reduction_core_node_inv.assign(core_inv, core_inv + core_inv_len);
+                }
+                else
+                {
+                    for (std::size_t i = 0; i < data.sp_reduction_core_nodes.size(); ++i)
+                    {
+                        const std::uint32_t node = data.sp_reduction_core_nodes[i];
+                        if (node >= node_count)
+                        {
+                            throw std::runtime_error(
+                                "SPQRVIEW compression core node is outside input");
+                        }
+                        data.sp_reduction_core_node_inv[node] =
+                            checked_u32(i, "SPQRVIEW compression core inverse value");
+                    }
+                }
+
+                auto persisted_stats = make_sp_reduction_stats(view32.stats);
+                persisted_stats.input_nodes = node_count;
+                persisted_stats.input_edges = edge_count;
+                persisted_stats.macro_count = checked_u32(
+                    data.sp_reduction_nodes.size(), "SPQRVIEW compression persisted macro count");
+                persisted_stats.core_nodes =
+                    checked_u32(data.sp_reduction_core_nodes.size(),
+                                "SPQRVIEW compression persisted core node count");
+                persisted_stats.core_edges_count =
+                    checked_u32(data.sp_reduction_core_edges.size(),
+                                "SPQRVIEW compression persisted core edge count");
+                data.sp_reduction_stats.push_back(persisted_stats);
+
+                const SpqrTree *core_tree = sp_compress_get_core_spqr(handle);
+                std::uint32_t core_tree_nodes = 0;
+                std::uint32_t core_tree_root = spqrv::invalid_id;
+                if (core_tree != nullptr)
+                {
+                    spqr_tree_info(core_tree, &core_tree_nodes, &core_tree_root);
+                }
+                if (view32.core_edges_len != 0 && view32.stats.fully_sp_reducible == 0 &&
+                    core_tree_nodes == 0)
+                {
+                    // Nothing is left after the S/P reduction, so keep the normal SPQR tree and do not save the reduction
+                    clear_sp_reduction_snapshot(data);
+                    return false;
+                }
+                if (core_tree == nullptr && view32.core_edges_len != 0 &&
+                    view32.stats.fully_sp_reducible == 0)
+                {
+                    throw std::runtime_error("SPQRVIEW compression core tree is missing");
+                }
+                copy_sp_reduction_core_tree32(data, core_tree);
+                return true;
+            }
+
+            const SpCompressTreeView64 view = sp_compress_get_tree_u64(handle);
+            const std::uint64_t expected_input_endpoints =
+                2u * static_cast<std::uint64_t>(edge_count);
+            if ((view.macros_len != 0 && view.macros_ptr == nullptr) ||
+                (view.children_len != 0 && view.children_ptr == nullptr) ||
+                (view.core_edges_len != 0 && view.core_edges_ptr == nullptr) ||
+                (view.core_nodes_len != 0 && view.core_nodes_ptr == nullptr))
+            {
+                throw std::runtime_error("SPQRVIEW compression FFI view is incomplete");
+            }
+
+            data.sp_reduction_nodes.clear();
+            data.sp_reduction_children.clear();
+            data.sp_reduction_core_edges.clear();
+            data.sp_reduction_core_nodes.clear();
+            data.sp_reduction_input_endpoints.clear();
+            data.sp_reduction_input_edge_ids.clear();
+            data.sp_reduction_core_node_inv.clear();
+            data.sp_reduction_stats.clear();
+
+            data.sp_reduction_nodes.reserve(
+                checked_size(view.macros_len, "SPQRVIEW compression macro count"));
+            for (std::uint64_t i = 0; i < view.macros_len; ++i)
+            {
+                const SpCompressNode64 &node = view.macros_ptr[i];
+                spqrv::SpReductionNodeRecord out{};
+                out.kind = node.kind;
+                out.left = narrow_spqrview_u64(node.left, "SPQRVIEW compression macro left");
+                out.right = narrow_spqrview_u64(node.right, "SPQRVIEW compression macro right");
+                out.children_offset = node.children_offset;
+                out.children_count = node.children_count;
+                data.sp_reduction_nodes.push_back(out);
+            }
+
+            if (view.children_len != 0)
+            {
+                data.sp_reduction_children.assign(view.children_ptr,
+                                                  view.children_ptr + view.children_len);
+            }
+
+            data.sp_reduction_core_edges.reserve(
+                checked_size(view.core_edges_len, "SPQRVIEW compression core edge count"));
+            for (std::uint64_t i = 0; i < view.core_edges_len; ++i)
+            {
+                const SpCompressCoreEdge64 &edge = view.core_edges_ptr[i];
+                spqrv::SpReductionCoreEdgeRecord out{};
+                out.source = narrow_spqrview_u64(edge.u, "SPQRVIEW compression core edge source");
+                out.target = narrow_spqrview_u64(edge.v, "SPQRVIEW compression core edge target");
+                out.child = edge.child;
+                data.sp_reduction_core_edges.push_back(out);
+            }
+
+            assign_u64_column(data.sp_reduction_core_nodes, view.core_nodes_ptr,
+                              view.core_nodes_len, "SPQRVIEW compression core nodes");
+
+            const bool ffi_endpoints_usable = view.input_endpoints_ptr != nullptr &&
+                                              view.input_endpoints_len == expected_input_endpoints;
+            data.sp_reduction_input_endpoints.reserve(
+                checked_size(expected_input_endpoints, "SPQRVIEW compression input endpoints"));
+            if (ffi_endpoints_usable)
+            {
+                for (std::uint64_t i = 0; i < view.input_endpoints_len; ++i)
+                {
+                    data.sp_reduction_input_endpoints.push_back(narrow_spqrview_u64(
+                        view.input_endpoints_ptr[i], "SPQRVIEW compression input endpoint"));
+                }
+            }
+            else
+            {
+                for (const GraphEdgeRecord &endpoint : input_local_endpoints)
+                {
+                    data.sp_reduction_input_endpoints.push_back(endpoint.src);
+                    data.sp_reduction_input_endpoints.push_back(endpoint.dst);
+                }
+            }
+
+            data.sp_reduction_input_edge_ids.assign(input_edge_ids.begin(), input_edge_ids.end());
+
+            std::uint64_t core_inv_len = 0;
+            const std::uint64_t *core_inv = sp_compress_core_node_inv_u64(handle, &core_inv_len);
+            data.sp_reduction_core_node_inv.assign(node_count, spqrv::invalid_id);
+            if (core_inv != nullptr && core_inv_len == node_count)
+            {
+                for (std::uint64_t i = 0; i < core_inv_len; ++i)
+                {
+                    data.sp_reduction_core_node_inv[checked_size(
+                        i, "SPQRVIEW compression core inverse index")] =
+                        narrow_spqrview_invalid_u64(core_inv[i],
+                                                    "SPQRVIEW compression core node inverse");
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < data.sp_reduction_core_nodes.size(); ++i)
+                {
+                    const std::uint32_t node = data.sp_reduction_core_nodes[i];
+                    if (node >= node_count)
+                    {
+                        throw std::runtime_error("SPQRVIEW compression core node is outside input");
+                    }
+                    data.sp_reduction_core_node_inv[node] =
+                        checked_u32(i, "SPQRVIEW compression core inverse value");
+                }
+            }
+
+            auto persisted_stats = make_sp_reduction_stats(view.stats);
+            persisted_stats.input_nodes = node_count;
+            persisted_stats.input_edges = edge_count;
+            persisted_stats.macro_count = checked_u32(data.sp_reduction_nodes.size(),
+                                                      "SPQRVIEW compression persisted macro count");
+            persisted_stats.core_nodes =
+                checked_u32(data.sp_reduction_core_nodes.size(),
+                            "SPQRVIEW compression persisted core node count");
+            persisted_stats.core_edges_count =
+                checked_u32(data.sp_reduction_core_edges.size(),
+                            "SPQRVIEW compression persisted core edge count");
+            data.sp_reduction_stats.push_back(persisted_stats);
+
+            const SpqrTree64 *core_tree = sp_compress_get_core_spqr_u64(handle);
+            std::uint64_t core_tree_nodes = 0;
+            std::uint64_t core_tree_root = spqrv::invalid_u64;
+            if (core_tree != nullptr)
+            {
+                spqr_tree_info_u64(core_tree, &core_tree_nodes, &core_tree_root);
+            }
+            if (view.core_edges_len != 0 && view.stats.fully_sp_reducible == 0 &&
+                core_tree_nodes == 0)
+            {
+                clear_sp_reduction_snapshot(data);
+                return false;
+            }
+            if (core_tree == nullptr && view.core_edges_len != 0 &&
+                view.stats.fully_sp_reducible == 0)
+            {
+                throw std::runtime_error("SPQRVIEW compression core tree is missing");
+            }
+            copy_sp_reduction_core_tree(data, core_tree);
+            return true;
+        }
+
+        void add_spqr_view_section_for_last_shard(spqr_partition_index::Writer &writer,
+                                                  std::uint64_t shard_index,
+                                                  spqrv::SpqrViewData &data)
+        {
+            const auto &shards = writer.shards();
+            if (shards.empty() || shard_index != shards.size() - 1u)
+            {
+                throw std::runtime_error("SPQRVIEW shard binding is out of order");
+            }
+            const auto &shard = shards.back();
+            data.shard_index = shard_index;
+            data.shard_offset = shard.offset;
+            data.shard_size = shard.size;
+            writer.add_section(spqrv::spqr_view_section_type,
+                               [&](std::ostream &out) { spqrv::write_spqr_view(out, data); });
+        }
+
+        void add_topology_view_section_for_last_shard(spqr_partition_index::Writer &writer,
+                                                      std::uint64_t shard_index,
+                                                      topov::TopologyViewData &data)
+        {
+            const auto &shards = writer.shards();
+            if (shards.empty() || shard_index != shards.size() - 1u)
+            {
+                throw std::runtime_error("TOPOLOGY shard binding is out of order");
+            }
+            const auto &shard = shards.back();
+            data.shard_index = shard_index;
+            data.shard_offset = shard.offset;
+            data.shard_size = shard.size;
+            writer.add_section(topov::topology_section_type,
+                               [&](std::ostream &out) { topov::write_topology_view(out, data); });
+        }
+
+        void collect_topology_view_for_spool(topov::TopologyViewData &data,
+                                             topov::SpooledTopologyViewCollector &collector)
+        {
+            // The real index part number is only known at write time, so use 0 for the check until then
+            if (data.shard_index != std::numeric_limits<std::uint64_t>::max())
+            {
+                throw std::runtime_error("TOPOLOGY spool input is already shard-bound");
+            }
+            data.shard_index = 0;
+            topov::validate_topology_view_data(data);
+
+            collector.reset();
+            collector.set_flags(data.flags);
+            for (const auto &value : data.components)
+                collector.append_component(value);
+            for (const auto &value : data.nodes)
+                collector.append_node(value);
+            for (const auto &value : data.edges)
+                collector.append_edge(value);
+            for (const auto value : data.csr_offsets)
+                collector.append_csr_offset(value);
+            for (const auto &value : data.csr_arcs)
+                collector.append_csr_arc(value);
+            for (const auto &value : data.blocks)
+                collector.append_block(value);
+            for (const auto value : data.block_nodes)
+                collector.append_block_node(value);
+            for (const auto value : data.block_node_degree_codes)
+            {
+                collector.append_block_node_degree_code(value);
+            }
+            for (std::size_t index = 0; index < data.block_input_edge_ids.size(); ++index)
+            {
+                collector.append_block_input_edge(data.block_input_edge_ids[index],
+                                                  data.block_input_orientations[index],
+                                                  data.block_input_endpoints[index]);
+            }
+            for (const auto &value : data.cuts)
+                collector.append_cut(value);
+            for (const auto &value : data.cut_incidences)
+            {
+                collector.append_cut_incidence(value);
+            }
+        }
+
+        void add_spooled_topology_view_section_for_last_shard(
+            spqr_partition_index::Writer &writer, std::uint64_t shard_index,
+            topov::SpooledTopologyViewCollector &collector)
+        {
+            const auto &shards = writer.shards();
+            if (shards.empty() || shard_index != shards.size() - 1u)
+            {
+                throw std::runtime_error("TOPOLOGY shard binding is out of order");
+            }
+            const auto &shard = shards.back();
+            collector.set_shard_binding(shard_index, shard.offset, shard.size);
+            writer.add_section(topov::topology_section_type,
+                               [&](std::ostream &out) { collector.write(out); });
+        }
+
+        void append_topology_arc(std::vector<topov::TopologyArcRecord> &arcs,
+                                 std::vector<std::uint64_t> &cursors, std::uint32_t source,
+                                 std::uint32_t neighbor, std::uint32_t edge, std::uint8_t flags)
+        {
+            topov::TopologyArcRecord arc{};
+            arc.neighbor = neighbor;
+            arc.edge = edge;
+            arc.flags = flags;
+            arcs[checked_size(cursors[source]++, "too many TOPOLOGY CSR arcs")] = arc;
+        }
+
+        std::uint8_t topology_source_sign(std::uint8_t orientation) noexcept
+        {
+            return static_cast<std::uint8_t>(orientation & 1u);
+        }
+
+        std::uint8_t topology_target_sign(std::uint8_t orientation) noexcept
+        {
+            return static_cast<std::uint8_t>((orientation & 2u) == 0 ? 1u : 0u);
+        }
+
+        void
+        build_topology_graph_columns(topov::TopologyViewData &data, const gfa_wide::Graph &graph,
+                                     const std::uint64_t *local_to_global, std::uint32_t node_count,
+                                     const std::uint32_t *sources, const std::uint32_t *targets,
+                                     const std::uint8_t *orientations, std::uint32_t edge_count)
+        {
+            data.nodes.assign(node_count, topov::TopologyNodeRecord{});
+            data.edges.clear();
+            data.edges.reserve(edge_count);
+            data.csr_offsets.assign(static_cast<std::size_t>(node_count) + 1u, 0u);
+
+            const std::uint64_t trash_begin = graph.trash_node_begin;
+            if (trash_begin != std::numeric_limits<std::uint64_t>::max())
+            {
+                for (std::uint32_t node = 0; node < node_count; ++node)
+                {
+                    if (local_to_global[node] >= trash_begin)
+                    {
+                        data.nodes[node].flags |= topov::node_trash_flag;
+                    }
+                }
+            }
+
+            std::vector<std::uint8_t> degree_mask(node_count, 0u);
+            for (std::uint32_t edge = 0; edge < edge_count; ++edge)
+            {
+                const std::uint32_t source = sources[edge];
+                const std::uint32_t target = targets[edge];
+                const std::uint8_t orientation = orientations[edge];
+                if (source >= node_count || target >= node_count || orientation > 3u)
+                {
+                    throw std::runtime_error("invalid TOPOLOGY edge column");
+                }
+                degree_mask[source] |=
+                    static_cast<std::uint8_t>(1u << topology_source_sign(orientation));
+                degree_mask[target] |=
+                    static_cast<std::uint8_t>(1u << topology_target_sign(orientation));
+                topov::TopologyEdgeRecord record{};
+                record.source = source;
+                record.target = target;
+                record.source_edge_id = edge;
+                record.orientation = orientation;
+                data.edges.push_back(record);
+                ++data.csr_offsets[static_cast<std::size_t>(source) + 1u];
+                ++data.csr_offsets[static_cast<std::size_t>(target) + 1u];
+            }
+
+            for (std::uint32_t node = 0; node < node_count; ++node)
+            {
+                const bool trash = (data.nodes[node].flags & topov::node_trash_flag) != 0;
+                if (!trash && degree_mask[node] != 3u)
+                {
+                    data.nodes[node].flags |= topov::node_tip_flag;
+                }
+            }
+
+            std::partial_sum(data.csr_offsets.begin(), data.csr_offsets.end(),
+                             data.csr_offsets.begin());
+            data.csr_arcs.resize(
+                checked_size(checked_multiply(edge_count, 2, "too many TOPOLOGY CSR arcs"),
+                             "too many TOPOLOGY CSR arcs"));
+            std::vector<std::uint64_t> cursors = data.csr_offsets;
+            for (std::uint32_t edge = 0; edge < edge_count; ++edge)
+            {
+                const auto &record = data.edges[edge];
+                if (record.source == record.target)
+                {
+                    append_topology_arc(data.csr_arcs, cursors, record.source, record.target, edge,
+                                        topov::arc_self_loop_first_flag);
+                    append_topology_arc(data.csr_arcs, cursors, record.source, record.target, edge,
+                                        topov::arc_self_loop_second_flag);
+                }
+                else
+                {
+                    append_topology_arc(data.csr_arcs, cursors, record.source, record.target, edge,
+                                        0u);
+                    append_topology_arc(data.csr_arcs, cursors, record.target, record.source, edge,
+                                        0u);
+                }
+            }
+        }
+
+        void build_topology_view_from_local_graph(
+            const gfa_wide::Graph &graph, const std::uint64_t *local_to_global,
+            std::uint32_t node_count, const std::uint32_t *sources, const std::uint32_t *targets,
+            const std::uint8_t *orientations, std::uint32_t edge_count, const SpqrBCTreeFFI *bc,
+            const std::vector<BlockDraft> &drafts, topov::TopologyViewData &data)
+        {
+            data = topov::TopologyViewData{};
+            build_topology_graph_columns(data, graph, local_to_global, node_count, sources, targets,
+                                         orientations, edge_count);
+
+            std::uint32_t raw_cut_count = 0;
+            const std::uint32_t *cut_vertices = spqr_bc_cut_vertices(bc, &raw_cut_count);
+            if (raw_cut_count != 0 && cut_vertices == nullptr)
+            {
+                throw std::runtime_error("TOPOLOGY cut vertices are missing");
+            }
+
+            topov::TopologyComponentRecord component{};
+            component.node_begin = 0;
+            component.node_end = node_count;
+            component.edge_begin = 0;
+            component.edge_end = edge_count;
+            component.block_begin = 0;
+            component.block_end = drafts.size();
+            component.cut_begin = 0;
+            component.cut_end = raw_cut_count;
+            data.components.push_back(component);
+
+            std::unordered_map<std::uint32_t, std::uint32_t> cut_index;
+            cut_index.reserve(static_cast<std::size_t>(raw_cut_count) * 2u);
+            std::vector<std::vector<topov::TopologyCutIncidenceRecord>> cut_incidences(
+                raw_cut_count);
+            for (std::uint32_t cut = 0; cut < raw_cut_count; ++cut)
+            {
+                const std::uint32_t node = cut_vertices[cut];
+                if (node >= node_count)
+                {
+                    throw std::runtime_error("TOPOLOGY cut vertex is outside its component");
+                }
+                const auto inserted = cut_index.emplace(node, cut);
+                if (!inserted.second)
+                {
+                    throw std::runtime_error("TOPOLOGY cut vertex is repeated");
+                }
+                data.nodes[node].flags |= topov::node_cut_flag;
+            }
+
+            data.flags |= topov::has_snarl_ready_node_metadata_flag;
+            data.flags |= topov::has_block_node_degree_codes_flag;
+            for (auto &node_record : data.nodes)
+            {
+                node_record.reserved = topov::node_snarl_ready_valid_mask;
+            }
+
+            std::vector<std::vector<std::uint8_t>> block_node_sign_flags(drafts.size());
+            data.blocks.reserve(drafts.size());
+            for (std::uint32_t block_index = 0; block_index < drafts.size(); ++block_index)
+            {
+                const BlockDraft &draft = drafts[block_index];
+                topov::TopologyBlockRecord block{};
+                block.block = block_index;
+                block.component = 0;
+                block.node_begin = data.block_nodes.size();
+                for (std::size_t local = 0; local < draft.nodes.size(); ++local)
+                {
+                    const std::uint32_t node = draft.nodes[local];
+                    if (node >= node_count)
+                    {
+                        throw std::runtime_error("TOPOLOGY block node is outside its component");
+                    }
+                    data.block_nodes.push_back(node);
+                    data.block_node_degree_codes.push_back(0u);
+                    const auto cut = cut_index.find(node);
+                    if (cut != cut_index.end())
+                    {
+                        topov::TopologyCutIncidenceRecord incidence{};
+                        incidence.block = block_index;
+                        incidence.block_local =
+                            checked_u32(local, "too many TOPOLOGY block-local nodes");
+                        cut_incidences[cut->second].push_back(incidence);
+                    }
+                }
+                block.node_end = data.block_nodes.size();
+
+                if (draft.input_edges.size() != draft.input_local_endpoints.size())
+                {
+                    throw std::runtime_error("TOPOLOGY block input order is inconsistent");
+                }
+                block.input_edge_begin = data.block_input_edge_ids.size();
+                const std::uint32_t block_nodes =
+                    checked_u32(draft.nodes.size(), "too many TOPOLOGY block nodes");
+                auto &node_sign_flags = block_node_sign_flags[block_index];
+                node_sign_flags.assign(draft.nodes.size(), 0u);
+                auto increment_block_degree = [&](std::uint32_t local, std::uint8_t sign)
+                {
+                    const std::size_t pos =
+                        checked_size(block.node_begin + local, "TOPOLOGY block degree offset");
+                    std::uint8_t &code = data.block_node_degree_codes[pos];
+                    if (sign == 0u)
+                    {
+                        std::uint8_t plus = topov::decode_block_node_degree_plus(code);
+                        if (plus < topov::block_node_degree_saturated_max)
+                        {
+                            ++plus;
+                        }
+                        code = static_cast<std::uint8_t>(
+                            (code &
+                             static_cast<std::uint8_t>(~topov::block_node_degree_plus_mask)) |
+                            plus);
+                    }
+                    else
+                    {
+                        std::uint8_t minus = topov::decode_block_node_degree_minus(code);
+                        if (minus < topov::block_node_degree_saturated_max)
+                        {
+                            ++minus;
+                        }
+                        code = static_cast<std::uint8_t>(
+                            (code &
+                             static_cast<std::uint8_t>(~topov::block_node_degree_minus_mask)) |
+                            static_cast<std::uint8_t>(minus
+                                                      << topov::block_node_degree_minus_shift));
+                    }
+                };
+                for (std::size_t i = 0; i < draft.input_edges.size(); ++i)
+                {
+                    const std::uint32_t edge = draft.input_edges[i];
+                    if (edge >= edge_count)
+                    {
+                        throw std::runtime_error(
+                            "TOPOLOGY block input edge is outside its component");
+                    }
+                    const GraphEdgeRecord &endpoint = draft.input_local_endpoints[i];
+                    if (endpoint.src >= block_nodes || endpoint.dst >= block_nodes)
+                    {
+                        throw std::runtime_error(
+                            "TOPOLOGY block input endpoint is outside its block");
+                    }
+                    data.block_input_edge_ids.push_back(edge);
+                    const std::uint8_t orientation = orientations[edge];
+                    data.block_input_orientations.push_back(orientation);
+                    const std::uint8_t source_sign = topology_source_sign(orientation);
+                    const std::uint8_t target_sign = topology_target_sign(orientation);
+                    node_sign_flags[endpoint.src] |= static_cast<std::uint8_t>(1u << source_sign);
+                    node_sign_flags[endpoint.dst] |= static_cast<std::uint8_t>(1u << target_sign);
+                    increment_block_degree(endpoint.src, source_sign);
+                    increment_block_degree(endpoint.dst, target_sign);
+                    topov::TopologyEndpointRecord out{};
+                    out.source = endpoint.src;
+                    out.target = endpoint.dst;
+                    data.block_input_endpoints.push_back(out);
+                }
+                block.input_edge_end = data.block_input_edge_ids.size();
+                data.blocks.push_back(block);
+            }
+
+            data.cuts.reserve(raw_cut_count);
+            for (std::uint32_t cut = 0; cut < raw_cut_count; ++cut)
+            {
+                topov::TopologyCutRecord record{};
+                record.node = cut_vertices[cut];
+                record.component = 0;
+                record.incidence_begin = data.cut_incidences.size();
+                data.cut_incidences.insert(data.cut_incidences.end(), cut_incidences[cut].begin(),
+                                           cut_incidences[cut].end());
+                record.incidence_end = data.cut_incidences.size();
+                data.cuts.push_back(record);
+
+                std::uint32_t bad_count = 0;
+                std::uint32_t last_bad_block = topov::invalid_id;
+                for (const auto &incidence : cut_incidences[cut])
+                {
+                    if (incidence.block >= block_node_sign_flags.size())
+                    {
+                        throw std::runtime_error("TOPOLOGY cut incidence block is invalid");
+                    }
+                    const auto &flags = block_node_sign_flags[incidence.block];
+                    if (incidence.block_local >= flags.size())
+                    {
+                        throw std::runtime_error("TOPOLOGY cut incidence local node is invalid");
+                    }
+                    if ((flags[incidence.block_local] & 3u) == 3u)
+                    {
+                        if (bad_count != std::numeric_limits<std::uint32_t>::max())
+                        {
+                            ++bad_count;
+                        }
+                        last_bad_block = incidence.block;
+                    }
+                }
+                std::uint32_t bad_class = 0;
+                std::uint32_t encoded_last_bad = 0;
+                if (bad_count == 1u)
+                {
+                    bad_class = 1u;
+                    if (last_bad_block > topov::node_snarl_ready_last_bad_mask)
+                    {
+                        throw std::runtime_error(
+                            "TOPOLOGY last bad block exceeds packed metadata range");
+                    }
+                    encoded_last_bad = last_bad_block;
+                }
+                else if (bad_count > 1u)
+                {
+                    bad_class = 2u;
+                }
+                data.nodes[record.node].reserved =
+                    topov::node_snarl_ready_valid_mask |
+                    (bad_class << topov::node_snarl_ready_bad_class_shift) | encoded_last_bad;
+            }
+        }
+
         template <class Function>
         void parallel_ranges(std::size_t count, std::uint32_t threads, Function &&function)
         {
             const std::size_t workers =
                 std::max<std::size_t>(1, std::min<std::size_t>(threads, count));
+            std::exception_ptr error;
+            std::mutex error_mutex;
+            util::thread_group pool;
+            pool.reserve(workers);
             const std::size_t base = count / workers;
             const std::size_t extra = count % workers;
-            util::run_workers(workers,
-                              [&](std::size_t worker)
-                              {
-                                  const std::size_t begin = base * worker + std::min(worker, extra);
-                                  const std::size_t end = begin + base + (worker < extra);
-                                  function(begin, end);
-                              });
+            for (std::size_t worker = 0; worker < workers; ++worker)
+            {
+                const std::size_t begin = base * worker + std::min(worker, extra);
+                const std::size_t end = begin + base + (worker < extra);
+                pool.emplace_back(
+                    [&, begin, end]()
+                    {
+                        try
+                        {
+                            function(begin, end);
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            if (!error)
+                                error = std::current_exception();
+                        }
+                    });
+            }
+            for (auto &thread : pool)
+                thread.join();
+            if (error)
+                std::rethrow_exception(error);
         }
 
         struct NodePair
@@ -632,51 +2099,212 @@ namespace spqr_index
 
         BlockDraft build_block(const SpqrBCTreeFFI *bc, std::uint32_t block,
                                const std::uint32_t *component_sources,
-                               const std::uint32_t *component_targets)
+                               const std::uint32_t *component_targets, std::string_view profile,
+                               bool capture_spqr_view, bool skip_legacy_tree_payload)
         {
+            OptionalPhaseMemScope phase_mark("spqri/create/build_block_total");
             std::uint32_t node_count = 0;
             std::uint32_t edge_count = 0;
             const std::uint32_t *nodes = spqr_bc_block_nodes(bc, block, &node_count);
             const std::uint32_t *edges = spqr_bc_block_edges(bc, block, &edge_count);
 
             BlockDraft draft;
+            if (capture_spqr_view)
+            {
+                draft.spqr_view_block = make_empty_spqr_view_block(block);
+            }
             draft.nodes.assign(nodes, nodes + node_count);
+
+            std::vector<std::uint32_t> sources(edge_count);
+            std::vector<std::uint32_t> targets(edge_count);
+            draft.input_edges.reserve(edge_count);
+            draft.input_orientations.reserve(edge_count);
+            draft.input_local_endpoints.reserve(edge_count);
+
+            std::uint32_t max_block_node = 0;
+            for (std::uint32_t i = 0; i < node_count; ++i)
+            {
+                max_block_node = std::max(max_block_node, nodes[i]);
+            }
+            constexpr std::uint32_t invalid_local_node = std::numeric_limits<std::uint32_t>::max();
+            const bool dense_lookup = node_count >= (1u << 20) &&
+                                      max_block_node < std::numeric_limits<std::uint32_t>::max() &&
+                                      static_cast<std::uint64_t>(max_block_node) + 1u <=
+                                          static_cast<std::uint64_t>(node_count) * 2u;
+            if (dense_lookup)
+            {
+                std::vector<std::uint32_t> local(static_cast<std::size_t>(max_block_node) + 1u,
+                                                 invalid_local_node);
+                for (std::uint32_t i = 0; i < node_count; ++i)
+                    local[nodes[i]] = i;
+                for (std::uint32_t i = 0; i < edge_count; ++i)
+                {
+                    const std::uint32_t edge = edges[i];
+                    const std::uint32_t source = component_sources[edge];
+                    const std::uint32_t target = component_targets[edge];
+                    if (source > max_block_node || target > max_block_node ||
+                        local[source] == invalid_local_node || local[target] == invalid_local_node)
+                    {
+                        throw std::runtime_error(
+                            "BC-tree block edge endpoint is outside its block");
+                    }
+                    sources[i] = local[source];
+                    targets[i] = local[target];
+                    draft.input_edges.push_back(edge);
+                    draft.input_orientations.push_back(1u);
+                    draft.input_local_endpoints.push_back(GraphEdgeRecord{sources[i], targets[i]});
+                }
+            }
+            else
+            {
+                std::unordered_map<std::uint32_t, std::uint32_t> local;
+                local.reserve(static_cast<std::size_t>(node_count) * 2);
+                for (std::uint32_t i = 0; i < node_count; ++i)
+                    local.emplace(nodes[i], i);
+                for (std::uint32_t i = 0; i < edge_count; ++i)
+                {
+                    const std::uint32_t edge = edges[i];
+                    sources[i] = local.at(component_sources[edge]);
+                    targets[i] = local.at(component_targets[edge]);
+                    draft.input_edges.push_back(edge);
+                    draft.input_orientations.push_back(1u);
+                    draft.input_local_endpoints.push_back(GraphEdgeRecord{sources[i], targets[i]});
+                }
+            }
+
+            if (draft.input_edges.size() != edge_count ||
+                draft.input_orientations.size() != edge_count ||
+                draft.input_local_endpoints.size() != edge_count)
+            {
+                throw std::runtime_error("BC-tree block input-edge order is incomplete");
+            }
+
             if (node_count < 3 || edge_count < 2)
             {
                 draft.loose_edges.assign(edges, edges + edge_count);
                 return draft;
             }
 
-            std::unordered_map<std::uint32_t, std::uint32_t> local;
-            local.reserve(static_cast<std::size_t>(node_count) * 2);
-            for (std::uint32_t i = 0; i < node_count; ++i)
-                local.emplace(nodes[i], i);
-
-            std::vector<std::uint32_t> sources(edge_count);
-            std::vector<std::uint32_t> targets(edge_count);
-            for (std::uint32_t i = 0; i < edge_count; ++i)
+            const bool use_wide_sp_reduction =
+                capture_spqr_view &&
+                graph_profile_is_raw_or_parallel_subdivided(canonical_graph_profile(profile));
+            std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter> compression_handle;
+            bool use_compression_bridge = false;
+            if (use_wide_sp_reduction)
             {
-                const std::uint32_t edge = edges[i];
-                sources[i] = local.at(component_sources[edge]);
-                targets[i] = local.at(component_targets[edge]);
+                compression_handle =
+                    make_local_sp_reduction_handle(node_count, draft.input_local_endpoints);
+                if (compression_handle)
+                {
+                    draft.spqr_view_block.input_edge_count =
+                        checked_u32(draft.input_edges.size(), "too many SPQRVIEW input edges");
+                    if (add_sp_reduction_snapshot_to_spqr_view(
+                            draft.spqr_view_block, node_count, draft.input_edges,
+                            draft.input_local_endpoints, compression_handle.get()))
+                    {
+                        if (draft.spqr_view_block.sp_reduction_stats.size() != 1u)
+                        {
+                            throw std::runtime_error(
+                                "SPQRVIEW compression snapshot stats are missing");
+                        }
+                        const auto &reduction_stats =
+                            draft.spqr_view_block.sp_reduction_stats.front();
+                        const bool has_residual_header =
+                            !draft.spqr_view_block.sp_reduction_core_tree_header.empty();
+                        const bool residual_core_ready =
+                            has_residual_header &&
+                            draft.spqr_view_block.sp_reduction_core_tree_header.front().root !=
+                                spqrv::invalid_id &&
+                            draft.spqr_view_block.sp_reduction_core_tree_header.front()
+                                    .node_count != 0 &&
+                            draft.spqr_view_block.sp_reduction_core_tree_node_types.size() ==
+                                static_cast<std::size_t>(
+                                    draft.spqr_view_block.sp_reduction_core_tree_header.front()
+                                        .node_count) &&
+                            !draft.spqr_view_block.sp_reduction_core_edges.empty() &&
+                            !draft.spqr_view_block.sp_reduction_core_nodes.empty() &&
+                            draft.spqr_view_block.sp_reduction_core_node_inv.size() ==
+                                draft.spqr_view_block.sp_reduction_core_nodes.size();
+                        use_compression_bridge =
+                            reduction_stats.macro_count != 0 &&
+                            (reduction_stats.fully_sp_reducible != 0 || residual_core_ready);
+                    }
+                }
             }
+
+            const bool snapshot_only_large_block =
+                capture_spqr_view && spqri_snapshot_only_large_on_enabled() &&
+                draft.spqr_view_block.input_edge_count >=
+                    snapshot_only_large_block_edge_threshold &&
+                !draft.spqr_view_block.sp_reduction_stats.empty();
+            if (snapshot_only_large_block && skip_legacy_tree_payload)
+            {
+                clear_static_spqr_tree_columns(draft.spqr_view_block);
+                return draft;
+            }
+
+            if (!use_compression_bridge)
+                compression_handle.reset();
 
             spqr_ffi::GraphPtr graph(
                 spqr_graph_from_arrays(node_count, sources.data(), targets.data(), edge_count));
             if (!graph)
                 throw std::runtime_error("cannot build local SPQR graph");
-            auto result = spqr_ffi::build_spqr(graph.get());
+            OptionalPhaseMemScope spqr_build_mark("spqri/create/spqr_backend_build");
+            const auto build_generic_result = [&]()
+            {
+                return graph_profile_is_parallel_subdivided(profile)
+                           ? spqr_ffi::build_spqr_no_multi_edges(graph.get())
+                           : spqr_ffi::build_spqr(graph.get());
+            };
+            spqr_ffi::SpqrResultPtr result;
+            if (use_compression_bridge)
+            {
+                result.reset(sp_compress_handle_reconstruct_graph_ffi(compression_handle.release(),
+                                                                      graph.get()));
+            }
             if (!result)
             {
+                result = build_generic_result();
+            }
+            if (!result)
+            {
+                draft.spqr_view_block = make_empty_spqr_view_block(block);
                 draft.loose_edges.assign(edges, edges + edge_count);
                 return draft;
             }
 
             const SpqrTree *tree = spqr_result_tree(result.get());
+            if (tree == nullptr)
+            {
+                draft.spqr_view_block = make_empty_spqr_view_block(block);
+                draft.loose_edges.assign(edges, edges + edge_count);
+                return draft;
+            }
             const std::uint32_t tree_count = spqr_tree_len(tree);
+            if (tree_count == 0)
+            {
+                draft.spqr_view_block = make_empty_spqr_view_block(block);
+                draft.loose_edges.assign(edges, edges + edge_count);
+                return draft;
+            }
+            if (capture_spqr_view)
+            {
+                draft.spqr_view_block = make_spqr_view_block_from_tree(
+                    block, checked_u32(draft.input_edges.size(), "too many SPQRVIEW input edges"),
+                    tree, std::move(draft.spqr_view_block));
+                if (spqri_snapshot_only_large_on_enabled() &&
+                    draft.spqr_view_block.input_edge_count >=
+                        snapshot_only_large_block_edge_threshold &&
+                    !draft.spqr_view_block.sp_reduction_stats.empty())
+                {
+                    clear_static_spqr_tree_columns(draft.spqr_view_block);
+                }
+            }
             draft.tree_nodes.resize(tree_count);
             std::vector<std::uint8_t> assigned(edge_count, 0);
 
+            OptionalPhaseMemScope inner_tree_mark("spqri/create/inner_index_tree_draft");
             for (std::uint32_t tree_node = 0; tree_node < tree_count; ++tree_node)
             {
                 auto &out = draft.tree_nodes[tree_node];
@@ -742,10 +2370,288 @@ namespace spqr_index
                 static_cast<std::uint8_t>((source_type << 4u) | target_type));
         }
 
+        void append_compact_tree_node_count(std::vector<std::uint16_t> &counts16,
+                                            std::vector<std::uint32_t> &overflow_nodes,
+                                            std::vector<std::uint32_t> &overflow_values,
+                                            std::uint32_t node, std::uint32_t count)
+        {
+            constexpr std::uint16_t sentinel = std::numeric_limits<std::uint16_t>::max();
+            if (count < sentinel)
+            {
+                counts16.push_back(static_cast<std::uint16_t>(count));
+                return;
+            }
+            counts16.push_back(sentinel);
+            overflow_nodes.push_back(node);
+            overflow_values.push_back(count);
+        }
+
+        void append_block_input_order(IndexedSpqrTree &index, const BlockDraft &draft)
+        {
+            if (draft.input_edges.size() != draft.input_local_endpoints.size() ||
+                draft.input_edges.size() != draft.input_orientations.size())
+            {
+                throw std::runtime_error("SPQR block input-edge order table is inconsistent");
+            }
+            if (index.block_input_edge_offsets.empty())
+            {
+                index.block_input_edge_offsets.push_back(0u);
+            }
+            const auto reserve_extra = [](auto &values, std::size_t extra, const char *what)
+            {
+                if (extra > values.max_size() - values.size())
+                {
+                    throw std::overflow_error(what);
+                }
+                values.reserve(values.size() + extra);
+            };
+            reserve_extra(index.block_input_edges, draft.input_edges.size(),
+                          "too many block input edges");
+            reserve_extra(index.block_input_edge_orientations, draft.input_orientations.size(),
+                          "too many block input-edge orientations");
+            reserve_extra(index.block_input_edge_local_endpoints,
+                          draft.input_local_endpoints.size(),
+                          "too many block input-edge endpoints");
+            index.block_input_edges.insert(index.block_input_edges.end(), draft.input_edges.begin(),
+                                           draft.input_edges.end());
+            index.block_input_edge_orientations.insert(index.block_input_edge_orientations.end(),
+                                                       draft.input_orientations.begin(),
+                                                       draft.input_orientations.end());
+            index.block_input_edge_local_endpoints.insert(
+                index.block_input_edge_local_endpoints.end(), draft.input_local_endpoints.begin(),
+                draft.input_local_endpoints.end());
+            index.block_input_edge_offsets.push_back(
+                checked_u32(index.block_input_edges.size(), "too many block input-edge offsets"));
+        }
+
+        void append_block_slim(IndexedSpqrTree &index, const BlockDraft &draft,
+                               const std::uint32_t *sources, const std::uint32_t *targets,
+                               const std::uint8_t *orientations)
+        {
+            const auto reserve_extra = [](auto &values, std::size_t extra, const char *what)
+            {
+                if (extra > values.max_size() - values.size())
+                {
+                    throw std::overflow_error(what);
+                }
+                values.reserve(values.size() + extra);
+            };
+
+            std::size_t tree_original_nodes_extra = 0;
+            std::size_t tree_real_edges_extra = 0;
+            for (const auto &node : draft.tree_nodes)
+            {
+                if (node.nodes.size() >
+                    std::numeric_limits<std::size_t>::max() - tree_original_nodes_extra)
+                {
+                    throw std::overflow_error("too many tree-node original nodes");
+                }
+                tree_original_nodes_extra += node.nodes.size();
+                if (node.edges.size() >
+                    std::numeric_limits<std::size_t>::max() - tree_real_edges_extra)
+                {
+                    throw std::overflow_error("too many tree-node real edges");
+                }
+                tree_real_edges_extra += node.edges.size();
+            }
+
+            std::vector<std::uint32_t> virtual_offsets(draft.tree_nodes.size() + 1u, 0u);
+            for (const auto &edge : draft.virtual_edges)
+            {
+                if (edge.first >= draft.tree_nodes.size() || edge.second >= draft.tree_nodes.size())
+                {
+                    throw std::runtime_error("SPQR virtual edge endpoint is outside its block");
+                }
+                ++virtual_offsets[static_cast<std::size_t>(edge.first) + 1u];
+                ++virtual_offsets[static_cast<std::size_t>(edge.second) + 1u];
+            }
+            for (std::size_t i = 1; i < virtual_offsets.size(); ++i)
+            {
+                if (virtual_offsets[i] >
+                    std::numeric_limits<std::uint32_t>::max() - virtual_offsets[i - 1])
+                {
+                    throw std::overflow_error("too many tree-node virtual edges");
+                }
+                virtual_offsets[i] += virtual_offsets[i - 1];
+            }
+
+            reserve_extra(index.block_nodes, draft.nodes.size(), "too many block nodes");
+            reserve_extra(index.slim_blocks, 1u, "too many blocks");
+            reserve_extra(index.slim_tree_node_types, draft.tree_nodes.size(),
+                          "too many SPQR tree nodes");
+            reserve_extra(index.compact_tree_node_node_begins, draft.tree_nodes.size(),
+                          "too many tree-node begin records");
+            reserve_extra(index.compact_tree_node_real_edge_begins, draft.tree_nodes.size(),
+                          "too many tree-node real-edge begin records");
+            reserve_extra(index.compact_tree_node_virtual_edge_begins, draft.tree_nodes.size(),
+                          "too many tree-node virtual-edge begin records");
+            reserve_extra(index.compact_tree_node_node_counts16, draft.tree_nodes.size(),
+                          "too many tree-node count records");
+            reserve_extra(index.compact_tree_node_real_edge_counts16, draft.tree_nodes.size(),
+                          "too many tree-node real-edge count records");
+            reserve_extra(index.compact_tree_node_virtual_edge_counts16, draft.tree_nodes.size(),
+                          "too many tree-node virtual-edge count records");
+            reserve_extra(index.tree_node_original_nodes, tree_original_nodes_extra,
+                          "too many tree-node mappings");
+            reserve_extra(index.real_edge_endpoints,
+                          tree_real_edges_extra + draft.loose_edges.size(), "too many real edges");
+            reserve_extra(index.real_edge_type_pairs,
+                          tree_real_edges_extra + draft.loose_edges.size(),
+                          "too many real edge types");
+            reserve_extra(index.slim_virtual_edges, draft.virtual_edges.size(),
+                          "too many virtual edges");
+            reserve_extra(index.tree_node_virtual_edges, draft.virtual_edges.size() * 2u,
+                          "too many tree-node virtual edges");
+
+            index.slim_record_tables = true;
+            index.block_to_tree_nodes_identity = true;
+            index.tree_node_real_edges_identity = true;
+
+            const std::uint32_t block_index =
+                checked_u32(index.slim_blocks.size(), "too many blocks");
+            const std::uint32_t tree_base =
+                checked_u32(index.slim_tree_node_types.size(), "too many SPQR tree nodes");
+            const std::size_t tree_real_begin = index.real_edge_endpoints.size();
+            const std::size_t tree_virtual_begin = index.tree_node_virtual_edges.size();
+
+            SlimBlockRecord block{};
+            block.node_begin = checked_u32(index.block_nodes.size(), "too many block nodes");
+            index.block_nodes.insert(index.block_nodes.end(), draft.nodes.begin(),
+                                     draft.nodes.end());
+            block.node_end = checked_u32(index.block_nodes.size(), "too many block nodes");
+            block.spqr_begin = tree_base;
+
+            const std::size_t virtual_begin = index.tree_node_virtual_edges.size();
+            index.tree_node_virtual_edges.resize(virtual_begin +
+                                                 static_cast<std::size_t>(virtual_offsets.back()));
+
+            for (std::size_t i = 0; i < draft.tree_nodes.size(); ++i)
+            {
+                const auto &node = draft.tree_nodes[i];
+                const std::uint32_t tree_node_index = tree_base + static_cast<std::uint32_t>(i);
+                (void)block_index;
+                index.slim_tree_node_types.push_back(node.type);
+
+                index.compact_tree_node_node_begins.push_back(checked_u32(
+                    index.tree_node_original_nodes.size(), "too many tree-node mappings"));
+                index.tree_node_original_nodes.insert(index.tree_node_original_nodes.end(),
+                                                      node.nodes.begin(), node.nodes.end());
+                append_compact_tree_node_count(
+                    index.compact_tree_node_node_counts16,
+                    index.compact_tree_node_node_count_overflow_nodes,
+                    index.compact_tree_node_node_count_overflow_values, tree_node_index,
+                    checked_u32(node.nodes.size(), "too many tree-node mappings"));
+
+                const std::uint32_t real_begin =
+                    checked_u32(index.real_edge_endpoints.size(), "too many real edges");
+                index.compact_tree_node_real_edge_begins.push_back(real_begin);
+                for (std::uint32_t edge : node.edges)
+                {
+                    append_real_edge(index, edge, sources, targets, orientations);
+                }
+                const std::uint32_t real_count = checked_u32(
+                    index.real_edge_endpoints.size() - real_begin, "too many tree-node real edges");
+                append_compact_tree_node_count(
+                    index.compact_tree_node_real_edge_counts16,
+                    index.compact_tree_node_real_edge_count_overflow_nodes,
+                    index.compact_tree_node_real_edge_count_overflow_values, tree_node_index,
+                    real_count);
+
+                index.compact_tree_node_virtual_edge_begins.push_back(
+                    checked_u32(virtual_begin + static_cast<std::size_t>(virtual_offsets[i]),
+                                "too many tree-node virtual edges"));
+                append_compact_tree_node_count(
+                    index.compact_tree_node_virtual_edge_counts16,
+                    index.compact_tree_node_virtual_edge_count_overflow_nodes,
+                    index.compact_tree_node_virtual_edge_count_overflow_values, tree_node_index,
+                    virtual_offsets[i + 1u] - virtual_offsets[i]);
+            }
+            block.spqr_end =
+                checked_u32(index.slim_tree_node_types.size(), "too many SPQR tree nodes");
+
+            std::vector<std::uint32_t> virtual_cursor = virtual_offsets;
+            for (const auto &edge : draft.virtual_edges)
+            {
+                const std::uint32_t virtual_id =
+                    checked_u32(index.slim_virtual_edges.size(), "too many virtual edges");
+                index.slim_virtual_edges.push_back(SlimVirtualEdgeRecord{
+                    tree_base + edge.first, tree_base + edge.second, edge.pole1, edge.pole2});
+                index.tree_node_virtual_edges[virtual_begin + virtual_cursor[edge.first]++] =
+                    virtual_id;
+                index.tree_node_virtual_edges[virtual_begin + virtual_cursor[edge.second]++] =
+                    virtual_id;
+            }
+
+            block.real_edge_begin =
+                checked_u32(index.real_edge_endpoints.size(), "too many real edges");
+            for (std::uint32_t edge : draft.loose_edges)
+            {
+                append_real_edge(index, edge, sources, targets, orientations);
+            }
+            block.real_edge_end =
+                checked_u32(index.real_edge_endpoints.size(), "too many real edges");
+            block.tree_real_edge_count = checked_u32(index.real_edge_endpoints.size() -
+                                                         tree_real_begin - draft.loose_edges.size(),
+                                                     "too many tree real edges");
+            block.tree_virtual_edge_count =
+                checked_u32(index.tree_node_virtual_edges.size() - tree_virtual_begin,
+                            "too many tree virtual edges");
+            index.slim_blocks.push_back(block);
+            append_block_input_order(index, draft);
+        }
+
         void append_block(IndexedSpqrTree &index, const BlockDraft &draft,
                           const std::uint32_t *sources, const std::uint32_t *targets,
                           const std::uint8_t *orientations)
         {
+            if (index.slim_record_tables)
+            {
+                append_block_slim(index, draft, sources, targets, orientations);
+                return;
+            }
+            const auto reserve_extra = [](auto &values, std::size_t extra, const char *what)
+            {
+                if (extra > values.max_size() - values.size())
+                {
+                    throw std::overflow_error(what);
+                }
+                values.reserve(values.size() + extra);
+            };
+            std::size_t tree_original_nodes_extra = 0;
+            std::size_t tree_real_edges_extra = 0;
+            for (const auto &node : draft.tree_nodes)
+            {
+                if (node.nodes.size() >
+                    std::numeric_limits<std::size_t>::max() - tree_original_nodes_extra)
+                {
+                    throw std::overflow_error("too many tree-node original nodes");
+                }
+                tree_original_nodes_extra += node.nodes.size();
+                if (node.edges.size() >
+                    std::numeric_limits<std::size_t>::max() - tree_real_edges_extra)
+                {
+                    throw std::overflow_error("too many tree-node real edges");
+                }
+                tree_real_edges_extra += node.edges.size();
+            }
+            reserve_extra(index.block_nodes, draft.nodes.size(), "too many block nodes");
+            reserve_extra(index.block_to_tree_nodes, draft.tree_nodes.size(),
+                          "too many block/tree links");
+            reserve_extra(index.tree_nodes, draft.tree_nodes.size(), "too many SPQR tree nodes");
+            reserve_extra(index.tree_node_original_nodes, tree_original_nodes_extra,
+                          "too many tree-node mappings");
+            reserve_extra(index.tree_node_real_edges, tree_real_edges_extra,
+                          "too many tree-node real edges");
+            reserve_extra(index.real_edge_endpoints,
+                          tree_real_edges_extra + draft.loose_edges.size(), "too many real edges");
+            reserve_extra(index.real_edge_type_pairs,
+                          tree_real_edges_extra + draft.loose_edges.size(),
+                          "too many real edge types");
+            reserve_extra(index.virtual_edges, draft.virtual_edges.size(),
+                          "too many virtual edges");
+            reserve_extra(index.tree_node_virtual_edges, draft.virtual_edges.size() * 2u,
+                          "too many tree-node virtual edges");
+
             const std::size_t tree_real_begin = index.tree_node_real_edges.size();
             const std::size_t tree_virtual_begin = index.tree_node_virtual_edges.size();
             BlockRecord block{};
@@ -786,7 +2692,29 @@ namespace spqr_index
             block.spqr_end =
                 checked_u32(index.block_to_tree_nodes.size(), "too many block/tree links");
 
-            std::vector<std::vector<std::uint32_t>> virtual_by_node(draft.tree_nodes.size());
+            std::vector<std::uint32_t> virtual_offsets(draft.tree_nodes.size() + 1u, 0u);
+            for (const auto &edge : draft.virtual_edges)
+            {
+                if (edge.first >= draft.tree_nodes.size() || edge.second >= draft.tree_nodes.size())
+                {
+                    throw std::runtime_error("SPQR virtual edge endpoint is outside its block");
+                }
+                ++virtual_offsets[static_cast<std::size_t>(edge.first) + 1u];
+                ++virtual_offsets[static_cast<std::size_t>(edge.second) + 1u];
+            }
+            for (std::size_t i = 1; i < virtual_offsets.size(); ++i)
+            {
+                if (virtual_offsets[i] >
+                    std::numeric_limits<std::uint32_t>::max() - virtual_offsets[i - 1])
+                {
+                    throw std::overflow_error("too many tree-node virtual edges");
+                }
+                virtual_offsets[i] += virtual_offsets[i - 1];
+            }
+            const std::size_t virtual_begin = index.tree_node_virtual_edges.size();
+            index.tree_node_virtual_edges.resize(virtual_begin +
+                                                 static_cast<std::size_t>(virtual_offsets.back()));
+            std::vector<std::uint32_t> virtual_cursor = virtual_offsets;
             for (const auto &edge : draft.virtual_edges)
             {
                 const std::uint32_t virtual_id =
@@ -797,19 +2725,20 @@ namespace spqr_index
                 record.pole1 = edge.pole1;
                 record.pole2 = edge.pole2;
                 index.virtual_edges.push_back(record);
-                virtual_by_node[edge.first].push_back(virtual_id);
-                virtual_by_node[edge.second].push_back(virtual_id);
+                index.tree_node_virtual_edges[virtual_begin + virtual_cursor[edge.first]++] =
+                    virtual_id;
+                index.tree_node_virtual_edges[virtual_begin + virtual_cursor[edge.second]++] =
+                    virtual_id;
             }
-            for (std::size_t i = 0; i < virtual_by_node.size(); ++i)
+            for (std::size_t i = 0; i < draft.tree_nodes.size(); ++i)
             {
                 auto &node = index.tree_nodes[tree_base + i];
-                node.virtual_edge_begin = checked_u32(index.tree_node_virtual_edges.size(),
-                                                      "too many tree-node virtual edges");
-                index.tree_node_virtual_edges.insert(index.tree_node_virtual_edges.end(),
-                                                     virtual_by_node[i].begin(),
-                                                     virtual_by_node[i].end());
-                node.virtual_edge_end = checked_u32(index.tree_node_virtual_edges.size(),
-                                                    "too many tree-node virtual edges");
+                node.virtual_edge_begin =
+                    checked_u32(virtual_begin + static_cast<std::size_t>(virtual_offsets[i]),
+                                "too many tree-node virtual edges");
+                node.virtual_edge_end =
+                    checked_u32(virtual_begin + static_cast<std::size_t>(virtual_offsets[i + 1u]),
+                                "too many tree-node virtual edges");
             }
 
             block.real_edge_begin =
@@ -826,6 +2755,742 @@ namespace spqr_index
                 checked_u32(index.tree_node_virtual_edges.size() - tree_virtual_begin,
                             "too many tree virtual edges");
             index.blocks.push_back(block);
+        }
+
+        static constexpr std::uint32_t macro_tree_cache_min_edges = 64u;
+
+        struct MacroCacheBuildStats
+        {
+            std::uint64_t candidates = 0;
+            std::uint64_t disabled = 0;
+            std::uint64_t node_lt3 = 0;
+            std::uint64_t edge_lt_min = 0;
+            std::uint64_t compress_fail = 0;
+            std::uint64_t empty_or_endpoint_mismatch = 0;
+            std::uint64_t core_raw_missing = 0;
+            std::uint64_t records = 0;
+            std::uint32_t max_nodes = 0;
+            std::uint32_t max_edges = 0;
+        };
+
+        bool append_macro_tree_cache_for_draft(IndexedSpqrTree &index, std::uint32_t block_index,
+                                               const BlockDraft &draft,
+                                               const std::uint32_t *component_sources,
+                                               const std::uint32_t *component_targets, bool enabled,
+                                               MacroCacheBuildStats *stats)
+        {
+            if (!enabled)
+            {
+                if (stats)
+                    ++stats->disabled;
+                return false;
+            }
+            if (stats)
+                ++stats->candidates;
+            const std::uint32_t node_count =
+                checked_u32(draft.nodes.size(), "macro-cache block node count");
+            if (stats)
+                stats->max_nodes = std::max(stats->max_nodes, node_count);
+            if (node_count < 3)
+            {
+                if (stats)
+                    ++stats->node_lt3;
+                return false;
+            }
+
+            std::vector<std::uint32_t> input_edge_ids;
+            for (const auto &node : draft.tree_nodes)
+            {
+                input_edge_ids.insert(input_edge_ids.end(), node.edges.begin(), node.edges.end());
+            }
+            input_edge_ids.insert(input_edge_ids.end(), draft.loose_edges.begin(),
+                                  draft.loose_edges.end());
+            const std::uint32_t edge_count =
+                checked_u32(input_edge_ids.size(), "macro-cache block edge count");
+            if (stats)
+                stats->max_edges = std::max(stats->max_edges, edge_count);
+            if (edge_count < macro_tree_cache_min_edges)
+            {
+                if (stats)
+                    ++stats->edge_lt_min;
+                return false;
+            }
+            const bool log_large_macro_candidate = edge_count >= 1000000u;
+            if (log_large_macro_candidate)
+            {
+                std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                          << " nodes=" << node_count << " edges=" << edge_count << " begin" << '\n';
+            }
+
+            constexpr std::uint32_t missing = std::numeric_limits<std::uint32_t>::max();
+            std::uint32_t max_node = 0;
+            for (std::uint32_t node : draft.nodes)
+                max_node = std::max(max_node, node);
+
+            std::vector<std::uint32_t> local_dense;
+            std::unordered_map<std::uint32_t, std::uint32_t> local_sparse;
+            const bool use_dense = max_node < std::numeric_limits<std::uint32_t>::max() &&
+                                   static_cast<std::uint64_t>(max_node) + 1u <=
+                                       static_cast<std::uint64_t>(draft.nodes.size()) * 2u;
+            if (use_dense)
+            {
+                local_dense.assign(static_cast<std::size_t>(max_node) + 1u, missing);
+                for (std::uint32_t i = 0; i < node_count; ++i)
+                    local_dense[draft.nodes[i]] = i;
+            }
+            else
+            {
+                local_sparse.reserve(draft.nodes.size() * 2u);
+                for (std::uint32_t i = 0; i < node_count; ++i)
+                    local_sparse.emplace(draft.nodes[i], i);
+            }
+            auto local_of = [&](std::uint32_t component_node) -> std::uint32_t
+            {
+                if (use_dense)
+                {
+                    if (component_node >= local_dense.size() ||
+                        local_dense[component_node] == missing)
+                    {
+                        throw std::runtime_error("macro-cache block endpoint is outside its block");
+                    }
+                    return local_dense[component_node];
+                }
+                auto it = local_sparse.find(component_node);
+                if (it == local_sparse.end())
+                {
+                    throw std::runtime_error("macro-cache block endpoint is outside its block");
+                }
+                return it->second;
+            };
+
+            std::vector<std::uint32_t> sources(edge_count);
+            std::vector<std::uint32_t> targets(edge_count);
+            std::vector<std::uint8_t> degree(node_count, 0u);
+            for (std::uint32_t i = 0; i < edge_count; ++i)
+            {
+                const std::uint32_t edge = input_edge_ids[i];
+                const std::uint32_t u = local_of(component_sources[edge]);
+                const std::uint32_t v = local_of(component_targets[edge]);
+                sources[i] = u;
+                targets[i] = v;
+                if (degree[u] < 255u)
+                    ++degree[u];
+                if (degree[v] < 255u)
+                    ++degree[v];
+            }
+
+            std::vector<std::uint8_t> contractible(node_count, 0u);
+            for (std::uint32_t i = 0; i < node_count; ++i)
+            {
+                contractible[i] = static_cast<std::uint8_t>(degree[i] == 2u);
+            }
+
+            std::vector<SpCompressInputEdge> sp_reduction_edges;
+            sp_reduction_edges.reserve(edge_count);
+            for (std::uint32_t i = 0; i < edge_count; ++i)
+            {
+                sp_reduction_edges.push_back(SpCompressInputEdge{sources[i], targets[i], i});
+            }
+
+            std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter> handle(sp_compress_ffi(
+                node_count, sp_reduction_edges.empty() ? nullptr : sp_reduction_edges.data(),
+                edge_count, edge_count == 0 ? 0u : edge_count - 1u,
+                contractible.empty() ? nullptr : contractible.data(), node_count, 1));
+            if (!handle || sp_compress_success(handle.get()) == 0)
+            {
+                if (stats)
+                    ++stats->compress_fail;
+                if (log_large_macro_candidate)
+                {
+                    std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                              << " compress_fail" << '\n';
+                }
+                return false;
+            }
+
+            SpCompressTreeView view = sp_compress_get_tree(handle.get());
+            const std::uint64_t expected_input_endpoints =
+                2u * static_cast<std::uint64_t>(edge_count);
+            const bool ffi_input_endpoints_usable =
+                view.input_endpoints_ptr != nullptr &&
+                view.input_endpoints_len == expected_input_endpoints;
+            if (view.macros_len == 0)
+            {
+                SpCompressTreeView64 view64 = sp_compress_get_tree_u64(handle.get());
+                if (view64.macros_len == 0)
+                {
+                    if (stats)
+                        ++stats->empty_or_endpoint_mismatch;
+                    if (log_large_macro_candidate)
+                    {
+                        std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                                  << " empty_macro input_endpoints=" << view.input_endpoints_len
+                                  << " wide_macros=" << view64.macros_len
+                                  << " wide_input_endpoints=" << view64.input_endpoints_len
+                                  << " expected=" << expected_input_endpoints << '\n';
+                    }
+                    return false;
+                }
+
+                auto u64_size_wide = [](std::size_t value) -> std::uint64_t
+                { return static_cast<std::uint64_t>(value); };
+                auto narrow_u64 = [](std::uint64_t value, const char *what) -> std::uint32_t
+                {
+                    if (value >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()))
+                    {
+                        throw std::runtime_error(
+                            std::string("SPQRI macro-cache wide value exceeds u32: ") + what);
+                    }
+                    return static_cast<std::uint32_t>(value);
+                };
+                auto narrow_invalid_u64 = [&](std::uint64_t value,
+                                              const char *what) -> std::uint32_t
+                {
+                    if (value == std::numeric_limits<std::uint64_t>::max())
+                        return invalid_id;
+                    return narrow_u64(value, what);
+                };
+
+                const bool ffi64_input_endpoints_usable =
+                    view64.input_endpoints_ptr != nullptr &&
+                    view64.input_endpoints_len == expected_input_endpoints;
+                if (!ffi64_input_endpoints_usable && stats)
+                    ++stats->empty_or_endpoint_mismatch;
+                if (log_large_macro_candidate)
+                {
+                    std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                              << " wide_view macros=" << view64.macros_len
+                              << " input_endpoints=" << view64.input_endpoints_len
+                              << " expected=" << expected_input_endpoints
+                              << " core_edges=" << view64.core_edges_len
+                              << " core_nodes=" << view64.core_nodes_len << " fully_sp="
+                              << static_cast<unsigned>(view64.stats.fully_sp_reducible)
+                              << (ffi64_input_endpoints_usable ? "" : " endpoint_fallback") << '\n';
+                }
+
+                MacroCacheBlockRecord rec{};
+                rec.block = block_index;
+                if (view64.stats.fully_sp_reducible != 0)
+                {
+                    rec.flags |= macro_cache_block_fully_sp_reducible_flag;
+                }
+
+                rec.macro_begin = u64_size_wide(index.macro_cache_nodes.size());
+                for (std::uint64_t i = 0; i < view64.macros_len; ++i)
+                {
+                    const SpCompressNode64 &node = view64.macros_ptr[i];
+                    MacroCacheNodeRecord out{};
+                    out.kind = node.kind;
+                    out.left = narrow_u64(node.left, "macro node left");
+                    out.right = narrow_u64(node.right, "macro node right");
+                    out.children_offset = node.children_offset;
+                    out.children_count = node.children_count;
+                    index.macro_cache_nodes.push_back(out);
+                }
+                rec.macro_end = u64_size_wide(index.macro_cache_nodes.size());
+
+                rec.child_begin = u64_size_wide(index.macro_cache_children.size());
+                if (view64.children_len != 0 && view64.children_ptr != nullptr)
+                {
+                    index.macro_cache_children.insert(index.macro_cache_children.end(),
+                                                      view64.children_ptr,
+                                                      view64.children_ptr + view64.children_len);
+                }
+                rec.child_end = u64_size_wide(index.macro_cache_children.size());
+
+                rec.core_edge_begin = u64_size_wide(index.macro_cache_core_edges.size());
+                if (view64.core_edges_len != 0 && view64.core_edges_ptr != nullptr)
+                {
+                    for (std::uint64_t i = 0; i < view64.core_edges_len; ++i)
+                    {
+                        const SpCompressCoreEdge64 &edge = view64.core_edges_ptr[i];
+                        MacroCacheCoreEdgeRecord out{};
+                        out.u = narrow_u64(edge.u, "macro core edge u");
+                        out.v = narrow_u64(edge.v, "macro core edge v");
+                        out.child = edge.child;
+                        index.macro_cache_core_edges.push_back(out);
+                    }
+                }
+                rec.core_edge_end = u64_size_wide(index.macro_cache_core_edges.size());
+
+                rec.core_node_begin = u64_size_wide(index.macro_cache_core_nodes.size());
+                if (view64.core_nodes_len != 0 && view64.core_nodes_ptr != nullptr)
+                {
+                    index.macro_cache_core_nodes.reserve(
+                        index.macro_cache_core_nodes.size() +
+                        static_cast<std::size_t>(view64.core_nodes_len));
+                    for (std::uint64_t i = 0; i < view64.core_nodes_len; ++i)
+                    {
+                        index.macro_cache_core_nodes.push_back(
+                            narrow_u64(view64.core_nodes_ptr[i], "macro core node"));
+                    }
+                }
+                rec.core_node_end = u64_size_wide(index.macro_cache_core_nodes.size());
+
+                rec.input_endpoint_begin = u64_size_wide(index.macro_cache_input_endpoints.size());
+                index.macro_cache_input_endpoints.reserve(
+                    index.macro_cache_input_endpoints.size() +
+                    static_cast<std::size_t>(expected_input_endpoints));
+                if (ffi64_input_endpoints_usable)
+                {
+                    for (std::uint64_t i = 0; i < view64.input_endpoints_len; ++i)
+                    {
+                        index.macro_cache_input_endpoints.push_back(
+                            narrow_u64(view64.input_endpoints_ptr[i], "macro input endpoint"));
+                    }
+                }
+                else
+                {
+                    for (std::uint32_t i = 0; i < edge_count; ++i)
+                    {
+                        index.macro_cache_input_endpoints.push_back(sp_reduction_edges[i].u);
+                        index.macro_cache_input_endpoints.push_back(sp_reduction_edges[i].v);
+                    }
+                }
+                rec.input_endpoint_end = u64_size_wide(index.macro_cache_input_endpoints.size());
+
+                index.macro_cache_input_edge_ids.insert(index.macro_cache_input_edge_ids.end(),
+                                                        input_edge_ids.begin(),
+                                                        input_edge_ids.end());
+
+                std::uint64_t core_inv_len64 = 0;
+                const std::uint64_t *core_inv64 =
+                    sp_compress_core_node_inv_u64(handle.get(), &core_inv_len64);
+                rec.core_node_inv_begin = u64_size_wide(index.macro_cache_core_node_inv.size());
+                if (core_inv_len64 != 0 && core_inv64 != nullptr)
+                {
+                    index.macro_cache_core_node_inv.reserve(
+                        index.macro_cache_core_node_inv.size() +
+                        static_cast<std::size_t>(core_inv_len64));
+                    for (std::uint64_t i = 0; i < core_inv_len64; ++i)
+                    {
+                        index.macro_cache_core_node_inv.push_back(
+                            narrow_u64(core_inv64[i], "macro core node inverse"));
+                    }
+                }
+                rec.core_node_inv_end = u64_size_wide(index.macro_cache_core_node_inv.size());
+
+                const SpqrTree64 *core_tree64 = sp_compress_get_core_spqr_u64(handle.get());
+                if (core_tree64 != nullptr)
+                {
+                    std::uint64_t core_node_count64 = 0;
+                    std::uint64_t core_root64 = std::numeric_limits<std::uint64_t>::max();
+                    spqr_tree_info_u64(core_tree64, &core_node_count64, &core_root64);
+                    if (core_node_count64 != 0)
+                    {
+                        const std::uint32_t core_node_count =
+                            narrow_u64(core_node_count64, "macro core tree node count");
+                        rec.core_root = narrow_invalid_u64(core_root64, "macro core root");
+                        rec.core_tree_node_count = core_node_count;
+                        const std::uint8_t *types = spqr_tree_node_types_raw_u64(core_tree64);
+                        const std::uint64_t *parents = spqr_tree_node_parents_raw_u64(core_tree64);
+                        const std::uint64_t *child_offsets =
+                            spqr_tree_children_offsets_raw_u64(core_tree64);
+                        std::uint64_t children_len64 = 0;
+                        const std::uint64_t *children =
+                            spqr_tree_children_raw_u64(core_tree64, &children_len64);
+                        const std::uint64_t *skel_offsets =
+                            spqr_tree_skeleton_offsets_raw_u64(core_tree64);
+                        std::uint64_t skel_edges_len64 = 0;
+                        const SkeletonEdge64 *skel_edges =
+                            spqr_tree_skeleton_edges_raw_u64(core_tree64, &skel_edges_len64);
+                        const std::uint64_t *mapping_offsets = nullptr;
+                        const std::uint64_t *mapping = nullptr;
+                        std::uint64_t mapping_len64 = 0;
+                        spqr_tree_node_mapping_raw_u64(core_tree64, &mapping_offsets, &mapping,
+                                                       &mapping_len64);
+                        const std::uint64_t *skel_num_nodes =
+                            spqr_tree_skeleton_num_nodes_raw_u64(core_tree64);
+                        if (!types || !parents || !child_offsets || !skel_offsets ||
+                            !mapping_offsets || !skel_num_nodes ||
+                            (children_len64 != 0 && !children) ||
+                            (skel_edges_len64 != 0 && !skel_edges) ||
+                            (mapping_len64 != 0 && !mapping))
+                        {
+                            if (stats)
+                                ++stats->core_raw_missing;
+                            return false;
+                        }
+
+                        rec.core_tree_node_type_begin =
+                            u64_size_wide(index.macro_cache_core_tree_node_types.size());
+                        index.macro_cache_core_tree_node_types.insert(
+                            index.macro_cache_core_tree_node_types.end(), types,
+                            types + core_node_count);
+                        rec.core_tree_node_type_end =
+                            u64_size_wide(index.macro_cache_core_tree_node_types.size());
+
+                        rec.core_tree_parent_begin =
+                            u64_size_wide(index.macro_cache_core_tree_parents.size());
+                        index.macro_cache_core_tree_parents.reserve(
+                            index.macro_cache_core_tree_parents.size() + core_node_count);
+                        for (std::uint64_t i = 0; i < core_node_count64; ++i)
+                        {
+                            index.macro_cache_core_tree_parents.push_back(
+                                narrow_invalid_u64(parents[i], "macro core parent"));
+                        }
+                        rec.core_tree_parent_end =
+                            u64_size_wide(index.macro_cache_core_tree_parents.size());
+
+                        rec.core_tree_child_offset_begin =
+                            u64_size_wide(index.macro_cache_core_tree_child_offsets.size());
+                        index.macro_cache_core_tree_child_offsets.reserve(
+                            index.macro_cache_core_tree_child_offsets.size() +
+                            static_cast<std::size_t>(core_node_count64) + 1u);
+                        for (std::uint64_t i = 0; i < core_node_count64 + 1u; ++i)
+                        {
+                            index.macro_cache_core_tree_child_offsets.push_back(
+                                narrow_u64(child_offsets[i], "macro core child offset"));
+                        }
+                        rec.core_tree_child_offset_end =
+                            u64_size_wide(index.macro_cache_core_tree_child_offsets.size());
+
+                        rec.core_tree_child_begin =
+                            u64_size_wide(index.macro_cache_core_tree_children.size());
+                        if (children_len64 != 0)
+                        {
+                            index.macro_cache_core_tree_children.reserve(
+                                index.macro_cache_core_tree_children.size() +
+                                static_cast<std::size_t>(children_len64));
+                            for (std::uint64_t i = 0; i < children_len64; ++i)
+                            {
+                                index.macro_cache_core_tree_children.push_back(
+                                    narrow_u64(children[i], "macro core child"));
+                            }
+                        }
+                        rec.core_tree_child_end =
+                            u64_size_wide(index.macro_cache_core_tree_children.size());
+
+                        rec.core_tree_skeleton_offset_begin =
+                            u64_size_wide(index.macro_cache_core_tree_skeleton_offsets.size());
+                        index.macro_cache_core_tree_skeleton_offsets.reserve(
+                            index.macro_cache_core_tree_skeleton_offsets.size() +
+                            static_cast<std::size_t>(core_node_count64) + 1u);
+                        for (std::uint64_t i = 0; i < core_node_count64 + 1u; ++i)
+                        {
+                            index.macro_cache_core_tree_skeleton_offsets.push_back(
+                                narrow_u64(skel_offsets[i], "macro core skeleton offset"));
+                        }
+                        rec.core_tree_skeleton_offset_end =
+                            u64_size_wide(index.macro_cache_core_tree_skeleton_offsets.size());
+
+                        rec.core_tree_skeleton_edge_begin =
+                            u64_size_wide(index.macro_cache_core_tree_skeleton_edges.size());
+                        for (std::uint64_t i = 0; i < skel_edges_len64; ++i)
+                        {
+                            const SkeletonEdge64 &edge = skel_edges[i];
+                            MacroCacheSkeletonEdgeRecord out{};
+                            out.src = narrow_u64(edge.src, "macro skeleton src");
+                            out.dst = narrow_u64(edge.dst, "macro skeleton dst");
+                            out.real_edge =
+                                narrow_invalid_u64(edge.real_edge, "macro skeleton real edge");
+                            out.virtual_id =
+                                narrow_invalid_u64(edge.virtual_id, "macro skeleton virtual id");
+                            out.twin_tree_node =
+                                narrow_invalid_u64(edge.twin_tree_node, "macro skeleton twin node");
+                            out.twin_edge_idx =
+                                narrow_invalid_u64(edge.twin_edge_idx, "macro skeleton twin edge");
+                            index.macro_cache_core_tree_skeleton_edges.push_back(out);
+                        }
+                        rec.core_tree_skeleton_edge_end =
+                            u64_size_wide(index.macro_cache_core_tree_skeleton_edges.size());
+
+                        rec.core_tree_mapping_offset_begin =
+                            u64_size_wide(index.macro_cache_core_tree_mapping_offsets.size());
+                        index.macro_cache_core_tree_mapping_offsets.reserve(
+                            index.macro_cache_core_tree_mapping_offsets.size() +
+                            static_cast<std::size_t>(core_node_count64) + 1u);
+                        for (std::uint64_t i = 0; i < core_node_count64 + 1u; ++i)
+                        {
+                            index.macro_cache_core_tree_mapping_offsets.push_back(
+                                narrow_u64(mapping_offsets[i], "macro core mapping offset"));
+                        }
+                        rec.core_tree_mapping_offset_end =
+                            u64_size_wide(index.macro_cache_core_tree_mapping_offsets.size());
+
+                        rec.core_tree_mapping_begin =
+                            u64_size_wide(index.macro_cache_core_tree_mapping.size());
+                        if (mapping_len64 != 0)
+                        {
+                            index.macro_cache_core_tree_mapping.reserve(
+                                index.macro_cache_core_tree_mapping.size() +
+                                static_cast<std::size_t>(mapping_len64));
+                            for (std::uint64_t i = 0; i < mapping_len64; ++i)
+                            {
+                                index.macro_cache_core_tree_mapping.push_back(
+                                    narrow_u64(mapping[i], "macro core mapping"));
+                            }
+                        }
+                        rec.core_tree_mapping_end =
+                            u64_size_wide(index.macro_cache_core_tree_mapping.size());
+
+                        rec.core_tree_skeleton_num_nodes_begin =
+                            u64_size_wide(index.macro_cache_core_tree_skeleton_num_nodes.size());
+                        index.macro_cache_core_tree_skeleton_num_nodes.reserve(
+                            index.macro_cache_core_tree_skeleton_num_nodes.size() +
+                            core_node_count);
+                        for (std::uint64_t i = 0; i < core_node_count64; ++i)
+                        {
+                            index.macro_cache_core_tree_skeleton_num_nodes.push_back(
+                                narrow_u64(skel_num_nodes[i], "macro core skeleton node count"));
+                        }
+                        rec.core_tree_skeleton_num_nodes_end =
+                            u64_size_wide(index.macro_cache_core_tree_skeleton_num_nodes.size());
+                    }
+                }
+
+                index.macro_cache_blocks.push_back(rec);
+                if (stats)
+                    ++stats->records;
+                if (log_large_macro_candidate)
+                {
+                    std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                              << " stored_wide_downcast" << '\n';
+                }
+                return true;
+            }
+            if (!ffi_input_endpoints_usable)
+            {
+                if (stats)
+                    ++stats->empty_or_endpoint_mismatch;
+                if (log_large_macro_candidate)
+                {
+                    std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                              << " endpoint_fallback macros=" << view.macros_len
+                              << " input_endpoints=" << view.input_endpoints_len
+                              << " expected=" << expected_input_endpoints << '\n';
+                }
+            }
+            if (log_large_macro_candidate)
+            {
+                std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                          << " compressed macros=" << view.macros_len
+                          << " core_edges=" << view.core_edges_len
+                          << " core_nodes=" << view.core_nodes_len << '\n';
+            }
+
+            auto u64_size = [](std::size_t value) -> std::uint64_t
+            { return static_cast<std::uint64_t>(value); };
+
+            MacroCacheBlockRecord rec{};
+            rec.block = block_index;
+            if (view.stats.fully_sp_reducible != 0)
+            {
+                rec.flags |= macro_cache_block_fully_sp_reducible_flag;
+            }
+
+            rec.macro_begin = u64_size(index.macro_cache_nodes.size());
+            for (std::uint64_t i = 0; i < view.macros_len; ++i)
+            {
+                const SpCompressNode &node = view.macros_ptr[i];
+                MacroCacheNodeRecord out{};
+                out.kind = node.kind;
+                out.left = node.left;
+                out.right = node.right;
+                out.children_offset = node.children_offset;
+                out.children_count = node.children_count;
+                index.macro_cache_nodes.push_back(out);
+            }
+            rec.macro_end = u64_size(index.macro_cache_nodes.size());
+
+            rec.child_begin = u64_size(index.macro_cache_children.size());
+            if (view.children_len != 0 && view.children_ptr != nullptr)
+            {
+                index.macro_cache_children.insert(index.macro_cache_children.end(),
+                                                  view.children_ptr,
+                                                  view.children_ptr + view.children_len);
+            }
+            rec.child_end = u64_size(index.macro_cache_children.size());
+
+            rec.core_edge_begin = u64_size(index.macro_cache_core_edges.size());
+            if (view.core_edges_len != 0 && view.core_edges_ptr != nullptr)
+            {
+                for (std::uint64_t i = 0; i < view.core_edges_len; ++i)
+                {
+                    const SpCompressCoreEdge &edge = view.core_edges_ptr[i];
+                    MacroCacheCoreEdgeRecord out{};
+                    out.u = edge.u;
+                    out.v = edge.v;
+                    out.child = edge.child;
+                    index.macro_cache_core_edges.push_back(out);
+                }
+            }
+            rec.core_edge_end = u64_size(index.macro_cache_core_edges.size());
+
+            rec.core_node_begin = u64_size(index.macro_cache_core_nodes.size());
+            if (view.core_nodes_len != 0 && view.core_nodes_ptr != nullptr)
+            {
+                index.macro_cache_core_nodes.insert(index.macro_cache_core_nodes.end(),
+                                                    view.core_nodes_ptr,
+                                                    view.core_nodes_ptr + view.core_nodes_len);
+            }
+            rec.core_node_end = u64_size(index.macro_cache_core_nodes.size());
+
+            rec.input_endpoint_begin = u64_size(index.macro_cache_input_endpoints.size());
+            if (ffi_input_endpoints_usable)
+            {
+                index.macro_cache_input_endpoints.insert(
+                    index.macro_cache_input_endpoints.end(), view.input_endpoints_ptr,
+                    view.input_endpoints_ptr + view.input_endpoints_len);
+            }
+            else
+            {
+                index.macro_cache_input_endpoints.reserve(
+                    index.macro_cache_input_endpoints.size() +
+                    static_cast<std::size_t>(expected_input_endpoints));
+                for (std::uint32_t i = 0; i < edge_count; ++i)
+                {
+                    index.macro_cache_input_endpoints.push_back(sp_reduction_edges[i].u);
+                    index.macro_cache_input_endpoints.push_back(sp_reduction_edges[i].v);
+                }
+            }
+            rec.input_endpoint_end = u64_size(index.macro_cache_input_endpoints.size());
+
+            index.macro_cache_input_edge_ids.insert(index.macro_cache_input_edge_ids.end(),
+                                                    input_edge_ids.begin(), input_edge_ids.end());
+
+            std::uint32_t core_inv_len = 0;
+            const std::uint32_t *core_inv = sp_compress_core_node_inv(handle.get(), &core_inv_len);
+            rec.core_node_inv_begin = u64_size(index.macro_cache_core_node_inv.size());
+            if (core_inv_len != 0 && core_inv != nullptr)
+            {
+                index.macro_cache_core_node_inv.insert(index.macro_cache_core_node_inv.end(),
+                                                       core_inv, core_inv + core_inv_len);
+            }
+            rec.core_node_inv_end = u64_size(index.macro_cache_core_node_inv.size());
+
+            const SpqrTree *core_tree = sp_compress_get_core_spqr(handle.get());
+            if (core_tree != nullptr)
+            {
+                std::uint32_t core_node_count = 0;
+                std::uint32_t core_root = invalid_id;
+                spqr_tree_info(core_tree, &core_node_count, &core_root);
+                if (core_node_count != 0)
+                {
+                    rec.core_root = core_root;
+                    rec.core_tree_node_count = core_node_count;
+                    const std::uint8_t *types = spqr_tree_node_types_raw(core_tree);
+                    const std::uint32_t *parents = spqr_tree_node_parents_raw(core_tree);
+                    const std::uint32_t *child_offsets = spqr_tree_children_offsets_raw(core_tree);
+                    std::uint32_t children_len = 0;
+                    const std::uint32_t *children =
+                        spqr_tree_children_raw(core_tree, &children_len);
+                    const std::uint32_t *skel_offsets = spqr_tree_skeleton_offsets_raw(core_tree);
+                    std::uint32_t skel_edges_len = 0;
+                    const SkeletonEdge *skel_edges =
+                        spqr_tree_skeleton_edges_raw(core_tree, &skel_edges_len);
+                    const std::uint32_t *mapping_offsets = nullptr;
+                    const std::uint32_t *mapping = nullptr;
+                    std::uint32_t mapping_len = 0;
+                    spqr_tree_node_mapping_raw(core_tree, &mapping_offsets, &mapping, &mapping_len);
+                    const std::uint32_t *skel_num_nodes =
+                        spqr_tree_skeleton_num_nodes_raw(core_tree);
+                    if (!types || !parents || !child_offsets || !skel_offsets || !mapping_offsets ||
+                        !skel_num_nodes || (children_len != 0 && !children) ||
+                        (skel_edges_len != 0 && !skel_edges) || (mapping_len != 0 && !mapping))
+                    {
+                        if (stats)
+                            ++stats->core_raw_missing;
+                        return false;
+                    }
+
+                    rec.core_tree_node_type_begin =
+                        u64_size(index.macro_cache_core_tree_node_types.size());
+                    index.macro_cache_core_tree_node_types.insert(
+                        index.macro_cache_core_tree_node_types.end(), types,
+                        types + core_node_count);
+                    rec.core_tree_node_type_end =
+                        u64_size(index.macro_cache_core_tree_node_types.size());
+
+                    rec.core_tree_parent_begin =
+                        u64_size(index.macro_cache_core_tree_parents.size());
+                    index.macro_cache_core_tree_parents.insert(
+                        index.macro_cache_core_tree_parents.end(), parents,
+                        parents + core_node_count);
+                    rec.core_tree_parent_end = u64_size(index.macro_cache_core_tree_parents.size());
+
+                    rec.core_tree_child_offset_begin =
+                        u64_size(index.macro_cache_core_tree_child_offsets.size());
+                    index.macro_cache_core_tree_child_offsets.insert(
+                        index.macro_cache_core_tree_child_offsets.end(), child_offsets,
+                        child_offsets + static_cast<std::size_t>(core_node_count) + 1u);
+                    rec.core_tree_child_offset_end =
+                        u64_size(index.macro_cache_core_tree_child_offsets.size());
+
+                    rec.core_tree_child_begin =
+                        u64_size(index.macro_cache_core_tree_children.size());
+                    if (children_len != 0)
+                    {
+                        index.macro_cache_core_tree_children.insert(
+                            index.macro_cache_core_tree_children.end(), children,
+                            children + children_len);
+                    }
+                    rec.core_tree_child_end = u64_size(index.macro_cache_core_tree_children.size());
+
+                    rec.core_tree_skeleton_offset_begin =
+                        u64_size(index.macro_cache_core_tree_skeleton_offsets.size());
+                    index.macro_cache_core_tree_skeleton_offsets.insert(
+                        index.macro_cache_core_tree_skeleton_offsets.end(), skel_offsets,
+                        skel_offsets + static_cast<std::size_t>(core_node_count) + 1u);
+                    rec.core_tree_skeleton_offset_end =
+                        u64_size(index.macro_cache_core_tree_skeleton_offsets.size());
+
+                    rec.core_tree_skeleton_edge_begin =
+                        u64_size(index.macro_cache_core_tree_skeleton_edges.size());
+                    for (std::uint32_t i = 0; i < skel_edges_len; ++i)
+                    {
+                        const SkeletonEdge &edge = skel_edges[i];
+                        MacroCacheSkeletonEdgeRecord out{};
+                        out.src = edge.src;
+                        out.dst = edge.dst;
+                        out.real_edge = edge.real_edge;
+                        out.virtual_id = edge.virtual_id;
+                        out.twin_tree_node = edge.twin_tree_node;
+                        out.twin_edge_idx = edge.twin_edge_idx;
+                        index.macro_cache_core_tree_skeleton_edges.push_back(out);
+                    }
+                    rec.core_tree_skeleton_edge_end =
+                        u64_size(index.macro_cache_core_tree_skeleton_edges.size());
+
+                    rec.core_tree_mapping_offset_begin =
+                        u64_size(index.macro_cache_core_tree_mapping_offsets.size());
+                    index.macro_cache_core_tree_mapping_offsets.insert(
+                        index.macro_cache_core_tree_mapping_offsets.end(), mapping_offsets,
+                        mapping_offsets + static_cast<std::size_t>(core_node_count) + 1u);
+                    rec.core_tree_mapping_offset_end =
+                        u64_size(index.macro_cache_core_tree_mapping_offsets.size());
+
+                    rec.core_tree_mapping_begin =
+                        u64_size(index.macro_cache_core_tree_mapping.size());
+                    if (mapping_len != 0)
+                    {
+                        index.macro_cache_core_tree_mapping.insert(
+                            index.macro_cache_core_tree_mapping.end(), mapping,
+                            mapping + mapping_len);
+                    }
+                    rec.core_tree_mapping_end =
+                        u64_size(index.macro_cache_core_tree_mapping.size());
+
+                    rec.core_tree_skeleton_num_nodes_begin =
+                        u64_size(index.macro_cache_core_tree_skeleton_num_nodes.size());
+                    index.macro_cache_core_tree_skeleton_num_nodes.insert(
+                        index.macro_cache_core_tree_skeleton_num_nodes.end(), skel_num_nodes,
+                        skel_num_nodes + core_node_count);
+                    rec.core_tree_skeleton_num_nodes_end =
+                        u64_size(index.macro_cache_core_tree_skeleton_num_nodes.size());
+                }
+            }
+
+            index.macro_cache_blocks.push_back(rec);
+            if (stats)
+                ++stats->records;
+            if (log_large_macro_candidate)
+            {
+                std::cerr << "[spqri] macro-cache large candidate block=" << block_index
+                          << " stored" << '\n';
+            }
+            return true;
         }
 
     }
@@ -869,7 +3534,12 @@ namespace spqr_index
                       std::uint32_t node_count, const std::uint32_t *sources,
                       const std::uint32_t *targets, const std::uint8_t *orientations,
                       std::uint32_t edge_count, std::uint32_t threads, std::string_view profile,
-                      std::uint64_t *output_block_count)
+                      bool macro_tree_cache, std::uint64_t *output_block_count,
+                      spqrv::SpqrViewData *spqr_view_out = nullptr,
+                      topov::TopologyViewData *topology_view_out = nullptr,
+                      topov::SpooledTopologyViewCollector *topology_spool_out = nullptr,
+                      const SpqrViewStreamBegin *spqr_view_stream_begin = nullptr,
+                      const SpqrViewStreamAppend *spqr_view_stream_append = nullptr)
     {
         if ((node_count != 0 && local_to_global == nullptr) ||
             (edge_count != 0 &&
@@ -877,11 +3547,30 @@ namespace spqr_index
         {
             throw std::invalid_argument("invalid local SPQR graph");
         }
+        const bool stream_spqr_view =
+            spqr_view_stream_begin != nullptr || spqr_view_stream_append != nullptr;
+        const bool skip_legacy_index_payload = stream_spqr_view &&
+                                               spqri_snapshot_only_large_on_enabled() &&
+                                               !spqri_keep_legacy_shard_payload();
+        if ((spqr_view_stream_begin == nullptr) != (spqr_view_stream_append == nullptr))
+        {
+            throw std::invalid_argument("incomplete SPQRVIEW stream callbacks");
+        }
+        if (stream_spqr_view && spqr_view_out != nullptr)
+        {
+            throw std::invalid_argument("SPQRVIEW cannot be buffered and streamed together");
+        }
+
+        if (topology_view_out != nullptr && topology_spool_out != nullptr)
+        {
+            throw std::invalid_argument("TOPOLOGY cannot be buffered and spooled together");
+        }
 
         spqr_ffi::GraphPtr component_graph(
             spqr_graph_from_arrays(node_count, sources, targets, edge_count));
         if (!component_graph)
             throw std::runtime_error("cannot build component graph");
+        OptionalPhaseMemScope bc_mark("spqri/create/component_bc_tree_build");
         auto bc = spqr_ffi::build_bc_tree(component_graph.get());
         if (!bc)
             throw std::runtime_error("cannot build component BC-tree");
@@ -889,44 +3578,125 @@ namespace spqr_index
         const std::uint32_t block_count = spqr_bc_num_blocks(bc.get());
         if (output_block_count != nullptr)
             *output_block_count = block_count;
+        if (spqr_view_stream_begin != nullptr)
+        {
+            (*spqr_view_stream_begin)(block_count);
+        }
         std::vector<BlockDraft> drafts(block_count);
         const std::size_t workers =
             std::max<std::size_t>(1, std::min<std::size_t>(threads, block_count));
-        std::atomic<std::uint32_t> next{0};
-        std::exception_ptr error;
-        std::mutex error_mutex;
-        util::thread_group pool;
-        pool.reserve(workers);
-        for (std::size_t worker = 0; worker < workers; ++worker)
+        bool spqr_view_stream_written_inline = false;
+        if (skip_legacy_index_payload && spqr_view_stream_append != nullptr && workers == 1u)
         {
-            pool.emplace_back(
-                [&]()
-                {
-                    try
-                    {
-                        while (true)
-                        {
-                            const std::uint32_t block = next.fetch_add(1);
-                            if (block >= block_count)
-                                break;
-                            drafts[block] = build_block(bc.get(), block, sources, targets);
-                        }
-                    }
-                    catch (...)
-                    {
-                        std::lock_guard<std::mutex> lock(error_mutex);
-                        if (!error)
-                            error = std::current_exception();
-                        next.store(block_count);
-                    }
-                });
+            OptionalPhaseMemScope all_drafts_mark(
+                "spqri/create/build_all_block_drafts_streaming_spqrview");
+            for (std::uint32_t block = 0; block < block_count; ++block)
+            {
+                drafts[block] = build_block(bc.get(), block, sources, targets, profile,
+                                            spqr_view_out != nullptr || stream_spqr_view,
+                                            skip_legacy_index_payload);
+                (*spqr_view_stream_append)(std::move(drafts[block].spqr_view_block));
+                drafts[block].spqr_view_block = spqrv::SpqrTreeBlockData{};
+            }
+            spqr_view_stream_written_inline = true;
         }
-        for (auto &worker : pool)
-            worker.join();
-        if (error)
-            std::rethrow_exception(error);
+        else
+        {
+            std::atomic<std::uint32_t> next{0};
+            std::exception_ptr error;
+            std::mutex error_mutex;
+            {
+                OptionalPhaseMemScope all_drafts_mark("spqri/create/build_all_block_drafts");
+                util::thread_group pool;
+                pool.reserve(workers);
+                for (std::size_t worker = 0; worker < workers; ++worker)
+                {
+                    pool.emplace_back(
+                        [&]()
+                        {
+                            try
+                            {
+                                while (true)
+                                {
+                                    const std::uint32_t block = next.fetch_add(1);
+                                    if (block >= block_count)
+                                        break;
+                                    drafts[block] =
+                                        build_block(bc.get(), block, sources, targets, profile,
+                                                    spqr_view_out != nullptr || stream_spqr_view,
+                                                    skip_legacy_index_payload);
+                                }
+                            }
+                            catch (...)
+                            {
+                                std::lock_guard<std::mutex> lock(error_mutex);
+                                if (!error)
+                                    error = std::current_exception();
+                                next.store(block_count);
+                            }
+                        });
+                }
+                for (auto &worker : pool)
+                    worker.join();
+            }
+            if (error)
+                std::rethrow_exception(error);
+        }
+
+        // write and free the SPQR blocks now, before the big topology columns
+        if (spqr_view_stream_append != nullptr && !spqr_view_stream_written_inline)
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/write_spqrview_stream_blocks");
+            for (std::uint32_t block = 0; block < block_count; ++block)
+            {
+                (*spqr_view_stream_append)(std::move(drafts[block].spqr_view_block));
+                drafts[block].spqr_view_block = spqrv::SpqrTreeBlockData{};
+            }
+        }
+
+        topov::TopologyViewData topology_view;
+        if (topology_view_out != nullptr || topology_spool_out != nullptr)
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/build_topology_view");
+            build_topology_view_from_local_graph(graph, local_to_global, node_count, sources,
+                                                 targets, orientations, edge_count, bc.get(),
+                                                 drafts, topology_view);
+        }
+
+        if (topology_spool_out != nullptr)
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/spool_topology_view");
+            collect_topology_view_for_spool(topology_view, *topology_spool_out);
+            topology_view = topov::TopologyViewData{};
+        }
+
+        if (skip_legacy_index_payload)
+        {
+            if (topology_view_out != nullptr)
+            {
+                *topology_view_out = std::move(topology_view);
+            }
+            bc.reset();
+            component_graph.reset();
+            drafts.clear();
+            auto index = std::make_unique<IndexedSpqrTree>();
+            index->slim_record_tables = true;
+            index->block_to_tree_nodes_identity = true;
+            index->tree_node_real_edges_identity = true;
+            index->format_version = "v0.4";
+            index->format_url = "https://github.com/sebschmi/SPQR-tree-file-format";
+            index->graph_view = canonical_graph_profile(profile);
+            index->compact_graph_node_count = node_count;
+            return index;
+        }
+
+        bc.reset();
+        component_graph.reset();
 
         auto index = std::make_unique<IndexedSpqrTree>();
+        index->slim_record_tables = true;
+        index->block_to_tree_nodes_identity = true;
+        index->tree_node_real_edges_identity = true;
         index->format_version = "v0.4";
         index->format_url = "https://github.com/sebschmi/SPQR-tree-file-format";
         index->graph_view = canonical_graph_profile(profile);
@@ -986,19 +3756,67 @@ namespace spqr_index
         std::iota(index->component_nodes.begin(), index->component_nodes.end(), 0u);
         index->components.push_back(component_record);
 
-        for (const auto &draft : drafts)
+        const bool write_macro_cache =
+            macro_tree_cache && graph_profile_is_raw_or_parallel_subdivided(index->graph_view);
+        MacroCacheBuildStats macro_cache_stats;
+        spqrv::SpqrViewData spqr_view;
+        if (spqr_view_out != nullptr)
         {
-            append_block(*index, draft, sources, targets, orientations);
+            spqr_view.tree_blocks.reserve(block_count);
+        }
+        {
+            OptionalPhaseMemScope phase_mark("spqri/create/append_index_and_macro_cache");
+            for (std::uint32_t block = 0; block < block_count; ++block)
+            {
+                auto &draft = drafts[block];
+                const std::uint32_t block_index = index->block_count();
+                append_block(*index, draft, sources, targets, orientations);
+                append_macro_tree_cache_for_draft(*index, block_index, draft, sources, targets,
+                                                  write_macro_cache, &macro_cache_stats);
+                if (spqr_view_out != nullptr)
+                {
+                    spqr_view.tree_blocks.push_back(std::move(draft.spqr_view_block));
+                }
+                draft = BlockDraft{};
+            }
+        }
+        if (macro_tree_cache)
+        {
+            std::cerr << "[spqri] macro-tree cache records in shard: " << macro_cache_stats.records
+                      << " candidates=" << macro_cache_stats.candidates
+                      << " disabled=" << macro_cache_stats.disabled
+                      << " node_lt3=" << macro_cache_stats.node_lt3
+                      << " edge_lt_min=" << macro_cache_stats.edge_lt_min
+                      << " compress_fail=" << macro_cache_stats.compress_fail
+                      << " empty_or_endpoint_mismatch="
+                      << macro_cache_stats.empty_or_endpoint_mismatch
+                      << " core_raw_missing=" << macro_cache_stats.core_raw_missing
+                      << " max_nodes=" << macro_cache_stats.max_nodes
+                      << " max_edges=" << macro_cache_stats.max_edges << '\n';
         }
         index->block_tree_edge_counts_ready = true;
         index->finalize_preindexed();
+        if (spqr_view_out != nullptr)
+        {
+            *spqr_view_out = std::move(spqr_view);
+        }
+        if (topology_view_out != nullptr)
+        {
+            *topology_view_out = std::move(topology_view);
+        }
         return index;
     }
 
     static std::unique_ptr<IndexedSpqrTree>
     build_component_index(const gfa_wide::Graph &graph, const gfa_wide::Partition &partition,
                           std::size_t component_index, std::uint32_t threads,
-                          std::string_view profile, std::uint64_t *output_block_count)
+                          std::string_view profile, bool macro_tree_cache,
+                          std::uint64_t *output_block_count,
+                          spqrv::SpqrViewData *spqr_view_out = nullptr,
+                          topov::TopologyViewData *topology_view_out = nullptr,
+                          topov::SpooledTopologyViewCollector *topology_spool_out = nullptr,
+                          const SpqrViewStreamBegin *spqr_view_stream_begin = nullptr,
+                          const SpqrViewStreamAppend *spqr_view_stream_append = nullptr)
     {
         if (component_index >= partition.components.size())
         {
@@ -1028,16 +3846,33 @@ namespace spqr_index
                                  partition.local_sources.data() + edge_begin,
                                  partition.local_targets.data() + edge_begin,
                                  partition.local_orientations.data() + edge_begin, edge_count,
-                                 threads, profile, output_block_count);
+                                 threads, profile, macro_tree_cache, output_block_count,
+                                 spqr_view_out, topology_view_out, topology_spool_out,
+                                 spqr_view_stream_begin, spqr_view_stream_append);
     }
 
     static std::vector<std::uint8_t> serialize_index(std::unique_ptr<IndexedSpqrTree> index)
     {
+        OptionalPhaseMemScope phase_mark("spqri/create/serialize_index_payload_vector");
         std::vector<std::uint8_t> bytes;
         VectorBuffer buffer(bytes);
         std::ostream out(&buffer);
         index->save_binary(out);
         return bytes;
+    }
+
+    static void write_embedded_index_payload(std::ostream &outer, const IndexedSpqrTree &index)
+    {
+        OptionalPhaseMemScope phase_mark("spqri/create/serialize_index_payload_relative");
+        RelativeOutputBuffer buffer(outer, "partitioned SPQR shard payload");
+        std::ostream payload(&buffer);
+        index.save_binary(payload);
+        payload.flush();
+        if (!payload)
+        {
+            throw std::runtime_error("cannot finish embedded partitioned SPQR shard payload");
+        }
+        buffer.finish();
     }
 
     struct CutOccurrence
@@ -1052,6 +3887,17 @@ namespace spqr_index
         std::vector<std::uint64_t> local_to_global;
         std::vector<CutOccurrence> cuts;
         std::uint64_t blocks = 0;
+        spqrv::SpqrViewData spqr_view;
+        topov::TopologyViewData topology_view;
+    };
+
+    // keeps the tree only until the writer has streamed it, with no extra byte copy
+    struct IndexedComponentFragment
+    {
+        std::unique_ptr<IndexedSpqrTree> index;
+        std::uint64_t blocks = 0;
+        spqrv::SpqrViewData spqr_view;
+        topov::TopologyViewData topology_view;
     };
 
     struct WideFragment
@@ -2092,10 +4938,11 @@ namespace spqr_index
             throw std::runtime_error("wide BC-tree block has too few nodes");
         }
 
-        auto index = build_local_index(
-            graph, fragment.local_to_global.data(), checked_u32(node_count, "too many block nodes"),
-            sources.data(), targets.data(), orientations.data(),
-            checked_u32(edge_count, "too many block edges"), threads, profile, &fragment.blocks);
+        auto index = build_local_index(graph, fragment.local_to_global.data(),
+                                       checked_u32(node_count, "too many block nodes"),
+                                       sources.data(), targets.data(), orientations.data(),
+                                       checked_u32(edge_count, "too many block edges"), threads,
+                                       profile, false, &fragment.blocks);
         fragment.payload = serialize_index(std::move(index));
         return fragment;
     }
@@ -2302,14 +5149,23 @@ namespace spqr_index
         }
     }
 
-    std::vector<std::uint8_t>
-    build_component_fragment(const gfa_wide::Graph &graph, const gfa_wide::Partition &partition,
-                             std::size_t component_index, std::uint32_t threads,
-                             std::uint64_t *output_block_count, std::string_view profile)
+    static IndexedComponentFragment build_indexed_component_fragment(
+        const gfa_wide::Graph &graph, const gfa_wide::Partition &partition,
+        std::size_t component_index, std::uint32_t threads, std::string_view profile,
+        bool macro_tree_cache, const SpqrViewStreamBegin *spqr_view_stream_begin = nullptr,
+        const SpqrViewStreamAppend *spqr_view_stream_append = nullptr,
+        topov::SpooledTopologyViewCollector *topology_spool_out = nullptr)
     {
-        auto index = build_component_index(graph, partition, component_index, threads, profile,
-                                           output_block_count);
-        return serialize_index(std::move(index));
+        IndexedComponentFragment fragment;
+        spqrv::SpqrViewData *buffered_view =
+            spqr_view_stream_append == nullptr ? &fragment.spqr_view : nullptr;
+        topov::TopologyViewData *buffered_topology =
+            topology_spool_out == nullptr ? &fragment.topology_view : nullptr;
+        fragment.index = build_component_index(graph, partition, component_index, threads, profile,
+                                               macro_tree_cache, &fragment.blocks, buffered_view,
+                                               buffered_topology, topology_spool_out,
+                                               spqr_view_stream_begin, spqr_view_stream_append);
+        return fragment;
     }
 
     void WideGraphDeleter::operator()(SpqrGraphFFI64 *graph) const
@@ -2433,7 +5289,8 @@ namespace spqr_index
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                  const std::string &output_path, std::uint32_t threads,
-                                 std::uint32_t max_component_workers, std::string_view profile)
+                                 std::uint32_t max_component_workers, std::string_view profile,
+                                 bool macro_tree_cache)
     {
         const std::string view = canonical_graph_profile(profile);
         if (!graph_profile_is_supported_spqr_tree_profile(view))
@@ -2492,6 +5349,11 @@ namespace spqr_index
                       1, std::min<std::size_t>(worker_limit, partition.components.size()));
         const std::uint32_t child_threads = std::max<std::uint32_t>(1, threads / workers);
 
+        const char *const topology_spool_directory =
+            workers == 1 ? std::getenv("BUBBLEFINDER_TOPOLOGY_SPOOL_DIR") : nullptr;
+        const bool use_topology_spool =
+            topology_spool_directory != nullptr && topology_spool_directory[0] != '\0';
+
         for (std::size_t component = 0; component < partition.components.size(); ++component)
         {
             if (partition.components[component].uses_u32_local_ids ||
@@ -2523,43 +5385,150 @@ namespace spqr_index
                 ++component;
             }
             const std::size_t batch_end = component;
-            std::vector<std::future<Fragment>> fragments;
-            fragments.reserve(batch_end - batch_begin);
-            for (std::size_t current = batch_begin; current < batch_end; ++current)
+            if (workers == 1)
             {
-                fragments.push_back(std::async(std::launch::async,
-                                               [&, current]()
-                                               {
-                                                   Fragment fragment;
-                                                   fragment.payload = build_component_fragment(
-                                                       graph, partition, current, child_threads,
-                                                       &fragment.blocks, view);
-                                                   return fragment;
-                                               }));
+                // Built in place so its SPQR tree data goes straight into the file. Write order is SPQR data,
+                // index part, topology, because the reader needs topology after its part
+                for (std::size_t current = batch_begin; current < batch_end; ++current)
+                {
+                    const auto &range = partition.components[current];
+                    const std::uint64_t shard_index = writer.shards().size();
+                    IndexedComponentFragment fragment;
+                    std::unique_ptr<spqrv::SpqrViewStreamWriter> stream;
+
+                    std::unique_ptr<topov::SpooledTopologyViewCollector> topology_spool;
+                    if (use_topology_spool)
+                    {
+                        topology_spool = std::make_unique<topov::SpooledTopologyViewCollector>(
+                            topology_spool_directory);
+                    }
+
+                    writer.add_section(
+                        spqrv::spqr_view_section_type,
+                        [&](std::ostream &out)
+                        {
+                            const SpqrViewStreamBegin begin =
+                                [&](std::uint64_t expected_tree_blocks)
+                            {
+                                if (stream != nullptr)
+                                {
+                                    throw std::runtime_error(
+                                        "SPQRVIEW stream started more than once");
+                                }
+                                stream = std::make_unique<spqrv::SpqrViewStreamWriter>(
+                                    out, shard_index, 0, 0, expected_tree_blocks);
+                            };
+                            const SpqrViewStreamAppend append = [&](spqrv::SpqrTreeBlockData &&tree)
+                            {
+                                if (stream == nullptr)
+                                {
+                                    throw std::runtime_error(
+                                        "SPQRVIEW stream block arrived before its header");
+                                }
+                                stream->append(tree);
+                            };
+                            fragment = build_indexed_component_fragment(
+                                graph, partition, current, child_threads, view, macro_tree_cache,
+                                &begin, &append, topology_spool.get());
+                            if (stream == nullptr)
+                            {
+                                throw std::runtime_error("SPQRVIEW stream did not start");
+                            }
+                            stream->finish();
+                        });
+
+                    if (fragment.index == nullptr || stream == nullptr)
+                    {
+                        throw std::runtime_error("incomplete streamed SPQR component");
+                    }
+                    add_count(global.blocks, fragment.blocks, "too many SPQR blocks");
+                    const auto write_payload = [&](std::ostream &out)
+                    {
+                        if (!spqri_keep_legacy_shard_payload())
+                        {
+                            (void)out;
+                            return;
+                        }
+                        write_embedded_index_payload(out, *fragment.index);
+                    };
+                    const spqr_partition_index::ShardCounts counts{
+                        range.node_count, range.edge_count, 1, fragment.blocks};
+                    if (range.identity_mapping)
+                    {
+                        writer.add_identity_shard(counts, write_payload);
+                    }
+                    else
+                    {
+                        writer.add_shard(counts, component_nodes(partition, range),
+                                         range.node_count, write_payload);
+                    }
+                    fragment.index.reset();
+                    const auto &shard = writer.shards().back();
+                    const spqrv::SpqrViewHeaderDisk header =
+                        stream->bound_header(shard.offset, shard.size);
+                    writer.patch(stream->header_file_offset(), &header, sizeof(header));
+                    stream.reset();
+                    if (topology_spool != nullptr)
+                    {
+                        add_spooled_topology_view_section_for_last_shard(writer, shard_index,
+                                                                         *topology_spool);
+                    }
+                    else
+                    {
+                        add_topology_view_section_for_last_shard(writer, shard_index,
+                                                                 fragment.topology_view);
+                    }
+                    shard_nodes.push_back(range.node_count);
+                    oriented_shards.push_back(static_cast<std::uint8_t>((range.root & 1u) == 0));
+                }
             }
-            for (std::size_t current = batch_begin; current < batch_end; ++current)
+            else
             {
-                Fragment fragment = fragments[current - batch_begin].get();
-                const auto &range = partition.components[current];
-                add_count(global.blocks, fragment.blocks, "too many SPQR blocks");
-                const auto write_payload = [&](std::ostream &out)
+                std::vector<std::future<IndexedComponentFragment>> fragments;
+                fragments.reserve(batch_end - batch_begin);
+                for (std::size_t current = batch_begin; current < batch_end; ++current)
                 {
-                    out.write(reinterpret_cast<const char *>(fragment.payload.data()),
-                              static_cast<std::streamsize>(fragment.payload.size()));
-                };
-                const spqr_partition_index::ShardCounts counts{range.node_count, range.edge_count,
-                                                               1, fragment.blocks};
-                if (range.identity_mapping)
-                {
-                    writer.add_identity_shard(counts, write_payload);
+                    fragments.push_back(std::async(std::launch::async,
+                                                   [&, current]()
+                                                   {
+                                                       return build_indexed_component_fragment(
+                                                           graph, partition, current, child_threads,
+                                                           view, macro_tree_cache);
+                                                   }));
                 }
-                else
+                for (std::size_t current = batch_begin; current < batch_end; ++current)
                 {
-                    writer.add_shard(counts, component_nodes(partition, range), range.node_count,
-                                     write_payload);
+                    IndexedComponentFragment fragment = fragments[current - batch_begin].get();
+                    const auto &range = partition.components[current];
+                    add_count(global.blocks, fragment.blocks, "too many SPQR blocks");
+                    const auto write_payload = [&](std::ostream &out)
+                    {
+                        if (!spqri_keep_legacy_shard_payload())
+                        {
+                            (void)out;
+                            return;
+                        }
+                        write_embedded_index_payload(out, *fragment.index);
+                    };
+                    const spqr_partition_index::ShardCounts counts{
+                        range.node_count, range.edge_count, 1, fragment.blocks};
+                    const std::uint64_t shard_index = writer.shards().size();
+                    if (range.identity_mapping)
+                    {
+                        writer.add_identity_shard(counts, write_payload);
+                    }
+                    else
+                    {
+                        writer.add_shard(counts, component_nodes(partition, range),
+                                         range.node_count, write_payload);
+                    }
+                    fragment.index.reset();
+                    add_topology_view_section_for_last_shard(writer, shard_index,
+                                                             fragment.topology_view);
+                    add_spqr_view_section_for_last_shard(writer, shard_index, fragment.spqr_view);
+                    shard_nodes.push_back(range.node_count);
+                    oriented_shards.push_back(static_cast<std::uint8_t>((range.root & 1u) == 0));
                 }
-                shard_nodes.push_back(range.node_count);
-                oriented_shards.push_back(static_cast<std::uint8_t>((range.root & 1u) == 0));
             }
         }
 
@@ -2585,12 +5554,9 @@ namespace spqr_index
         }
         const bool has_haplotype_evidence =
             !graph.haplotype_paths.empty() && !graph.haplotype_steps.empty();
-        if (has_wide_component || !graph_profile_is_raw(view) || has_haplotype_evidence)
-        {
-            writer.add_section(spqr_partition_index::global_node_names_section_type,
-                               [&](std::ostream &out)
-                               { spqr_partition_index::write_global_node_names(out, graph); });
-        }
+        writer.add_section(spqr_partition_index::global_node_names_section_type,
+                           [&](std::ostream &out)
+                           { spqr_partition_index::write_global_node_names(out, graph); });
         if (has_haplotype_evidence)
         {
             writer.add_section(spqr_partition_index::global_haplotypes_section_type,
@@ -2603,17 +5569,17 @@ namespace spqr_index
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers,
-                                 std::string_view profile)
+                                 std::string_view profile, bool macro_tree_cache)
     {
         apply_wide_spqr_profile(graph, profile, threads);
         auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
         build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers,
-                                profile);
+                                profile, macro_tree_cache);
     }
 
     void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers,
-                                 std::string_view profile)
+                                 std::string_view profile, bool macro_tree_cache)
     {
         using Clock = std::chrono::steady_clock;
         const auto started = Clock::now();
@@ -2631,7 +5597,7 @@ namespace spqr_index
                   << " s; building shards\n";
         phase = Clock::now();
         build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers,
-                                profile);
+                                profile, macro_tree_cache);
         std::cerr << "[spqri] shards written in " << seconds_since(phase) << " s; total "
                   << seconds_since(started) << " s\n";
     }
