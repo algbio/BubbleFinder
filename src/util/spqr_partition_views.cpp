@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -19,6 +20,1558 @@
 #include <vector>
 
 #include "util/spqr_partition_views.hpp"
+#include "util/safe_files.hpp"
+
+// Writes and reads the block and cut node data of one part of the index, packing
+// the arrays to save space.
+namespace spqr_partition_index::topology_view
+{
+    namespace
+    {
+
+        constexpr std::uint64_t kAlignment = 8;
+        constexpr std::size_t kIoChunk = 1u << 20;
+
+        bool is_little_endian() noexcept
+        {
+            const std::uint16_t one = 1;
+            return *reinterpret_cast<const std::uint8_t *>(&one) == 1;
+        }
+
+        [[noreturn]] void fail(std::string_view message)
+        {
+            throw std::runtime_error(std::string("invalid TOPOLOGY section: ") +
+                                     std::string(message));
+        }
+
+        std::uint64_t add(std::uint64_t left, std::uint64_t right, std::string_view what)
+        {
+            if (left > std::numeric_limits<std::uint64_t>::max() - right)
+                fail(what);
+            return left + right;
+        }
+
+        std::uint64_t multiply(std::uint64_t left, std::uint64_t right, std::string_view what)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                fail(what);
+            }
+            return left * right;
+        }
+
+        std::uint64_t count(std::size_t value, std::string_view what)
+        {
+            if (value > static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))
+            {
+                fail(what);
+            }
+            return static_cast<std::uint64_t>(value);
+        }
+
+        std::size_t native_size(std::uint64_t value, std::string_view what)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                fail(what);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        std::uint64_t align(std::uint64_t value, std::string_view what)
+        {
+            const std::uint64_t remainder = value % kAlignment;
+            return remainder == 0 ? value : add(value, kAlignment - remainder, what);
+        }
+
+        std::size_t array_index(TopologyViewArray array)
+        {
+            const std::size_t index = static_cast<std::size_t>(array);
+            if (index >= topology_view_array_count)
+                fail("array index");
+            return index;
+        }
+
+        std::uint64_t element_size(TopologyViewArray array)
+        {
+            switch (array)
+            {
+            case TopologyViewArray::components:
+                return sizeof(TopologyComponentRecord);
+            case TopologyViewArray::node_records:
+                return sizeof(TopologyNodeRecord);
+            case TopologyViewArray::edge_records:
+                return sizeof(TopologyEdgeRecord);
+            case TopologyViewArray::csr_offsets:
+                return sizeof(std::uint64_t);
+            case TopologyViewArray::csr_arcs:
+                return sizeof(TopologyArcRecord);
+            case TopologyViewArray::blocks:
+                return sizeof(TopologyBlockRecord);
+            case TopologyViewArray::block_nodes:
+                return sizeof(std::uint32_t);
+            case TopologyViewArray::block_node_degree_codes:
+                return sizeof(std::uint8_t);
+            case TopologyViewArray::block_input_edge_ids:
+                return sizeof(std::uint32_t);
+            case TopologyViewArray::block_input_orientations:
+                return sizeof(std::uint8_t);
+            case TopologyViewArray::block_input_endpoints:
+                return sizeof(TopologyEndpointRecord);
+            case TopologyViewArray::cuts:
+                return sizeof(TopologyCutRecord);
+            case TopologyViewArray::cut_incidences:
+                return sizeof(TopologyCutIncidenceRecord);
+            case TopologyViewArray::count:
+                break;
+            }
+            fail("array type");
+        }
+
+        void write_bytes(std::ostream &out, const void *source, std::uint64_t bytes)
+        {
+            const auto *data = static_cast<const char *>(source);
+            while (bytes != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(bytes, kIoChunk);
+                out.write(data, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    throw std::runtime_error("cannot write TOPOLOGY section");
+                data += static_cast<std::size_t>(chunk);
+                bytes -= chunk;
+            }
+        }
+
+        void write_zeroes(std::ostream &out, std::uint64_t bytes)
+        {
+            std::array<char, kAlignment> zeroes{};
+            while (bytes != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(bytes, zeroes.size());
+                write_bytes(out, zeroes.data(), chunk);
+                bytes -= chunk;
+            }
+        }
+
+        std::uint64_t output_offset(std::ostream &out)
+        {
+            const std::streampos position = out.tellp();
+            if (position == std::streampos(-1))
+            {
+                throw std::runtime_error("cannot tell TOPOLOGY output position");
+            }
+            const std::streamoff offset = static_cast<std::streamoff>(position);
+            if (offset < 0)
+                throw std::runtime_error("invalid TOPOLOGY output position");
+            return static_cast<std::uint64_t>(offset);
+        }
+
+        std::uint64_t read_u64(const std::uint8_t *source)
+        {
+            std::uint64_t value = 0;
+            std::memcpy(&value, source, sizeof(value));
+            return value;
+        }
+
+        struct Column;
+        using ColumnWriteFn = void (*)(std::ostream &out, const Column &column,
+                                       std::uint64_t bytes);
+
+        struct Column
+        {
+            TopologyViewArray array;
+            const void *data;
+            const void *context;
+            std::uint64_t values;
+            std::uint64_t stride;
+            ColumnWriteFn write;
+        };
+
+        void write_memory_column(std::ostream &out, const Column &column, std::uint64_t bytes)
+        {
+            if (bytes == 0)
+                return;
+            if (column.data == nullptr)
+                fail("memory column source");
+            write_bytes(out, column.data, bytes);
+        }
+
+        void write_stream_column(std::ostream &out, const Column &column, std::uint64_t bytes)
+        {
+            if (bytes == 0)
+                return;
+            const auto *source = static_cast<const TopologyViewStreamColumn *>(column.context);
+            if (source == nullptr || source->write == nullptr)
+                fail("stream column writer");
+            const std::uint64_t before = output_offset(out);
+            source->write(out, source->context, bytes);
+            if (!out)
+                throw std::runtime_error("cannot write TOPOLOGY stream column");
+            const std::uint64_t after = output_offset(out);
+            if (after < before || after - before != bytes)
+                fail("stream column byte count");
+        }
+
+        template <class T> Column column(TopologyViewArray array, const std::vector<T> &values)
+        {
+            static_assert(std::is_trivially_copyable<T>::value,
+                          "TOPOLOGY columns must be trivially copyable");
+            return {array,     values.empty() ? nullptr : values.data(),
+                    nullptr,   count(values.size(), "column count"),
+                    sizeof(T), write_memory_column};
+        }
+
+        Column stream_column(TopologyViewArray array, const TopologyViewStreamColumn &source)
+        {
+            return {
+                array, nullptr, &source, source.values, element_size(array), write_stream_column};
+        }
+
+        struct alignas(8) TopologyViewHeaderDiskV1
+        {
+            std::array<char, 8> magic{};
+            std::uint32_t version = 0;
+            std::uint32_t header_bytes = 0;
+            std::uint64_t total_bytes = 0;
+            std::uint64_t shard_index = 0;
+            std::uint64_t shard_offset = 0;
+            std::uint64_t shard_size = 0;
+            std::uint64_t flags = 0;
+            std::uint64_t component_count = 0;
+            std::uint64_t node_count = 0;
+            std::uint64_t edge_count = 0;
+            std::uint64_t block_count = 0;
+            std::uint64_t arc_count = 0;
+            std::uint64_t cut_count = 0;
+            std::uint64_t cut_incidence_count = 0;
+            std::array<TopologyViewArrayRefDisk, topology_view_array_count - 1u> arrays{};
+        };
+
+        TopologyViewHeaderDisk promote_v1_header(const TopologyViewHeaderDiskV1 &old)
+        {
+            TopologyViewHeaderDisk out{};
+            out.magic = old.magic;
+            out.version = old.version;
+            out.header_bytes = old.header_bytes;
+            out.total_bytes = old.total_bytes;
+            out.shard_index = old.shard_index;
+            out.shard_offset = old.shard_offset;
+            out.shard_size = old.shard_size;
+            out.flags = old.flags;
+            out.component_count = old.component_count;
+            out.node_count = old.node_count;
+            out.edge_count = old.edge_count;
+            out.block_count = old.block_count;
+            out.arc_count = old.arc_count;
+            out.cut_count = old.cut_count;
+            out.cut_incidence_count = old.cut_incidence_count;
+            for (std::size_t i = 0; i <= static_cast<std::size_t>(TopologyViewArray::block_nodes);
+                 ++i)
+            {
+                out.arrays[i] = old.arrays[i];
+            }
+            const std::size_t old_next_after_block_nodes =
+                static_cast<std::size_t>(TopologyViewArray::block_nodes) + 1u;
+            out.arrays[array_index(TopologyViewArray::block_node_degree_codes)] = {
+                old.arrays[old_next_after_block_nodes].offset, 0};
+            for (std::size_t old_i = old_next_after_block_nodes; old_i != old.arrays.size();
+                 ++old_i)
+            {
+                out.arrays[old_i + 1u] = old.arrays[old_i];
+            }
+            return out;
+        }
+
+        std::array<Column, topology_view_array_count> columns(const TopologyViewData &data)
+        {
+            return {
+                {column(TopologyViewArray::components, data.components),
+                 column(TopologyViewArray::node_records, data.nodes),
+                 column(TopologyViewArray::edge_records, data.edges),
+                 column(TopologyViewArray::csr_offsets, data.csr_offsets),
+                 column(TopologyViewArray::csr_arcs, data.csr_arcs),
+                 column(TopologyViewArray::blocks, data.blocks),
+                 column(TopologyViewArray::block_nodes, data.block_nodes),
+                 column(TopologyViewArray::block_node_degree_codes, data.block_node_degree_codes),
+                 column(TopologyViewArray::block_input_edge_ids, data.block_input_edge_ids),
+                 column(TopologyViewArray::block_input_orientations, data.block_input_orientations),
+                 column(TopologyViewArray::block_input_endpoints, data.block_input_endpoints),
+                 column(TopologyViewArray::cuts, data.cuts),
+                 column(TopologyViewArray::cut_incidences, data.cut_incidences)}};
+        }
+
+        std::array<Column, topology_view_array_count> columns(const TopologyViewStreamData &data)
+        {
+            const auto &source = data.columns;
+            return {
+                {stream_column(TopologyViewArray::components,
+                               source[array_index(TopologyViewArray::components)]),
+                 stream_column(TopologyViewArray::node_records,
+                               source[array_index(TopologyViewArray::node_records)]),
+                 stream_column(TopologyViewArray::edge_records,
+                               source[array_index(TopologyViewArray::edge_records)]),
+                 stream_column(TopologyViewArray::csr_offsets,
+                               source[array_index(TopologyViewArray::csr_offsets)]),
+                 stream_column(TopologyViewArray::csr_arcs,
+                               source[array_index(TopologyViewArray::csr_arcs)]),
+                 stream_column(TopologyViewArray::blocks,
+                               source[array_index(TopologyViewArray::blocks)]),
+                 stream_column(TopologyViewArray::block_nodes,
+                               source[array_index(TopologyViewArray::block_nodes)]),
+                 stream_column(TopologyViewArray::block_node_degree_codes,
+                               source[array_index(TopologyViewArray::block_node_degree_codes)]),
+                 stream_column(TopologyViewArray::block_input_edge_ids,
+                               source[array_index(TopologyViewArray::block_input_edge_ids)]),
+                 stream_column(TopologyViewArray::block_input_orientations,
+                               source[array_index(TopologyViewArray::block_input_orientations)]),
+                 stream_column(TopologyViewArray::block_input_endpoints,
+                               source[array_index(TopologyViewArray::block_input_endpoints)]),
+                 stream_column(TopologyViewArray::cuts,
+                               source[array_index(TopologyViewArray::cuts)]),
+                 stream_column(TopologyViewArray::cut_incidences,
+                               source[array_index(TopologyViewArray::cut_incidences)])}};
+        }
+
+        std::uint64_t column_values(const std::array<Column, topology_view_array_count> &columns,
+                                    TopologyViewArray array)
+        {
+            return columns[array_index(array)].values;
+        }
+
+        void validate_topology_stream_columns(
+            const std::array<Column, topology_view_array_count> &all_columns, std::uint64_t flags)
+        {
+            if ((flags & ~known_header_flags) != 0)
+                fail("header flags");
+            for (std::size_t i = 0; i != topology_view_array_count; ++i)
+            {
+                const auto array = static_cast<TopologyViewArray>(i);
+                const Column &column = all_columns[i];
+                if (column.array != array || column.stride != element_size(array))
+                {
+                    fail("stream column layout");
+                }
+                native_size(column.values, "stream column count");
+                multiply(column.values, column.stride, "stream column bytes");
+                if (column.values != 0 && column.write == nullptr)
+                    fail("stream column writer");
+            }
+
+            const std::uint64_t node_count =
+                column_values(all_columns, TopologyViewArray::node_records);
+            const std::uint64_t edge_count =
+                column_values(all_columns, TopologyViewArray::edge_records);
+            const std::uint64_t arc_count = column_values(all_columns, TopologyViewArray::csr_arcs);
+            if (column_values(all_columns, TopologyViewArray::csr_offsets) !=
+                    add(node_count, 1, "CSR offsets") ||
+                arc_count != multiply(edge_count, 2, "CSR arc count"))
+            {
+                fail("stream CSR columns");
+            }
+
+            const std::uint64_t block_input_edges =
+                column_values(all_columns, TopologyViewArray::block_input_edge_ids);
+            if (column_values(all_columns, TopologyViewArray::block_input_orientations) !=
+                    block_input_edges ||
+                column_values(all_columns, TopologyViewArray::block_input_endpoints) !=
+                    block_input_edges)
+            {
+                fail("stream block input columns");
+            }
+
+            const std::uint64_t degree_count =
+                column_values(all_columns, TopologyViewArray::block_node_degree_codes);
+            const std::uint64_t block_node_count =
+                column_values(all_columns, TopologyViewArray::block_nodes);
+            if (((flags & has_block_node_degree_codes_flag) != 0) != (degree_count != 0) ||
+                (degree_count != 0 && degree_count != block_node_count))
+            {
+                fail("stream block node degree column");
+            }
+        }
+
+        void write_topology_view_columns(
+            std::ostream &out, std::uint64_t shard_index, std::uint64_t shard_offset,
+            std::uint64_t shard_size, std::uint64_t flags,
+            const std::array<Column, topology_view_array_count> &all_columns)
+        {
+            const std::uint64_t section_begin = output_offset(out);
+            const std::uint64_t header_begin =
+                align(add(section_begin, sizeof(TopologyViewPreambleDisk), "header begin"),
+                      "header alignment");
+            const std::uint64_t header_offset = header_begin - section_begin;
+            if (header_offset > std::numeric_limits<std::uint32_t>::max())
+                fail("header offset");
+
+            TopologyViewPreambleDisk preamble{};
+            preamble.magic = magic;
+            preamble.version = format_version;
+            preamble.header_offset = static_cast<std::uint32_t>(header_offset);
+
+            TopologyViewHeaderDisk header{};
+            header.magic = magic;
+            header.version = format_version;
+            header.header_bytes = sizeof(TopologyViewHeaderDisk);
+            header.shard_index = shard_index;
+            header.shard_offset = shard_offset;
+            header.shard_size = shard_size;
+            header.flags = flags | required_header_flags;
+            header.component_count = column_values(all_columns, TopologyViewArray::components);
+            header.node_count = column_values(all_columns, TopologyViewArray::node_records);
+            header.edge_count = column_values(all_columns, TopologyViewArray::edge_records);
+            header.block_count = column_values(all_columns, TopologyViewArray::blocks);
+            header.arc_count = column_values(all_columns, TopologyViewArray::csr_arcs);
+            header.cut_count = column_values(all_columns, TopologyViewArray::cuts);
+            header.cut_incidence_count =
+                column_values(all_columns, TopologyViewArray::cut_incidences);
+
+            std::uint64_t cursor = align(sizeof(TopologyViewHeaderDisk), "header size");
+            for (const Column &column : all_columns)
+            {
+                cursor = align(cursor, "column alignment");
+                header.arrays[array_index(column.array)] = {cursor, column.values};
+                cursor = add(cursor, multiply(column.values, column.stride, "column bytes"),
+                             "column end");
+            }
+            const std::uint64_t total_cursor = align(cursor, "section size alignment");
+            header.total_bytes = add(header_offset, total_cursor, "section size");
+
+            write_bytes(out, &preamble, sizeof(preamble));
+            write_zeroes(out, header_offset - sizeof(preamble));
+            write_bytes(out, &header, sizeof(header));
+            std::uint64_t written = sizeof(TopologyViewHeaderDisk);
+            for (const Column &column : all_columns)
+            {
+                const TopologyViewArrayRefDisk &ref = header.arrays[array_index(column.array)];
+                if (ref.offset < written)
+                    fail("column order");
+                write_zeroes(out, ref.offset - written);
+                const std::uint64_t bytes = multiply(ref.count, column.stride, "write size");
+                if (bytes != 0)
+                {
+                    if (column.write == nullptr)
+                        fail("column writer");
+                    column.write(out, column, bytes);
+                }
+                written = add(ref.offset, bytes, "write end");
+            }
+            if (written > total_cursor)
+                fail("section layout");
+            write_zeroes(out, total_cursor - written);
+        }
+
+        const SectionDescriptor *section_for_shard(const Reader &reader, std::uint64_t shard_index)
+        {
+            const auto &shards = reader.shards();
+            if (shard_index >= shards.size())
+                fail("shard index");
+            const ShardDescriptor &shard = shards[static_cast<std::size_t>(shard_index)];
+            const std::uint64_t expected_offset = add(shard.offset, shard.size, "shard end");
+            for (const SectionDescriptor &section : reader.sections())
+            {
+                if (section.type == topology_section_type && section.offset == expected_offset)
+                {
+                    return &section;
+                }
+            }
+            return nullptr;
+        }
+
+        void validate_range(std::uint64_t begin, std::uint64_t end, std::uint64_t size,
+                            std::string_view what)
+        {
+            if (begin > end || end > size)
+                fail(what);
+        }
+
+        void validate_header(const TopologyViewHeaderDisk &header, std::uint64_t header_offset,
+                             std::uint64_t section_size)
+        {
+            if (header.arrays[array_index(TopologyViewArray::components)].count !=
+                    header.component_count ||
+                header.arrays[array_index(TopologyViewArray::node_records)].count !=
+                    header.node_count ||
+                header.arrays[array_index(TopologyViewArray::edge_records)].count !=
+                    header.edge_count ||
+                header.arrays[array_index(TopologyViewArray::csr_offsets)].count !=
+                    add(header.node_count, 1, "CSR offsets") ||
+                header.arrays[array_index(TopologyViewArray::csr_arcs)].count != header.arc_count ||
+                header.arrays[array_index(TopologyViewArray::blocks)].count != header.block_count ||
+                header.arrays[array_index(TopologyViewArray::cuts)].count != header.cut_count ||
+                header.arrays[array_index(TopologyViewArray::cut_incidences)].count !=
+                    header.cut_incidence_count ||
+                header.arrays[array_index(TopologyViewArray::block_input_edge_ids)].count !=
+                    header.arrays[array_index(TopologyViewArray::block_input_orientations)].count ||
+                header.arrays[array_index(TopologyViewArray::block_input_edge_ids)].count !=
+                    header.arrays[array_index(TopologyViewArray::block_input_endpoints)].count ||
+                header.arc_count != multiply(header.edge_count, 2, "CSR arcs"))
+            {
+                fail("header counts");
+            }
+            const auto degree_count =
+                header.arrays[array_index(TopologyViewArray::block_node_degree_codes)].count;
+            const auto block_node_count =
+                header.arrays[array_index(TopologyViewArray::block_nodes)].count;
+            if (((header.flags & has_block_node_degree_codes_flag) != 0) != (degree_count != 0) ||
+                (degree_count != 0 && degree_count != block_node_count))
+            {
+                fail("block node degree column count");
+            }
+            if ((header.flags & required_header_flags) != required_header_flags ||
+                (header.flags & ~known_header_flags) != 0)
+            {
+                fail("header flags");
+            }
+
+            std::uint64_t previous_end = align(header.header_bytes, "header end");
+            for (std::size_t i = 0; i != topology_view_array_count; ++i)
+            {
+                const auto array = static_cast<TopologyViewArray>(i);
+                const TopologyViewArrayRefDisk &ref = header.arrays[i];
+                if (ref.offset < header.header_bytes || ref.offset % kAlignment != 0)
+                {
+                    fail("column alignment");
+                }
+                if (ref.offset < previous_end)
+                    fail("column order");
+                native_size(ref.count, "column count");
+                const std::uint64_t bytes = multiply(ref.count, element_size(array), "column size");
+                native_size(bytes, "column native size");
+                const std::uint64_t end = add(ref.offset, bytes, "column end");
+                if (header_offset > section_size || end > section_size - header_offset)
+                {
+                    fail("column bounds");
+                }
+                previous_end = end;
+            }
+        }
+
+        class ColumnSpool
+        {
+          public:
+            ColumnSpool() = default;
+            ~ColumnSpool() { reset(); }
+
+            ColumnSpool(const ColumnSpool &) = delete;
+            ColumnSpool &operator=(const ColumnSpool &) = delete;
+
+            ColumnSpool(ColumnSpool &&other) noexcept
+                : directory_(other.directory_), file_(other.file_), values_(other.values_),
+                  bytes_(other.bytes_)
+            {
+                other.directory_ = nullptr;
+                other.file_ = nullptr;
+                other.values_ = 0;
+                other.bytes_ = 0;
+            }
+
+            ColumnSpool &operator=(ColumnSpool &&other) noexcept
+            {
+                if (this != &other)
+                {
+                    reset();
+                    directory_ = other.directory_;
+                    file_ = other.file_;
+                    values_ = other.values_;
+                    bytes_ = other.bytes_;
+                    other.directory_ = nullptr;
+                    other.file_ = nullptr;
+                    other.values_ = 0;
+                    other.bytes_ = 0;
+                }
+                return *this;
+            }
+
+            void reset() noexcept
+            {
+                if (file_ != nullptr)
+                {
+                    std::fclose(file_);
+                    file_ = nullptr;
+                }
+                values_ = 0;
+                bytes_ = 0;
+            }
+
+            std::uint64_t values() const noexcept { return values_; }
+
+            void set_directory(const secure_temp::PrivateDirectory *directory)
+            {
+                if (file_ != nullptr)
+                    fail("TOPOLOGY spool directory changed while open");
+                if (directory == nullptr)
+                    fail("TOPOLOGY spool directory");
+                directory_ = directory;
+            }
+
+            void append(const void *source, std::uint64_t stride, std::string_view what)
+            {
+                if (source == nullptr)
+                    fail(what);
+                const std::size_t native_stride = native_size(stride, what);
+                ensure_file();
+                if (std::fwrite(source, 1, native_stride, file_) != native_stride)
+                {
+                    throw std::runtime_error("cannot write TOPOLOGY spool");
+                }
+                values_ = add(values_, 1, "spool count");
+                bytes_ = add(bytes_, stride, "spool bytes");
+            }
+
+            void write_to(std::ostream &out, std::uint64_t expected_bytes) const
+            {
+                if (expected_bytes != bytes_)
+                    fail("spool byte count");
+                if (expected_bytes == 0)
+                    return;
+                if (file_ == nullptr)
+                    fail("spool source");
+                if (std::fflush(file_) != 0 || std::fseek(file_, 0, SEEK_SET) != 0)
+                {
+                    throw std::runtime_error("cannot rewind TOPOLOGY spool");
+                }
+                std::array<char, kIoChunk> buffer{};
+                std::uint64_t remaining = expected_bytes;
+                while (remaining != 0)
+                {
+                    const std::uint64_t chunk64 = std::min<std::uint64_t>(
+                        remaining, static_cast<std::uint64_t>(buffer.size()));
+                    const std::size_t chunk = static_cast<std::size_t>(chunk64);
+                    const std::size_t got = std::fread(buffer.data(), 1, chunk, file_);
+                    if (got != chunk)
+                        throw std::runtime_error("cannot read TOPOLOGY spool");
+                    write_bytes(out, buffer.data(), got);
+                    remaining -= static_cast<std::uint64_t>(got);
+                }
+            }
+
+          private:
+            void ensure_file()
+            {
+                if (file_ != nullptr)
+                    return;
+                if (directory_ == nullptr)
+                    fail("TOPOLOGY spool directory");
+                const secure_temp::CreatedFile created =
+                    directory_->create_temp("bubblefinder-topology-", ".spool");
+                if (::unlinkat(directory_->fd(), created.name.c_str(), 0) != 0)
+                {
+                    const int error = errno;
+                    ::close(created.fd);
+                    throw std::runtime_error("cannot unlink private TOPOLOGY spool: " +
+                                             std::string(std::strerror(error)));
+                }
+                std::FILE *opened = ::fdopen(created.fd, "r+b");
+                if (opened == nullptr)
+                {
+                    const int error = errno;
+                    ::close(created.fd);
+                    throw std::runtime_error("cannot open private TOPOLOGY spool: " +
+                                             std::string(std::strerror(error)));
+                }
+                file_ = opened;
+            }
+
+            const secure_temp::PrivateDirectory *directory_ = nullptr;
+            mutable std::FILE *file_ = nullptr;
+            std::uint64_t values_ = 0;
+            std::uint64_t bytes_ = 0;
+        };
+
+        void write_spooled_column(std::ostream &out, const void *context, std::uint64_t bytes)
+        {
+            const auto *spool = static_cast<const ColumnSpool *>(context);
+            if (spool == nullptr)
+                fail("spooled column source");
+            spool->write_to(out, bytes);
+        }
+
+    }
+
+    void validate_topology_view_data(const TopologyViewData &data)
+    {
+        if (!is_little_endian())
+        {
+            throw std::runtime_error("TOPOLOGY requires a little-endian host");
+        }
+        if (data.shard_index == std::numeric_limits<std::uint64_t>::max())
+        {
+            fail("missing shard binding");
+        }
+        if ((data.flags & ~known_header_flags) != 0)
+            fail("header flags");
+
+        const std::uint64_t component_count = count(data.components.size(), "component count");
+        const std::uint64_t node_count = count(data.nodes.size(), "node count");
+        const std::uint64_t edge_count = count(data.edges.size(), "edge count");
+        const std::uint64_t arc_count = count(data.csr_arcs.size(), "arc count");
+        const std::uint64_t block_count = count(data.blocks.size(), "block count");
+        const std::uint64_t block_nodes = count(data.block_nodes.size(), "block nodes");
+        const std::uint64_t block_input_edges =
+            count(data.block_input_edge_ids.size(), "block input edges");
+        const std::uint64_t cuts = count(data.cuts.size(), "cuts");
+        const std::uint64_t cut_incidences = count(data.cut_incidences.size(), "cut incidences");
+
+        if (data.csr_offsets.size() != data.nodes.size() + 1u || data.csr_offsets.empty() ||
+            data.csr_offsets.front() != 0 || data.csr_offsets.back() != arc_count ||
+            arc_count != multiply(edge_count, 2, "CSR arc count"))
+        {
+            fail("CSR columns");
+        }
+        for (std::size_t i = 1; i < data.csr_offsets.size(); ++i)
+        {
+            if (data.csr_offsets[i - 1] > data.csr_offsets[i] || data.csr_offsets[i] > arc_count)
+                fail("CSR offsets");
+        }
+        if (data.block_input_orientations.size() != data.block_input_edge_ids.size() ||
+            data.block_input_endpoints.size() != data.block_input_edge_ids.size())
+        {
+            fail("block input columns");
+        }
+        const bool has_block_node_degrees = (data.flags & has_block_node_degree_codes_flag) != 0;
+        if (has_block_node_degrees)
+        {
+            if (data.block_node_degree_codes.size() != data.block_nodes.size())
+            {
+                fail("block node degree column");
+            }
+        }
+        else if (!data.block_node_degree_codes.empty())
+        {
+            fail("unexpected block node degree column");
+        }
+
+        const bool has_snarl_ready_metadata =
+            (data.flags & has_snarl_ready_node_metadata_flag) != 0;
+        for (const TopologyNodeRecord &node : data.nodes)
+        {
+            if ((node.flags & ~allowed_node_flags) != 0)
+                fail("node flags");
+            if (has_snarl_ready_metadata)
+            {
+                if ((node.reserved & node_snarl_ready_valid_mask) == 0)
+                {
+                    fail("snarl-ready node metadata missing");
+                }
+                const std::uint32_t bad_class = (node.reserved & node_snarl_ready_bad_class_mask) >>
+                                                node_snarl_ready_bad_class_shift;
+                if (bad_class > 2u)
+                    fail("snarl-ready node bad class");
+            }
+            else if (node.reserved != 0)
+            {
+                fail("reserved node metadata");
+            }
+        }
+        for (const TopologyEdgeRecord &edge : data.edges)
+        {
+            if (edge.source >= node_count || edge.target >= node_count)
+                fail("edge endpoints");
+        }
+        for (const TopologyArcRecord &arc : data.csr_arcs)
+        {
+            if (arc.neighbor >= node_count || arc.edge >= edge_count ||
+                (arc.flags & ~allowed_arc_flags) != 0)
+                fail("CSR arc");
+        }
+        for (const TopologyComponentRecord &component : data.components)
+        {
+            validate_range(component.node_begin, component.node_end, node_count, "component nodes");
+            validate_range(component.edge_begin, component.edge_end, edge_count, "component edges");
+            validate_range(component.block_begin, component.block_end, block_count,
+                           "component blocks");
+            validate_range(component.cut_begin, component.cut_end, cuts, "component cuts");
+        }
+        for (std::size_t i = 0; i < data.blocks.size(); ++i)
+        {
+            const TopologyBlockRecord &block = data.blocks[i];
+            if (block.block != i || block.component >= component_count)
+                fail("block identity");
+            validate_range(block.node_begin, block.node_end, block_nodes, "block nodes");
+            const std::uint64_t local_nodes = block.node_end - block.node_begin;
+            validate_range(block.input_edge_begin, block.input_edge_end, block_input_edges,
+                           "block input edges");
+            for (std::uint64_t j = block.node_begin; j != block.node_end; ++j)
+            {
+                if (data.block_nodes[static_cast<std::size_t>(j)] >= node_count)
+                {
+                    fail("block node");
+                }
+            }
+            for (std::uint64_t j = block.input_edge_begin; j != block.input_edge_end; ++j)
+            {
+                const auto &endpoint = data.block_input_endpoints[static_cast<std::size_t>(j)];
+                if (endpoint.source >= local_nodes || endpoint.target >= local_nodes)
+                {
+                    fail("block input endpoints");
+                }
+                if (data.block_input_edge_ids[static_cast<std::size_t>(j)] >= edge_count)
+                {
+                    fail("block input edge id");
+                }
+            }
+            if (has_block_node_degrees)
+            {
+                for (std::uint64_t j = block.node_begin; j != block.node_end; ++j)
+                {
+                    const std::uint8_t code =
+                        data.block_node_degree_codes[static_cast<std::size_t>(j)];
+                    if ((code & static_cast<std::uint8_t>(~0x0fu)) != 0u)
+                    {
+                        fail("block node degree code");
+                    }
+                }
+            }
+        }
+        for (const TopologyCutRecord &cut : data.cuts)
+        {
+            if (cut.node >= node_count || cut.component >= component_count)
+                fail("cut identity");
+            validate_range(cut.incidence_begin, cut.incidence_end, cut_incidences,
+                           "cut incidences");
+        }
+        for (const TopologyCutIncidenceRecord &incidence : data.cut_incidences)
+        {
+            if (incidence.block >= block_count)
+                fail("cut incidence block");
+            const TopologyBlockRecord &block =
+                data.blocks[static_cast<std::size_t>(incidence.block)];
+            const std::uint64_t local_nodes = block.node_end - block.node_begin;
+            if (incidence.block_local >= local_nodes)
+                fail("cut incidence local node");
+        }
+    }
+
+    void write_topology_view(std::ostream &out, const TopologyViewData &data)
+    {
+        validate_topology_view_data(data);
+        std::uint64_t flags = data.flags;
+        for (const TopologyArcRecord &arc : data.csr_arcs)
+        {
+            if (arc.flags != 0)
+                flags |= has_self_loop_incidences_flag;
+        }
+        write_topology_view_columns(out, data.shard_index, data.shard_offset, data.shard_size,
+                                    flags, columns(data));
+    }
+
+    void validate_topology_view_stream_data(const TopologyViewStreamData &data)
+    {
+        if (!is_little_endian())
+        {
+            throw std::runtime_error("TOPOLOGY requires a little-endian host");
+        }
+        if (data.shard_index == std::numeric_limits<std::uint64_t>::max())
+        {
+            fail("missing shard binding");
+        }
+        for (std::size_t i = 0; i != topology_view_array_count; ++i)
+        {
+            const TopologyViewStreamColumn &source = data.columns[i];
+            native_size(source.values, "stream column count");
+            if (source.values != 0 && source.write == nullptr)
+                fail("stream column writer");
+        }
+        validate_topology_stream_columns(columns(data), data.flags);
+    }
+
+    void write_topology_view(std::ostream &out, const TopologyViewStreamData &data)
+    {
+        validate_topology_view_stream_data(data);
+        write_topology_view_columns(out, data.shard_index, data.shard_offset, data.shard_size,
+                                    data.flags, columns(data));
+    }
+
+    TopologyViewData &TopologyViewBuilder::begin(std::uint64_t flags)
+    {
+        if ((flags & ~known_header_flags) != 0)
+            fail("builder flags");
+        data_ = TopologyViewData{};
+        data_.flags = flags;
+        active_ = true;
+        return data_;
+    }
+
+    TopologyViewData &TopologyViewBuilder::begin_from(TopologyViewData seed)
+    {
+        if ((seed.flags & ~known_header_flags) != 0)
+            fail("builder flags");
+        data_ = std::move(seed);
+        active_ = true;
+        return data_;
+    }
+
+    void TopologyViewBuilder::set_shard_binding(std::uint64_t shard_index,
+                                                std::uint64_t shard_offset,
+                                                std::uint64_t shard_size)
+    {
+        require_active();
+        data_.shard_index = shard_index;
+        data_.shard_offset = shard_offset;
+        data_.shard_size = shard_size;
+    }
+
+    void TopologyViewBuilder::set_flags(std::uint64_t flags)
+    {
+        require_active();
+        if ((flags & ~known_header_flags) != 0)
+            fail("builder flags");
+        if ((flags & has_block_node_degree_codes_flag) != 0 &&
+            data_.block_node_degree_codes.size() < data_.block_nodes.size())
+        {
+            data_.block_node_degree_codes.resize(data_.block_nodes.size(), 0u);
+        }
+        if ((flags & has_block_node_degree_codes_flag) == 0 &&
+            !data_.block_node_degree_codes.empty())
+        {
+            fail("builder block degree column state");
+        }
+        data_.flags = flags;
+    }
+
+    TopologyViewData &TopologyViewBuilder::data()
+    {
+        require_active();
+        return data_;
+    }
+
+    const TopologyViewData &TopologyViewBuilder::data() const
+    {
+        require_active();
+        return data_;
+    }
+
+    void TopologyViewBuilder::reserve_blocks(std::uint64_t block_count,
+                                             std::uint64_t block_node_count,
+                                             std::uint64_t block_input_edge_count)
+    {
+        require_active();
+        data_.blocks.reserve(native_size(
+            add(count(data_.blocks.size(), "block reserve"), block_count, "block reserve"),
+            "block reserve"));
+        data_.block_nodes.reserve(
+            native_size(add(count(data_.block_nodes.size(), "block node reserve"), block_node_count,
+                            "block node reserve"),
+                        "block node reserve"));
+        data_.block_node_degree_codes.reserve(
+            native_size(add(count(data_.block_node_degree_codes.size(), "block degree reserve"),
+                            block_node_count, "block degree reserve"),
+                        "block degree reserve"));
+        data_.block_input_edge_ids.reserve(
+            native_size(add(count(data_.block_input_edge_ids.size(), "block input reserve"),
+                            block_input_edge_count, "block input reserve"),
+                        "block input reserve"));
+        data_.block_input_orientations.reserve(
+            native_size(add(count(data_.block_input_orientations.size(), "block input reserve"),
+                            block_input_edge_count, "block input reserve"),
+                        "block input reserve"));
+        data_.block_input_endpoints.reserve(
+            native_size(add(count(data_.block_input_endpoints.size(), "block input reserve"),
+                            block_input_edge_count, "block input reserve"),
+                        "block input reserve"));
+    }
+
+    std::uint32_t TopologyViewBuilder::append_block(const TopologyViewBlockColumns &block)
+    {
+        require_active();
+        if (block.node_count != 0 && block.nodes == nullptr)
+            fail("builder block nodes");
+        if (block.input_edge_count != 0 &&
+            (block.input_edge_ids == nullptr || block.input_orientations == nullptr ||
+             block.input_endpoints == nullptr))
+        {
+            fail("builder block input columns");
+        }
+        if (data_.blocks.size() >= static_cast<std::size_t>(invalid_id))
+        {
+            fail("builder block id");
+        }
+        const std::size_t node_count = native_size(block.node_count, "builder block nodes");
+        const std::size_t input_edge_count =
+            native_size(block.input_edge_count, "builder block input edges");
+
+        const bool degree_input = block.block_node_degree_codes != nullptr;
+        if (degree_input)
+            data_.flags |= has_block_node_degree_codes_flag;
+        const bool degree_enabled = (data_.flags & has_block_node_degree_codes_flag) != 0 ||
+                                    !data_.block_node_degree_codes.empty();
+        if (degree_enabled && data_.block_node_degree_codes.size() < data_.block_nodes.size())
+        {
+            data_.block_node_degree_codes.resize(data_.block_nodes.size(), 0u);
+        }
+        if (data_.block_node_degree_codes.size() > data_.block_nodes.size())
+        {
+            fail("builder block degree column state");
+        }
+
+        TopologyBlockRecord record{};
+        record.block = static_cast<std::uint32_t>(data_.blocks.size());
+        record.component = block.component;
+        record.node_begin = count(data_.block_nodes.size(), "builder block node begin");
+        if (node_count != 0)
+        {
+            data_.block_nodes.insert(data_.block_nodes.end(), block.nodes,
+                                     block.nodes + node_count);
+        }
+        if (degree_enabled)
+        {
+            if (degree_input)
+            {
+                for (std::size_t i = 0; i != node_count; ++i)
+                {
+                    const std::uint8_t code = block.block_node_degree_codes[i];
+                    if ((code & static_cast<std::uint8_t>(~0x0fu)) != 0u)
+                    {
+                        fail("block node degree code");
+                    }
+                    data_.block_node_degree_codes.push_back(code);
+                }
+            }
+            else
+            {
+                data_.block_node_degree_codes.insert(data_.block_node_degree_codes.end(),
+                                                     node_count, 0u);
+            }
+        }
+        record.node_end = count(data_.block_nodes.size(), "builder block node end");
+
+        record.input_edge_begin =
+            count(data_.block_input_edge_ids.size(), "builder block input begin");
+        if (input_edge_count != 0)
+        {
+            data_.block_input_edge_ids.insert(data_.block_input_edge_ids.end(),
+                                              block.input_edge_ids,
+                                              block.input_edge_ids + input_edge_count);
+            data_.block_input_orientations.insert(data_.block_input_orientations.end(),
+                                                  block.input_orientations,
+                                                  block.input_orientations + input_edge_count);
+            data_.block_input_endpoints.insert(data_.block_input_endpoints.end(),
+                                               block.input_endpoints,
+                                               block.input_endpoints + input_edge_count);
+        }
+        record.input_edge_end = count(data_.block_input_edge_ids.size(), "builder block input end");
+        data_.blocks.push_back(record);
+        return record.block;
+    }
+
+    void TopologyViewBuilder::validate_ready_to_write() const
+    {
+        require_active();
+        validate_topology_view_data(data_);
+    }
+
+    TopologyViewData TopologyViewBuilder::finish()
+    {
+        require_active();
+        active_ = false;
+        return std::move(data_);
+    }
+
+    void TopologyViewBuilder::require_active() const
+    {
+        if (!active_)
+            throw std::runtime_error("TOPOLOGY builder is not active");
+    }
+
+    class SpooledTopologyViewCollector::Impl
+    {
+      public:
+        explicit Impl(const std::string &spool_directory)
+            : directory(spool_directory, "BUBBLEFINDER_TOPOLOGY_SPOOL_DIR")
+        {
+            if (directory.path().compare(0, 6, "/abga/") != 0)
+            {
+                throw std::runtime_error("unsafe BUBBLEFINDER_TOPOLOGY_SPOOL_DIR '" +
+                                         directory.path() + "': must resolve below /abga");
+            }
+            if (::access(directory.path().c_str(), W_OK | X_OK) != 0)
+            {
+                const int error = errno;
+                throw std::runtime_error("cannot use BUBBLEFINDER_TOPOLOGY_SPOOL_DIR '" +
+                                         directory.path() + "': " + std::strerror(error));
+            }
+            for (ColumnSpool &spool : spools)
+                spool.set_directory(&directory);
+        }
+
+        void set_shard_binding(std::uint64_t index, std::uint64_t offset,
+                               std::uint64_t size) noexcept
+        {
+            shard_index = index;
+            shard_offset = offset;
+            shard_size = size;
+        }
+
+        void set_flags(std::uint64_t next_flags)
+        {
+            if ((next_flags & ~known_header_flags) != 0)
+                fail("collector flags");
+            flags = next_flags;
+        }
+
+        std::uint64_t effective_flags() const noexcept
+        {
+            std::uint64_t out = flags;
+            if (saw_self_loop_arc)
+                out |= has_self_loop_incidences_flag;
+            return out;
+        }
+
+        void reset()
+        {
+            shard_index = std::numeric_limits<std::uint64_t>::max();
+            shard_offset = 0;
+            shard_size = 0;
+            flags = 0;
+            saw_self_loop_arc = false;
+            node_reserved_nonzero = false;
+            node_missing_snarl_metadata = false;
+            node_bad_class_invalid = false;
+            for (ColumnSpool &spool : spools)
+                spool.reset();
+        }
+
+        std::uint64_t count(TopologyViewArray array) const
+        {
+            return spools[array_index(array)].values();
+        }
+
+        template <class T>
+        void append_value(TopologyViewArray array, const T &value, std::string_view what)
+        {
+            static_assert(std::is_trivially_copyable<T>::value,
+                          "TOPOLOGY columns must be trivially copyable");
+            spools[array_index(array)].append(&value, sizeof(T), what);
+        }
+
+        void append_node(const TopologyNodeRecord &record)
+        {
+            if ((record.flags & ~allowed_node_flags) != 0)
+                fail("node flags");
+            if (record.reserved != 0)
+                node_reserved_nonzero = true;
+            if ((record.reserved & node_snarl_ready_valid_mask) == 0)
+            {
+                node_missing_snarl_metadata = true;
+            }
+            const std::uint32_t bad_class = (record.reserved & node_snarl_ready_bad_class_mask) >>
+                                            node_snarl_ready_bad_class_shift;
+            if (bad_class > 2u)
+                node_bad_class_invalid = true;
+            append_value(TopologyViewArray::node_records, record, "node record");
+        }
+
+        void append_csr_arc(const TopologyArcRecord &record)
+        {
+            if ((record.flags & ~allowed_arc_flags) != 0)
+                fail("CSR arc");
+            if (record.flags != 0)
+                saw_self_loop_arc = true;
+            append_value(TopologyViewArray::csr_arcs, record, "CSR arc");
+        }
+
+        void append_block_node_degree_code(std::uint8_t code)
+        {
+            if ((code & static_cast<std::uint8_t>(~0x0fu)) != 0u)
+            {
+                fail("block node degree code");
+            }
+            append_value(TopologyViewArray::block_node_degree_codes, code,
+                         "block node degree code");
+        }
+
+        TopologyViewStreamData stream_data() const
+        {
+            TopologyViewStreamData data;
+            data.shard_index = shard_index;
+            data.shard_offset = shard_offset;
+            data.shard_size = shard_size;
+            data.flags = effective_flags();
+            for (std::size_t i = 0; i != topology_view_array_count; ++i)
+            {
+                data.columns[i].values = spools[i].values();
+                data.columns[i].write = write_spooled_column;
+                data.columns[i].context = &spools[i];
+            }
+            return data;
+        }
+
+        void validate() const
+        {
+            const TopologyViewStreamData data = stream_data();
+            validate_topology_view_stream_data(data);
+            const bool has_snarl_metadata = (data.flags & has_snarl_ready_node_metadata_flag) != 0;
+            if (has_snarl_metadata)
+            {
+                if (node_missing_snarl_metadata)
+                    fail("snarl-ready node metadata missing");
+                if (node_bad_class_invalid)
+                    fail("snarl-ready node bad class");
+            }
+            else if (node_reserved_nonzero)
+            {
+                fail("reserved node metadata");
+            }
+        }
+
+        secure_temp::PrivateDirectory directory;
+        std::uint64_t shard_index = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t shard_offset = 0;
+        std::uint64_t shard_size = 0;
+        std::uint64_t flags = 0;
+        std::array<ColumnSpool, topology_view_array_count> spools{};
+        bool saw_self_loop_arc = false;
+        bool node_reserved_nonzero = false;
+        bool node_missing_snarl_metadata = false;
+        bool node_bad_class_invalid = false;
+    };
+
+    SpooledTopologyViewCollector::SpooledTopologyViewCollector(const std::string &spool_directory)
+        : impl_(std::make_unique<Impl>(spool_directory))
+    {
+    }
+
+    SpooledTopologyViewCollector::~SpooledTopologyViewCollector() = default;
+    SpooledTopologyViewCollector::SpooledTopologyViewCollector(
+        SpooledTopologyViewCollector &&) noexcept = default;
+    SpooledTopologyViewCollector &
+    SpooledTopologyViewCollector::operator=(SpooledTopologyViewCollector &&) noexcept = default;
+
+    SpooledTopologyViewCollector::Impl &SpooledTopologyViewCollector::impl()
+    {
+        if (impl_ == nullptr)
+            throw std::runtime_error("TOPOLOGY collector is moved-from");
+        return *impl_;
+    }
+
+    const SpooledTopologyViewCollector::Impl &SpooledTopologyViewCollector::impl() const
+    {
+        if (impl_ == nullptr)
+            throw std::runtime_error("TOPOLOGY collector is moved-from");
+        return *impl_;
+    }
+
+    void SpooledTopologyViewCollector::set_shard_binding(std::uint64_t shard_index,
+                                                         std::uint64_t shard_offset,
+                                                         std::uint64_t shard_size) noexcept
+    {
+        if (impl_ != nullptr)
+        {
+            impl_->set_shard_binding(shard_index, shard_offset, shard_size);
+        }
+    }
+
+    void SpooledTopologyViewCollector::set_flags(std::uint64_t next_flags)
+    {
+        impl().set_flags(next_flags);
+    }
+
+    std::uint64_t SpooledTopologyViewCollector::flags() const noexcept
+    {
+        return impl_ == nullptr ? 0 : impl_->effective_flags();
+    }
+
+    std::uint64_t SpooledTopologyViewCollector::count(TopologyViewArray array) const
+    {
+        return impl().count(array);
+    }
+
+    void SpooledTopologyViewCollector::reset()
+    {
+        impl().reset();
+    }
+
+    void SpooledTopologyViewCollector::append_component(const TopologyComponentRecord &record)
+    {
+        impl().append_value(TopologyViewArray::components, record, "component record");
+    }
+
+    void SpooledTopologyViewCollector::append_node(const TopologyNodeRecord &record)
+    {
+        impl().append_node(record);
+    }
+
+    void SpooledTopologyViewCollector::append_edge(const TopologyEdgeRecord &record)
+    {
+        impl().append_value(TopologyViewArray::edge_records, record, "edge record");
+    }
+
+    void SpooledTopologyViewCollector::append_csr_offset(std::uint64_t offset)
+    {
+        impl().append_value(TopologyViewArray::csr_offsets, offset, "CSR offset");
+    }
+
+    void SpooledTopologyViewCollector::append_csr_arc(const TopologyArcRecord &record)
+    {
+        impl().append_csr_arc(record);
+    }
+
+    void SpooledTopologyViewCollector::append_block(const TopologyBlockRecord &record)
+    {
+        impl().append_value(TopologyViewArray::blocks, record, "block record");
+    }
+
+    void SpooledTopologyViewCollector::append_block_node(std::uint32_t node)
+    {
+        impl().append_value(TopologyViewArray::block_nodes, node, "block node");
+    }
+
+    void SpooledTopologyViewCollector::append_block_node_degree_code(std::uint8_t code)
+    {
+        impl().append_block_node_degree_code(code);
+    }
+
+    void SpooledTopologyViewCollector::append_block_input_edge_id(std::uint32_t edge_id)
+    {
+        impl().append_value(TopologyViewArray::block_input_edge_ids, edge_id,
+                            "block input edge id");
+    }
+
+    void SpooledTopologyViewCollector::append_block_input_orientation(std::uint8_t orientation)
+    {
+        impl().append_value(TopologyViewArray::block_input_orientations, orientation,
+                            "block input orientation");
+    }
+
+    void
+    SpooledTopologyViewCollector::append_block_input_endpoint(const TopologyEndpointRecord &record)
+    {
+        impl().append_value(TopologyViewArray::block_input_endpoints, record,
+                            "block input endpoint");
+    }
+
+    void SpooledTopologyViewCollector::append_block_input_edge(
+        std::uint32_t edge_id, std::uint8_t orientation, const TopologyEndpointRecord &endpoints)
+    {
+        append_block_input_edge_id(edge_id);
+        append_block_input_orientation(orientation);
+        append_block_input_endpoint(endpoints);
+    }
+
+    void SpooledTopologyViewCollector::append_cut(const TopologyCutRecord &record)
+    {
+        impl().append_value(TopologyViewArray::cuts, record, "cut record");
+    }
+
+    void
+    SpooledTopologyViewCollector::append_cut_incidence(const TopologyCutIncidenceRecord &record)
+    {
+        impl().append_value(TopologyViewArray::cut_incidences, record, "cut incidence");
+    }
+
+    TopologyViewStreamData SpooledTopologyViewCollector::stream_data() const
+    {
+        return impl().stream_data();
+    }
+
+    void SpooledTopologyViewCollector::validate() const
+    {
+        impl().validate();
+    }
+
+    void SpooledTopologyViewCollector::write(std::ostream &out) const
+    {
+        validate();
+        write_topology_view(out, stream_data());
+    }
+
+    const SectionDescriptor *MappedTopologyView::find_section(const Reader &reader,
+                                                              std::uint64_t shard_index)
+    {
+        return section_for_shard(reader, shard_index);
+    }
+
+    MappedTopologyView MappedTopologyView::bind(const void *mapped_file,
+                                                std::uint64_t mapped_file_size,
+                                                const SectionDescriptor &section,
+                                                const ShardDescriptor &shard,
+                                                std::uint64_t expected_shard_index)
+    {
+        if (!is_little_endian())
+            throw std::runtime_error("TOPOLOGY requires a little-endian host");
+        if (mapped_file == nullptr)
+            fail("mapping");
+        native_size(mapped_file_size, "mapped source size");
+        const std::uint64_t file_size = mapped_file_size;
+        if (section.type != topology_section_type ||
+            section.size < sizeof(TopologyViewPreambleDisk) ||
+            add(section.offset, section.size, "section end") > file_size)
+        {
+            fail("section bounds");
+        }
+        const auto *file = static_cast<const std::uint8_t *>(mapped_file);
+        const std::uint8_t *section_bytes = file + section.offset;
+        TopologyViewPreambleDisk preamble{};
+        std::memcpy(&preamble, section_bytes, sizeof(preamble));
+        const bool supported_version =
+            preamble.version == format_version || preamble.version == format_version_v1;
+        const std::uint64_t minimum_header_bytes =
+            preamble.version == format_version_v1
+                ? static_cast<std::uint64_t>(sizeof(TopologyViewHeaderDiskV1))
+                : static_cast<std::uint64_t>(sizeof(TopologyViewHeaderDisk));
+        if (preamble.magic != magic || !supported_version ||
+            preamble.header_offset < sizeof(preamble) || preamble.header_offset > section.size)
+        {
+            fail(std::string("preamble magic=") +
+                 std::string(preamble.magic.begin(), preamble.magic.end()) +
+                 " version=" + std::to_string(preamble.version) +
+                 " supported=" + std::to_string(supported_version ? 1 : 0) +
+                 " header_offset=" + std::to_string(preamble.header_offset) +
+                 " section_size=" + std::to_string(section.size) +
+                 " min_preamble=" + std::to_string(sizeof(preamble)));
+        }
+        if (section.size - preamble.header_offset < minimum_header_bytes)
+        {
+            fail("preamble header bounds");
+        }
+        const std::uint8_t *header_bytes = section_bytes + preamble.header_offset;
+        if (reinterpret_cast<std::uintptr_t>(header_bytes) % alignof(TopologyViewHeaderDisk) != 0)
+        {
+            fail("header alignment");
+        }
+        TopologyViewHeaderDisk promoted_header{};
+        const TopologyViewHeaderDisk *header = nullptr;
+        bool use_promoted_header = false;
+        if (preamble.version == format_version_v1)
+        {
+            const auto *old_header =
+                reinterpret_cast<const TopologyViewHeaderDiskV1 *>(header_bytes);
+            if (old_header->magic != magic || old_header->version != format_version_v1 ||
+                old_header->header_bytes != sizeof(TopologyViewHeaderDiskV1))
+            {
+                fail("v1 header binding");
+            }
+            promoted_header = promote_v1_header(*old_header);
+            header = &promoted_header;
+            use_promoted_header = true;
+        }
+        else
+        {
+            header = reinterpret_cast<const TopologyViewHeaderDisk *>(header_bytes);
+            if (header->magic != magic || header->version != format_version ||
+                header->header_bytes != sizeof(TopologyViewHeaderDisk))
+            {
+                fail("header binding");
+            }
+        }
+        if (header->total_bytes != section.size || header->shard_index != expected_shard_index ||
+            header->shard_offset != shard.offset || header->shard_size != shard.size ||
+            header->component_count != shard.counts.components ||
+            header->node_count != shard.counts.nodes || header->edge_count != shard.counts.edges ||
+            header->block_count != shard.counts.blocks)
+        {
+            fail("header binding");
+        }
+        validate_header(*header, preamble.header_offset, section.size);
+
+        if (shard.size < 16 || add(shard.offset, shard.size, "shard end") > file_size)
+        {
+            fail("shard bounds");
+        }
+        const std::uint8_t *shard_bytes = file + shard.offset;
+        const std::uint64_t mapping_count = read_u64(shard_bytes);
+        const std::uint64_t payload_size = read_u64(shard_bytes + sizeof(std::uint64_t));
+        if (mapping_count != 0 && mapping_count != shard.counts.nodes)
+            fail("mapping count");
+        const std::uint64_t serialised_size = add(
+            add(16, multiply(mapping_count, sizeof(std::uint64_t), "mapping bytes"), "mapping end"),
+            payload_size, "payload end");
+        if (serialised_size != shard.size)
+            fail("shard serialisation");
+
+        MappedTopologyView view;
+        view.file_bytes_ = file;
+        view.file_size_ = file_size;
+        view.section_ = section;
+        view.shard_ = shard;
+        view.header_bytes_ = header_bytes;
+        view.mapping_bytes_ = shard_bytes + 16;
+        if (use_promoted_header)
+        {
+            view.header_storage_ = promoted_header;
+            view.use_header_storage_ = true;
+            view.header_ = nullptr;
+        }
+        else
+        {
+            view.header_ = header;
+        }
+        view.mapping_count_ = mapping_count;
+        view.identity_mapping_ = mapping_count == 0;
+        return view;
+    }
+
+    std::optional<MappedTopologyView> MappedTopologyView::try_bind(const void *mapped_file,
+                                                                   std::uint64_t mapped_file_size,
+                                                                   const Reader &reader,
+                                                                   std::uint64_t shard_index)
+    {
+        const SectionDescriptor *section = find_section(reader, shard_index);
+        if (section == nullptr)
+            return std::nullopt;
+        return bind(mapped_file, mapped_file_size, *section,
+                    reader.shards()[static_cast<std::size_t>(shard_index)], shard_index);
+    }
+
+    const TopologyViewHeaderDisk &MappedTopologyView::header() const
+    {
+        if (use_header_storage_)
+            return header_storage_;
+        if (header_ != nullptr)
+            return *header_;
+        throw std::runtime_error("TOPOLOGY is not bound");
+    }
+
+    const SectionDescriptor &MappedTopologyView::section() const
+    {
+        if (!valid())
+            throw std::runtime_error("TOPOLOGY is not bound");
+        return section_;
+    }
+
+    const ShardDescriptor &MappedTopologyView::shard() const
+    {
+        if (!valid())
+            throw std::runtime_error("TOPOLOGY is not bound");
+        return shard_;
+    }
+
+    std::uint64_t MappedTopologyView::global_node(std::uint64_t local_node) const
+    {
+        const auto &hdr = header();
+        if (local_node >= hdr.node_count)
+        {
+            throw std::out_of_range("TOPOLOGY local node");
+        }
+        if (identity_mapping_)
+            return local_node;
+        return read_u64(mapping_bytes_ +
+                        multiply(local_node, sizeof(std::uint64_t), "mapping offset"));
+    }
+
+#define BF_TOPOLOGY_COLUMN(method, type, field)                                                    \
+    MappedColumn<type> MappedTopologyView::method() const                                          \
+    {                                                                                              \
+        return column<type>(TopologyViewArray::field);                                             \
+    }
+
+    BF_TOPOLOGY_COLUMN(components, TopologyComponentRecord, components)
+    BF_TOPOLOGY_COLUMN(nodes, TopologyNodeRecord, node_records)
+    BF_TOPOLOGY_COLUMN(edges, TopologyEdgeRecord, edge_records)
+    BF_TOPOLOGY_COLUMN(csr_offsets, std::uint64_t, csr_offsets)
+    BF_TOPOLOGY_COLUMN(csr_arcs, TopologyArcRecord, csr_arcs)
+    BF_TOPOLOGY_COLUMN(blocks, TopologyBlockRecord, blocks)
+    BF_TOPOLOGY_COLUMN(block_nodes, std::uint32_t, block_nodes)
+    BF_TOPOLOGY_COLUMN(block_node_degree_codes, std::uint8_t, block_node_degree_codes)
+    BF_TOPOLOGY_COLUMN(block_input_edge_ids, std::uint32_t, block_input_edge_ids)
+    BF_TOPOLOGY_COLUMN(block_input_orientations, std::uint8_t, block_input_orientations)
+    BF_TOPOLOGY_COLUMN(block_input_endpoints, TopologyEndpointRecord, block_input_endpoints)
+    BF_TOPOLOGY_COLUMN(cuts, TopologyCutRecord, cuts)
+    BF_TOPOLOGY_COLUMN(cut_incidences, TopologyCutIncidenceRecord, cut_incidences)
+
+#undef BF_TOPOLOGY_COLUMN
+
+}
 
 // Writes and reads the index section that stores the SPQR tree of each block as packed arrays.
 namespace spqr_partition_index::spqr_view

@@ -51,6 +51,7 @@ struct BiHaplotypePath {
     uint64_t range_end = std::numeric_limits<uint64_t>::max();
     uint64_t step_begin = 0;
     uint64_t step_end = 0;
+    bool eligible = true;
 };
 
 struct BiGraph {
@@ -865,6 +866,51 @@ private:
             throw std::runtime_error("incomplete GFA path record");
         if (p < end && *p == '\t') ++p;
         return result;
+    }
+
+    static bool ascii_equal_ci(const char* begin, const char* end,
+                               const char* literal)
+    {
+        for (const char* p = begin; p != end; ++p, ++literal) {
+            if (*literal == '\0') return false;
+            if (std::tolower(static_cast<unsigned char>(*p)) !=
+                std::tolower(static_cast<unsigned char>(*literal))) {
+                return false;
+            }
+        }
+        return *literal == '\0';
+    }
+
+    static bool haplotype_tags_eligible(const char* p, const char* end)
+    {
+        while (p < end && (*p == '\t' || *p == '\r' || *p == '\n')) {
+            if (*p == '\r' || *p == '\n') return true;
+            ++p;
+        }
+        while (p < end && *p != '\r' && *p != '\n') {
+            const char* field = p;
+            while (p < end && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+            const char* field_end = p;
+            if (field_end - field >= 5 && field[0] == 'H' &&
+                field[2] == ':' && field[4] == ':') {
+                const char* value = field + 5;
+                if (field[1] == 'Q') {
+                    if (value != field_end &&
+                        !ascii_equal_ci(value, field_end, "pass")) {
+                        return false;
+                    }
+                } else if (field[1] == 'C') {
+                    if (ascii_equal_ci(value, field_end, "incomplete") ||
+                        ascii_equal_ci(value, field_end, "partial") ||
+                        ascii_equal_ci(value, field_end, "failed") ||
+                        ascii_equal_ci(value, field_end, "fail")) {
+                        return false;
+                    }
+                }
+            }
+            if (p < end && *p == '\t') ++p;
+        }
+        return true;
     }
 
     static std::uint64_t parse_optional_u64(StringView value, const char* what)

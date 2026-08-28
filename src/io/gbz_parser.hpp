@@ -123,22 +123,25 @@ public:
 
         auto& graph = gbz.graph;
         const std::uint64_t nodes = static_cast<std::uint64_t>(graph.get_node_count());
-        const std::size_t edge_count = graph.get_edge_count();
-        const std::uint64_t edges = static_cast<std::uint64_t>(edge_count);
         if (nodes == 0) return BiGraph{};
+        const bool has_segment_names = graph.has_segment_names();
+        const std::size_t edge_count = has_segment_names
+            ? count_segment_boundary_edges(graph)
+            : graph.get_edge_count();
+        const std::uint64_t edges = static_cast<std::uint64_t>(edge_count);
         const auto min_node = graph.min_node_id();
         const auto max_node = graph.max_node_id();
         const std::uint64_t span = gbz_parser_detail::node_span(min_node, max_node);
-        std::size_t map_entries = graph.has_segment_names()
+        std::size_t map_entries = has_segment_names
             ? graph.segments.size() : graph.get_node_count();
-        std::uint64_t output_nodes = graph.has_segment_names()
+        std::uint64_t output_nodes = has_segment_names
             ? static_cast<std::uint64_t>(graph.segments.size()) : nodes;
         auto needs_wide = [&]() {
             return max_node == std::numeric_limits<handlegraph::nid_t>::max() ||
                    gfa_wide::needs_wide_ids(output_nodes, edges) ||
                    gbz_parser_detail::sparse_node_map(span, map_entries);
         };
-        if (graph.has_segment_names() && needs_wide()) {
+        if (has_segment_names && needs_wide()) {
             output_nodes = 0;
             for_each_segment(graph, [&](gbwt::size_type, handlegraph::nid_t,
                                         handlegraph::nid_t) {
@@ -152,7 +155,7 @@ public:
                     "GBZ strict bubble mode requires a dense 32-bit graph; "
                     "this GBZ would use the wide/sparse backend");
             }
-            if (graph.has_segment_names()) {
+            if (has_segment_names) {
                 return build_wide_from_segments(graph, map_entries, load_haplotypes);
             }
             return build_wide_from_nodes(graph, edge_count, load_haplotypes);

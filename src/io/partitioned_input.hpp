@@ -208,38 +208,6 @@ namespace gfa_wide
         bool empty() const noexcept { return source.empty(); }
     };
 
-    struct HaplotypePath
-    {
-        char kind = 'G';
-        std::uint64_t input_ordinal = 0;
-        std::string name;
-        std::string sample;
-        std::string locus;
-        std::string metadata;
-        std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
-        std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
-        std::uint8_t sense = 0;
-        std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
-        std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
-        std::uint64_t step_begin = 0;
-        std::uint64_t step_end = 0;
-    };
-
-    struct HaplotypeSteps
-    {
-        PackedEdgeIndices nodes;
-        std::vector<std::uint8_t> reverse;
-
-        std::size_t size() const noexcept { return nodes.size(); }
-        bool empty() const noexcept { return nodes.empty(); }
-
-        void push_back(std::uint64_t node, std::uint8_t is_reverse)
-        {
-            nodes.push_back(node);
-            reverse.push_back(is_reverse);
-        }
-    };
-
     struct Graph
     {
         std::uint64_t nodes = 0;
@@ -251,8 +219,7 @@ namespace gfa_wide
         std::vector<std::uint64_t> node_bp_lengths;
         std::vector<std::uint8_t> node_bp_length_known;
         EdgeColumns edges;
-        std::vector<HaplotypePath> haplotype_paths;
-        HaplotypeSteps haplotype_steps;
+        bool legacy_node_order_identity = false;
 
         std::uint64_t node_count() const noexcept;
         std::uint64_t edge_count() const noexcept;
@@ -297,6 +264,12 @@ namespace gfa_wide
                     bool retain_source_metadata = false);
     Graph read_gzip(const std::string &path, std::uint32_t threads = 1,
                     bool retain_source_metadata = false);
+    std::vector<std::uint64_t> legacy_first_occurrence_order_mmap(const std::string &path,
+                                                                  const Graph &graph,
+                                                                  std::uint32_t threads = 1);
+    std::vector<std::uint64_t> legacy_first_occurrence_order_gzip(const std::string &path,
+                                                                  const Graph &graph,
+                                                                  std::uint32_t threads = 1);
     inline bool needs_wide_ids(std::uint64_t nodes, std::uint64_t edges) noexcept
     {
         const std::uint64_t max = std::numeric_limits<std::uint32_t>::max() >> 1u;

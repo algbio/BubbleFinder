@@ -8,6 +8,11 @@ inline constexpr std::string_view graph_profile_endpoint_parallel_subdivided =
 inline constexpr std::string_view graph_profile_oriented_bidirected = "oriented-double.bidirected";
 inline constexpr std::string_view graph_profile_oriented_directed = "oriented-double.directed";
 inline constexpr std::uint32_t macro_cache_block_fully_sp_reducible_flag = 1u;
+inline constexpr std::uint32_t snarl_ready_component_nodes_identity_flag = 1u << 0u;
+inline constexpr std::uint32_t snarl_ready_component_edges_identity_flag = 1u << 1u;
+inline constexpr std::uint32_t snarl_ready_cut_is_cut_flag = 1u << 0u;
+inline constexpr std::uint32_t snarl_ready_cut_good_flag = 1u << 1u;
+inline constexpr std::uint32_t snarl_ready_cut_bad_here_flag = 1u << 2u;
 
 inline std::string canonical_graph_profile(std::string_view profile)
 {
@@ -149,29 +154,54 @@ struct GraphComponentRecord
     std::uint32_t edge_end = 0;
 };
 
-// Haplotype paths are separate from the SPQR tree. Each one uses a step range.
-//
-//   path record -> steps[step_begin ... step_end)
-//   one step    -> graph node + direction
-
-struct HaplotypePathRecord
+struct SnarlReadyComponentEdgeRecord
 {
-    std::uint32_t name = invalid_id;
-    std::uint32_t sample = invalid_id;
-    std::uint32_t locus = invalid_id;
-    std::uint8_t sense = 0;
-    std::uint8_t flags = 0;
-    std::uint16_t reserved = 0;
-    std::uint64_t haplotype = invalid_u64;
-    std::uint64_t phase_block = invalid_u64;
-    std::uint64_t step_begin = 0;
-    std::uint64_t step_end = 0;
+    std::uint32_t src = invalid_id;
+    std::uint32_t dst = invalid_id;
+    std::uint32_t edge = invalid_id;
+    std::uint8_t type_pair = 0;
+    std::uint8_t reserved[3] = {};
 };
 
-struct HaplotypeStepRecord
+struct SnarlReadyBlockRecord
+{
+    std::uint32_t block = invalid_id;
+    std::uint32_t component = invalid_id;
+    std::uint32_t node_begin = 0;
+    std::uint32_t node_end = 0;
+    std::uint32_t input_edge_begin = 0;
+    std::uint32_t input_edge_end = 0;
+};
+
+struct SnarlReadyCutRecord
+{
+    std::uint32_t component = invalid_id;
+    std::uint32_t node = invalid_id;
+    std::uint32_t component_local = invalid_id;
+    std::uint32_t first_incidence = 0;
+    std::uint32_t incidence_count = 0;
+    std::uint32_t flags = 0;
+    std::uint32_t bad_count = 0;
+    std::uint32_t last_bad_block = invalid_id;
+};
+
+struct SnarlReadyCutIncidenceRecord
+{
+    std::uint32_t block = invalid_id;
+    std::uint32_t block_local = invalid_id;
+};
+
+inline constexpr std::uint8_t snarl_ready_tip_flag = 1u << 0u;
+inline constexpr std::uint8_t snarl_ready_cut_flag = 1u << 1u;
+inline constexpr std::uint8_t snarl_ready_good_cut_flag = 1u << 2u;
+inline constexpr std::uint8_t snarl_ready_last_bad_valid_flag = 1u << 3u;
+
+struct SnarlReadyNodeRecord
 {
     std::uint32_t node = invalid_id;
-    std::uint8_t is_reverse = 0;
+    std::uint32_t last_bad_block = invalid_id;
+    std::uint32_t bad_cut_count = 0;
+    std::uint8_t flags = 0;
     std::uint8_t reserved[3] = {};
 };
 
@@ -284,14 +314,19 @@ struct LoadOptions
     bool skip_real_edge_types = false;
     bool graph_only = false;
     bool load_graph_components = false;
-    bool load_haplotypes = false;
+    bool load_snarl_ready = false;
     bool skip_macro_tree_cache = false;
+    bool skip_spqr_tree_tables = false;
+    bool skip_block_input_edges = false;
     // Load only the fixed set of sections and build no hash lookup tables
     bool strict_linear_direct = false;
     bool eager_graph_node_name_lookup = false;
     bool eager_block_hash_lookup = false;
     bool prefer_precomputed_graph_node_numeric_lookup = false;
     EagerLookupViewFilter eager_lookup_view_filter = EagerLookupViewFilter::Any;
+    // Set when the .spqri is inside a bigger file, so reads add binary_file_offset_bias
+    std::uint64_t binary_file_offset_bias = 0;
+    std::uint64_t binary_logical_file_size = 0;
 };
 
 namespace detail
