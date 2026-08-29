@@ -30,6 +30,7 @@
 #include <atomic>
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <set>
 #include <queue>
 #include <algorithm>
@@ -58,6 +59,9 @@
 #include <cmath>
 #include <cstring>
 #include <csignal>
+#ifdef __linux__
+#include <execinfo.h>
+#endif
 
 #include <fcntl.h>
 #ifdef __linux__
@@ -407,6 +411,8 @@ static void usage(const char *prog, int exitCode)
         { "--watchdog-ceiling-seconds", "<seconds>", "Predeclared absolute watchdog ceiling" },
         { "--pilot-policy-sha256", "<sha256>", "Frozen pilot policy receipt for measured runs" },
         { "--source-sha256", "<sha256>", "Expected source identity for spqri-create" },
+        { "--spqri-macro-cache", "<on|off>",
+          "Write the optional .spqri macro-tree/core-SPQR cache section (default: off)" },
 
         { "--gfa", nullptr,          "Force GFA input (bidirected)" },
         { "--gfa-directed", nullptr, "Force GFA input interpreted as directed graph" },
@@ -444,7 +450,7 @@ static void usage(const char *prog, int exitCode)
           "Maximum components built concurrently in forced partitioned mode (default: min(8, threads))" },
 
         { "--sp-compress", "<mode>",
-          "Snarls SPQR compression mode: off, on, macro-direct (default: macro-direct)" },
+          "Snarls SPQR compression mode: off, on, macro-direct (default: on for snarls)" },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -705,6 +711,43 @@ static bool outputParentDirWritable(const std::string &path, std::string &errOut
     return true;
 }
 
+static bool outputDirectoryWritable(const std::string &path, std::string &errOut)
+{
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+    {
+        errOut = std::string("cannot stat output directory '") + path +
+                 "': " + std::strerror(errno);
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode))
+    {
+        errOut = "'" + path + "' is not a directory";
+        return false;
+    }
+    if (::access(path.c_str(), W_OK | X_OK) != 0)
+    {
+        errOut = std::string("no write/search permission on '") + path +
+                 "': " + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+static bool outputTargetWritable(const std::string &path,
+                                 bool allowExistingDirectory,
+                                 std::string &errOut)
+{
+    if (allowExistingDirectory)
+    {
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            return outputDirectoryWritable(path, errOut);
+        }
+    }
+    return outputParentDirWritable(path, errOut);
+}
 
 void readArgs(int argc, char **argv)
 {
@@ -758,7 +801,7 @@ void readArgs(int argc, char **argv)
     {
         C.bubbleType = Context::BubbleType::SNARL;
         C.directedSuperbubbles = false;
-        C.spCompressMode = Context::SpCompressMode::MacroDirect;
+        C.spCompressMode = Context::SpCompressMode::On;
         C.skipCanonicalizeRoot = true;
     }
 
@@ -777,6 +820,7 @@ void readArgs(int argc, char **argv)
     {
         C.bubbleType = Context::BubbleType::SPQR_TREE_ONLY;
         C.directedSuperbubbles = false;
+        C.spCompressMode = Context::SpCompressMode::On;
         C.explicitBinarySpqriOutput = true;
     }
     else if (cmd == "spqr-index")
@@ -982,6 +1026,23 @@ void readArgs(int argc, char **argv)
         {
             C.spqriSourceSha256 = nextArgOrDie(args, i, "--source-sha256");
         }
+        else if (s == "--spqri-macro-cache")
+        {
+            const std::string v = nextArgOrDie(args, i, "--spqri-macro-cache");
+            if (v == "on" || v == "1" || v == "true")
+            {
+                C.spqriMacroTreeCache = true;
+            }
+            else if (v == "off" || v == "0" || v == "false")
+            {
+                C.spqriMacroTreeCache = false;
+            }
+            else
+            {
+                std::cerr << "Error: --spqri-macro-cache expects on or off, got '" << v << "'.\n";
+                std::exit(1);
+            }
+        }
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
         else if (s == "--backend")
         {
@@ -1117,10 +1178,10 @@ void readArgs(int argc, char **argv)
                              "or 'macro-direct', got '" << v << "'.\n";
                 std::exit(1);
             }
-            if (C.bubbleType != Context::BubbleType::SNARL)
+            if (C.bubbleType != Context::BubbleType::SNARL && cmd != "spqri-create")
             {
-                std::cerr << "Warning: --sp-compress only affects the 'snarls' command; "
-                             "ignored for the current command.\n";
+                std::cerr << "Warning: --sp-compress only affects the 'snarls' and "
+                             "'spqri-create' commands; ignored for the current command.\n";
             }
         }
         else if (s == "--no-canonicalize-root")
@@ -1341,9 +1402,11 @@ void readArgs(int argc, char **argv)
                 g_process_argv, C.spqrWatchdogMode,
                 C.spqrWatchdogCeilingSeconds, C.spqrPilotPolicySha256,
                 statsProgress ? "" : C.spqriSourceSha256,
-                statsProgress ? "" : "4246535152490100",
+                statsProgress ? "" : (C.forcePartitionedSpqri ?
+                    "4246535051525049" : "4246535152490100"),
                 statsProgress ? std::optional<std::uint32_t>{} :
-                                std::optional<std::uint32_t>{34u},
+                                std::optional<std::uint32_t>{
+                                    C.forcePartitionedSpqri ? 4u : 34u},
                 statsProgress ? "stats_parent_watchdog" :
                     "external_harness_fsync_file_rename_noreplace_fsync_parent"});
         g_spqr_command_live_progress->set_phase(
@@ -3731,6 +3794,18 @@ namespace solver
             const SpqrTree *coreSpqrTree{nullptr};
             const uint32_t *coreNodeInv{nullptr};
             uint32_t coreNodeInvLen{0};
+            bool directMacroTreeView{false};
+            uint32_t directCoreLen{0};
+            uint32_t directCoreRoot{0};
+            const uint8_t *directCoreTypes{nullptr};
+            const uint32_t *directCoreParents{nullptr};
+            const uint32_t *directCoreChildrenOffsets{nullptr};
+            const uint32_t *directCoreChildren{nullptr};
+            const uint32_t *directCoreSkelOffsets{nullptr};
+            const SkeletonEdge *directCoreSkelEdges{nullptr};
+            const uint32_t *directCoreMapOffsets{nullptr};
+            const uint32_t *directCoreMapping{nullptr};
+            const uint32_t *directCoreSkeletonNumNodes{nullptr};
             std::unordered_map<spqr_compat::edge, spqr_compat::edge> skel2tree; // mapping from skeleton virtual edge to tree edge
             spqr_compat::NodeArray<spqr_compat::node> parent;                   // mapping from node to parent in SPQR tree, it is possible since it is rooted,
                                                                   // parent of root is nullptr
@@ -4728,23 +4803,39 @@ namespace solver
 
             inline bool buildCoreContext(BlockData &blk, CoreContext &out)
             {
-                if (!blk.coreSpqrTree || !blk.coreNodeInv)
+                if (!blk.coreNodeInv)
                     return false;
-                out.T = blk.coreSpqrTree;
                 out.coreNodeInv = blk.coreNodeInv;
-                spqr_tree_info(out.T, &out.len, &out.root);
-                if (out.len == 0)
+                if (blk.coreSpqrTree) {
+                    out.T = blk.coreSpqrTree;
+                    spqr_tree_info(out.T, &out.len, &out.root);
+                    if (out.len == 0)
+                        return false;
+                    out.types = spqr_tree_node_types_raw(out.T);
+                    out.parents = spqr_tree_node_parents_raw(out.T);
+                    out.childrenOffsets = spqr_tree_children_offsets_raw(out.T);
+                    uint32_t clen = 0;
+                    out.children = spqr_tree_children_raw(out.T, &clen);
+                    out.skelOffsets = spqr_tree_skeleton_offsets_raw(out.T);
+                    uint32_t elen = 0;
+                    out.skelEdges = spqr_tree_skeleton_edges_raw(out.T, &elen);
+                    uint32_t mlen = 0;
+                    spqr_tree_node_mapping_raw(out.T, &out.mapOffsets, &out.mapping, &mlen);
+                } else if (blk.directMacroTreeView && blk.directCoreLen != 0) {
+                    out.T = nullptr;
+                    out.len = blk.directCoreLen;
+                    out.root = blk.directCoreRoot;
+                    out.types = blk.directCoreTypes;
+                    out.parents = blk.directCoreParents;
+                    out.childrenOffsets = blk.directCoreChildrenOffsets;
+                    out.children = blk.directCoreChildren;
+                    out.skelOffsets = blk.directCoreSkelOffsets;
+                    out.skelEdges = blk.directCoreSkelEdges;
+                    out.mapOffsets = blk.directCoreMapOffsets;
+                    out.mapping = blk.directCoreMapping;
+                } else {
                     return false;
-                out.types = spqr_tree_node_types_raw(out.T);
-                out.parents = spqr_tree_node_parents_raw(out.T);
-                out.childrenOffsets = spqr_tree_children_offsets_raw(out.T);
-                uint32_t clen = 0;
-                out.children = spqr_tree_children_raw(out.T, &clen);
-                out.skelOffsets = spqr_tree_skeleton_offsets_raw(out.T);
-                uint32_t elen = 0;
-                out.skelEdges = spqr_tree_skeleton_edges_raw(out.T, &elen);
-                uint32_t mlen = 0;
-                spqr_tree_node_mapping_raw(out.T, &out.mapOffsets, &out.mapping, &mlen);
+                }
                 if (!out.types || !out.parents || !out.childrenOffsets || !out.skelOffsets ||
                     !out.skelEdges || !out.mapOffsets || !out.mapping)
                     return false;
@@ -6013,7 +6104,7 @@ namespace solver
 
             inline bool solveSPQRMacroDirect(BlockData &blk, const CcData &cc)
             {
-                if (!blk.spCompressHandle)
+                if (!blk.spCompressHandle && !blk.directMacroTreeView)
                     return false;
                 const SpCompressTreeView &view = blk.macroTreeView;
                 if (!blk.coreSpqrTree &&
@@ -7483,15 +7574,15 @@ namespace solver
                     "SPQR-index node-only graph degrees are not initialized");
             }
 
-            const bool useGraphEdges = !index.graph_edges.empty();
+            const bool useGraphEdges = index.graph_edge_record_count() != 0;
             const bool useRealEdgeEndpoints =
                 !useGraphEdges &&
                 spqr_index::graph_profile_is_oriented_double(
                     C.spqrIndexInputGraphView) &&
                 index.real_edge_count() == index.graph_edge_count();
             const std::uint32_t edgeCount32 = useGraphEdges
-                ? graph_index::require_spqr_count_size(
-                      index.graph_edges.size(),
+                ? graph_index::require_spqr_count(
+                      index.graph_edge_record_count(),
                       "SPQR-index mini-superbubble graph-edge count")
                 : (useRealEdgeEndpoints ? index.real_edge_count() : 0u);
             const std::size_t edgeCount = edgeCount32;
@@ -7499,15 +7590,15 @@ namespace solver
                 return true;
             }
             const spqr_index::GraphEdgeRecord *indexedEdgeRecords =
-                useGraphEdges
+                useGraphEdges && !index.graph_edges.empty()
                     ? index.graph_edges.data()
-                    : (index.has_compact_real_edge_endpoints()
+                    : (!useGraphEdges && index.has_compact_real_edge_endpoints()
                            ? index.real_edge_endpoints.data()
                            : nullptr);
             auto indexedEdgeAt = [&](std::size_t i) -> spqr_index::GraphEdgeRecord {
                 if (indexedEdgeRecords != nullptr)
                     return indexedEdgeRecords[i];
-                if (useGraphEdges) return index.graph_edges[i];
+                if (useGraphEdges) return index.graph_edge_record_at(i);
                 return index.real_edge_endpoint_at(static_cast<std::uint32_t>(i));
             };
 
@@ -7867,6 +7958,8 @@ namespace solver
                 blk.coreSpqrTree = nullptr;
                 blk.coreNodeInv = nullptr;
                 blk.coreNodeInvLen = 0;
+                blk.directMacroTreeView = false;
+                blk.directCoreLen = 0;
                 return false;
             }
             return true;
@@ -10539,6 +10632,7 @@ namespace solver
             thread_local std::vector<std::vector<std::string>> *tls_snarl_buffer = nullptr;
             thread_local std::vector<uint64_t> *tls_fast_snarl_pair_buffer = nullptr;
             thread_local std::vector<std::vector<uint32_t>> *tls_fast_snarl_clique_buffer = nullptr;
+            thread_local std::vector<uint64_t> *tls_fast_two_sep_pair_buffer = nullptr;
             static std::mutex g_snarls_mtx;
 
             inline bool is_fast_snarl_endpoint_packable(uint64_t idx)
@@ -10712,6 +10806,99 @@ namespace solver
                 C.fastSnarlPairs.push_back(key);
             }
 
+            inline void commitFastTwoSepPairKey(uint64_t key)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled)
+                    return;
+                if (tls_fast_two_sep_pair_buffer) {
+                    tls_fast_two_sep_pair_buffer->push_back(key);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairs.push_back(key);
+                C.fastTwoSepPairsSortedUnique = false;
+            }
+
+            inline void addFastTwoSepPairOriginalNodes(spqr_compat::node a,
+                                                       spqr_compat::node b)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b)
+                    return;
+                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
+                    return;
+                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
+                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
+                    return;
+                commitFastTwoSepPairKey(pack_fast_snarl_pair_key(
+                    static_cast<uint32_t>(a.idx), 0u,
+                    static_cast<uint32_t>(b.idx), 0u));
+            }
+
+            inline bool addFastTwoSepPairOriginalEndpoints(spqr_compat::node a,
+                                                          EdgePartType aSign,
+                                                          spqr_compat::node b,
+                                                          EdgePartType bSign)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b ||
+                    aSign == EdgePartType::NONE || bSign == EdgePartType::NONE)
+                    return false;
+                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
+                    return false;
+                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
+                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
+                    return false;
+                commitFastTwoSepPairKey(pack_fast_snarl_pair_key(
+                    static_cast<uint32_t>(a.idx), endpoint_sign_bit(aSign),
+                    static_cast<uint32_t>(b.idx), endpoint_sign_bit(bSign)));
+                return true;
+            }
+
+            inline std::uint64_t seedFastTwoSepPairsFromSpqriVirtualEdges()
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled ||
+                    C.strictBubbleMode == Context::StrictBubbleMode::None ||
+                    C.inputFormat != Context::InputFormat::SpqrIndex ||
+                    !C.spqrIndexInputLoaded || !C.spqrIndex) {
+                    return 0u;
+                }
+                const auto &index = *C.spqrIndex;
+                const std::string view = spqr_index::canonical_graph_profile(
+                    C.spqrIndexInputGraphView.empty()
+                        ? index.graph_view
+                        : C.spqrIndexInputGraphView);
+                if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(view)) {
+                    return 0u;
+                }
+                const std::uint32_t graph_nodes = index.graph_node_count();
+                const std::uint32_t virtual_count = index.virtual_edge_count();
+                if (virtual_count != 0u) {
+                    C.fastTwoSepPairs.reserve(C.fastTwoSepPairs.size() + virtual_count);
+                }
+                std::uint64_t added = 0u;
+                for (std::uint32_t i = 0; i < virtual_count; ++i) {
+                    const auto ve = index.virtual_edge_at(i);
+                    if (ve.pole1 == spqr_index::invalid_id ||
+                        ve.pole2 == spqr_index::invalid_id ||
+                        ve.pole1 >= graph_nodes || ve.pole2 >= graph_nodes ||
+                        ve.pole1 == ve.pole2) {
+                        continue;
+                    }
+                    const std::size_t before = C.fastTwoSepPairs.size();
+                    addFastTwoSepPairOriginalNodes(spqr_compat::node{ve.pole1},
+                                                   spqr_compat::node{ve.pole2});
+                    if (C.fastTwoSepPairs.size() != before) ++added;
+                }
+                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr) {
+                    std::cerr << "[HAPLOBUBBLE_DETAIL] spqri_virtual_two_sep_pairs added="
+                              << added << " virtual_edges=" << virtual_count << "\n";
+                }
+                return added;
+            }
+
             inline bool tryCommitFastSnarlEndpoints(const char *tag,
                                                     const std::vector<SnarlEndpoint> &endpoints)
             {
@@ -10843,11 +11030,30 @@ namespace solver
                 if (local.empty()) return;
                 auto &C = ctx();
                 std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                if (C.fastSnarlCliques.empty()) {
+                    C.fastSnarlCliques.swap(local);
+                    return;
+                }
                 C.fastSnarlCliques.reserve(C.fastSnarlCliques.size() + local.size());
                 for (auto &clique : local) {
                     C.fastSnarlCliques.push_back(std::move(clique));
                 }
                 local.clear();
+            }
+
+            inline void flushThreadLocalFastTwoSepPairs(std::vector<uint64_t> &local)
+            {
+                if (local.empty()) return;
+                auto &C = ctx();
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairsSortedUnique = false;
+                if (C.fastTwoSepPairs.empty()) {
+                    C.fastTwoSepPairs.swap(local);
+                } else {
+                    C.fastTwoSepPairs.insert(C.fastTwoSepPairs.end(),
+                                             local.begin(), local.end());
+                    local.clear();
+                }
             }
 
             struct pair_hash
@@ -10876,8 +11082,36 @@ namespace solver
                     return false;
                 }
 
-                std::call_once(C.mixedSelfLoopIndexOnce, [&]() {
-                    C.mixedSelfLoopByNodeIndex.assign(C.G.numberOfNodes(), 0);
+                if (C.mixedSelfLoopByNodeIndex.empty()) {
+                    std::call_once(C.mixedSelfLoopIndexOnce, [&]() {
+                    const bool useDirectIndexEdges =
+                        hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(C);
+                    const std::size_t nodeCount = useDirectIndexEdges
+                        ? static_cast<std::size_t>(C.spqrIndex->graph_node_count())
+                        : static_cast<std::size_t>(C.G.numberOfNodes());
+                    C.mixedSelfLoopByNodeIndex.assign(nodeCount, 0);
+                    if (useDirectIndexEdges) {
+                        const std::size_t edge_count = graph_index::require_spqr_count_size(
+                            directSpqrGraphEdgeRecordCount(C),
+                            "direct SPQRI mixed self-loop edge count");
+                        for (std::size_t i = 0; i < edge_count; ++i) {
+                            const auto edge = directSpqrGraphEdgeRecordAt(C, i);
+                            if (edge.src != edge.dst) continue;
+                            const auto idx = static_cast<size_t>(edge.src);
+                            if (idx >= C.mixedSelfLoopByNodeIndex.size()) {
+                                throw std::runtime_error(
+                                    "direct SPQRI graph node id is outside the mixed self-loop table");
+                            }
+                            const auto edgeTypes = directSpqrGraphEdgeTypesAt(C, i);
+                            if ((edgeTypes.first == EdgePartType::PLUS &&
+                                 edgeTypes.second == EdgePartType::MINUS) ||
+                                (edgeTypes.first == EdgePartType::MINUS &&
+                                 edgeTypes.second == EdgePartType::PLUS)) {
+                                C.mixedSelfLoopByNodeIndex[idx] = 1;
+                            }
+                        }
+                        return;
+                    }
                     for (spqr_compat::edge e : C.G.edges) {
                         const auto source = C.G.source(e);
                         if (source != C.G.target(e)) continue;
@@ -10894,7 +11128,8 @@ namespace solver
                             C.mixedSelfLoopByNodeIndex[idx] = 1;
                         }
                     }
-                });
+                    });
+                }
 
                 const auto idx = static_cast<size_t>(a.node.idx);
                 return idx < C.mixedSelfLoopByNodeIndex.size() &&
@@ -10903,7 +11138,11 @@ namespace solver
 
             inline bool ensureMixedSelfLoopAdjacency(Context& C)
             {
-                const uint64_t nodeCount = C.G.numberOfNodes();
+                const bool useDirectIndexEdges =
+                    hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(C);
+                const uint64_t nodeCount = useDirectIndexEdges
+                    ? static_cast<uint64_t>(C.spqrIndex->graph_node_count())
+                    : static_cast<uint64_t>(C.G.numberOfNodes());
                 if (nodeCount == 0) return false;
                 if (!graph_index::fits_packed_endpoint_id(nodeCount - 1u)) {
                     throw std::runtime_error(
@@ -10911,21 +11150,44 @@ namespace solver
                 }
 
                 std::call_once(C.mixedSelfLoopAdjacencyOnce, [&]() {
-                    const size_t edgeCount = C.G.numberOfEdges();
+                    const size_t edgeCount = useDirectIndexEdges
+                        ? graph_index::require_spqr_count_size(
+                              directSpqrGraphEdgeRecordCount(C),
+                              "direct SPQRI mixed self-loop adjacency edge count")
+                        : static_cast<size_t>(C.G.numberOfEdges());
                     C.mixedSelfLoopAdjacency.clear();
                     C.mixedSelfLoopAdjacency.reserve(graph_index::checked_mul_size(
                         edgeCount, 2u, "mixed self-loop sided adjacency"));
 
-                    for (spqr_compat::edge e : C.G.edges) {
-                        const auto types = edgePartTypes(C, e);
-                        const uint32_t source =
-                            (static_cast<uint32_t>(C.G.source(e).idx) << 1u) |
-                            endpoint_sign_bit(types.first);
-                        const uint32_t target =
-                            (static_cast<uint32_t>(C.G.target(e).idx) << 1u) |
-                            endpoint_sign_bit(types.second);
-                        C.mixedSelfLoopAdjacency.emplace_back(source, target);
-                        C.mixedSelfLoopAdjacency.emplace_back(target, source);
+                    if (useDirectIndexEdges) {
+                        for (std::size_t i = 0; i < edgeCount; ++i) {
+                            const auto edge = directSpqrGraphEdgeRecordAt(C, i);
+                            if (edge.src >= nodeCount || edge.dst >= nodeCount) {
+                                throw std::runtime_error(
+                                    "direct SPQRI mixed self-loop adjacency endpoint out of range");
+                            }
+                            const auto types = directSpqrGraphEdgeTypesAt(C, i);
+                            const uint32_t source =
+                                (static_cast<uint32_t>(edge.src) << 1u) |
+                                endpoint_sign_bit(types.first);
+                            const uint32_t target =
+                                (static_cast<uint32_t>(edge.dst) << 1u) |
+                                endpoint_sign_bit(types.second);
+                            C.mixedSelfLoopAdjacency.emplace_back(source, target);
+                            C.mixedSelfLoopAdjacency.emplace_back(target, source);
+                        }
+                    } else {
+                        for (spqr_compat::edge e : C.G.edges) {
+                            const auto types = edgePartTypes(C, e);
+                            const uint32_t source =
+                                (static_cast<uint32_t>(C.G.source(e).idx) << 1u) |
+                                endpoint_sign_bit(types.first);
+                            const uint32_t target =
+                                (static_cast<uint32_t>(C.G.target(e).idx) << 1u) |
+                                endpoint_sign_bit(types.second);
+                            C.mixedSelfLoopAdjacency.emplace_back(source, target);
+                            C.mixedSelfLoopAdjacency.emplace_back(target, source);
+                        }
                     }
 
                     radixSortU32Pairs(C.mixedSelfLoopAdjacency);
@@ -11195,6 +11457,25 @@ namespace solver
                             std::atomic<uint64_t> taskloops_P_skipped{0};
                             std::atomic<uint64_t> taskloops_caseE_skipped{0};
 
+                            std::atomic<uint64_t> spqri_macro_cache_attempts{0};
+                            std::atomic<uint64_t> spqri_macro_cache_hits{0};
+                            std::atomic<uint64_t> spqri_macro_cache_unavailable{0};
+                            std::atomic<uint64_t> spqri_macro_cache_wrong_mode{0};
+                            std::atomic<uint64_t> spqri_macro_cache_missing_index{0};
+                            std::atomic<uint64_t> spqri_macro_cache_bad_profile{0};
+                            std::atomic<uint64_t> spqri_macro_cache_empty_cache{0};
+                            std::atomic<uint64_t> spqri_macro_cache_no_index_block{0};
+                            std::atomic<uint64_t> spqri_macro_cache_no_record{0};
+                            std::atomic<uint64_t> spqri_macro_cache_edge_order_mismatch{0};
+                            std::atomic<uint64_t> spqri_macro_cache_edge_order_remapped{0};
+                            std::atomic<uint64_t> spqri_macro_cache_range_bad{0};
+                            std::atomic<uint64_t> spqri_macro_cache_endpoint_mismatch{0};
+                            std::atomic<uint64_t> spqri_macro_cache_empty_macro{0};
+                            std::atomic<uint64_t> spqri_macro_cache_core_range_bad{0};
+                            std::atomic<uint64_t> spqri_macro_cache_core_shape_bad{0};
+                            std::atomic<uint64_t> spqri_macro_cache_snapshot_reject{0};
+                            std::atomic<uint64_t> spqri_macro_cache_no_direct_core{0};
+
                             struct BlockTiming
                             {
                                 size_t bid = static_cast<size_t>(-1);
@@ -11403,9 +11684,50 @@ namespace solver
             std::vector<uint32_t> flatEdgeSrc;
             std::vector<uint32_t> flatEdgeDst;
             std::vector<SpCompressInputEdge> flatFfiEdges;
+            std::vector<uint32_t> flatEdgeOrigIds;
             std::vector<int> flatDegPlus;
             std::vector<int> flatDegMinus;
             uint32_t flatEdgeCount{0};
+
+            struct BorrowedMappedBlockFlat
+            {
+                using TopologyEndpointRecord =
+                    spqr_partition_index::topology_view::TopologyEndpointRecord;
+
+                const std::uint32_t *nodeToOrig{nullptr};
+                std::uint32_t nodeCount{0};
+                std::uint32_t componentNodeBegin{0};
+                std::uint32_t componentNodeEnd{0};
+                // Points to the BlockPrep table from graph node id to local id, when the two differ.
+                // BlockPrep lives longer than this block, so no copy is needed
+                const std::uint32_t *componentLocalByGraphNode{nullptr};
+                std::uint32_t componentLocalByGraphNodeCount{0};
+                const std::uint32_t *edgeToOrig{nullptr};
+                const TopologyEndpointRecord *endpoints{nullptr};
+                const std::uint8_t *orientations{nullptr};
+                const std::uint8_t *degreeCodes{nullptr};
+                std::uint32_t edgeCount{0};
+
+                bool hasNodes() const noexcept
+                {
+                    return nodeToOrig != nullptr;
+                }
+
+                bool hasEdges() const noexcept
+                {
+                    return edgeCount == 0 ||
+                           (edgeToOrig != nullptr && endpoints != nullptr &&
+                            orientations != nullptr &&
+                            (degreeCodes != nullptr || edgeCount == 0));
+                }
+
+                bool available() const noexcept
+                {
+                    return hasNodes() && hasEdges();
+                }
+            };
+            BorrowedMappedBlockFlat borrowedMappedFlat{};
+
             bool flatNodes{false};
             bool flatEdges{false};
 
@@ -11433,6 +11755,7 @@ namespace solver
             spqr_compat::NodeArray<spqr_compat::node> parent;
 
             spqr_compat::node bNode{nullptr};
+            std::uint32_t loadedIndexBlockHint{spqr_index::invalid_id};
 
             bool isAcycic{true};
 
@@ -11457,6 +11780,44 @@ namespace solver
             std::vector<uint32_t> cutAdjOffsets;
             std::vector<CutAdjEntry> cutAdj;
 
+            struct BorrowedCutAdjCsr
+            {
+                const std::uint64_t *offsets = nullptr;
+                const spqr_partition_index::topology_view::TopologyArcRecord *arcs = nullptr;
+                std::uint64_t offsetCount = 0;
+                std::uint64_t arcCount = 0;
+                std::uint32_t graphNodeBegin = 0;
+                std::uint32_t graphNodeEnd = 0;
+
+                bool available() const noexcept
+                {
+                    return offsets != nullptr &&
+                           (arcs != nullptr || arcCount == 0u) &&
+                           offsetCount != 0u &&
+                           graphNodeBegin <= graphNodeEnd;
+                }
+            };
+            BorrowedCutAdjCsr borrowedCutAdj;
+
+            struct BorrowedNodeMetadata
+            {
+                const spqr_partition_index::topology_view::TopologyNodeRecord *nodes = nullptr;
+                std::uint64_t nodeCount = 0;
+                std::uint32_t graphNodeBegin = 0;
+                std::uint32_t graphNodeEnd = 0;
+
+                bool available() const noexcept
+                {
+                    // The begin/end ids are global graph ids, not indexes into this table,
+                    // so do not compare them to the node count. Each lookup checks bounds.
+                    return nodes != nullptr && nodeCount != 0 && graphNodeBegin <= graphNodeEnd;
+                }
+            };
+            BorrowedNodeMetadata borrowedNodeMetadata;
+            bool borrowedIdentityNodeToOrig{false};
+            std::uint32_t borrowedNodeToOrigBegin{0};
+            std::uint32_t borrowedNodeToOrigEnd{0};
+
             spqr_compat::NodeArray<bool> isTip;
 
             spqr_compat::NodeArray<int> degPlus, degMinus;
@@ -11475,6 +11836,7 @@ namespace solver
 
             std::unique_ptr<spqr_compat::BCTree> bc;
             std::vector<BlockData> blocks;
+            bool directIndexedMetadataReady{false};
         };
 
         inline spqr_compat::node ccNodeToOrig(const CcData &cc, spqr_compat::node v)
@@ -11496,16 +11858,6 @@ namespace solver
             const std::uint32_t graphNode = ccNodeToOrig(cc, v).idx;
             if (static_cast<std::uint64_t>(graphNode) >= cc.borrowedNodeMetadata.nodeCount) {
                 return nullptr;
-            }
-            // Use the workspace copy of the node record, where self loop records are already replaced
-            if (native_factor_output) {
-                if (cc.borrowedNodeMetadata.nodes == native_factor_output->topology.nodes().data &&
-                    cc.borrowedNodeMetadata.nodeCount == native_factor_output->topology.nodes().size)
-                    return &native_factor_output->workspace.native_node_record(graphNode);
-            } else if (native_factor_metadata.workspace &&
-                cc.borrowedNodeMetadata.nodes == native_factor_metadata.nodes &&
-                cc.borrowedNodeMetadata.nodeCount == native_factor_metadata.node_count) {
-                return &native_factor_metadata.workspace->native_node_record(graphNode);
             }
             return cc.borrowedNodeMetadata.nodes + graphNode;
         }
@@ -11568,28 +11920,58 @@ namespace solver
 
         inline size_t blockNodeCount(const BlockData &blk)
         {
-            return blk.flatNodes ? blk.flatNodeToOrig.size()
-                                 : (blk.Gblk ? blk.Gblk->numberOfNodes() : 0);
+            if (!blk.flatNodes)
+                return blk.Gblk ? blk.Gblk->numberOfNodes() : 0;
+            if (blk.borrowedMappedFlat.hasNodes())
+                return blk.borrowedMappedFlat.nodeCount;
+            return blk.flatNodeToOrig.size();
         }
 
         inline spqr_compat::node blockNodeToOrig(const BlockData &blk, spqr_compat::node v)
         {
-            return blk.flatNodes ? blk.flatNodeToOrig[v.idx] : blk.nodeToOrig[v];
+            if (!blk.flatNodes) return blk.nodeToOrig[v];
+            if (blk.borrowedMappedFlat.hasNodes())
+            {
+                if (static_cast<std::uint32_t>(v.idx) >= blk.borrowedMappedFlat.nodeCount)
+                    throw std::out_of_range("borrowed mapped block node id");
+                return spqr_compat::node{blk.borrowedMappedFlat.nodeToOrig[v.idx]};
+            }
+            return blk.flatNodeToOrig[v.idx];
         }
 
-        inline spqr_compat::node &blockNodeToOrig(BlockData &blk, spqr_compat::node v)
+        inline spqr_compat::node blockNodeToOrig(BlockData &blk, spqr_compat::node v)
         {
-            return blk.flatNodes ? blk.flatNodeToOrig[v.idx] : blk.nodeToOrig[v];
+            return blockNodeToOrig(static_cast<const BlockData&>(blk), v);
         }
 
         inline spqr_compat::node blockNodeToCc(const BlockData &blk, spqr_compat::node v)
         {
-            return blk.flatNodes ? blk.flatNodeToCc[v.idx] : blk.toCc[v];
+            if (!blk.flatNodes) return blk.toCc[v];
+            if (blk.borrowedMappedFlat.hasNodes())
+            {
+                if (static_cast<std::uint32_t>(v.idx) >= blk.borrowedMappedFlat.nodeCount)
+                    throw std::out_of_range("borrowed mapped block node id");
+                const std::uint32_t graphNode = blk.borrowedMappedFlat.nodeToOrig[v.idx];
+                if (blk.borrowedMappedFlat.componentLocalByGraphNode != nullptr) {
+                    if (graphNode >= blk.borrowedMappedFlat.componentLocalByGraphNodeCount)
+                        throw std::out_of_range("borrowed mapped block graph node id");
+                    const std::uint32_t componentLocal =
+                        blk.borrowedMappedFlat.componentLocalByGraphNode[graphNode];
+                    if (componentLocal == spqr_index::invalid_id)
+                        throw std::runtime_error("borrowed mapped block node outside component");
+                    return spqr_compat::node{componentLocal};
+                }
+                if (graphNode < blk.borrowedMappedFlat.componentNodeBegin ||
+                    graphNode >= blk.borrowedMappedFlat.componentNodeEnd)
+                    throw std::runtime_error("borrowed mapped block node outside component");
+                return spqr_compat::node{graphNode - blk.borrowedMappedFlat.componentNodeBegin};
+            }
+            return blk.flatNodeToCc[v.idx];
         }
 
-        inline spqr_compat::node &blockNodeToCc(BlockData &blk, spqr_compat::node v)
+        inline spqr_compat::node blockNodeToCc(BlockData &blk, spqr_compat::node v)
         {
-            return blk.flatNodes ? blk.flatNodeToCc[v.idx] : blk.toCc[v];
+            return blockNodeToCc(static_cast<const BlockData&>(blk), v);
         }
 
         inline size_t blockEdgeCount(const BlockData &blk)
@@ -11603,6 +11985,9 @@ namespace solver
             if (!blk.flatEdges) return blk.Gblk->source(e);
             if (!blk.flatEdgeSrc.empty()) return spqr_compat::node{blk.flatEdgeSrc[e.idx]};
             if (!blk.flatFfiEdges.empty()) return spqr_compat::node{blk.flatFfiEdges[e.idx].u};
+            if (blk.borrowedMappedFlat.hasEdges() &&
+                static_cast<std::uint32_t>(e.idx) < blk.borrowedMappedFlat.edgeCount)
+                return spqr_compat::node{blk.borrowedMappedFlat.endpoints[e.idx].source};
             SPQR_RUST_ASSERT(blk.macroTreeView.input_endpoints_ptr != nullptr);
             return spqr_compat::node{blk.macroTreeView.input_endpoints_ptr[2 * e.idx]};
         }
@@ -11612,6 +11997,9 @@ namespace solver
             if (!blk.flatEdges) return blk.Gblk->target(e);
             if (!blk.flatEdgeDst.empty()) return spqr_compat::node{blk.flatEdgeDst[e.idx]};
             if (!blk.flatFfiEdges.empty()) return spqr_compat::node{blk.flatFfiEdges[e.idx].v};
+            if (blk.borrowedMappedFlat.hasEdges() &&
+                static_cast<std::uint32_t>(e.idx) < blk.borrowedMappedFlat.edgeCount)
+                return spqr_compat::node{blk.borrowedMappedFlat.endpoints[e.idx].target};
             SPQR_RUST_ASSERT(blk.macroTreeView.input_endpoints_ptr != nullptr);
             return spqr_compat::node{blk.macroTreeView.input_endpoints_ptr[2 * e.idx + 1]};
         }
@@ -11619,6 +12007,9 @@ namespace solver
         inline spqr_compat::edge blockEdgeToOrig(const BlockData &blk, spqr_compat::edge e)
         {
             if (!blk.flatEdges) return blk.edgeToOrig[e];
+            if (blk.borrowedMappedFlat.hasEdges() &&
+                static_cast<std::uint32_t>(e.idx) < blk.borrowedMappedFlat.edgeCount)
+                return spqr_compat::edge{blk.borrowedMappedFlat.edgeToOrig[e.idx]};
             if (static_cast<size_t>(e.idx) >= blk.flatEdgeToOrig.size()) {
                 throw std::runtime_error(
                     "flat block original-edge map is not retained on this route");
@@ -11628,12 +12019,28 @@ namespace solver
 
         inline int blockDegPlus(const BlockData &blk, spqr_compat::node v)
         {
-            return blk.flatEdges ? blk.flatDegPlus[v.idx] : blk.blkDegPlus[v];
+            if (!blk.flatEdges) return blk.blkDegPlus[v];
+            if (blk.borrowedMappedFlat.degreeCodes != nullptr) {
+                if (static_cast<std::uint32_t>(v.idx) >= blk.borrowedMappedFlat.nodeCount) {
+                    throw std::out_of_range("borrowed mapped block degree node id");
+                }
+                return spqr_partition_index::topology_view::decode_block_node_degree_plus(
+                    blk.borrowedMappedFlat.degreeCodes[v.idx]);
+            }
+            return blk.flatDegPlus[v.idx];
         }
 
         inline int blockDegMinus(const BlockData &blk, spqr_compat::node v)
         {
-            return blk.flatEdges ? blk.flatDegMinus[v.idx] : blk.blkDegMinus[v];
+            if (!blk.flatEdges) return blk.blkDegMinus[v];
+            if (blk.borrowedMappedFlat.degreeCodes != nullptr) {
+                if (static_cast<std::uint32_t>(v.idx) >= blk.borrowedMappedFlat.nodeCount) {
+                    throw std::out_of_range("borrowed mapped block degree node id");
+                }
+                return spqr_partition_index::topology_view::decode_block_node_degree_minus(
+                    blk.borrowedMappedFlat.degreeCodes[v.idx]);
+            }
+            return blk.flatDegMinus[v.idx];
         }
 
         inline std::vector<spqr_compat::edge> collectBlockEdges(const BlockData &blk)
@@ -11673,6 +12080,15 @@ namespace solver
         {
             auto &C = ctx();
             const auto types = edgePartTypes(C, e);
+            if (!C.directSpqrInputGraphEdgesMaterialized &&
+                C.spqrIndex &&
+                static_cast<std::uint64_t>(e.idx) < directSpqrGraphEdgeRecordCount(C))
+            {
+                const auto ge = directSpqrGraphEdgeRecordAt(C, static_cast<std::uint64_t>(e.idx));
+                if (ge.src == static_cast<std::uint32_t>(v.idx)) return types.first;
+                if (ge.dst == static_cast<std::uint32_t>(v.idx)) return types.second;
+                return EdgePartType::NONE;
+            }
             if (C.G.source(e) == v)
             {
                 return types.first;
@@ -11698,6 +12114,17 @@ namespace solver
                 return {
                     static_cast<EdgePartType>(packed >> 2u),
                     static_cast<EdgePartType>(packed & 3u)
+                };
+            }
+            if (blk.flatEdges && blk.borrowedMappedFlat.hasEdges() &&
+                static_cast<std::uint32_t>(e.idx) < blk.borrowedMappedFlat.edgeCount)
+            {
+                const std::uint8_t orientation = blk.borrowedMappedFlat.orientations[e.idx];
+                if ((orientation & ~static_cast<std::uint8_t>(3u)) != 0u)
+                    throw std::runtime_error("borrowed mapped block orientation is invalid");
+                return {
+                    (orientation & 1u) ? EdgePartType::MINUS : EdgePartType::PLUS,
+                    (orientation & 2u) ? EdgePartType::PLUS : EdgePartType::MINUS
                 };
             }
             return edgePartTypes(ctx(), blockEdgeToOrig(blk, e));
@@ -11750,7 +12177,7 @@ namespace solver
                 spqr_compat::edge eG = cc.edgeToOrig[eCc];
                 if (!eG) return;
 
-                auto outType = getNodeEdgeType(cc.nodeToOrig[uG], eG);
+                auto outType = getNodeEdgeType(ccNodeToOrig(cc, uG), eG);
                 if (outType == type)
                 {
                     outEdges.push_back(eCc);
@@ -11831,6 +12258,39 @@ namespace solver
                 std::vector<spqr_compat::node> GccCuts_last3;
             };
 
+            struct GccCutLast3
+            {
+                std::uint8_t count{0};
+                std::array<int32_t, 3> idx{{-1, -1, -1}};
+
+                void clear()
+                {
+                    count = 0;
+                    idx = {{-1, -1, -1}};
+                }
+
+                void push(spqr_compat::node n)
+                {
+                    if (!n || count >= 3) return;
+                    idx[count++] = n.index();
+                }
+            };
+
+            inline bool gcc_cut_last3_all_are_poles(
+                const GccCutLast3& cuts,
+                spqr_compat::node pole0Gcc,
+                spqr_compat::node pole1Gcc)
+            {
+                const int32_t pole0_idx = pole0Gcc ? pole0Gcc.index() : -1;
+                const int32_t pole1_idx = pole1Gcc ? pole1Gcc.index() : -1;
+                for (std::uint8_t j = 0; j < cuts.count && j < 3; ++j) {
+                    if (cuts.idx[j] != pole0_idx && cuts.idx[j] != pole1_idx) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
             inline std::vector<EdgeDPState> compute_all_macro_dp_states(
                 const SpCompressTreeView &m_view,
                 BlockData &blk)
@@ -11883,14 +12343,14 @@ namespace solver
                 return states;
             }
 
-            inline std::vector<spqr_compat::node> compute_macro_series_GccCuts_last3_one(
+            inline GccCutLast3 compute_macro_series_GccCuts_last3_one(
                 const std::vector<EdgeDPState>& macro_states,
                 const SpCompressTreeView& m_view,
                 BlockData& blk,
                 const CcData& cc,
                 uint32_t m_id)
             {
-                std::vector<spqr_compat::node> cuts;
+                GccCutLast3 cuts;
                 if (m_id >= m_view.macros_len) return cuts;
 
                 const SpCompressNode& m = m_view.macros_ptr[m_id];
@@ -11937,8 +12397,8 @@ namespace solver
                     if (!uGcc) continue;
 
                     bool nodeIsCut =
-                        (cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                        (!cc.isCutNode[uGcc]);
+                        (ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                        (!ccIsCutNode(cc, uGcc));
                     if (!nodeIsCut) continue;
 
                     auto orient_at = [&](uint32_t child_idx) -> EdgePartType {
@@ -11965,8 +12425,8 @@ namespace solver
                     EdgePartType t0 = orient_at(ch0);
                     EdgePartType t1 = orient_at(ch1);
                     if (t0 != EdgePartType::NONE && t1 != EdgePartType::NONE && t0 != t1) {
-                        cuts.push_back(uGcc);
-                        if (cuts.size() >= 3) break;
+                        cuts.push(uGcc);
+                        if (cuts.count >= 3) break;
                     }
                 }
 
@@ -11978,8 +12438,7 @@ namespace solver
                 const SpCompressTreeView& m_view;
                 BlockData& blk;
                 const CcData& cc;
-                std::vector<std::vector<spqr_compat::node>> cuts;
-                std::vector<uint8_t> computed;
+                std::unordered_map<uint32_t, GccCutLast3> cuts;
                 uint64_t requests = 0;
                 uint64_t computes = 0;
                 uint64_t compute_us = 0;
@@ -11992,27 +12451,26 @@ namespace solver
                     : macro_states(states),
                       m_view(view),
                       blk(block),
-                      cc(component),
-                      cuts(view.macros_len),
-                      computed(view.macros_len, 0)
+                      cc(component)
                 {}
 
-                const std::vector<spqr_compat::node>& get(uint32_t m_id) {
-                    static const std::vector<spqr_compat::node> empty;
+                const GccCutLast3& get(uint32_t m_id) {
+                    static const GccCutLast3 empty;
                     ++requests;
-                    if (m_id >= cuts.size()) return empty;
-                    if (!computed[m_id]) {
-                        auto t0 = std::chrono::steady_clock::now();
-                        cuts[m_id] = compute_macro_series_GccCuts_last3_one(
-                            macro_states, m_view, blk, cc, m_id);
-                        auto t1 = std::chrono::steady_clock::now();
-                        compute_us += static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
-                                t1 - t0).count());
-                        computed[m_id] = 1;
-                        ++computes;
-                    }
-                    return cuts[m_id];
+                    if (m_id >= m_view.macros_len) return empty;
+                    auto found = cuts.find(m_id);
+                    if (found != cuts.end()) return found->second;
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    GccCutLast3 value = compute_macro_series_GccCuts_last3_one(
+                        macro_states, m_view, blk, cc, m_id);
+                    auto t1 = std::chrono::steady_clock::now();
+                    compute_us += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            t1 - t0).count());
+                    ++computes;
+                    auto inserted = cuts.emplace(m_id, value);
+                    return inserted.first->second;
                 }
             };
 
@@ -12154,6 +12612,148 @@ namespace solver
                 return cache;
             }
 
+            struct MacroDownContext {
+                std::vector<EdgeDPState> states;
+                std::vector<uint8_t> has_state;
+                std::vector<uint32_t> state_slot;
+                std::vector<uint8_t> gcc_cut_count;
+                std::vector<std::array<int32_t, 3>> gcc_cut_idx;
+                std::vector<uint8_t> gcc_cut_count_by_slot;
+                std::vector<std::array<int32_t, 3>> gcc_cut_idx_by_slot;
+                bool gcc_cuts_enabled{false};
+                uint32_t seeded_from_tcore{0};
+                uint32_t nested_states{0};
+
+                void init_dense(uint32_t macro_count)
+                {
+                    states.resize(macro_count);
+                    has_state.assign(macro_count, 0);
+                    state_slot.clear();
+                    gcc_cut_count_by_slot.clear();
+                    gcc_cut_idx_by_slot.clear();
+                    gcc_cuts_enabled = false;
+                }
+
+                void init_sparse(uint32_t macro_count)
+                {
+                    states.clear();
+                    has_state.clear();
+                    state_slot.assign(macro_count, SPQR_INVALID);
+                    gcc_cut_count_by_slot.clear();
+                    gcc_cut_idx_by_slot.clear();
+                    gcc_cuts_enabled = false;
+                }
+
+                bool sparse_states() const
+                {
+                    return !state_slot.empty();
+                }
+
+                bool has(uint32_t macro_id) const
+                {
+                    if (sparse_states()) {
+                        return macro_id < state_slot.size() &&
+                               state_slot[macro_id] != SPQR_INVALID;
+                    }
+                    return macro_id < has_state.size() && has_state[macro_id] != 0;
+                }
+
+                void mark_present(uint32_t macro_id)
+                {
+                    if (!sparse_states() && macro_id < has_state.size()) {
+                        has_state[macro_id] = 1;
+                    }
+                }
+
+                EdgeDPState& mutable_state(uint32_t macro_id)
+                {
+                    if (!sparse_states()) {
+                        return states[macro_id];
+                    }
+                    uint32_t& slot = state_slot[macro_id];
+                    if (slot == SPQR_INVALID) {
+                        slot = static_cast<uint32_t>(states.size());
+                        states.emplace_back();
+                    }
+                    return states[slot];
+                }
+
+                const EdgeDPState* state_ptr(uint32_t macro_id) const
+                {
+                    if (!has(macro_id)) {
+                        return nullptr;
+                    }
+                    if (!sparse_states()) {
+                        return macro_id < states.size() ? &states[macro_id] : nullptr;
+                    }
+                    if (macro_id >= state_slot.size()) {
+                        return nullptr;
+                    }
+                    const uint32_t slot = state_slot[macro_id];
+                    return slot < states.size() ? &states[slot] : nullptr;
+                }
+
+                void enable_gcc_cuts()
+                {
+                    gcc_cuts_enabled = true;
+                    if (!sparse_states()) {
+                        gcc_cut_count.assign(states.size(), 0);
+                        const std::array<int32_t, 3> empty_cuts{{-1, -1, -1}};
+                        gcc_cut_idx.assign(states.size(), empty_cuts);
+                    }
+                }
+
+                void set_gcc_cuts(uint32_t macro_id,
+                                  uint8_t count,
+                                  const std::array<int32_t, 3>& idx)
+                {
+                    if (!gcc_cuts_enabled) return;
+                    if (!sparse_states()) {
+                        if (macro_id < gcc_cut_count.size() &&
+                            macro_id < gcc_cut_idx.size()) {
+                            gcc_cut_count[macro_id] = count;
+                            gcc_cut_idx[macro_id] = idx;
+                        }
+                        return;
+                    }
+                    if (macro_id >= state_slot.size()) return;
+                    const uint32_t slot = state_slot[macro_id];
+                    if (slot == SPQR_INVALID) return;
+                    const std::array<int32_t, 3> empty_cuts{{-1, -1, -1}};
+                    if (gcc_cut_count_by_slot.size() < states.size()) {
+                        gcc_cut_count_by_slot.resize(states.size(), 0);
+                        gcc_cut_idx_by_slot.resize(states.size(), empty_cuts);
+                    }
+                    gcc_cut_count_by_slot[slot] = count;
+                    gcc_cut_idx_by_slot[slot] = idx;
+                }
+
+                bool gcc_cuts(uint32_t macro_id,
+                              uint8_t& count,
+                              std::array<int32_t, 3>& idx) const
+                {
+                    if (!gcc_cuts_enabled || !has(macro_id)) return false;
+                    const std::array<int32_t, 3> empty_cuts{{-1, -1, -1}};
+                    count = 0;
+                    idx = empty_cuts;
+                    if (!sparse_states()) {
+                        if (macro_id < gcc_cut_count.size() &&
+                            macro_id < gcc_cut_idx.size()) {
+                            count = gcc_cut_count[macro_id];
+                            idx = gcc_cut_idx[macro_id];
+                        }
+                        return true;
+                    }
+                    const uint32_t slot = state_slot[macro_id];
+                    if (slot < gcc_cut_count_by_slot.size() &&
+                        slot < gcc_cut_idx_by_slot.size()) {
+                        count = gcc_cut_count_by_slot[slot];
+                        idx = gcc_cut_idx_by_slot[slot];
+                    }
+                    return true;
+                }
+            };
+
             inline uint32_t emit_macro_snarls_parallel(
                 uint32_t macro_id,
                 const std::vector<EdgeDPState> &states,
@@ -12168,7 +12768,9 @@ namespace solver
                 const std::vector<std::array<int32_t, 3>>* macro_down_gcc_cut_idx = nullptr,
                 const MacroSeriesPathCache* macro_series_paths = nullptr,
                 const std::vector<uint32_t>* parent_macro = nullptr,
-                const std::vector<uint32_t>* parent_child_idx = nullptr)
+                const std::vector<uint32_t>* parent_child_idx = nullptr,
+                const char* direct_emit_tag = nullptr,
+                const MacroDownContext* macro_down_context = nullptr)
             {
                 const SpCompressNode &m = m_view.macros_ptr[macro_id];
                 if (m.kind != SP_COMPRESS_KIND_PARALLEL) return 0;
@@ -12184,9 +12786,9 @@ namespace solver
 
                 auto hasDanglingOutside = [&](spqr_compat::node vGcc) {
                     if (!vGcc) return false;
-                    if (!cc.isCutNode[vGcc]) return false;
-                    if (cc.badCutCount[vGcc] >= 2) return true;
-                    if (cc.badCutCount[vGcc] == 1 && cc.lastBad[vGcc] != blk.bNode) return true;
+                    if (!ccIsCutNode(cc, vGcc)) return false;
+                    if (ccBadCutCount(cc, vGcc) >= 2) return true;
+                    if (ccBadCutCount(cc, vGcc) == 1 && ccLastBad(cc, vGcc) != blk.bNode) return true;
                     return false;
                 };
                 if (hasDanglingOutside(pole0Gcc) || hasDanglingOutside(pole1Gcc)) {
@@ -12243,11 +12845,16 @@ namespace solver
                     return o;
                 };
 
-                const bool has_down_child =
-                    macro_down_states && macro_has_down_state &&
-                    macro_id < macro_down_states->size() &&
-                    macro_id < macro_has_down_state->size() &&
-                    (*macro_has_down_state)[macro_id] != 0;
+                const EdgeDPState* down_context_state = nullptr;
+                if (macro_down_context) {
+                    down_context_state = macro_down_context->state_ptr(macro_id);
+                } else if (macro_down_states && macro_has_down_state &&
+                           macro_id < macro_down_states->size() &&
+                           macro_id < macro_has_down_state->size() &&
+                           (*macro_has_down_state)[macro_id] != 0) {
+                    down_context_state = &(*macro_down_states)[macro_id];
+                }
+                const bool has_down_child = down_context_state != nullptr;
 
                 EdgeDPState series_context_state;
                 bool has_series_context_child = false;
@@ -12345,7 +12952,7 @@ namespace solver
                         return compute_ori(cref);
                     }
                     if (has_down_child) {
-                        return compute_ori_from_state((*macro_down_states)[macro_id]);
+                        return compute_ori_from_state(*down_context_state);
                     }
                     return compute_ori_from_state(series_context_state);
                 };
@@ -12394,12 +13001,19 @@ namespace solver
 
                         if (!any && context_only_part) {
                             bool ok = false;
-                            if (macro_down_gcc_cut_count && macro_down_gcc_cut_idx &&
-                                macro_id < macro_down_gcc_cut_count->size() &&
-                                macro_id < macro_down_gcc_cut_idx->size()) {
+                            uint8_t n_cuts = 0;
+                            std::array<int32_t, 3> cuts{{-1, -1, -1}};
+                            if (macro_down_context &&
+                                macro_down_context->gcc_cuts(macro_id, n_cuts, cuts)) {
                                 ok = true;
-                                const uint8_t n_cuts = (*macro_down_gcc_cut_count)[macro_id];
-                                const auto& cuts = (*macro_down_gcc_cut_idx)[macro_id];
+                            } else if (macro_down_gcc_cut_count && macro_down_gcc_cut_idx &&
+                                       macro_id < macro_down_gcc_cut_count->size() &&
+                                       macro_id < macro_down_gcc_cut_idx->size()) {
+                                ok = true;
+                                n_cuts = (*macro_down_gcc_cut_count)[macro_id];
+                                cuts = (*macro_down_gcc_cut_idx)[macro_id];
+                            }
+                            if (ok) {
                                 const int32_t pole0_idx = pole0Gcc ? pole0Gcc.index() : -1;
                                 const int32_t pole1_idx = pole1Gcc ? pole1Gcc.index() : -1;
                                 for (uint8_t j = 0; j < n_cuts && j < 3; ++j) {
@@ -12424,12 +13038,10 @@ namespace solver
                                         spqr_compat::node p0GccForCuts = blockNodeToCc(blk, pole0Blk);
                                         spqr_compat::node p1GccForCuts = blockNodeToCc(blk, pole1Blk);
                                         bool ok = true;
-                                        for (spqr_compat::node gccCut : macro_gcc_cuts->get(sub_id)) {
-                                            if (gccCut != p0GccForCuts && gccCut != p1GccForCuts) {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
+                                        ok = gcc_cut_last3_all_are_poles(
+                                            macro_gcc_cuts->get(sub_id),
+                                            p0GccForCuts,
+                                            p1GccForCuts);
                                         if (!ok) {
                                             continue;
                                         }
@@ -12442,7 +13054,10 @@ namespace solver
                             out_snarls->push_back(
                                 {SnarlEndpoint{pole0G, leftSign},
                                  SnarlEndpoint{pole1G, rightSign}});
-	                        }
+                        } else if (direct_emit_tag) {
+                            addSnarlTaggedPairNodes(
+                                direct_emit_tag, pole0G, leftSign, pole1G, rightSign);
+                        }
                         emitted++;
                     }
                 }
@@ -12461,7 +13076,9 @@ namespace solver
                 const std::vector<EdgeDPState>* macro_down_states = nullptr,
                 const std::vector<uint8_t>* macro_has_down_state = nullptr,
 	                const std::vector<uint8_t>* macro_down_gcc_cut_count = nullptr,
-	                const std::vector<std::array<int32_t, 3>>* macro_down_gcc_cut_idx = nullptr)
+	                const std::vector<std::array<int32_t, 3>>* macro_down_gcc_cut_idx = nullptr,
+                    const char* direct_emit_tag = nullptr,
+                    const MacroDownContext* macro_down_context = nullptr)
             {
                 const uint32_t M = m_view.macros_len;
 
@@ -12490,6 +13107,9 @@ namespace solver
 
                 const bool have_tcore_filter = !absorbed_by_tcore.empty();
                 auto has_macro_down_context = [&](uint32_t m_id) -> bool {
+                    if (macro_down_context) {
+                        return macro_down_context->state_ptr(m_id) != nullptr;
+                    }
                     return macro_down_states && macro_has_down_state &&
                            m_id < macro_down_states->size() &&
                            m_id < macro_has_down_state->size() &&
@@ -12541,7 +13161,8 @@ namespace solver
 	                        macro_gcc_cuts, macro_down_states, macro_has_down_state,
                         macro_down_gcc_cut_count, macro_down_gcc_cut_idx,
                         macro_series_paths,
-                        &parent_macro, &parent_child_idx);
+                        &parent_macro, &parent_child_idx,
+                        direct_emit_tag, macro_down_context);
                 }
                 return total;
             }
@@ -12604,6 +13225,19 @@ namespace solver
                 if (plus > 0 && minus == 0) return EdgePartType::PLUS;
                 if (minus > 0 && plus == 0) return EdgePartType::MINUS;
                 return EdgePartType::NONE;
+            }
+
+            inline bool addFastTwoSepPairFromState(BlockData& blk,
+                                                   const EdgeDPState& state)
+            {
+                if (!state.s || !state.t || state.s == state.t) return false;
+                const EdgePartType sSign = sign_from_counts(
+                    state.localPlusS, state.localMinusS);
+                const EdgePartType tSign = sign_from_counts(
+                    state.localPlusT, state.localMinusT);
+                return addFastTwoSepPairOriginalEndpoints(
+                    blockNodeToOrig(blk, state.s), sSign,
+                    blockNodeToOrig(blk, state.t), tSign);
             }
 
             inline EdgePartType state_sign_at_block_node(
@@ -12700,27 +13334,37 @@ namespace solver
             {
                 if (blk.coreSpqrTree) {
                     ctx_out.T = blk.coreSpqrTree;
-                } else {
+                    spqr_tree_info(ctx_out.T, &ctx_out.T_len, &ctx_out.T_root);
+                    if (ctx_out.T_len == 0) return false;
+
+                    ctx_out.node_types = spqr_tree_node_types_raw(ctx_out.T);
+                    ctx_out.skel_offsets = spqr_tree_skeleton_offsets_raw(ctx_out.T);
+                    uint32_t skel_total = 0;
+                    ctx_out.skel_edges = spqr_tree_skeleton_edges_raw(ctx_out.T, &skel_total);
+                    ctx_out.node_parents = spqr_tree_node_parents_raw(ctx_out.T);
+                    ctx_out.children_offsets = spqr_tree_children_offsets_raw(ctx_out.T);
+                    uint32_t children_len = 0;
+                    ctx_out.children_array = spqr_tree_children_raw(ctx_out.T, &children_len);
+                    uint32_t mapping_len = 0;
+                    spqr_tree_node_mapping_raw(ctx_out.T,
+                                               &ctx_out.node_mapping_offsets,
+                                               &ctx_out.node_mapping,
+                                               &mapping_len);
+                } else if (blk.directMacroTreeView && blk.directCoreLen != 0) {
                     ctx_out.T = nullptr;
+                    ctx_out.T_len = blk.directCoreLen;
+                    ctx_out.T_root = blk.directCoreRoot;
+                    ctx_out.node_types = blk.directCoreTypes;
+                    ctx_out.skel_offsets = blk.directCoreSkelOffsets;
+                    ctx_out.skel_edges = blk.directCoreSkelEdges;
+                    ctx_out.node_parents = blk.directCoreParents;
+                    ctx_out.children_offsets = blk.directCoreChildrenOffsets;
+                    ctx_out.children_array = blk.directCoreChildren;
+                    ctx_out.node_mapping_offsets = blk.directCoreMapOffsets;
+                    ctx_out.node_mapping = blk.directCoreMapping;
+                } else {
+                    return false;
                 }
-                if (!ctx_out.T) return false;
-
-                spqr_tree_info(ctx_out.T, &ctx_out.T_len, &ctx_out.T_root);
-                if (ctx_out.T_len == 0) return false;
-
-                ctx_out.node_types = spqr_tree_node_types_raw(ctx_out.T);
-                ctx_out.skel_offsets = spqr_tree_skeleton_offsets_raw(ctx_out.T);
-                uint32_t skel_total = 0;
-                ctx_out.skel_edges = spqr_tree_skeleton_edges_raw(ctx_out.T, &skel_total);
-                ctx_out.node_parents = spqr_tree_node_parents_raw(ctx_out.T);
-                ctx_out.children_offsets = spqr_tree_children_offsets_raw(ctx_out.T);
-                uint32_t children_len = 0;
-                ctx_out.children_array = spqr_tree_children_raw(ctx_out.T, &children_len);
-                uint32_t mapping_len = 0;
-                spqr_tree_node_mapping_raw(ctx_out.T,
-                                           &ctx_out.node_mapping_offsets,
-                                           &ctx_out.node_mapping,
-                                           &mapping_len);
 
                 uint32_t inv_len = 0;
                 if (blk.coreNodeInv) {
@@ -12763,6 +13407,111 @@ namespace solver
                 uint32_t map_start = tctx.node_mapping_offsets[tree_node];
                 uint32_t core_id = tctx.node_mapping[map_start + local_idx];
                 return tctx.core_node_inv[core_id];
+            }
+
+
+            inline std::uint64_t addFastTwoSepFromTCoreVirtualEdges(
+                const TCoreContext& tctx,
+                BlockData& blk)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || tctx.T_len == 0u ||
+                    tctx.skel_offsets == nullptr || tctx.skel_edges == nullptr ||
+                    tctx.node_mapping_offsets == nullptr ||
+                    tctx.node_mapping == nullptr || tctx.core_node_inv == nullptr) {
+                    return 0u;
+                }
+
+                std::uint64_t added = 0u;
+                for (std::uint32_t tn = 0u; tn < tctx.T_len; ++tn) {
+                    const std::uint32_t skel_begin = tctx.skel_offsets[tn];
+                    const std::uint32_t skel_end = tctx.skel_offsets[tn + 1u];
+                    const std::uint32_t map_begin = tctx.node_mapping_offsets[tn];
+                    const std::uint32_t map_end = tctx.node_mapping_offsets[tn + 1u];
+                    if (map_end < map_begin) {
+                        throw std::runtime_error("invalid SPQR core node mapping offsets");
+                    }
+                    const std::uint32_t local_node_count = map_end - map_begin;
+                    for (std::uint32_t i = skel_begin; i < skel_end; ++i) {
+                        const SkeletonEdge& se = tctx.skel_edges[i];
+                        if (se.real_edge != SPQR_INVALID) continue;
+                        if (se.twin_tree_node >= tctx.T_len || tn >= se.twin_tree_node) continue;
+                        if (se.src >= local_node_count || se.dst >= local_node_count) continue;
+                        const std::uint32_t left_block_id = tcore_local_to_block_id(tctx, tn, se.src);
+                        const std::uint32_t right_block_id = tcore_local_to_block_id(tctx, tn, se.dst);
+                        addFastTwoSepPairOriginalNodes(
+                            blockNodeToOrig(blk, spqr_compat::node{left_block_id}),
+                            blockNodeToOrig(blk, spqr_compat::node{right_block_id}));
+                        ++added;
+                    }
+                }
+                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u) {
+                    std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
+                              << added << " route=tcore\n";
+                }
+                return added;
+            }
+
+            inline std::uint64_t addFastTwoSepFromMacroTreeSides(
+                const std::vector<EdgeDPState>& macro_states,
+                const SpCompressTreeView& m_view,
+                BlockData& blk,
+                const MacroDownContext* macro_down_context)
+            {
+                auto &C = ctx();
+                const uint32_t M = m_view.macros_len;
+                if (!C.fastTwoSepPairsEnabled || M == 0u ||
+                    m_view.macros_ptr == nullptr || m_view.children_ptr == nullptr ||
+                    macro_states.size() < M) {
+                    return 0u;
+                }
+
+                std::vector<uint8_t> has_macro_parent(M, 0u);
+                for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
+                    const SpCompressNode& parent = m_view.macros_ptr[parent_id];
+                    for (uint32_t i = 0; i < parent.children_count; ++i) {
+                        const SpCompressChildRef cref =
+                            m_view.children_ptr[parent.children_offset + i];
+                        if (!SP_COMPRESS_CHILD_IS_MACRO(cref)) continue;
+                        const uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
+                        if (sub_id < M) has_macro_parent[sub_id] = 1u;
+                    }
+                }
+
+                std::uint64_t added = 0u;
+                auto add_state = [&](const EdgeDPState& state) {
+                    if (addFastTwoSepPairFromState(blk, state)) ++added;
+                };
+
+                for (uint32_t macro_id = 0; macro_id < M; ++macro_id) {
+                    if (has_macro_parent[macro_id] != 0u) continue;
+                    const EdgeDPState* outside = macro_down_context
+                        ? macro_down_context->state_ptr(macro_id) : nullptr;
+                    if (!outside) continue;
+                    add_state(macro_states[macro_id]);
+                    add_state(*outside);
+                }
+
+                for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
+                    const SpCompressNode& parent = m_view.macros_ptr[parent_id];
+                    for (uint32_t i = 0; i < parent.children_count; ++i) {
+                        const SpCompressChildRef cref =
+                            m_view.children_ptr[parent.children_offset + i];
+                        if (!SP_COMPRESS_CHILD_IS_MACRO(cref)) continue;
+                        const uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
+                        if (sub_id >= M) continue;
+                        add_state(macro_states[sub_id]);
+                        const EdgeDPState* outside = macro_down_context
+                            ? macro_down_context->state_ptr(sub_id) : nullptr;
+                        if (outside) add_state(*outside);
+                    }
+                }
+
+                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u) {
+                    std::cerr << "[HAPLOBUBBLE_DETAIL] macro_tree_side_two_sep_pairs added="
+                              << added << " route=direct_dp\n";
+                }
+                return added;
             }
 
             inline std::vector<EdgeDPState> compute_T_core_up_states(
@@ -12935,15 +13684,6 @@ namespace solver
                 return down_states;
             }
 
-            struct MacroDownContext {
-                std::vector<EdgeDPState> states;
-                std::vector<uint8_t> has_state;
-                std::vector<uint8_t> gcc_cut_count;
-                std::vector<std::array<int32_t, 3>> gcc_cut_idx;
-                uint32_t seeded_from_tcore{0};
-                uint32_t nested_states{0};
-            };
-
             inline void compute_tcore_edge_context_state(
                 uint32_t tn,
                 uint32_t excluded_skel_idx,
@@ -12998,16 +13738,13 @@ namespace solver
                 const TCoreContext& tctx,
                 const std::vector<EdgeDPState>& tcore_up_states,
                 const std::vector<EdgeDPState>& tcore_down_states,
-                const std::vector<std::vector<spqr_compat::node>>* tcore_s_gcc_cuts = nullptr)
+                const std::vector<GccCutLast3>* tcore_s_gcc_cuts = nullptr)
             {
                 const uint32_t M = m_view.macros_len;
                 MacroDownContext out;
-                out.states.resize(M);
-                out.has_state.assign(M, 0);
+                out.init_sparse(M);
                 if (tcore_s_gcc_cuts) {
-                    out.gcc_cut_count.assign(M, 0);
-                    const std::array<int32_t, 3> empty_cuts{{-1, -1, -1}};
-                    out.gcc_cut_idx.assign(M, empty_cuts);
+                    out.enable_gcc_cuts();
                 }
                 if (M == 0 || tctx.T_len == 0) return out;
 
@@ -13131,7 +13868,8 @@ namespace solver
                         right.plus -= excl_right.plus;
                         right.minus -= excl_right.minus;
 
-                        EdgeDPState& state = out.states[macro_id];
+                        const bool had_state = out.has(macro_id);
+                        EdgeDPState& state = out.mutable_state(macro_id);
                         state.s = spqr_compat::node{macro.left};
                         state.t = spqr_compat::node{macro.right};
                         state.localPlusS = left.plus;
@@ -13140,22 +13878,14 @@ namespace solver
                         state.localMinusT = right.minus;
                         if (tcore_s_gcc_cuts &&
                             tctx.node_types[tn] == SPQR_NODE_TYPE_S &&
-                            tn < tcore_s_gcc_cuts->size() &&
-                            macro_id < out.gcc_cut_count.size() &&
-                            macro_id < out.gcc_cut_idx.size()) {
+                            tn < tcore_s_gcc_cuts->size()) {
                             const auto& cuts = (*tcore_s_gcc_cuts)[tn];
-                            const uint8_t n_cuts =
-                                static_cast<uint8_t>(std::min<size_t>(cuts.size(), 3));
-                            out.gcc_cut_count[macro_id] = n_cuts;
-                            for (uint8_t j = 0; j < n_cuts; ++j) {
-                                out.gcc_cut_idx[macro_id][j] =
-                                    cuts[j] ? cuts[j].index() : -1;
-                            }
+                            out.set_gcc_cuts(macro_id, cuts.count, cuts.idx);
                         }
-                        if (!out.has_state[macro_id]) {
+                        if (!had_state) {
                             out.seeded_from_tcore++;
                         }
-                        out.has_state[macro_id] = 1;
+                        out.mark_present(macro_id);
                     }
                 }
 
@@ -13505,7 +14235,8 @@ namespace solver
                 MacroDownContext& context)
             {
                 const uint32_t M = m_view.macros_len;
-                if (context.states.size() < M || context.has_state.size() < M) {
+                if ((context.sparse_states() && context.state_slot.size() < M) ||
+                    (!context.sparse_states() && context.has_state.size() < M)) {
                     return 0;
                 }
 
@@ -13523,7 +14254,7 @@ namespace solver
                 uint32_t filled = 0;
                 for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
                     if (has_macro_parent[parent_id]) continue;
-                    if (!context.has_state[parent_id]) continue;
+                    if (!context.has(parent_id)) continue;
 
                     const SpCompressNode& parent = m_view.macros_ptr[parent_id];
                     if (parent.kind != SP_COMPRESS_KIND_PARALLEL) continue;
@@ -13538,8 +14269,10 @@ namespace solver
                         merge_child_ref_into_state(
                             total, parent0Blk, parent1Blk, cref, macro_states, blk);
                     }
+                    const EdgeDPState* parent_context = context.state_ptr(parent_id);
+                    if (!parent_context) continue;
                     merge_substate_into_state(total, parent0Blk, parent1Blk,
-                                              context.states[parent_id]);
+                                              *parent_context);
 
                     for (uint32_t child_idx = 0; child_idx < parent.children_count; ++child_idx) {
                         SpCompressChildRef child_ref =
@@ -13556,15 +14289,16 @@ namespace solver
                         spqr_compat::node pole0Blk{sub.left};
                         spqr_compat::node pole1Blk{sub.right};
 
-                        EdgeDPState& state = context.states[sub_id];
+                        const bool had_state = context.has(sub_id);
+                        EdgeDPState& state = context.mutable_state(sub_id);
                         reset_state_for_poles(state, pole0Blk, pole1Blk);
                         merge_substate_into_state(state, pole0Blk, pole1Blk, total);
                         subtract_child_ref_from_state(
                             state, pole0Blk, pole1Blk, child_ref, macro_states, blk);
-                        if (!context.has_state[sub_id]) {
+                        if (!had_state) {
                             ++filled;
                         }
-                        context.has_state[sub_id] = 1;
+                        context.mark_present(sub_id);
                     }
                 }
 
@@ -13582,7 +14316,8 @@ namespace solver
 	                const CcData &cc,
 	                std::vector<SnarlEndpointPair> *out_snarls,
 	                MacroSeriesGccCutsCache *macro_gcc_cuts = nullptr,
-	                const std::vector<std::vector<spqr_compat::node>> *tcore_s_gcc_cuts = nullptr)
+	                const std::vector<GccCutLast3> *tcore_s_gcc_cuts = nullptr,
+                    const char* direct_emit_tag = nullptr)
             {
                 if (tctx.T_len == 0) return 0;
 
@@ -13612,9 +14347,9 @@ namespace solver
 
                     auto hasDanglingOutside = [&](spqr_compat::node vGcc) {
                         if (!vGcc) return false;
-                        if (!cc.isCutNode[vGcc]) return false;
-                        if (cc.badCutCount[vGcc] >= 2) return true;
-                        if (cc.badCutCount[vGcc] == 1 && cc.lastBad[vGcc] != blk.bNode) return true;
+                        if (!ccIsCutNode(cc, vGcc)) return false;
+                        if (ccBadCutCount(cc, vGcc) >= 2) return true;
+                        if (ccBadCutCount(cc, vGcc) == 1 && ccLastBad(cc, vGcc) != blk.bNode) return true;
                         return false;
                     };
                     if (hasDanglingOutside(pole0Gcc) || hasDanglingOutside(pole1Gcc)) continue;
@@ -13730,7 +14465,7 @@ namespace solver
                             bool ok = true;
                             if (leftPart.size() == 1) {
                                 const ChildOri& only = oris[leftPart[0]];
-                                const std::vector<spqr_compat::node>* cuts = nullptr;
+                                const GccCutLast3* cuts = nullptr;
                                 if (only.gcc_kind == 1 && macro_gcc_cuts) {
                                     cuts = &macro_gcc_cuts->get(only.gcc_ref);
                                 } else if (only.gcc_kind == 2 &&
@@ -13738,13 +14473,9 @@ namespace solver
                                            only.gcc_ref < tcore_s_gcc_cuts->size()) {
                                     cuts = &(*tcore_s_gcc_cuts)[only.gcc_ref];
                                 }
-                                if (cuts) {
-                                    for (spqr_compat::node gccCut : *cuts) {
-                                        if (gccCut != pole0Gcc && gccCut != pole1Gcc) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
+                                if (cuts && !gcc_cut_last3_all_are_poles(
+                                                *cuts, pole0Gcc, pole1Gcc)) {
+                                    ok = false;
                                 }
                             }
                             if (!ok) continue;
@@ -13753,7 +14484,10 @@ namespace solver
                                 out_snarls->push_back(
                                     {SnarlEndpoint{pole0G, leftSign},
                                      SnarlEndpoint{pole1G, rightSign}});
-	                            }
+                            } else if (direct_emit_tag) {
+                                addSnarlTaggedPairNodes(
+                                    direct_emit_tag, pole0G, leftSign, pole1G, rightSign);
+                            }
                             emitted++;
                         }
                     }
@@ -13770,7 +14504,7 @@ namespace solver
                 const SpCompressTreeView &m_view,
                 BlockData &blk,
                 const CcData &cc,
-                std::vector<std::vector<spqr_compat::node>> &tcore_s_gcc_cuts,
+                std::vector<GccCutLast3> &tcore_s_gcc_cuts,
                 bool count_only)
             {
                 if (tctx.T_len == 0) return 0;
@@ -13791,8 +14525,6 @@ namespace solver
 
                 std::vector<std::array<Incident, 2>> adj;
                 std::vector<uint8_t> deg;
-                std::vector<uint32_t> nodes_in_order;
-                std::vector<uint32_t> edge_order;
                 std::vector<uint32_t> expanded_vertices;
                 std::vector<CycleSegment> expanded_segments;
                 std::vector<CutSides> cut_sides;
@@ -13827,6 +14559,7 @@ namespace solver
 
                     uint32_t current = from_blk;
                     const uint32_t k = m.children_count;
+                    out.reserve(out.size() + static_cast<size_t>(k));
                     for (uint32_t step = 0; step < k; ++step) {
                         uint32_t child_idx = forward ? step : (k - 1 - step);
                         SpCompressChildRef cref = m_view.children_ptr[m.children_offset + child_idx];
@@ -13848,7 +14581,6 @@ namespace solver
 
                 for (uint32_t tn = 0; tn < tctx.T_len; ++tn) {
                     if (tctx.node_types[tn] != SPQR_NODE_TYPE_S) continue;
-
                     const uint32_t local_n =
                         tctx.node_mapping_offsets[tn + 1] -
                         tctx.node_mapping_offsets[tn];
@@ -13857,8 +14589,9 @@ namespace solver
                     const uint32_t edge_n = e_end - e_start;
                     if (local_n < 3 || edge_n < 3) continue;
 
-                    std::array<Incident, 2> empty_inc{Incident{}, Incident{}};
-                    adj.assign(local_n, empty_inc);
+                    if (adj.size() < local_n) {
+                        adj.resize(local_n);
+                    }
                     deg.assign(local_n, 0);
 
                     bool valid_cycle = true;
@@ -13884,15 +14617,23 @@ namespace solver
                     }
                     if (!valid_cycle) continue;
 
-                    nodes_in_order.clear();
-                    edge_order.clear();
-                    nodes_in_order.reserve(local_n);
-                    edge_order.reserve(local_n);
+                    const uint32_t parent_tn =
+                        (tn == tctx.T_root) ? SPQR_INVALID : tctx.node_parents[tn];
+
+                    expanded_segments.clear();
+                    expanded_segments.reserve(edge_n);
+
+                    const uint32_t map_start = tctx.node_mapping_offsets[tn];
+                    const uint32_t* local_core_ids = tctx.node_mapping + map_start;
+                    auto local_to_block_id = [&](uint32_t local_idx) -> uint32_t {
+                        return tctx.core_node_inv[local_core_ids[local_idx]];
+                    };
 
                     uint32_t prev = adj[0][0].other;
                     uint32_t cur = 0;
-                    for (uint32_t step = 0; step < local_n; ++step) {
-                        nodes_in_order.push_back(cur);
+
+                    uint32_t traversed = 0;
+                    while (traversed < local_n) {
                         Incident chosen;
                         if (adj[cur][0].other == prev) {
                             chosen = adj[cur][1];
@@ -13903,35 +14644,12 @@ namespace solver
                             valid_cycle = false;
                             break;
                         }
-                        edge_order.push_back(chosen.edge_idx);
-                        prev = cur;
-                        cur = chosen.other;
-                        if (cur == 0) break;
-                    }
-                    if (!valid_cycle || cur != 0 ||
-                        nodes_in_order.size() != edge_order.size() ||
-                        nodes_in_order.size() < 3) {
-                        continue;
-                    }
 
-                    const uint32_t parent_tn =
-                        (tn == tctx.T_root) ? SPQR_INVALID : tctx.node_parents[tn];
-
-                    expanded_vertices.clear();
-                    expanded_segments.clear();
-                    expanded_vertices.reserve(nodes_in_order.size() + 1);
-                    expanded_segments.reserve(edge_order.size());
-
-                    const size_t n_base = nodes_in_order.size();
-                    expanded_vertices.push_back(
-                        tcore_local_to_block_id(tctx, tn, nodes_in_order[0]));
-
-                    for (size_t i = 0; i < n_base; ++i) {
-                        uint32_t from_blk =
-                            tcore_local_to_block_id(tctx, tn, nodes_in_order[i]);
-                        uint32_t to_blk =
-                            tcore_local_to_block_id(tctx, tn, nodes_in_order[(i + 1) % n_base]);
-                        const SkeletonEdge& se = tctx.skel_edges[edge_order[i]];
+                        const uint32_t from_local = cur;
+                        const uint32_t to_local = chosen.other;
+                        const uint32_t from_blk = local_to_block_id(from_local);
+                        const uint32_t to_blk = local_to_block_id(to_local);
+                        const SkeletonEdge& se = tctx.skel_edges[chosen.edge_idx];
 
                         bool appended = false;
                         if (se.real_edge != SPQR_INVALID) {
@@ -13952,26 +14670,24 @@ namespace solver
                             }
                         } else {
                             expanded_segments.push_back(
-                                CycleSegment{from_blk, to_blk, edge_order[i], 1});
+                                CycleSegment{from_blk, to_blk, chosen.edge_idx, 1});
                         }
 
-                        while (expanded_vertices.size() <= expanded_segments.size()) {
-                            expanded_vertices.push_back(
-                                expanded_segments[expanded_vertices.size() - 1].dst_blk);
-                        }
+                        ++traversed;
+                        prev = cur;
+                        cur = to_local;
+                        if (cur == 0) break;
+                    }
+
+                    if (!valid_cycle || cur != 0 || traversed < 3) {
+                        continue;
                     }
 
                     if (expanded_segments.empty() ||
-                        expanded_vertices.empty() ||
-                        expanded_vertices.back() != expanded_vertices.front()) {
+                        expanded_segments.back().dst_blk != expanded_segments.front().src_blk ||
+                        expanded_segments.size() < 3) {
                         continue;
                     }
-                    expanded_vertices.pop_back();
-                    if (expanded_vertices.size() != expanded_segments.size() ||
-                        expanded_vertices.size() < 3) {
-                        continue;
-                    }
-
 
                     auto segment_sign_at = [&](const CycleSegment& seg,
                                                uint32_t blk_id) -> EdgePartType {
@@ -14008,9 +14724,11 @@ namespace solver
                     SnarlEndpoint first_prev_side;
                     SnarlEndpoint prev_next_side;
 
-                    const size_t n = expanded_vertices.size();
+                    const size_t n = expanded_segments.size();
                     for (size_t i = 0; i < n; ++i) {
-                        uint32_t u_blk_id = expanded_vertices[i];
+                        const CycleSegment& prev_seg = expanded_segments[(i + n - 1) % n];
+                        const CycleSegment& next_seg = expanded_segments[i];
+                        uint32_t u_blk_id = (i == 0) ? next_seg.src_blk : prev_seg.dst_blk;
                         spqr_compat::node uBlk{u_blk_id};
                         spqr_compat::node uGcc = blockNodeToCc(blk, uBlk);
                         if (!uGcc) {
@@ -14018,14 +14736,14 @@ namespace solver
                         }
 
                         bool nodeIsCut =
-                            (cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                            (!cc.isCutNode[uGcc]);
+                            (ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                            (!ccIsCutNode(cc, uGcc));
                         const bool contextAllowsCut = nodeIsCut;
 
                         EdgePartType t0 =
-                            segment_sign_at(expanded_segments[(i + n - 1) % n], u_blk_id);
+                            segment_sign_at(prev_seg, u_blk_id);
                         EdgePartType t1 =
-                            segment_sign_at(expanded_segments[i], u_blk_id);
+                            segment_sign_at(next_seg, u_blk_id);
 
                         nodeIsCut = (t0 != EdgePartType::NONE &&
                                      t1 != EdgePartType::NONE &&
@@ -14033,13 +14751,13 @@ namespace solver
                                      contextAllowsCut);
                         if (!nodeIsCut) continue;
 
-                        if (cuts.size() < 3) {
-                            cuts.push_back(uGcc);
+                        if (cuts.count < 3) {
+                            cuts.push(uGcc);
                         }
 
                         ++cut_count;
                         if (!count_only) {
-                            spqr_compat::node uG = cc.nodeToOrig[uGcc];
+                            spqr_compat::node uG = ccNodeToOrig(cc, uGcc);
                             SnarlEndpoint prev_side{uG, t0};
                             SnarlEndpoint next_side{uG, t1};
                             cut_sides.push_back(CutSides{prev_side, next_side});
@@ -14057,12 +14775,26 @@ namespace solver
                     }
 
                     if (cut_count > 1) {
-                        emitted += cut_count;
+                        const bool emit_reverse_tcore_s =
+                            std::getenv("BF_EXPERIMENTAL_EMIT_REVERSE_TCORE_S") != nullptr;
+                        emitted += cut_count + (emit_reverse_tcore_s ? cut_count : 0u);
                         if (!count_only) {
                             addSnarlTaggedPairNodes(
                                 "S",
                                 prev_next_side.node, prev_next_side.sign,
                                 first_prev_side.node, first_prev_side.sign);
+                            if (emit_reverse_tcore_s && cut_sides.size() == cut_count) {
+                                for (size_t i = 1; i < cut_sides.size(); ++i) {
+                                    addSnarlTaggedPairNodes(
+                                        "S",
+                                        cut_sides[i].next_side.node, cut_sides[i].next_side.sign,
+                                        cut_sides[i - 1].prev_side.node, cut_sides[i - 1].prev_side.sign);
+                                }
+                                addSnarlTaggedPairNodes(
+                                    "S",
+                                    cut_sides.front().next_side.node, cut_sides.front().next_side.sign,
+                                    cut_sides.back().prev_side.node, cut_sides.back().prev_side.sign);
+                            }
                             emitted += emitMixedSelfLoopComposedS(
                                 cut_sides, true,
                                 [&](const SnarlEndpoint& first, const SnarlEndpoint& second) {
@@ -14092,9 +14824,9 @@ namespace solver
 
                 auto hasDanglingOutside = [&](spqr_compat::node vGcc) {
                     if (!vGcc) return false;
-                    if (!cc.isCutNode[vGcc]) return false;
-                    if (cc.badCutCount[vGcc] >= 2) return true;
-                    if (cc.badCutCount[vGcc] == 1 && cc.lastBad[vGcc] != blk.bNode) return true;
+                    if (!ccIsCutNode(cc, vGcc)) return false;
+                    if (ccBadCutCount(cc, vGcc) >= 2) return true;
+                    if (ccBadCutCount(cc, vGcc) == 1 && ccLastBad(cc, vGcc) != blk.bNode) return true;
                     return false;
                 };
 
@@ -14155,16 +14887,16 @@ namespace solver
                     if (!count_only) {
                         addSnarlTaggedPairNodes(
                             "RR",
-                            cc.nodeToOrig[pole0Gcc], pole0DownType,
-                            cc.nodeToOrig[pole1Gcc], pole1DownType);
+                            ccNodeToOrig(cc, pole0Gcc), pole0DownType,
+                            ccNodeToOrig(cc, pole1Gcc), pole1DownType);
                     }
                     ++emitted;
 
                     if (!count_only) {
                         addSnarlTaggedPairNodes(
                             "RR",
-                            cc.nodeToOrig[pole0Gcc], pole0UpType,
-                            cc.nodeToOrig[pole1Gcc], pole1UpType);
+                            ccNodeToOrig(cc, pole0Gcc), pole0UpType,
+                            ccNodeToOrig(cc, pole1Gcc), pole1UpType);
                     }
                     ++emitted;
                 }
@@ -14329,8 +15061,8 @@ namespace solver
                         if (!uGcc) continue;
 
                         bool node_is_cut =
-                            (cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                            (!cc.isCutNode[uGcc]);
+                            (ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                            (!ccIsCutNode(cc, uGcc));
                         if (!node_is_cut) continue;
 
                         uint32_t prev_child_idx = child_order[vi - 1];
@@ -14357,8 +15089,8 @@ namespace solver
                         spqr_compat::node uGcc = blockNodeToCc(blk, uBlk);
                         if (!uGcc) return false;
                         bool node_is_cut =
-                            (cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                            (!cc.isCutNode[uGcc]);
+                            (ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                            (!ccIsCutNode(cc, uGcc));
                         if (!node_is_cut) return false;
                         SpCompressChildRef ref =
                             m_view.children_ptr[m.children_offset + child_idx];
@@ -14389,7 +15121,8 @@ namespace solver
                 const std::vector<uint8_t>* inlined_in_tcore_s,
                 uint32_t begin_m_id,
                 uint32_t end_m_id,
-                std::vector<SnarlEndpointPair>* out_snarls)
+                std::vector<SnarlEndpointPair>* out_snarls,
+                const MacroDownContext* macro_down_context = nullptr)
             {
                 const uint32_t M = m_view.macros_len;
                 end_m_id = std::min(end_m_id, M);
@@ -14582,13 +15315,17 @@ namespace solver
 
                     const bool is_closed_cycle = (m.left == m.right);
 
-                    const bool have_down =
-                        !is_closed_cycle &&
-                        m_id < macro_down_states.size() &&
-                        m_id < macro_down_has_state.size() &&
-                        macro_down_has_state[m_id];
-                    const EdgeDPState* down =
-                        have_down ? &macro_down_states[m_id] : nullptr;
+                    const EdgeDPState* down = nullptr;
+                    if (!is_closed_cycle) {
+                        if (macro_down_context) {
+                            down = macro_down_context->state_ptr(m_id);
+                        } else if (m_id < macro_down_states.size() &&
+                                   m_id < macro_down_has_state.size() &&
+                                   macro_down_has_state[m_id]) {
+                            down = &macro_down_states[m_id];
+                        }
+                    }
+                    const bool have_down = down != nullptr;
 
                     if (!count_only) {
                         cuts.clear();
@@ -14605,8 +15342,8 @@ namespace solver
                             if (!uGcc) continue;
 
                             bool node_is_cut =
-                                (cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                                (!cc.isCutNode[uGcc]);
+                                (ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                                (!ccIsCutNode(cc, uGcc));
                             if (!node_is_cut) continue;
 
                             const size_t prev_idx = (vi + k - 1) % k;
@@ -14626,7 +15363,7 @@ namespace solver
 
                             ++cut_count;
                             if (!count_only) {
-                                spqr_compat::node uG = cc.nodeToOrig[uGcc];
+                                spqr_compat::node uG = ccNodeToOrig(cc, uGcc);
                                 cuts.push_back(CutSides{
                                     SnarlEndpoint{uG, prev_sign},
                                     SnarlEndpoint{uG, next_sign}});
@@ -14657,8 +15394,8 @@ namespace solver
                         if (!uGcc) continue;
 
                         bool node_is_cut =
-                            (cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                            (!cc.isCutNode[uGcc]);
+                            (ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                            (!ccIsCutNode(cc, uGcc));
                         const bool context_ok = node_is_cut;
 
                         const bool at_left_pole = (vi == 0);
@@ -14695,7 +15432,7 @@ namespace solver
 
                             ++cut_count;
                             if (!count_only) {
-                            spqr_compat::node uG = cc.nodeToOrig[uGcc];
+                            spqr_compat::node uG = ccNodeToOrig(cc, uGcc);
                             cuts.push_back(CutSides{
                                 SnarlEndpoint{uG, prev_sign},
                                 SnarlEndpoint{uG, next_sign}});
@@ -14705,13 +15442,21 @@ namespace solver
                     if (cut_count <= 1) continue;
                     const uint32_t linear_pairs = cut_count - 1;
                     const uint32_t wrap_pairs = have_down ? 1u : 0u;
-                    emitted += linear_pairs + wrap_pairs;
+                    const bool emit_reverse_linear_s_macro =
+                        std::getenv("BF_EXPERIMENTAL_EMIT_REVERSE_LINEAR_S_MACRO") != nullptr;
+                    emitted += linear_pairs + wrap_pairs +
+                               (emit_reverse_linear_s_macro ? linear_pairs : 0u);
 
                     if (!count_only) {
                         for (size_t i = 1; i < cuts.size(); ++i) {
                             emit_s_macro_pair(
                                 cuts[i - 1].next_side,
                                 cuts[i].prev_side);
+                            if (emit_reverse_linear_s_macro) {
+                                emit_s_macro_pair(
+                                    cuts[i].next_side,
+                                    cuts[i - 1].prev_side);
+                            }
                         }
                         if (have_down) {
                             emit_s_macro_pair(
@@ -14736,7 +15481,8 @@ namespace solver
                 const std::vector<uint8_t>& macro_down_has_state,
                 bool count_only,
                 const std::vector<uint8_t>* inlined_in_tcore_s = nullptr,
-                int num_threads = 1)
+                int num_threads = 1,
+                const MacroDownContext* macro_down_context = nullptr)
             {
                 const uint32_t M = m_view.macros_len;
                 const size_t workers =
@@ -14750,7 +15496,7 @@ namespace solver
                         macro_states, m_view, blk, cc, targets,
                         macro_down_states, macro_down_has_state,
                         count_only, inlined_in_tcore_s,
-                        0, M, nullptr);
+                        0, M, nullptr, macro_down_context);
                 }
 
                 std::vector<uint32_t> local_counts(workers, 0);
@@ -14778,7 +15524,7 @@ namespace solver
                             macro_states, m_view, blk, cc, targets,
                             macro_down_states, macro_down_has_state,
                             count_only, inlined_in_tcore_s,
-                            begin, end, out);
+                            begin, end, out, macro_down_context);
                     });
                 }
                 for (auto& t : threads) {
@@ -14903,7 +15649,7 @@ namespace solver
                     spqr_compat::node vCc = blockNodeToCc(blk, vBlk);
                     if (!vCc)
                         return nullptr;
-                    return cc.nodeToOrig[vCc];
+                    return ccNodeToOrig(cc, vCc);
                 };
 
                 for (spqr_compat::edge e : skelGraph.edges)
@@ -14941,47 +15687,8 @@ namespace solver
 
                     if (!skel.isVirtual(e))
                     {
-                        spqr_compat::edge eG = blockEdgeToOrig(blk, skel.realEdge(e));
-
-                        spqr_compat::node uG = C.G.source(eG);
-                        spqr_compat::node vG = C.G.target(eG);
-
-                        if (uG == blockNodeToOrig(blk, state.s))
-                        {
-                            auto t = getNodeEdgeType(uG, eG);
-                            if (t == EdgePartType::PLUS)
-                                state.localPlusS++;
-                            else if (t == EdgePartType::MINUS)
-                                state.localMinusS++;
-                        }
-
-                        if (vG == blockNodeToOrig(blk, state.s))
-                        {
-                            auto t = getNodeEdgeType(vG, eG);
-                            if (t == EdgePartType::PLUS)
-                                state.localPlusS++;
-                            else if (t == EdgePartType::MINUS)
-                                state.localMinusS++;
-                        }
-
-                        if (uG == blockNodeToOrig(blk, state.t))
-                        {
-                            auto t = getNodeEdgeType(uG, eG);
-                            if (t == EdgePartType::PLUS)
-                                state.localPlusT++;
-                            else if (t == EdgePartType::MINUS)
-                                state.localMinusT++;
-                        }
-
-                        if (vG == blockNodeToOrig(blk, state.t))
-                        {
-                            auto t = getNodeEdgeType(vG, eG);
-                            if (t == EdgePartType::PLUS)
-                                state.localPlusT++;
-                            else if (t == EdgePartType::MINUS)
-                                state.localMinusT++;
-                        }
-
+                        merge_block_edge_into_state(
+                            state, state.s, state.t, skel.realEdge(e), blk);
                         continue;
                     }
 
@@ -15080,22 +15787,20 @@ namespace solver
 
                 skel.forEachEdge([&](spqr_compat::edge e, spqr_compat::node u, spqr_compat::node v) {
                     if (!skel.isVirtual(e)) {
-                        spqr_compat::edge eG = blockEdgeToOrig(blk, skel.realEdge(e));
-                        spqr_compat::node uG = C.G.source(eG);
-                        spqr_compat::node vG = C.G.target(eG);
-
-                        spqr_compat::node uOrig = blockNodeToOrig(blk, skel.original(u));
-                        if (uOrig == uG) {
-                            tls_localPlusDeg [u.idx] += (getNodeEdgeType(uG, eG) == EdgePartType::PLUS);
-                            tls_localMinusDeg[u.idx] += (getNodeEdgeType(uG, eG) == EdgePartType::MINUS);
-                            tls_localPlusDeg [v.idx] += (getNodeEdgeType(vG, eG) == EdgePartType::PLUS);
-                            tls_localMinusDeg[v.idx] += (getNodeEdgeType(vG, eG) == EdgePartType::MINUS);
-                        } else {
-                            tls_localPlusDeg [u.idx] += (getNodeEdgeType(vG, eG) == EdgePartType::PLUS);
-                            tls_localMinusDeg[u.idx] += (getNodeEdgeType(vG, eG) == EdgePartType::MINUS);
-                            tls_localPlusDeg [v.idx] += (getNodeEdgeType(uG, eG) == EdgePartType::PLUS);
-                            tls_localMinusDeg[v.idx] += (getNodeEdgeType(uG, eG) == EdgePartType::MINUS);
-                        }
+                        const spqr_compat::edge eBlk = skel.realEdge(e);
+                        const spqr_compat::node edgeSrc = blockEdgeSource(blk, eBlk);
+                        const spqr_compat::node edgeDst = blockEdgeTarget(blk, eBlk);
+                        const auto types = blockEdgePartTypes(blk, eBlk);
+                        auto add_at = [&](spqr_compat::node skelNode,
+                                          spqr_compat::node blockNode) {
+                            EdgePartType t = EdgePartType::NONE;
+                            if (blockNode == edgeSrc) t = types.first;
+                            else if (blockNode == edgeDst) t = types.second;
+                            tls_localPlusDeg [skelNode.idx] += (t == EdgePartType::PLUS);
+                            tls_localMinusDeg[skelNode.idx] += (t == EdgePartType::MINUS);
+                        };
+                        add_at(u, skel.original(u));
+                        add_at(v, skel.original(v));
                         return;
                     }
 
@@ -15258,14 +15963,14 @@ namespace solver
                         adjEdgesG[(i + adjEdgesG.size() - 1) % adjEdgesG.size()],
                         adjEdgesG[i]};
 
-                    bool nodeIsCut = ((cc.isCutNode[uGcc] && cc.badCutCount[uGcc] == 1) ||
-                                      (!cc.isCutNode[uGcc]));
+                    bool nodeIsCut = ((ccIsCutNode(cc, uGcc) && ccBadCutCount(cc, uGcc) == 1) ||
+                                      (!ccIsCutNode(cc, uGcc)));
                     EdgePartType t0 = EdgePartType::NONE;
                     EdgePartType t1 = EdgePartType::NONE;
 
                     if (!skel.isVirtual(adjEdgesSkelLoc[0]))
                     {
-                        t0 = getNodeEdgeType(cc.nodeToOrig[uGcc], adjEdgesGLoc[0]);
+                        t0 = getNodeEdgeType(ccNodeToOrig(cc, uGcc), adjEdgesGLoc[0]);
                     }
                     else
                     {
@@ -15290,7 +15995,7 @@ namespace solver
                     // edge 1
                     if (!skel.isVirtual(adjEdgesSkelLoc[1]))
                     {
-                        t1 = getNodeEdgeType(cc.nodeToOrig[uGcc], adjEdgesGLoc[1]);
+                        t1 = getNodeEdgeType(ccNodeToOrig(cc, uGcc), adjEdgesGLoc[1]);
                     }
                     else
                     {
@@ -15322,8 +16027,8 @@ namespace solver
                             node_dp[sNode].GccCuts_last3.push_back(uGcc);
 
                         cutSides.push_back(CutSides{
-                            SnarlEndpoint{cc.nodeToOrig[uGcc], t0},
-                            SnarlEndpoint{cc.nodeToOrig[uGcc], t1}});
+                            SnarlEndpoint{ccNodeToOrig(cc, uGcc), t0},
+                            SnarlEndpoint{ccNodeToOrig(cc, uGcc), t1}});
 
                     }
                 }
@@ -15393,16 +16098,16 @@ namespace solver
                 spqr_compat::node pole1Gcc = blockNodeToCc(blk, pole1Blk);
 
                 VLOG << "[DEBUG][solveP]  poles: "
-                     << C.node2name[cc.nodeToOrig[pole0Gcc]] << " (Gcc idx=" << pole0Gcc.index() << "), "
-                     << C.node2name[cc.nodeToOrig[pole1Gcc]] << " (Gcc idx=" << pole1Gcc.index() << ")\n";
+                     << C.node2name[ccNodeToOrig(cc, pole0Gcc)] << " (Gcc idx=" << pole0Gcc.index() << "), "
+                     << C.node2name[ccNodeToOrig(cc, pole1Gcc)] << " (Gcc idx=" << pole1Gcc.index() << ")\n";
 
                 auto hasDanglingOutside = [&](spqr_compat::node vGcc)
                 {
-                    if (!cc.isCutNode[vGcc])
+                    if (!ccIsCutNode(cc, vGcc))
                         return false;
-                    if (cc.badCutCount[vGcc] >= 2)
+                    if (ccBadCutCount(cc, vGcc) >= 2)
                         return true;
-                    if (cc.badCutCount[vGcc] == 1 && cc.lastBad[vGcc] != blk.bNode)
+                    if (ccBadCutCount(cc, vGcc) == 1 && ccLastBad(cc, vGcc) != blk.bNode)
                         return true;
                     return false;
                 };
@@ -15600,16 +16305,16 @@ namespace solver
                         const EdgePartType left = signFromIndex(li);
                         const EdgePartType right = signFromIndex(ri);
                         VLOG << "[DEBUG][solveP]  addSnarlTagged P: "
-                             << C.node2name[cc.nodeToOrig[pole0Gcc]]
+                             << C.node2name[ccNodeToOrig(cc, pole0Gcc)]
                              << (left == EdgePartType::PLUS ? "+" : "-")
                              << " "
-                             << C.node2name[cc.nodeToOrig[pole1Gcc]]
+                             << C.node2name[ccNodeToOrig(cc, pole1Gcc)]
                              << (right == EdgePartType::PLUS ? "+" : "-")
                              << "\n";
                         addSnarlTaggedPairNodes(
                             "P",
-                            cc.nodeToOrig[pole0Gcc], left,
-                            cc.nodeToOrig[pole1Gcc], right);
+                            ccNodeToOrig(cc, pole0Gcc), left,
+                            ccNodeToOrig(cc, pole1Gcc), right);
                     }
                 }
 
@@ -15642,11 +16347,11 @@ namespace solver
 
                 auto hasDanglingOutside = [&](spqr_compat::node vGcc)
                 {
-                    if (!cc.isCutNode[vGcc])
+                    if (!ccIsCutNode(cc, vGcc))
                         return false;
-                    if (cc.badCutCount[vGcc] >= 2)
+                    if (ccBadCutCount(cc, vGcc) >= 2)
                         return true;
-                    if (cc.badCutCount[vGcc] == 1 && cc.lastBad[vGcc] != blk.bNode)
+                    if (ccBadCutCount(cc, vGcc) == 1 && ccLastBad(cc, vGcc) != blk.bNode)
                         return true;
                     return false;
                 };
@@ -15697,12 +16402,12 @@ namespace solver
 
                 addSnarlTaggedPairNodes(
                     "RR",
-                    cc.nodeToOrig[pole0Gcc], pole0DownType,
-                    cc.nodeToOrig[pole1Gcc], pole1DownType);
+                    ccNodeToOrig(cc, pole0Gcc), pole0DownType,
+                    ccNodeToOrig(cc, pole1Gcc), pole1DownType);
                 addSnarlTaggedPairNodes(
                     "RR",
-                    cc.nodeToOrig[pole0Gcc], pole0UpType,
-                    cc.nodeToOrig[pole1Gcc], pole1UpType);
+                    ccNodeToOrig(cc, pole0Gcc), pole0UpType,
+                    ccNodeToOrig(cc, pole1Gcc), pole1UpType);
             }
 
             static inline uint64_t bf_choose_num_tasks(uint64_t n_iters,
@@ -15929,54 +16634,121 @@ namespace solver
             {
                 PROFILE_FUNCTION();
 
-                if (blk.spCompressHandle)
+                if (blk.spCompressHandle || blk.directMacroTreeView)
                 {
                     if (blockNodeCount(blk) < 3)
                         return;
 
                     const SpCompressTreeView &m_view = blk.macroTreeView;
-                    const bool with_macro_down = false;
-
-                    const bool with_gcc_cuts = !false;
-                    const bool with_macro_series_s = !false;
+                    const bool with_macro_down = ctx().fastTwoSepPairsEnabled;
+                    const bool with_gcc_cuts = true;
+                    const bool with_macro_series_s = true;
                     const bool count_only = false;
-                    auto states = compute_all_macro_dp_states(m_view, blk);
+                    const bool debugMacroPhases =
+                        std::getenv("BF_DEBUG_MACRO_PHASES") != nullptr;
+                    const bool debugMacroPhasesAll =
+                        std::getenv("BF_DEBUG_MACRO_PHASES_ALL") != nullptr;
+                    auto macroPhaseT0 = std::chrono::high_resolution_clock::now();
+                    auto logMacroPhase = [&](const char* phase) {
+                        if (!debugMacroPhases) return;
+                        const auto t1 = std::chrono::high_resolution_clock::now();
+                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            t1 - macroPhaseT0).count();
+                        macroPhaseT0 = t1;
+                        if (!debugMacroPhasesAll && us < 10000) return;
+                        std::cerr << "[macro-phase] block=" << blk.loadedIndexBlockHint
+                                  << " phase=" << phase
+                                  << " ms=" << (static_cast<double>(us) / 1000.0)
+                                  << " nodes=" << blockNodeCount(blk)
+                                  << " edges=" << blockEdgeCount(blk)
+                                  << " macros=" << m_view.macros_len
+                                  << " core_edges=" << m_view.core_edges_len
+                                  << "\n";
+                    };
+                    std::vector<EdgeDPState> states;
+                    {
+                        MARK_SCOPE_MEM("sn/direct/macro_dp_states");
+                        states = compute_all_macro_dp_states(m_view, blk);
+                    }
+                    if (ctx().fastTwoSepPairsEnabled) {
+                        for (const EdgeDPState& st : states) {
+                            addFastTwoSepPairFromState(blk, st);
+                        }
+                    }
+                    logMacroPhase("macro_dp_states");
                     std::unique_ptr<MacroSeriesGccCutsCache> macro_gcc_cuts_storage;
                     MacroSeriesGccCutsCache *macro_gcc_cuts = nullptr;
                     if (with_gcc_cuts)
                     {
-                        macro_gcc_cuts_storage =
-                            std::make_unique<MacroSeriesGccCutsCache>(states, m_view, blk, cc);
+                        {
+                            MARK_SCOPE_MEM("sn/direct/macro_gcc_cuts_cache");
+                            macro_gcc_cuts_storage =
+                                std::make_unique<MacroSeriesGccCutsCache>(states, m_view, blk, cc);
+                        }
                         macro_gcc_cuts = macro_gcc_cuts_storage.get();
+                        logMacroPhase("macro_gcc_cuts_cache");
                     }
 
                     TCoreContext tctx;
 		                    std::vector<SnarlEndpointPair> psnarls;
 		                    size_t macro_psnarls_end = 0;
 		                    auto *psnarls_out = count_only ? nullptr : &psnarls;
-                            const bool direct_emit_p_pairs = !count_only &&
-                                (native_factor_output || ctx().fastSnarlPairsEnabled);
+                            const bool direct_emit_p_pairs = !count_only && ctx().fastSnarlPairsEnabled;
                             if (direct_emit_p_pairs) {
                                 psnarls_out = nullptr;
                             }
 
-                    if (build_T_core_context(blk, tctx))
+                    bool have_t_core_context = false;
                     {
-                        auto up_states =
-                            compute_T_core_up_states(states, m_view, blk, tctx);
-                        auto down_states =
-                            compute_T_core_down_states(up_states, states, m_view, blk, tctx);
-                        auto absorbed_by_tcore =
-                            compute_macro_absorption_by_tcore(m_view, tctx);
+                        MARK_SCOPE_MEM("sn/direct/build_t_core_context");
+                        have_t_core_context = build_T_core_context(blk, tctx);
+                    }
+                    logMacroPhase("build_t_core_context");
+                    if (have_t_core_context)
+                    {
+                        std::vector<EdgeDPState> up_states;
+                        std::vector<EdgeDPState> down_states;
+                        std::vector<uint8_t> absorbed_by_tcore;
+                        std::vector<uint8_t> series_inlined_by_tcore_s;
+                        {
+                            MARK_SCOPE_MEM("sn/direct/t_core_up_down_absorb");
+                            up_states = compute_T_core_up_states(states, m_view, blk, tctx);
+                            down_states =
+                                compute_T_core_down_states(up_states, states, m_view, blk, tctx);
+                            if (ctx().fastTwoSepPairsEnabled) {
+                                for (uint32_t child = 0; child < tctx.T_len &&
+                                                        child < down_states.size(); ++child) {
+                                    if (child == tctx.T_root) continue;
+                                    const EdgeDPState& st = down_states[child];
+                                    addFastTwoSepPairFromState(blk, st);
+                                }
+                                for (uint32_t child = 0; child < tctx.T_len &&
+                                                        child < up_states.size(); ++child) {
+                                    if (child == tctx.T_root) continue;
+                                    const EdgeDPState& st = up_states[child];
+                                    addFastTwoSepPairFromState(blk, st);
+                                }
+                            }
+                            absorbed_by_tcore =
+                                compute_macro_absorption_by_tcore(m_view, tctx);
+                            series_inlined_by_tcore_s =
+                                compute_series_inlined_in_tcore_s(m_view, tctx);
+                            if (std::getenv("BF_EXPERIMENTAL_DISABLE_TCORE_S_SERIES_INLINE_FILTER") != nullptr) {
+                                std::fill(series_inlined_by_tcore_s.begin(),
+                                          series_inlined_by_tcore_s.end(), 0u);
+                            }
+                        }
+                        logMacroPhase("t_core_up_down_absorb");
 
-                        auto series_inlined_by_tcore_s =
-                            compute_series_inlined_in_tcore_s(m_view, tctx);
-
-                        std::vector<std::vector<spqr_compat::node>> tcore_s_gcc_cuts;
-                        emit_T_core_s_snarls(
-                            states, up_states, down_states,
-                            tctx, m_view, blk, cc,
-                            tcore_s_gcc_cuts, count_only);
+                        std::vector<GccCutLast3> tcore_s_gcc_cuts;
+                        {
+                            MARK_SCOPE_MEM("sn/direct/emit_t_core_s");
+                            emit_T_core_s_snarls(
+                                states, up_states, down_states,
+                                tctx, m_view, blk, cc,
+                                tcore_s_gcc_cuts, count_only);
+                        }
+                        logMacroPhase("emit_t_core_s");
 
                         std::vector<uint8_t> macro_s_target_filter;
                         if (with_macro_series_s)
@@ -15996,14 +16768,22 @@ namespace solver
 	                        bool have_root_macro_context = false;
 	                        if (!with_macro_down)
 	                        {
-	                            root_macro_context = compute_root_macro_tcore_contexts(
-	                                states, m_view, blk, tctx, up_states, down_states,
-	                                &tcore_s_gcc_cuts);
+	                            {
+	                                MARK_SCOPE_MEM("sn/direct/root_macro_context");
+	                                root_macro_context = compute_root_macro_tcore_contexts(
+	                                    states, m_view, blk, tctx, up_states, down_states,
+	                                    &tcore_s_gcc_cuts);
+	                            }
+	                            logMacroPhase("root_macro_context");
 	                            if (with_macro_series_s)
 	                            {
-	                                extend_root_parallel_series_contexts(
-	                                    states, m_view, blk, macro_s_target_filter,
-	                                    root_macro_context);
+	                                {
+	                                    MARK_SCOPE_MEM("sn/direct/extend_root_parallel_series_contexts");
+	                                    extend_root_parallel_series_contexts(
+	                                        states, m_view, blk, macro_s_target_filter,
+	                                        root_macro_context);
+	                                }
+	                                logMacroPhase("extend_root_parallel_series_contexts");
 	                            }
 	                            have_root_macro_context = true;
 	                        }
@@ -16012,14 +16792,19 @@ namespace solver
 	                        {
 	                            if (have_root_macro_context)
 	                            {
-	                                emit_macro_series_s_snarls(
-	                                    states, m_view, blk, cc,
-	                                    macro_s_target_filter,
-	                                    root_macro_context.states,
-	                                    root_macro_context.has_state,
-	                                    count_only,
-	                                    &series_inlined_by_tcore_s,
-	                                    plan.numThreads);
+	                                {
+	                                    MARK_SCOPE_MEM("sn/direct/emit_macro_series_s");
+	                                    emit_macro_series_s_snarls(
+	                                        states, m_view, blk, cc,
+	                                        macro_s_target_filter,
+	                                        root_macro_context.states,
+	                                        root_macro_context.has_state,
+	                                        count_only,
+	                                        &series_inlined_by_tcore_s,
+	                                        plan.numThreads,
+	                                        &root_macro_context);
+	                                }
+	                                logMacroPhase("emit_macro_series_s");
 	                            }
 	                        }
 
@@ -16027,29 +16812,50 @@ namespace solver
 	                        {
 	                            auto macro_down = compute_macro_down_states(
 	                                states, m_view, blk, &tctx, &up_states, &down_states);
+                            if (ctx().fastTwoSepPairsEnabled) {
+                                MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
+                                (void)addFastTwoSepFromMacroTreeSides(
+                                    states, m_view, blk, &macro_down);
+                            }
 	                            emit_all_parallel_macro_snarls(
 	                                states, m_view, blk, cc, psnarls_out, absorbed_by_tcore,
 	                                macro_gcc_cuts, &macro_down.states,
 	                                &macro_down.has_state,
-	                                nullptr, nullptr);
+	                                nullptr, nullptr,
+                                direct_emit_p_pairs ? "P:macro" : nullptr);
 	                        }
 	                        else
 	                        {
-	                            emit_all_parallel_macro_snarls(
-	                                states, m_view, blk, cc, psnarls_out, absorbed_by_tcore,
-	                                macro_gcc_cuts,
-	                                &root_macro_context.states,
-	                                &root_macro_context.has_state,
-	                                &root_macro_context.gcc_cut_count,
-	                                &root_macro_context.gcc_cut_idx);
+	                            {
+	                                MARK_SCOPE_MEM("sn/direct/emit_parallel_macro_p");
+	                                emit_all_parallel_macro_snarls(
+	                                    states, m_view, blk, cc, psnarls_out, absorbed_by_tcore,
+	                                    macro_gcc_cuts,
+	                                    &root_macro_context.states,
+	                                    &root_macro_context.has_state,
+	                                    &root_macro_context.gcc_cut_count,
+	                                    &root_macro_context.gcc_cut_idx,
+                                    direct_emit_p_pairs ? "P:macro" : nullptr,
+                                    &root_macro_context);
+	                            }
+	                            logMacroPhase("emit_parallel_macro_p");
 	                        }
 	                        macro_psnarls_end = psnarls.size();
-	                        emit_T_core_psnarls(
-	                            states, up_states, down_states, absorbed_by_tcore,
-	                            tctx, m_view, blk, cc, psnarls_out,
-	                            macro_gcc_cuts, &tcore_s_gcc_cuts);
-	                        emit_T_core_rr_snarls(
-	                            up_states, down_states, tctx, blk, cc, count_only);
+	                        {
+	                            MARK_SCOPE_MEM("sn/direct/emit_t_core_p");
+	                            emit_T_core_psnarls(
+	                                states, up_states, down_states, absorbed_by_tcore,
+	                                tctx, m_view, blk, cc, psnarls_out,
+	                                macro_gcc_cuts, &tcore_s_gcc_cuts,
+                                direct_emit_p_pairs ? "P:tcore" : nullptr);
+	                        }
+	                        logMacroPhase("emit_t_core_p");
+	                        {
+	                            MARK_SCOPE_MEM("sn/direct/emit_t_core_rr");
+	                            emit_T_core_rr_snarls(
+	                                up_states, down_states, tctx, blk, cc, count_only);
+	                        }
+	                        logMacroPhase("emit_t_core_rr");
                     }
                     else
                     {
@@ -16068,6 +16874,11 @@ namespace solver
                         if (with_macro_down)
                         {
                             auto macro_down = compute_macro_down_states(states, m_view, blk);
+                            if (ctx().fastTwoSepPairsEnabled) {
+                                MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
+                                (void)addFastTwoSepFromMacroTreeSides(
+                                    states, m_view, blk, &macro_down);
+                            }
 
                             if (with_macro_series_s) {
                                 emit_macro_series_s_snarls(
@@ -16083,7 +16894,8 @@ namespace solver
                                 states, m_view, blk, cc, psnarls_out, {},
                                 macro_gcc_cuts, &macro_down.states,
                                 &macro_down.has_state,
-                                nullptr, nullptr);
+                                nullptr, nullptr,
+                                direct_emit_p_pairs ? "P:macro" : nullptr);
                         }
                         else
                         {
@@ -16104,31 +16916,34 @@ namespace solver
                             }
                             emit_all_parallel_macro_snarls(
                                 states, m_view, blk, cc, psnarls_out, {}, macro_gcc_cuts,
-                                nullptr, nullptr, nullptr, nullptr);
+                                nullptr, nullptr, nullptr, nullptr,
+                                direct_emit_p_pairs ? "P:macro" : nullptr);
                         }
                         macro_psnarls_end = psnarls.size();
                     }
-	                    for (size_t i = 0; i < psnarls.size(); ++i)
-	                    {
-	                        auto &p = psnarls[i];
-	                        const char *tag = (i < macro_psnarls_end) ? "P:macro" : "P:tcore";
-	                        addSnarlTaggedPairNodes(
-	                            tag,
-	                            p.first.node,
-	                            p.first.sign,
-	                            p.second.node,
-	                            p.second.sign);
-	                    }
+		                    if (!direct_emit_p_pairs) {
+		                        for (size_t i = 0; i < psnarls.size(); ++i)
+		                        {
+		                            auto &p = psnarls[i];
+		                            const char *tag = (i < macro_psnarls_end) ? "P:macro" : "P:tcore";
+		                            addSnarlTaggedPairNodes(
+		                                tag,
+		                                p.first.node,
+		                                p.first.sign,
+		                                p.second.node,
+		                                p.second.sign);
+		                        }
+		                    }
 
                     if (with_macro_series_s)
                     {
                         const size_t nBlkNodes = blockNodeCount(blk);
                         auto hasDanglingOutside_prescan_md = [&](spqr_compat::node vGcc) -> bool {
                             if (!vGcc) return false;
-                            if (!cc.isCutNode[vGcc]) return false;
-                            if (cc.badCutCount[vGcc] >= 2) return true;
-                            if (cc.badCutCount[vGcc] == 1 &&
-                                cc.lastBad[vGcc] != blk.bNode) return true;
+                            if (!ccIsCutNode(cc, vGcc)) return false;
+                            if (ccBadCutCount(cc, vGcc) >= 2) return true;
+                            if (ccBadCutCount(cc, vGcc) == 1 &&
+                                ccLastBad(cc, vGcc) != blk.bNode) return true;
                             return false;
                         };
                         auto flipSign_prescan_md = [](EdgePartType t) {
@@ -16191,9 +17006,9 @@ namespace solver
                             spqr_compat::node uGcc = blockNodeToCc(blk, uB);
                             spqr_compat::node vGcc = blockNodeToCc(blk, vB);
                             if (!uGcc || !vGcc) return;
-                            spqr_compat::node uG = cc.nodeToOrig[uGcc];
-                            spqr_compat::node vG = cc.nodeToOrig[vGcc];
-                            if (cc.isTip[uGcc] || cc.isTip[vGcc]) return;
+                            spqr_compat::node uG = ccNodeToOrig(cc, uGcc);
+                            spqr_compat::node vG = ccNodeToOrig(cc, vGcc);
+                            if (ccIsTip(cc, uGcc) || ccIsTip(cc, vGcc)) return;
                             if (hasDanglingOutside_prescan_md(uGcc) ||
                                 hasDanglingOutside_prescan_md(vGcc)) {
                                 return;
@@ -16384,8 +17199,8 @@ namespace solver
                             spqr_compat::node uGcc = blockNodeToCc(blk, uB);
                             spqr_compat::node vGcc = blockNodeToCc(blk, vB);
                             if (!uGcc || !vGcc) return 0;
-                            spqr_compat::node uG = cc.nodeToOrig[uGcc];
-                            spqr_compat::node vG = cc.nodeToOrig[vGcc];
+                            spqr_compat::node uG = ccNodeToOrig(cc, uGcc);
+                            spqr_compat::node vG = ccNodeToOrig(cc, vGcc);
 
                             uint32_t local_emitted = 0;
                             auto testCandidate_md = [&](
@@ -16432,6 +17247,7 @@ namespace solver
                             for (const ECandidateMd& candidate : e_candidates_md) {
                                 process_edge_e_md(candidate, nullptr);
                             }
+                            logMacroPhase("emit_edge_cases");
                         } else {
                             std::vector<std::vector<SnarlEndpointPair>> local_e_snarls;
                             if (!count_only) {
@@ -16472,6 +17288,7 @@ namespace solver
                                     }
                                 }
                             }
+                            logMacroPhase("emit_edge_cases");
                         }
                     }
 
@@ -16480,7 +17297,7 @@ namespace solver
 
                 if (!blk.spqr)
                     return;
-                if (!blk.Gblk || blockNodeCount(blk) < 3)
+                if ((!blk.Gblk && !blk.flatEdges) || blockNodeCount(blk) < 3)
                     return;
 
                 const auto &T = blk.spqr->tree();
@@ -16532,7 +17349,11 @@ namespace solver
                 )
 
                 BF_INSTR(__sub_t0 = std::chrono::high_resolution_clock::now();)
-                blk.blkToSkel.init(*blk.Gblk, nullptr);
+                if (blk.Gblk) {
+                    blk.blkToSkel.init(*blk.Gblk, nullptr);
+                } else {
+                    blk.blkToSkel.assign(blockNodeCount(blk), nullptr);
+                }
                 BF_INSTR(
                 __sub_t1 = std::chrono::high_resolution_clock::now();
                 uint64_t __dt_bts = std::chrono::duration_cast<std::chrono::nanoseconds>(__sub_t1 - __sub_t0).count();
@@ -16599,6 +17420,20 @@ namespace solver
                 for (spqr_compat::node v : nodeOrder)
                 {
                     processNode(v, edge_dp, cc, blk);
+                }
+                if (ctx().fastTwoSepPairsEnabled) {
+                    for (spqr_compat::edge e : edgeOrder) {
+                        if (edge_dp[e].down.s && edge_dp[e].down.t) {
+                            addFastTwoSepPairOriginalNodes(
+                                blockNodeToOrig(blk, edge_dp[e].down.s),
+                                blockNodeToOrig(blk, edge_dp[e].down.t));
+                        }
+                        if (edge_dp[e].up.s && edge_dp[e].up.t) {
+                            addFastTwoSepPairOriginalNodes(
+                                blockNodeToOrig(blk, edge_dp[e].up.s),
+                                blockNodeToOrig(blk, edge_dp[e].up.t));
+                        }
+                    }
                 }
                 BF_INSTR(
                 auto __sp_t1 = std::chrono::high_resolution_clock::now();
@@ -16696,9 +17531,9 @@ namespace solver
                 };
 
                 auto hasDanglingOutside = [&](spqr_compat::node vGcc) {
-                    if (!cc.isCutNode[vGcc]) return false;
-                    if (cc.badCutCount[vGcc] >= 2) return true;
-                    if (cc.badCutCount[vGcc] == 1 && cc.lastBad[vGcc] != blk.bNode)
+                    if (!ccIsCutNode(cc, vGcc)) return false;
+                    if (ccBadCutCount(cc, vGcc) >= 2) return true;
+                    if (ccBadCutCount(cc, vGcc) == 1 && ccLastBad(cc, vGcc) != blk.bNode)
                         return true;
                     return false;
                 };
@@ -16714,26 +17549,30 @@ namespace solver
                     spqr_compat::node uGcc = blockNodeToCc(blk, uB);
                     spqr_compat::node vGcc = blockNodeToCc(blk, vB);
 
-                    spqr_compat::node uG = cc.nodeToOrig[uGcc];
-                    spqr_compat::node vG = cc.nodeToOrig[vGcc];
+                    spqr_compat::node uG = ccNodeToOrig(cc, uGcc);
+                    spqr_compat::node vG = ccNodeToOrig(cc, vGcc);
 
                     if (isTrashOriginalNode(uG) || isTrashOriginalNode(vG))
                         return;
 
-                    if (cc.isTip[uGcc] || cc.isTip[vGcc])
+                    if (ccIsTip(cc, uGcc) || ccIsTip(cc, vGcc))
                         return;
 
                     if (hasDanglingOutside(uGcc) || hasDanglingOutside(vGcc))
                         return;
 
-                    EdgePartType edgeSignU = getBlockNodeEdgeType(blk, uB, eB);
-                    EdgePartType edgeSignV = getBlockNodeEdgeType(blk, vB, eB);
+                    const auto edgeTypes = blockEdgePartTypes(blk, eB);
+                    const EdgePartType edgeSignU = edgeTypes.first;
+                    const EdgePartType edgeSignV = (uB == vB) ? edgeTypes.first : edgeTypes.second;
+                    const int uTotPlus = blockDegPlus(blk, uB);
+                    const int uTotMinus = blockDegMinus(blk, uB);
+                    const int vTotPlus = (uB == vB) ? uTotPlus : blockDegPlus(blk, vB);
+                    const int vTotMinus = (uB == vB) ? uTotMinus : blockDegMinus(blk, vB);
 
-                    auto check_one_vertex = [&](spqr_compat::node vNode,
+                    auto check_one_vertex = [&](int totPlus,
+                                                int totMinus,
                                                 EdgePartType sign,
                                                 EdgePartType eSign) {
-                        int totPlus = blockDegPlus(blk, vNode);
-                        int totMinus = blockDegMinus(blk, vNode);
                         if (sign == EdgePartType::PLUS) {
                             if (eSign == EdgePartType::PLUS) {
                                 int othersPlus = totPlus - 1;
@@ -16760,11 +17599,11 @@ namespace solver
                     auto testCandidate = [&](EdgePartType signU,
                                              EdgePartType signV,
                                              bool isFlipCase) {
+                        if (!check_one_vertex(uTotPlus, uTotMinus, signU, edgeSignU))
+                            return;
+                        if (!check_one_vertex(vTotPlus, vTotMinus, signV, edgeSignV))
+                            return;
                         if (isFlipCase && shareSnode(uB, vB))
-                            return;
-                        if (!check_one_vertex(uB, signU, edgeSignU))
-                            return;
-                        if (!check_one_vertex(vB, signV, edgeSignV))
                             return;
                         addSnarlTaggedPairNodes("E", uG, signU, vG, signV);
                     };
@@ -17032,9 +17871,9 @@ namespace solver
             {
                 const uint32_t vid = v.idx;
                 uint8_t flags = 0;
-                if (cc.isGoodCutNode[v] || cc.isTip[v])
+                if (ccIsGoodCutNode(cc, v) || ccIsTip(cc, v))
                     flags |= kStopNode;
-                if (isTrashOriginalNode(cc.nodeToOrig[v]))
+                if (isTrashOriginalNode(ccNodeToOrig(cc, v)))
                     flags |= kTrashNode;
                 state[vid] = flags;
             }
@@ -17049,7 +17888,17 @@ namespace solver
             std::vector<Frame> st;
             goodNodes.reserve(16);
             st.reserve(1024);
+            const bool useBorrowedCutAdj =
+                cc.borrowedCutAdj.available() &&
+                cc.borrowedCutAdj.graphNodeEnd >= cc.borrowedCutAdj.graphNodeBegin &&
+                static_cast<std::uint64_t>(nodeCount) ==
+                    static_cast<std::uint64_t>(cc.borrowedCutAdj.graphNodeEnd) -
+                    static_cast<std::uint64_t>(cc.borrowedCutAdj.graphNodeBegin) &&
+                cc.borrowedCutAdj.offsetCount > cc.borrowedCutAdj.graphNodeEnd &&
+                C.spqrIndex != nullptr &&
+                directSpqrGraphEdgeRecordCount(C) == directSpqrGraphEdgeTypePairCount(C);
             const bool useCutAdj =
+                !useBorrowedCutAdj &&
                 cc.cutAdjOffsets.size() == static_cast<size_t>(nodeCount) + 1u;
 
             for (spqr_compat::node start : cc.Gcc->nodes)
@@ -17091,7 +17940,7 @@ namespace solver
                         if (isGoodOrTip && (nodeState & kTrashNode) == 0)
                         {
                             goodNodes.push_back({
-                                cc.nodeToOrig[v],
+                                ccNodeToOrig(cc, v),
                                 edgeBit == 2u ? EdgePartType::PLUS :
                                 edgeBit == 1u ? EdgePartType::MINUS : EdgePartType::NONE});
                         }
@@ -17122,7 +17971,82 @@ namespace solver
                             }
                         };
 
-                        if (useCutAdj)
+                        if (useBorrowedCutAdj)
+                        {
+                            namespace topov = spqr_partition_index::topology_view;
+                            const std::uint32_t graphVid =
+                                cc.borrowedCutAdj.graphNodeBegin + vid;
+                            const std::uint64_t begin =
+                                cc.borrowedCutAdj.offsets[graphVid];
+                            const std::uint64_t end =
+                                cc.borrowedCutAdj.offsets[static_cast<std::uint64_t>(graphVid) + 1u];
+                            if (begin > end || end > cc.borrowedCutAdj.arcCount)
+                                throw std::runtime_error("borrowed TOPOLOGY CSR offsets are invalid");
+                            for (std::uint64_t i = begin; i < end; ++i)
+                            {
+                                const auto &arc = cc.borrowedCutAdj.arcs[i];
+                                if (arc.edge >= directSpqrGraphEdgeRecordCount(C) ||
+                                    arc.edge >= directSpqrGraphEdgeTypePairCount(C) ||
+                                    arc.neighbor < cc.borrowedCutAdj.graphNodeBegin ||
+                                    arc.neighbor >= cc.borrowedCutAdj.graphNodeEnd ||
+                                    (arc.flags & ~topov::allowed_arc_flags) != 0u)
+                                    throw std::runtime_error("borrowed TOPOLOGY CSR arc is invalid");
+
+                                const auto edgeRecord =
+                                    directSpqrGraphEdgeRecordAt(C, arc.edge);
+                                const auto edgeTypes = directSpqrGraphEdgeTypesAt(C, arc.edge);
+                                if (edgeTypes.first == EdgePartType::NONE ||
+                                    edgeTypes.second == EdgePartType::NONE)
+                                    throw std::runtime_error("borrowed TOPOLOGY CSR arc lacks endpoint types");
+
+                                uint8_t outBit = 0u;
+                                uint8_t inBit = 0u;
+                                if (edgeRecord.src == edgeRecord.dst)
+                                {
+                                    if (edgeRecord.src != graphVid || arc.neighbor != graphVid)
+                                        throw std::runtime_error("borrowed TOPOLOGY self-loop arc endpoint mismatch");
+                                    if (arc.flags == topov::arc_self_loop_first_flag)
+                                    {
+                                        outBit = endpoint_visit_bit(edgeTypes.first);
+                                        inBit = endpoint_visit_bit(edgeTypes.second);
+                                    }
+                                    else if (arc.flags == topov::arc_self_loop_second_flag)
+                                    {
+                                        outBit = endpoint_visit_bit(edgeTypes.second);
+                                        inBit = endpoint_visit_bit(edgeTypes.first);
+                                    }
+                                    else
+                                    {
+                                        throw std::runtime_error("borrowed TOPOLOGY self-loop arc lacks incidence flag");
+                                    }
+                                }
+                                else if (edgeRecord.src == graphVid &&
+                                         edgeRecord.dst == arc.neighbor)
+                                {
+                                    if (arc.flags != 0u)
+                                        throw std::runtime_error("borrowed TOPOLOGY non-loop arc has incidence flag");
+                                    outBit = endpoint_visit_bit(edgeTypes.first);
+                                    inBit = endpoint_visit_bit(edgeTypes.second);
+                                }
+                                else if (edgeRecord.dst == graphVid &&
+                                         edgeRecord.src == arc.neighbor)
+                                {
+                                    if (arc.flags != 0u)
+                                        throw std::runtime_error("borrowed TOPOLOGY non-loop arc has incidence flag");
+                                    outBit = endpoint_visit_bit(edgeTypes.second);
+                                    inBit = endpoint_visit_bit(edgeTypes.first);
+                                }
+                                else
+                                {
+                                    throw std::runtime_error("borrowed TOPOLOGY CSR arc does not match graph edge");
+                                }
+
+                                pushIfReachable(
+                                    arc.neighbor - cc.borrowedCutAdj.graphNodeBegin,
+                                    outBit, inBit);
+                            }
+                        }
+                        else if (useCutAdj)
                         {
                             const uint32_t begin = cc.cutAdjOffsets[vid];
                             const uint32_t end = cc.cutAdjOffsets[static_cast<size_t>(vid) + 1u];
@@ -17173,7 +18097,8 @@ namespace solver
             if (blk.flatNodes)
             {
                 blk.Gblk = std::make_unique<spqr_compat::Graph>();
-                for (size_t i = 0; i < blk.flatNodeToOrig.size(); ++i)
+                const size_t n = blockNodeCount(blk);
+                for (size_t i = 0; i < n; ++i)
                     blk.Gblk->newNode();
                 blk.nodeToOrig.init(*blk.Gblk, nullptr);
                 blk.toCc.init(*blk.Gblk, nullptr);
@@ -17182,13 +18107,17 @@ namespace solver
                 blk.blkDegMinus.init(*blk.Gblk, 0);
                 for (spqr_compat::node v : blk.Gblk->nodes)
                 {
-                    blk.nodeToOrig[v] = blk.flatNodeToOrig[v.idx];
-                    blk.toCc[v] = blk.flatNodeToCc[v.idx];
-                    blk.blkDegPlus[v] = blk.flatDegPlus[v.idx];
-                    blk.blkDegMinus[v] = blk.flatDegMinus[v.idx];
+                    blk.nodeToOrig[v] = blockNodeToOrig(blk, v);
+                    blk.toCc[v] = blockNodeToCc(blk, v);
+                    blk.blkDegPlus[v] = blockDegPlus(blk, v);
+                    blk.blkDegMinus[v] = blockDegMinus(blk, v);
                 }
                 std::vector<spqr_compat::node>().swap(blk.flatNodeToOrig);
                 std::vector<spqr_compat::node>().swap(blk.flatNodeToCc);
+                blk.borrowedMappedFlat.nodeToOrig = nullptr;
+                blk.borrowedMappedFlat.nodeCount = 0;
+                blk.borrowedMappedFlat.componentLocalByGraphNode = nullptr;
+                blk.borrowedMappedFlat.componentLocalByGraphNodeCount = 0;
                 blk.flatNodes = false;
             }
             for (uint32_t i = 0; i < blk.flatEdgeCount; ++i)
@@ -17197,13 +18126,19 @@ namespace solver
                 spqr_compat::edge e = blk.Gblk->newEdge(
                     blockEdgeSource(blk, flatEdge),
                     blockEdgeTarget(blk, flatEdge));
-                blk.edgeToOrig[e] = blk.flatEdgeToOrig[i];
+                blk.edgeToOrig[e] = blockEdgeToOrig(blk, flatEdge);
             }
             blk.flatEdgeToOrig.clear();
             blk.flatEdgeTypes.clear();
             blk.flatEdgeSrc.clear();
             blk.flatEdgeDst.clear();
             blk.flatFfiEdges.clear();
+            blk.flatEdgeOrigIds.clear();
+            blk.borrowedMappedFlat.edgeToOrig = nullptr;
+            blk.borrowedMappedFlat.endpoints = nullptr;
+            blk.borrowedMappedFlat.orientations = nullptr;
+            blk.borrowedMappedFlat.degreeCodes = nullptr;
+            blk.borrowedMappedFlat.edgeCount = 0;
             blk.flatDegPlus.clear();
             blk.flatDegMinus.clear();
             blk.flatEdges = false;
@@ -17215,7 +18150,19 @@ namespace solver
             graph_index::require_spqr_graph(blockNodeCount(blk),
                                             blockEdgeCount(blk),
                                             "block SPQR graph");
-            blk.spqr = std::make_unique<spqr_compat::StaticSPQRTree>(*blk.Gblk);
+            const auto &C = ctx();
+            // Repeated self loops end up alone in 2 node blocks, so blocks here have 3 or more nodes
+            const bool directSnarlOffBlockWithoutNonLoopMultiedges =
+                C.bubbleType == Context::BubbleType::SNARL &&
+                C.gfaInput &&
+                C.spCompressMode == Context::SpCompressMode::Off &&
+                blockNodeCount(blk) >= 3u;
+            const bool graphHasNoNonLoopMultiedges =
+                C.bubbleType == Context::BubbleType::SNARL &&
+                (C.snarlGraphNoNonLoopMultiedges ||
+                 directSnarlOffBlockWithoutNonLoopMultiedges);
+            blk.spqr = std::make_unique<spqr_compat::StaticSPQRTree>(
+                *blk.Gblk, graphHasNoNonLoopMultiedges);
             return true;
         }
 
@@ -17504,15 +18451,35 @@ namespace solver
             for (spqr_compat::edge eB : blk.Gblk->edges) {
                 spqr_compat::edge eOrig = blockEdgeToOrig(blk, eB);
                 if (!eOrig) return false;
-                spqr_compat::node s = C.G.source(eOrig);
-                spqr_compat::node t = C.G.target(eOrig);
                 std::uint32_t sId = spqr_index::invalid_id;
                 std::uint32_t tId = spqr_index::invalid_id;
-                if (!findIndexedNameForContextNode(index, C, s, sId) ||
-                    !findIndexedNameForContextNode(index, C, t, tId)) {
-                    return false;
+                std::pair<EdgePartType, EdgePartType> types{
+                    EdgePartType::NONE,
+                    EdgePartType::NONE};
+                const bool directInputEdge =
+                    C.inputFormat == Context::InputFormat::SpqrIndex &&
+                    C.spqrIndex &&
+                    C.spqrIndex.get() == &index &&
+                    !C.directSpqrInputGraphEdgesMaterialized &&
+                    static_cast<std::uint64_t>(eOrig.idx) < index.graph_edge_record_count() &&
+                    static_cast<std::uint64_t>(eOrig.idx) <
+                        directSpqrGraphEdgeTypePairCount(C);
+                if (directInputEdge) {
+                    const auto ge =
+                        index.graph_edge_record_at(static_cast<std::uint64_t>(eOrig.idx));
+                    sId = ge.src;
+                    tId = ge.dst;
+                    types = directSpqrGraphEdgeTypesAt(
+                        C, static_cast<std::uint64_t>(eOrig.idx));
+                } else {
+                    spqr_compat::node s = C.G.source(eOrig);
+                    spqr_compat::node t = C.G.target(eOrig);
+                    if (!findIndexedNameForContextNode(index, C, s, sId) ||
+                        !findIndexedNameForContextNode(index, C, t, tId)) {
+                        return false;
+                    }
+                    types = edgePartTypes(C, eOrig);
                 }
-                const auto types = edgePartTypes(C, eOrig);
                 IndexedEdgeKey key{sId, tId,
                                    edgePartTypeToStoredEndpointType(types.first),
                                    edgePartTypeToStoredEndpointType(types.second)};
@@ -17740,6 +18707,42 @@ namespace solver
             return true;
         }
 
+        std::uint32_t findLoadedIndexBlockForBlockData(
+            const spqr_index::IndexedSpqrTree &index,
+            Context &C,
+            const BlockData &blk)
+        {
+            if (blk.loadedIndexBlockHint != spqr_index::invalid_id &&
+                blk.loadedIndexBlockHint < index.block_count())
+            {
+                return blk.loadedIndexBlockHint;
+            }
+            if (!blk.Gblk && !blk.flatNodes) return spqr_index::invalid_id;
+            std::vector<std::uint32_t> blockNames;
+            blockNames.reserve(blockNodeCount(blk));
+            const auto addOrigNodeName = [&](spqr_compat::node vOrig) -> bool {
+                std::uint32_t nameId = spqr_index::invalid_id;
+                if (!findIndexedNameForContextNode(index, C, vOrig, nameId)) {
+                    return false;
+                }
+                blockNames.push_back(nameId);
+                return true;
+            };
+            if (blk.flatNodes) {
+                for (spqr_compat::node vOrig : blk.flatNodeToOrig) {
+                    if (!addOrigNodeName(vOrig)) return spqr_index::invalid_id;
+                }
+            } else {
+                for (spqr_compat::node vB : blk.Gblk->nodes) {
+                    if (!addOrigNodeName(blockNodeToOrig(blk, vB))) {
+                        return spqr_index::invalid_id;
+                    }
+                }
+            }
+            std::sort(blockNames.begin(), blockNames.end());
+            return index.find_block_by_sorted_node_names(blockNames);
+        }
+
         bool tryBuildBlockSpqrFromLoadedIndex(BlockData &blk)
         {
             auto &C = ctx();
@@ -17749,19 +18752,926 @@ namespace solver
                 !spqr_index::graph_profile_is_raw_or_parallel_subdivided(
                     index.graph_view))
                 return false;
-            std::vector<std::uint32_t> blockNames;
-            blockNames.reserve(blockNodeCount(blk));
-            for (spqr_compat::node vB : blk.Gblk->nodes) {
-                spqr_compat::node vOrig = blockNodeToOrig(blk, vB);
-                std::uint32_t nameId = spqr_index::invalid_id;
-                if (!findIndexedNameForContextNode(index, C, vOrig, nameId)) return false;
-                blockNames.push_back(nameId);
-            }
-            std::sort(blockNames.begin(), blockNames.end());
             const std::uint32_t indexBlock =
-                index.find_block_by_sorted_node_names(blockNames);
+                findLoadedIndexBlockForBlockData(index, C, blk);
             if (indexBlock == spqr_index::invalid_id) return false;
             return buildBlockSpqrFromIndex(blk, index, indexBlock);
+        }
+
+        inline bool macroCacheRangeOk(std::uint64_t begin,
+                                      std::uint64_t end,
+                                      std::size_t size)
+        {
+            return begin <= end &&
+                   end <= static_cast<std::uint64_t>(size) &&
+                   begin <= static_cast<std::uint64_t>(
+                       std::numeric_limits<std::size_t>::max());
+        }
+
+        template <class T>
+        inline const T* macroCacheDataPtr(const std::vector<T> &v,
+                                          std::uint64_t begin,
+                                          std::uint64_t end)
+        {
+            if (begin == end) return nullptr;
+            return v.data() + static_cast<std::size_t>(begin);
+        }
+
+        inline uint32_t saturatingU32(std::uint64_t value)
+        {
+            return value > std::numeric_limits<uint32_t>::max()
+                       ? std::numeric_limits<uint32_t>::max()
+                       : static_cast<uint32_t>(value);
+        }
+
+        bool macroCacheInputEdgeOrderMatchesBlock(
+            const BlockData &blk,
+            const spqr_index::IndexedSpqrTree &index,
+            std::uint64_t inputEdgeIdBegin,
+            std::uint64_t inputEdgeIdCount)
+        {
+            const std::uint64_t edgeCount =
+                static_cast<std::uint64_t>(blockEdgeCount(blk));
+            if (inputEdgeIdCount != edgeCount) return false;
+            const std::uint64_t cachedEdgeIdSize =
+                static_cast<std::uint64_t>(index.macro_cache_input_edge_ids.size());
+            if (inputEdgeIdBegin > cachedEdgeIdSize ||
+                inputEdgeIdCount > cachedEdgeIdSize - inputEdgeIdBegin) {
+                return false;
+            }
+            if (blk.flatEdges) {
+                if (blk.flatEdgeOrigIds.size() != blockEdgeCount(blk)) {
+                    return false;
+                }
+                for (std::uint64_t i = 0; i < edgeCount; ++i) {
+                    if (blk.flatEdgeOrigIds[static_cast<std::size_t>(i)] !=
+                        index.macro_cache_input_edge_ids[
+                            static_cast<std::size_t>(inputEdgeIdBegin + i)]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            for (std::uint64_t i = 0; i < edgeCount; ++i) {
+                const spqr_compat::edge eB{static_cast<std::uint32_t>(i)};
+                const spqr_compat::edge eOrig = blockEdgeToOrig(blk, eB);
+                if (!eOrig ||
+                    static_cast<std::uint64_t>(eOrig.idx) >
+                        std::numeric_limits<std::uint32_t>::max()) {
+                    return false;
+                }
+                if (static_cast<std::uint32_t>(eOrig.idx) !=
+                    index.macro_cache_input_edge_ids[
+                        static_cast<std::size_t>(inputEdgeIdBegin + i)]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool buildMacroCacheNodeRemap(
+            const spqr_index::IndexedSpqrTree &index,
+            Context &C,
+            const BlockData &blk,
+            std::uint32_t indexBlock,
+            std::vector<std::uint32_t> &indexLocalToRuntimeLocal)
+        {
+            if (indexBlock == spqr_index::invalid_id ||
+                indexBlock >= index.block_count()) return false;
+            const auto record = index.block_at(indexBlock);
+            if (record.node_end < record.node_begin) return false;
+            const std::size_t indexedNodeCount =
+                static_cast<std::size_t>(record.node_end - record.node_begin);
+            if (indexedNodeCount != blockNodeCount(blk)) return false;
+
+            bool directIdentityOrder = blk.flatNodes &&
+                blk.flatNodeToOrig.size() == indexedNodeCount;
+            if (directIdentityOrder) {
+                for (std::uint32_t local = 0;
+                     local < static_cast<std::uint32_t>(indexedNodeCount);
+                     ++local) {
+                    std::uint32_t indexedName = spqr_index::invalid_id;
+                    if (!findIndexedNameForContextNode(
+                            index, C, blk.flatNodeToOrig[local],
+                            indexedName) ||
+                        indexedName != index.block_nodes[
+                            static_cast<std::size_t>(record.node_begin + local)]) {
+                        directIdentityOrder = false;
+                        break;
+                    }
+                }
+                if (directIdentityOrder) {
+                    indexLocalToRuntimeLocal.resize(indexedNodeCount);
+                    std::iota(indexLocalToRuntimeLocal.begin(),
+                              indexLocalToRuntimeLocal.end(), 0u);
+                    return true;
+                }
+            }
+
+            std::unordered_map<std::uint32_t, std::uint32_t> runtimeByIndexedName;
+            runtimeByIndexedName.reserve(indexedNodeCount * 2u + 1u);
+            for (std::uint32_t local = 0;
+                 local < static_cast<std::uint32_t>(indexedNodeCount);
+                 ++local) {
+                std::uint32_t indexedName = spqr_index::invalid_id;
+                if (!findIndexedNameForContextNode(
+                        index, C, blockNodeToOrig(blk, spqr_compat::node{local}),
+                        indexedName)) {
+                    return false;
+                }
+                if (!runtimeByIndexedName.emplace(indexedName, local).second) {
+                    return false;
+                }
+            }
+
+            indexLocalToRuntimeLocal.assign(indexedNodeCount,
+                                            spqr_index::invalid_id);
+            for (std::uint32_t indexedLocal = 0;
+                 indexedLocal < static_cast<std::uint32_t>(indexedNodeCount);
+                 ++indexedLocal) {
+                const std::uint32_t indexedName = index.block_nodes[
+                    static_cast<std::size_t>(record.node_begin + indexedLocal)];
+                auto it = runtimeByIndexedName.find(indexedName);
+                if (it == runtimeByIndexedName.end()) return false;
+                indexLocalToRuntimeLocal[indexedLocal] = it->second;
+            }
+            return true;
+        }
+
+        bool macroCacheNodeRemapIsIdentity(
+            const std::vector<std::uint32_t> &indexLocalToRuntimeLocal)
+        {
+            for (std::uint32_t i = 0;
+                 i < static_cast<std::uint32_t>(indexLocalToRuntimeLocal.size());
+                 ++i) {
+                if (indexLocalToRuntimeLocal[i] != i) return false;
+            }
+            return true;
+        }
+
+        inline std::uint8_t swapPackedFlatEdgeType(std::uint8_t packed)
+        {
+            return static_cast<std::uint8_t>(((packed & 3u) << 2u) |
+                                             ((packed >> 2u) & 3u));
+        }
+
+        bool buildMacroCacheEdgePermutation(
+            const BlockData &blk,
+            const spqr_index::IndexedSpqrTree &index,
+            const std::vector<std::uint32_t> &nodeRemap,
+            std::uint64_t inputEndpointBegin,
+            std::uint64_t inputEdgeIdBegin,
+            std::uint64_t inputEdgeIdCount,
+            std::vector<std::uint32_t> &cachedEdgeToRuntimeEdge,
+            std::vector<std::uint8_t> &cachedEdgeReversed)
+        {
+            MARK_SCOPE_MEM("sn/macro_cache/edge_permutation");
+            if (!blk.flatEdges ||
+                blk.flatEdgeSrc.size() != blockEdgeCount(blk) ||
+                blk.flatEdgeDst.size() != blockEdgeCount(blk)) {
+                return false;
+            }
+            const std::uint64_t edgeCount =
+                static_cast<std::uint64_t>(blockEdgeCount(blk));
+            if (inputEdgeIdCount != edgeCount) return false;
+            const std::uint64_t cachedEdgeIdSize =
+                static_cast<std::uint64_t>(index.macro_cache_input_edge_ids.size());
+            if (inputEdgeIdBegin > cachedEdgeIdSize ||
+                inputEdgeIdCount > cachedEdgeIdSize - inputEdgeIdBegin) {
+                return false;
+            }
+            const std::uint64_t cachedEndpointSize =
+                static_cast<std::uint64_t>(index.macro_cache_input_endpoints.size());
+            if (inputEndpointBegin > cachedEndpointSize ||
+                inputEdgeIdCount >
+                    (cachedEndpointSize - inputEndpointBegin) / 2u) {
+                return false;
+            }
+            const bool useTypes =
+                blk.flatEdgeTypes.size() == blockEdgeCount(blk) &&
+                !index.graph_edge_type_pairs.empty();
+
+            struct RuntimeEdgeRecord {
+                std::uint32_t src = spqr_index::invalid_id;
+                std::uint32_t dst = spqr_index::invalid_id;
+                std::uint8_t type = 0u;
+                std::uint32_t runtime = spqr_index::invalid_id;
+            };
+            auto less_record = [](const RuntimeEdgeRecord &a,
+                                  const RuntimeEdgeRecord &b) {
+                if (a.src != b.src) return a.src < b.src;
+                if (a.dst != b.dst) return a.dst < b.dst;
+                if (a.type != b.type) return a.type < b.type;
+                return a.runtime < b.runtime;
+            };
+            auto same_key = [](const RuntimeEdgeRecord &a,
+                               const RuntimeEdgeRecord &b) {
+                return a.src == b.src && a.dst == b.dst && a.type == b.type;
+            };
+
+            std::vector<RuntimeEdgeRecord> runtimeEdges;
+            runtimeEdges.reserve(static_cast<std::size_t>(edgeCount));
+            for (std::uint32_t i = 0;
+                 i < static_cast<std::uint32_t>(edgeCount);
+                 ++i) {
+                runtimeEdges.push_back(RuntimeEdgeRecord{
+                    blk.flatEdgeSrc[i],
+                    blk.flatEdgeDst[i],
+                    useTypes ? blk.flatEdgeTypes[i] : std::uint8_t{0u},
+                    i});
+            }
+            std::sort(runtimeEdges.begin(), runtimeEdges.end(), less_record);
+
+            cachedEdgeToRuntimeEdge.assign(static_cast<std::size_t>(edgeCount),
+                                           spqr_index::invalid_id);
+            cachedEdgeReversed.assign(static_cast<std::size_t>(edgeCount), 0u);
+            std::vector<std::uint8_t> runtimeUsed(static_cast<std::size_t>(edgeCount), 0u);
+
+            auto consume_runtime_edge = [&](std::uint32_t src,
+                                            std::uint32_t dst,
+                                            std::uint8_t type,
+                                            std::uint32_t &runtime) -> bool {
+                RuntimeEdgeRecord key{src, dst, type, 0u};
+                auto it = std::lower_bound(runtimeEdges.begin(), runtimeEdges.end(),
+                                           key, less_record);
+                for (; it != runtimeEdges.end() && same_key(*it, key); ++it) {
+                    if (it->runtime >= edgeCount) return false;
+                    if (runtimeUsed[static_cast<std::size_t>(it->runtime)] != 0u)
+                        continue;
+                    runtimeUsed[static_cast<std::size_t>(it->runtime)] = 1u;
+                    runtime = it->runtime;
+                    return true;
+                }
+                return false;
+            };
+
+            for (std::uint32_t cached = 0;
+                 cached < static_cast<std::uint32_t>(edgeCount);
+                 ++cached) {
+                const std::uint32_t orig = index.macro_cache_input_edge_ids[
+                    static_cast<std::size_t>(inputEdgeIdBegin + cached)];
+                const std::uint64_t endpointBase =
+                    inputEndpointBegin + static_cast<std::uint64_t>(cached) * 2u;
+                const std::uint32_t oldU = index.macro_cache_input_endpoints[
+                    static_cast<std::size_t>(endpointBase)];
+                const std::uint32_t oldV = index.macro_cache_input_endpoints[
+                    static_cast<std::size_t>(endpointBase + 1u)];
+                if (oldU >= nodeRemap.size() || oldV >= nodeRemap.size()) return false;
+                const std::uint32_t u = nodeRemap[oldU];
+                const std::uint32_t v = nodeRemap[oldV];
+                if (u == spqr_index::invalid_id || v == spqr_index::invalid_id)
+                    return false;
+                if (useTypes &&
+                    static_cast<std::size_t>(orig) >= index.graph_edge_type_pairs.size()) {
+                    return false;
+                }
+                const std::uint8_t packed = useTypes
+                    ? index.graph_edge_type_pairs[static_cast<std::size_t>(orig)]
+                    : std::uint8_t{0u};
+
+                std::uint32_t runtime = spqr_index::invalid_id;
+                if (consume_runtime_edge(u, v, packed, runtime)) {
+                    cachedEdgeToRuntimeEdge[cached] = runtime;
+                    cachedEdgeReversed[cached] = 0u;
+                } else if (consume_runtime_edge(v, u,
+                                                useTypes ? swapPackedFlatEdgeType(packed)
+                                                         : std::uint8_t{0u},
+                                                runtime)) {
+                    cachedEdgeToRuntimeEdge[cached] = runtime;
+                    cachedEdgeReversed[cached] = 1u;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool reorderFlatEdgeColumnsToMacroCacheOrder(
+            BlockData &blk,
+            const std::vector<std::uint32_t> &cachedEdgeToRuntimeEdge,
+            const std::vector<std::uint8_t> &cachedEdgeReversed)
+        {
+            const std::size_t edgeCount = blockEdgeCount(blk);
+            if (cachedEdgeToRuntimeEdge.size() != edgeCount ||
+                cachedEdgeReversed.size() != edgeCount) return false;
+            std::vector<std::uint32_t> runtimeEdgeToCached(
+                edgeCount, spqr_index::invalid_id);
+            for (std::size_t cached = 0; cached < edgeCount; ++cached) {
+                const std::uint32_t runtime = cachedEdgeToRuntimeEdge[cached];
+                if (runtime >= edgeCount) return false;
+                if (runtimeEdgeToCached[runtime] != spqr_index::invalid_id)
+                    return false;
+                runtimeEdgeToCached[runtime] = static_cast<std::uint32_t>(cached);
+            }
+            if (blk.flatEdgeTypes.size() == edgeCount) {
+                std::vector<std::uint8_t> reordered;
+                reordered.reserve(edgeCount);
+                for (std::size_t cached = 0; cached < edgeCount; ++cached) {
+                    const std::uint32_t runtime = cachedEdgeToRuntimeEdge[cached];
+                    std::uint8_t packed = blk.flatEdgeTypes[runtime];
+                    if (cachedEdgeReversed[cached]) {
+                        packed = swapPackedFlatEdgeType(packed);
+                    }
+                    reordered.push_back(packed);
+                }
+                blk.flatEdgeTypes.swap(reordered);
+            }
+            if (blk.flatEdgeOrigIds.size() == edgeCount) {
+                std::vector<std::uint32_t> reordered;
+                reordered.reserve(edgeCount);
+                for (std::size_t cached = 0; cached < edgeCount; ++cached) {
+                    const std::uint32_t runtime = cachedEdgeToRuntimeEdge[cached];
+                    reordered.push_back(blk.flatEdgeOrigIds[runtime]);
+                }
+                blk.flatEdgeOrigIds.swap(reordered);
+            }
+            if (blk.flatEdgeToOrigRetained && blk.flatEdgeToOrig.size() == edgeCount) {
+                std::vector<spqr_compat::edge> reordered;
+                reordered.reserve(edgeCount);
+                for (std::size_t cached = 0; cached < edgeCount; ++cached) {
+                    const std::uint32_t runtime = cachedEdgeToRuntimeEdge[cached];
+                    reordered.push_back(blk.flatEdgeToOrig[runtime]);
+                }
+                blk.flatEdgeToOrig.swap(reordered);
+            }
+            return true;
+        }
+
+        bool reorderFlatNodeColumnsToMacroCacheOrder(
+            BlockData &blk,
+            const std::vector<std::uint32_t> &indexLocalToRuntimeLocal)
+        {
+            const std::size_t nodeCount = blockNodeCount(blk);
+            if (!blk.flatNodes || indexLocalToRuntimeLocal.size() != nodeCount)
+                return false;
+
+            std::vector<std::uint8_t> seen(nodeCount, 0u);
+            for (std::size_t cached = 0; cached < nodeCount; ++cached) {
+                const std::uint32_t runtime = indexLocalToRuntimeLocal[cached];
+                if (runtime >= nodeCount) return false;
+                if (seen[runtime] != 0u) return false;
+                seen[runtime] = 1u;
+            }
+
+            auto reorderByCachedNode = [&](auto &values) -> bool {
+                if (values.empty()) return true;
+                if (values.size() != nodeCount) return false;
+                using Vec = std::decay_t<decltype(values)>;
+                Vec reordered;
+                reordered.reserve(nodeCount);
+                for (std::size_t cached = 0; cached < nodeCount; ++cached) {
+                    reordered.push_back(
+                        values[indexLocalToRuntimeLocal[cached]]);
+                }
+                values.swap(reordered);
+                return true;
+            };
+
+            return reorderByCachedNode(blk.flatNodeToOrig) &&
+                   reorderByCachedNode(blk.flatNodeToCc) &&
+                   reorderByCachedNode(blk.flatDegPlus) &&
+                   reorderByCachedNode(blk.flatDegMinus);
+        }
+
+        inline void preferMacroCacheInputEndpoints(BlockData &blk)
+        {
+            if (!blk.flatEdges) return;
+            blk.flatEdgeSrc.clear();
+            blk.flatEdgeDst.clear();
+            blk.flatFfiEdges.clear();
+        }
+
+        bool tryLoadBlockMacroTreeFromLoadedIndex(BlockData &blk,
+                                                  uint32_t nBlk)
+        {
+            BF_INSTR(profiling_patch::spqri_macro_cache_attempts.fetch_add(1, std::memory_order_relaxed);)
+            auto &C = ctx();
+            if (C.spCompressMode != Context::SpCompressMode::On &&
+                C.spCompressMode != Context::SpCompressMode::MacroDirect) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
+                BF_INSTR(profiling_patch::spqri_macro_cache_wrong_mode.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            if (!C.spqrIndex) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
+                BF_INSTR(profiling_patch::spqri_macro_cache_missing_index.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(
+                    C.spqrIndex->graph_view)) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
+                BF_INSTR(profiling_patch::spqri_macro_cache_bad_profile.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            if (C.spqrIndex->macro_cache_blocks.empty()) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
+                BF_INSTR(profiling_patch::spqri_macro_cache_empty_cache.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            const auto &index = *C.spqrIndex;
+            const std::uint32_t indexBlock =
+                findLoadedIndexBlockForBlockData(index, C, blk);
+            if (indexBlock == spqr_index::invalid_id) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_no_index_block.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+
+            std::uint64_t inputEdgeIdBegin = 0;
+            std::uint64_t inputEdgeIdCount = 0;
+            const spqr_index::MacroCacheBlockRecord *rec =
+                index.find_macro_cache_block(indexBlock,
+                                             &inputEdgeIdBegin,
+                                             &inputEdgeIdCount);
+            if (!rec) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_no_record.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            std::vector<std::uint32_t> macroCacheNodeRemap;
+            if (!buildMacroCacheNodeRemap(
+                    index, C, blk, indexBlock, macroCacheNodeRemap)) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            const bool remapMacroCacheNodes =
+                !macroCacheNodeRemapIsIdentity(macroCacheNodeRemap);
+            std::vector<std::uint32_t> macroCacheEdgeToRuntimeEdge;
+            std::vector<std::uint8_t> macroCacheEdgeReversed;
+            const bool macroCacheInputEdgeOrderMatches =
+                macroCacheInputEdgeOrderMatchesBlock(
+                    blk, index, inputEdgeIdBegin, inputEdgeIdCount);
+            if (!macroCacheInputEdgeOrderMatches ||
+                (remapMacroCacheNodes && blk.flatEdges)) {
+                if (!buildMacroCacheEdgePermutation(
+                        blk, index, macroCacheNodeRemap,
+                        rec->input_endpoint_begin,
+                        inputEdgeIdBegin, inputEdgeIdCount,
+                        macroCacheEdgeToRuntimeEdge,
+                        macroCacheEdgeReversed)) {
+                    if (!macroCacheInputEdgeOrderMatches) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                    } else {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                    }
+                    return false;
+                }
+                if (!macroCacheInputEdgeOrderMatches) {
+                    BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_remapped.fetch_add(1, std::memory_order_relaxed);)
+                }
+            }
+
+            const auto range_ok = [&](std::uint64_t begin,
+                                      std::uint64_t end,
+                                      std::size_t size) {
+                return macroCacheRangeOk(begin, end, size);
+            };
+            if (!range_ok(rec->macro_begin, rec->macro_end,
+                          index.macro_cache_nodes.size()) ||
+                !range_ok(rec->child_begin, rec->child_end,
+                          index.macro_cache_children.size()) ||
+                !range_ok(rec->core_edge_begin, rec->core_edge_end,
+                          index.macro_cache_core_edges.size()) ||
+                !range_ok(rec->core_node_begin, rec->core_node_end,
+                          index.macro_cache_core_nodes.size()) ||
+                !range_ok(rec->input_endpoint_begin, rec->input_endpoint_end,
+                          index.macro_cache_input_endpoints.size()) ||
+                !range_ok(rec->core_node_inv_begin, rec->core_node_inv_end,
+                          index.macro_cache_core_node_inv.size())) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_range_bad.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            const std::uint64_t inputEndpointLen =
+                rec->input_endpoint_end - rec->input_endpoint_begin;
+            if (inputEndpointLen !=
+                2u * static_cast<std::uint64_t>(blockEdgeCount(blk))) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            const std::uint64_t macroLen = rec->macro_end - rec->macro_begin;
+            if (macroLen == 0) {
+                BF_INSTR(profiling_patch::spqri_macro_cache_empty_macro.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+
+            auto remap_node = [&](std::uint32_t value,
+                                    std::uint32_t &mapped) -> bool {
+                if (value >= macroCacheNodeRemap.size()) return false;
+                mapped = macroCacheNodeRemap[value];
+                return mapped != spqr_index::invalid_id;
+            };
+
+            std::vector<spqr_index::MacroCacheNodeRecord> remappedMacroNodes;
+            std::vector<spqr_index::MacroCacheCoreEdgeRecord> remappedCoreEdges;
+            std::vector<std::uint32_t> remappedCoreNodes;
+            std::vector<std::uint32_t> remappedInputEndpoints;
+            std::vector<std::uint32_t> remappedCoreNodeInv;
+            std::vector<std::uint32_t> remappedCoreTreeMapping;
+            const bool borrowMacroCacheByReorderingFlatBlock =
+                blk.flatEdges && blk.flatNodes &&
+                (remapMacroCacheNodes || !macroCacheEdgeToRuntimeEdge.empty()) &&
+                (!remapMacroCacheNodes ||
+                 macroCacheEdgeToRuntimeEdge.size() == blockEdgeCount(blk));
+            if (remapMacroCacheNodes && !borrowMacroCacheByReorderingFlatBlock) {
+                remappedMacroNodes.reserve(static_cast<std::size_t>(macroLen));
+                for (std::uint64_t i = rec->macro_begin; i < rec->macro_end; ++i) {
+                    auto out = index.macro_cache_nodes[static_cast<std::size_t>(i)];
+                    if (!remap_node(out.left, out.left) ||
+                        !remap_node(out.right, out.right)) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        return false;
+                    }
+                    remappedMacroNodes.push_back(out);
+                }
+                remappedCoreEdges.reserve(static_cast<std::size_t>(
+                    rec->core_edge_end - rec->core_edge_begin));
+                for (std::uint64_t i = rec->core_edge_begin;
+                     i < rec->core_edge_end; ++i) {
+                    auto out = index.macro_cache_core_edges[static_cast<std::size_t>(i)];
+                    if (!remap_node(out.u, out.u) ||
+                        !remap_node(out.v, out.v)) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        return false;
+                    }
+                    remappedCoreEdges.push_back(out);
+                }
+                remappedCoreNodes.reserve(static_cast<std::size_t>(
+                    rec->core_node_end - rec->core_node_begin));
+                for (std::uint64_t i = rec->core_node_begin;
+                     i < rec->core_node_end; ++i) {
+                    std::uint32_t mapped = spqr_index::invalid_id;
+                    if (!remap_node(
+                            index.macro_cache_core_nodes[static_cast<std::size_t>(i)],
+                            mapped)) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        return false;
+                    }
+                    remappedCoreNodes.push_back(mapped);
+                }
+                remappedInputEndpoints.reserve(static_cast<std::size_t>(
+                    rec->input_endpoint_end - rec->input_endpoint_begin));
+                for (std::uint64_t i = rec->input_endpoint_begin;
+                     i < rec->input_endpoint_end; ++i) {
+                    std::uint32_t mapped = spqr_index::invalid_id;
+                    if (!remap_node(
+                            index.macro_cache_input_endpoints[static_cast<std::size_t>(i)],
+                            mapped)) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        return false;
+                    }
+                    remappedInputEndpoints.push_back(mapped);
+                }
+                const std::uint64_t coreInvLen =
+                    rec->core_node_inv_end - rec->core_node_inv_begin;
+                if (coreInvLen != 0) {
+                    if (coreInvLen > macroCacheNodeRemap.size()) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        return false;
+                    }
+                    remappedCoreNodeInv.assign(macroCacheNodeRemap.size(),
+                                                spqr_index::invalid_id);
+                    for (std::uint64_t oldLocal = 0; oldLocal < coreInvLen;
+                         ++oldLocal) {
+                        std::uint32_t mappedLocal = spqr_index::invalid_id;
+                        if (!remap_node(static_cast<std::uint32_t>(oldLocal),
+                                        mappedLocal)) {
+                            BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                            return false;
+                        }
+                        remappedCoreNodeInv[mappedLocal] =
+                            index.macro_cache_core_node_inv[
+                                static_cast<std::size_t>(
+                                    rec->core_node_inv_begin + oldLocal)];
+                    }
+                }
+                remappedCoreTreeMapping.reserve(static_cast<std::size_t>(
+                    rec->core_tree_mapping_end - rec->core_tree_mapping_begin));
+                for (std::uint64_t i = rec->core_tree_mapping_begin;
+                     i < rec->core_tree_mapping_end; ++i) {
+                    std::uint32_t mapped = spqr_index::invalid_id;
+                    if (!remap_node(
+                            index.macro_cache_core_tree_mapping[
+                                static_cast<std::size_t>(i)],
+                            mapped)) {
+                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        return false;
+                    }
+                    remappedCoreTreeMapping.push_back(mapped);
+                }
+            }
+
+            SpCompressCoreSpqrSnapshot coreSnapshot{};
+            SpCompressCoreSpqrSnapshot *coreSnapshotPtr = nullptr;
+            if (rec->core_tree_node_count != 0) {
+                const std::uint64_t n = rec->core_tree_node_count;
+                if (!range_ok(rec->core_tree_node_type_begin,
+                              rec->core_tree_node_type_end,
+                              index.macro_cache_core_tree_node_types.size()) ||
+                    !range_ok(rec->core_tree_parent_begin,
+                              rec->core_tree_parent_end,
+                              index.macro_cache_core_tree_parents.size()) ||
+                    !range_ok(rec->core_tree_child_offset_begin,
+                              rec->core_tree_child_offset_end,
+                              index.macro_cache_core_tree_child_offsets.size()) ||
+                    !range_ok(rec->core_tree_child_begin,
+                              rec->core_tree_child_end,
+                              index.macro_cache_core_tree_children.size()) ||
+                    !range_ok(rec->core_tree_skeleton_offset_begin,
+                              rec->core_tree_skeleton_offset_end,
+                              index.macro_cache_core_tree_skeleton_offsets.size()) ||
+                    !range_ok(rec->core_tree_skeleton_edge_begin,
+                              rec->core_tree_skeleton_edge_end,
+                              index.macro_cache_core_tree_skeleton_edges.size()) ||
+                    !range_ok(rec->core_tree_mapping_offset_begin,
+                              rec->core_tree_mapping_offset_end,
+                              index.macro_cache_core_tree_mapping_offsets.size()) ||
+                    !range_ok(rec->core_tree_mapping_begin,
+                              rec->core_tree_mapping_end,
+                              index.macro_cache_core_tree_mapping.size()) ||
+                    !range_ok(rec->core_tree_skeleton_num_nodes_begin,
+                              rec->core_tree_skeleton_num_nodes_end,
+                              index.macro_cache_core_tree_skeleton_num_nodes.size())) {
+                    BF_INSTR(profiling_patch::spqri_macro_cache_core_range_bad.fetch_add(1, std::memory_order_relaxed);)
+                    return false;
+                }
+                if (rec->core_tree_node_type_end -
+                        rec->core_tree_node_type_begin != n ||
+                    rec->core_tree_parent_end - rec->core_tree_parent_begin != n ||
+                    rec->core_tree_child_offset_end -
+                        rec->core_tree_child_offset_begin != n + 1u ||
+                    rec->core_tree_skeleton_offset_end -
+                        rec->core_tree_skeleton_offset_begin != n + 1u ||
+                    rec->core_tree_mapping_offset_end -
+                        rec->core_tree_mapping_offset_begin != n + 1u ||
+                    rec->core_tree_skeleton_num_nodes_end -
+                        rec->core_tree_skeleton_num_nodes_begin != n ||
+                    rec->core_root >= rec->core_tree_node_count) {
+                    BF_INSTR(profiling_patch::spqri_macro_cache_core_shape_bad.fetch_add(1, std::memory_order_relaxed);)
+                    return false;
+                }
+                coreSnapshot.root = rec->core_root;
+                coreSnapshot.node_count = rec->core_tree_node_count;
+                coreSnapshot.node_types_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_node_types,
+                    rec->core_tree_node_type_begin,
+                    rec->core_tree_node_type_end);
+                coreSnapshot.node_parents_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_parents,
+                    rec->core_tree_parent_begin,
+                    rec->core_tree_parent_end);
+                coreSnapshot.children_offsets_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_child_offsets,
+                    rec->core_tree_child_offset_begin,
+                    rec->core_tree_child_offset_end);
+                coreSnapshot.children_offsets_len =
+                    saturatingU32(rec->core_tree_child_offset_end -
+                                  rec->core_tree_child_offset_begin);
+                coreSnapshot.children_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_children,
+                    rec->core_tree_child_begin,
+                    rec->core_tree_child_end);
+                coreSnapshot.children_len =
+                    saturatingU32(rec->core_tree_child_end -
+                                  rec->core_tree_child_begin);
+                coreSnapshot.skeleton_offsets_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_skeleton_offsets,
+                    rec->core_tree_skeleton_offset_begin,
+                    rec->core_tree_skeleton_offset_end);
+                coreSnapshot.skeleton_offsets_len =
+                    saturatingU32(rec->core_tree_skeleton_offset_end -
+                                  rec->core_tree_skeleton_offset_begin);
+                coreSnapshot.skeleton_edges_ptr =
+                    reinterpret_cast<const SkeletonEdge*>(macroCacheDataPtr(
+                        index.macro_cache_core_tree_skeleton_edges,
+                        rec->core_tree_skeleton_edge_begin,
+                        rec->core_tree_skeleton_edge_end));
+                coreSnapshot.skeleton_edges_len =
+                    saturatingU32(rec->core_tree_skeleton_edge_end -
+                                  rec->core_tree_skeleton_edge_begin);
+                coreSnapshot.node_mapping_offsets_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_mapping_offsets,
+                    rec->core_tree_mapping_offset_begin,
+                    rec->core_tree_mapping_offset_end);
+                coreSnapshot.node_mapping_offsets_len =
+                    saturatingU32(rec->core_tree_mapping_offset_end -
+                                  rec->core_tree_mapping_offset_begin);
+                coreSnapshot.node_mapping_ptr =
+                    (remapMacroCacheNodes && !borrowMacroCacheByReorderingFlatBlock)
+                    ? (remappedCoreTreeMapping.empty() ? nullptr
+                                                       : remappedCoreTreeMapping.data())
+                    : macroCacheDataPtr(index.macro_cache_core_tree_mapping,
+                                        rec->core_tree_mapping_begin,
+                                        rec->core_tree_mapping_end);
+                coreSnapshot.node_mapping_len =
+                    saturatingU32(rec->core_tree_mapping_end -
+                                  rec->core_tree_mapping_begin);
+                coreSnapshot.skeleton_num_nodes_ptr = macroCacheDataPtr(
+                    index.macro_cache_core_tree_skeleton_num_nodes,
+                    rec->core_tree_skeleton_num_nodes_begin,
+                    rec->core_tree_skeleton_num_nodes_end);
+                coreSnapshot.skeleton_num_nodes_len =
+                    saturatingU32(rec->core_tree_skeleton_num_nodes_end -
+                                  rec->core_tree_skeleton_num_nodes_begin);
+                coreSnapshotPtr = &coreSnapshot;
+            }
+
+            SpCompressStats stats{};
+            stats.input_nodes = nBlk;
+            stats.input_edges = graph_index::require_spqr_count_size(
+                blockEdgeCount(blk), "SPQRI macro-cache block edge count");
+            stats.fully_sp_reducible =
+                (rec->flags & spqr_index::macro_cache_block_fully_sp_reducible_flag)
+                    ? 1u : 0u;
+            for (std::uint64_t i = rec->macro_begin; i < rec->macro_end; ++i) {
+                const auto &m = index.macro_cache_nodes[static_cast<std::size_t>(i)];
+                const std::uint64_t reductions =
+                    m.children_count == 0 ? 0 : m.children_count - 1u;
+                if (m.kind == SP_COMPRESS_KIND_SERIES) {
+                    stats.series_reductions = saturatingU32(
+                        static_cast<std::uint64_t>(stats.series_reductions) +
+                        reductions);
+                } else if (m.kind == SP_COMPRESS_KIND_PARALLEL) {
+                    stats.parallel_reductions = saturatingU32(
+                        static_cast<std::uint64_t>(stats.parallel_reductions) +
+                        reductions);
+                }
+            }
+
+            const bool canBorrowDirectMacroCache =
+                !remapMacroCacheNodes && macroCacheEdgeToRuntimeEdge.empty();
+            if (canBorrowDirectMacroCache || borrowMacroCacheByReorderingFlatBlock) {
+                if (!macroCacheEdgeToRuntimeEdge.empty() &&
+                    !reorderFlatEdgeColumnsToMacroCacheOrder(
+                        blk, macroCacheEdgeToRuntimeEdge,
+                        macroCacheEdgeReversed)) {
+                    BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                    return false;
+                }
+                if (remapMacroCacheNodes &&
+                    !reorderFlatNodeColumnsToMacroCacheOrder(
+                        blk, macroCacheNodeRemap)) {
+                    BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                    return false;
+                }
+                blk.spCompressHandle.reset();
+                blk.directMacroTreeView = true;
+                blk.macroTreeView = SpCompressTreeView{};
+                blk.macroTreeView.macros_ptr = reinterpret_cast<const SpCompressNode*>(
+                    macroCacheDataPtr(index.macro_cache_nodes,
+                                      rec->macro_begin, rec->macro_end));
+                blk.macroTreeView.macros_len = rec->macro_end - rec->macro_begin;
+                blk.macroTreeView.children_ptr =
+                    macroCacheDataPtr(index.macro_cache_children,
+                                      rec->child_begin, rec->child_end);
+                blk.macroTreeView.children_len = rec->child_end - rec->child_begin;
+                blk.macroTreeView.core_edges_ptr = reinterpret_cast<const SpCompressCoreEdge*>(
+                    macroCacheDataPtr(index.macro_cache_core_edges,
+                                      rec->core_edge_begin, rec->core_edge_end));
+                blk.macroTreeView.core_edges_len = rec->core_edge_end - rec->core_edge_begin;
+                blk.macroTreeView.core_nodes_ptr =
+                    macroCacheDataPtr(index.macro_cache_core_nodes,
+                                      rec->core_node_begin, rec->core_node_end);
+                blk.macroTreeView.core_nodes_len = rec->core_node_end - rec->core_node_begin;
+                blk.macroTreeView.input_endpoints_ptr =
+                    macroCacheDataPtr(index.macro_cache_input_endpoints,
+                                      rec->input_endpoint_begin,
+                                      rec->input_endpoint_end);
+                blk.macroTreeView.input_endpoints_len = inputEndpointLen;
+                stats.macro_count = saturatingU32(blk.macroTreeView.macros_len);
+                stats.core_nodes = saturatingU32(blk.macroTreeView.core_nodes_len);
+                stats.core_edges_count = saturatingU32(blk.macroTreeView.core_edges_len);
+                for (std::uint64_t i = rec->macro_begin; i < rec->macro_end; ++i) {
+                    const auto &m = index.macro_cache_nodes[static_cast<std::size_t>(i)];
+                    if (m.kind == SP_COMPRESS_KIND_SERIES)
+                        ++stats.macro_series;
+                    else if (m.kind == SP_COMPRESS_KIND_PARALLEL)
+                        ++stats.macro_parallel;
+                }
+                blk.macroTreeView.stats = stats;
+                blk.coreNodeInv = macroCacheDataPtr(index.macro_cache_core_node_inv,
+                                                    rec->core_node_inv_begin,
+                                                    rec->core_node_inv_end);
+                blk.coreNodeInvLen = saturatingU32(rec->core_node_inv_end -
+                                                   rec->core_node_inv_begin);
+                blk.coreSpqrTree = nullptr;
+                if (coreSnapshotPtr != nullptr) {
+                    blk.directCoreLen = coreSnapshot.node_count;
+                    blk.directCoreRoot = coreSnapshot.root;
+                    blk.directCoreTypes = coreSnapshot.node_types_ptr;
+                    blk.directCoreParents = coreSnapshot.node_parents_ptr;
+                    blk.directCoreChildrenOffsets = coreSnapshot.children_offsets_ptr;
+                    blk.directCoreChildren = coreSnapshot.children_ptr;
+                    blk.directCoreSkelOffsets = coreSnapshot.skeleton_offsets_ptr;
+                    blk.directCoreSkelEdges = coreSnapshot.skeleton_edges_ptr;
+                    blk.directCoreMapOffsets = coreSnapshot.node_mapping_offsets_ptr;
+                    blk.directCoreMapping = coreSnapshot.node_mapping_ptr;
+                    blk.directCoreSkeletonNumNodes = coreSnapshot.skeleton_num_nodes_ptr;
+                }
+                const bool fullySpReducibleDirect =
+                    blk.macroTreeView.stats.fully_sp_reducible != 0;
+                const bool directCoreAvailableDirect =
+                    blk.directCoreLen != 0 && blk.coreNodeInv && blk.coreNodeInvLen != 0;
+                if (!fullySpReducibleDirect && !directCoreAvailableDirect) {
+                    blk.directMacroTreeView = false;
+                    blk.macroTreeView = SpCompressTreeView{};
+                    blk.coreNodeInv = nullptr;
+                    blk.coreNodeInvLen = 0;
+                    BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+                    return false;
+                }
+                preferMacroCacheInputEndpoints(blk);
+                BF_INSTR(profiling_patch::spqri_macro_cache_hits.fetch_add(1, std::memory_order_relaxed);)
+                return true;
+            }
+
+            SpCompressSnapshotView snapshot{};
+            snapshot.macros_ptr = reinterpret_cast<const SpCompressNode*>(
+                remapMacroCacheNodes
+                    ? (remappedMacroNodes.empty() ? nullptr
+                                                  : remappedMacroNodes.data())
+                    : macroCacheDataPtr(index.macro_cache_nodes,
+                                        rec->macro_begin,
+                                        rec->macro_end));
+            snapshot.macros_len = rec->macro_end - rec->macro_begin;
+            snapshot.children_ptr = macroCacheDataPtr(index.macro_cache_children,
+                                                      rec->child_begin,
+                                                      rec->child_end);
+            snapshot.children_len = rec->child_end - rec->child_begin;
+            snapshot.core_edges_ptr = reinterpret_cast<const SpCompressCoreEdge*>(
+                remapMacroCacheNodes
+                    ? (remappedCoreEdges.empty() ? nullptr
+                                                 : remappedCoreEdges.data())
+                    : macroCacheDataPtr(index.macro_cache_core_edges,
+                                        rec->core_edge_begin,
+                                        rec->core_edge_end));
+            snapshot.core_edges_len = rec->core_edge_end - rec->core_edge_begin;
+            snapshot.core_nodes_ptr = remapMacroCacheNodes
+                ? (remappedCoreNodes.empty() ? nullptr : remappedCoreNodes.data())
+                : macroCacheDataPtr(index.macro_cache_core_nodes,
+                                    rec->core_node_begin,
+                                    rec->core_node_end);
+            snapshot.core_nodes_len = rec->core_node_end - rec->core_node_begin;
+            snapshot.input_endpoints_ptr = remapMacroCacheNodes
+                ? (remappedInputEndpoints.empty() ? nullptr
+                                                  : remappedInputEndpoints.data())
+                : macroCacheDataPtr(index.macro_cache_input_endpoints,
+                                    rec->input_endpoint_begin,
+                                    rec->input_endpoint_end);
+            snapshot.input_endpoints_len = inputEndpointLen;
+            snapshot.stats = stats;
+            snapshot.core_spqr = coreSnapshotPtr;
+            snapshot.core_node_inv_ptr = remapMacroCacheNodes
+                ? (remappedCoreNodeInv.empty() ? nullptr
+                                               : remappedCoreNodeInv.data())
+                : macroCacheDataPtr(index.macro_cache_core_node_inv,
+                                    rec->core_node_inv_begin,
+                                    rec->core_node_inv_end);
+            snapshot.core_node_inv_len = saturatingU32(
+                remapMacroCacheNodes && !remappedCoreNodeInv.empty()
+                    ? static_cast<std::uint64_t>(remappedCoreNodeInv.size())
+                    : rec->core_node_inv_end - rec->core_node_inv_begin);
+
+            SpCompressHandle *raw_handle = sp_compress_from_snapshot_ffi(&snapshot);
+            if (!raw_handle || sp_compress_success(raw_handle) == 0) {
+                if (raw_handle) sp_compress_free(raw_handle);
+                BF_INSTR(profiling_patch::spqri_macro_cache_snapshot_reject.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            blk.spCompressHandle.reset(raw_handle);
+            blk.macroTreeView = sp_compress_get_tree(raw_handle);
+            blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
+            blk.coreNodeInv = sp_compress_core_node_inv(raw_handle,
+                                                        &blk.coreNodeInvLen);
+            if (!macroCacheEdgeToRuntimeEdge.empty() &&
+                !reorderFlatEdgeColumnsToMacroCacheOrder(
+                    blk, macroCacheEdgeToRuntimeEdge,
+                    macroCacheEdgeReversed)) {
+                blk.spCompressHandle.reset();
+                blk.macroTreeView = SpCompressTreeView{};
+                blk.coreSpqrTree = nullptr;
+                blk.coreNodeInv = nullptr;
+                blk.coreNodeInvLen = 0;
+                blk.directMacroTreeView = false;
+                blk.directCoreLen = 0;
+                BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            const bool fullySpReducible =
+                blk.macroTreeView.stats.fully_sp_reducible != 0;
+            const bool directCoreAvailable =
+                blk.coreSpqrTree && blk.coreNodeInv && blk.coreNodeInvLen != 0;
+            if (!fullySpReducible && !directCoreAvailable) {
+                blk.spCompressHandle.reset();
+                blk.macroTreeView = SpCompressTreeView{};
+                blk.coreSpqrTree = nullptr;
+                blk.coreNodeInv = nullptr;
+                blk.coreNodeInvLen = 0;
+                blk.directMacroTreeView = false;
+                blk.directCoreLen = 0;
+                BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+                return false;
+            }
+            preferMacroCacheInputEndpoints(blk);
+            BF_INSTR(profiling_patch::spqri_macro_cache_hits.fetch_add(1, std::memory_order_relaxed);)
+            return true;
         }
 
         inline void buildContractibleMask(
@@ -17770,10 +19680,11 @@ namespace solver
             contractible.resize(blockNodeCount(blk));
             if (blk.flatEdges)
             {
-                for (uint32_t i = 0; i < blk.flatDegPlus.size(); ++i)
+                for (uint32_t i = 0; i < blockNodeCount(blk); ++i)
                 {
                     contractible[i] = static_cast<uint8_t>(
-                        blk.flatDegPlus[i] + blk.flatDegMinus[i] == 2);
+                        blockDegPlus(blk, spqr_compat::node{i}) +
+                        blockDegMinus(blk, spqr_compat::node{i}) == 2);
                 }
                 return;
             }
@@ -17816,15 +19727,17 @@ namespace solver
 
         inline bool buildBlockSpqr(BlockData &blk)
         {
-            SPQR_RUST_ASSERT(blk.Gblk != nullptr);
+            SPQR_RUST_ASSERT(blk.Gblk != nullptr || blk.flatEdges);
             SPQR_RUST_ASSERT(blockNodeCount(blk) > 0);
 
-            if (tryBuildBlockSpqrFromLoadedIndex(blk))
+            const auto mode = ctx().spCompressMode;
+            if (mode != Context::SpCompressMode::On &&
+                mode != Context::SpCompressMode::MacroDirect &&
+                tryBuildBlockSpqrFromLoadedIndex(blk))
             {
                 return true;
             }
 
-            const auto mode = ctx().spCompressMode;
             if (mode != Context::SpCompressMode::On &&
                 mode != Context::SpCompressMode::MacroDirect)
             {
@@ -17844,12 +19757,7 @@ namespace solver
             if (!graph_index::fits_sp_compress_count_size(blockNodeCount(blk)) ||
                 !graph_index::fits_sp_compress_count_size(blockEdgeCount(blk)))
             {
-                if (strictMacroDirect)
-                {
-                    throw std::runtime_error(
-                        "strict snarl SP-compression input exceeds the 32-bit backend; "
-                        "partition the input before running isobubble, allobubble or all");
-                }
+
                 if (bfcore::native_metrics::active()) {
                     throw std::runtime_error(
                         "compression-statistics SP-compress block exceeds the exact 32-bit backend; "
@@ -17862,16 +19770,46 @@ namespace solver
                 }
                 return buildBlockSpqrPlain(blk);
             }
-            if (strictMacroDirect &&
-                static_cast<std::uint64_t>(blockEdgeCount(blk)) >
-                    strict_sp_compress_compact_payload_max)
-            {
-                throw std::runtime_error(
-                    "strict snarl SP-compression input exceeds the compact child-ref "
-                    "payload; partition the input before running isobubble, allobubble or all");
-            }
+
             const uint32_t n_blk = graph_index::require_spqr_count_size(
                 blockNodeCount(blk), "block SPQR node count");
+            if ((mode == Context::SpCompressMode::On ||
+                 mode == Context::SpCompressMode::MacroDirect) &&
+                tryLoadBlockMacroTreeFromLoadedIndex(blk, n_blk))
+            {
+                if (bfcore::native_metrics::active())
+                {
+                    const SpCompressStats &stats = blk.macroTreeView.stats;
+                    bfcore::native_metrics::BlockMetrics metrics;
+                    metrics.input_nodes = stats.input_nodes;
+                    metrics.input_edges = stats.input_edges;
+                    metrics.spqr_edges = stats.core_edges_count;
+                    metrics.largest_block_nodes = blockNodeCount(blk);
+                    metrics.largest_block_edges = blockEdgeCount(blk);
+                    bfcore::native_metrics::record_compressed_block_metrics(
+                        metrics, stats.core_nodes, stats.core_edges_count,
+                        stats.macro_count, stats.series_reductions,
+                        stats.parallel_reductions);
+                }
+                if (blk.flatEdges)
+                {
+                    std::vector<SpCompressInputEdge>().swap(blk.flatFfiEdges);
+                    std::vector<uint32_t>().swap(blk.flatEdgeOrigIds);
+                    const uint64_t neededEndpoints =
+                        static_cast<uint64_t>(blk.flatEdgeCount) * 2u;
+                    if (blk.macroTreeView.input_endpoints_ptr != nullptr &&
+                        blk.macroTreeView.input_endpoints_len >= neededEndpoints)
+                    {
+                        std::vector<uint32_t>().swap(blk.flatEdgeSrc);
+                        std::vector<uint32_t>().swap(blk.flatEdgeDst);
+                    }
+                    if (!blk.flatEdgeToOrigRetained)
+                    {
+                        std::vector<spqr_compat::edge>().swap(blk.flatEdgeToOrig);
+                    }
+                }
+                return false;
+            }
             // One per thread, reused across millions of tiny blocks, so no new vector each time
             static thread_local std::vector<uint8_t> contractible;
             buildContractibleMask(blk, contractible);
@@ -17883,12 +19821,15 @@ namespace solver
             {
                 const bool indexedFlatOn =
                     mode == Context::SpCompressMode::On && blk.flatEdges;
-                if (indexedFlatOn &&
+                const bool indexedFlatMacroDirect =
+                    mode == Context::SpCompressMode::MacroDirect && blk.flatEdges;
+                const bool indexedFlatDirect = indexedFlatOn || indexedFlatMacroDirect;
+                if (indexedFlatDirect &&
                     (blk.flatEdgeSrc.size() != blk.flatEdgeCount ||
                      blk.flatEdgeDst.size() != blk.flatEdgeCount))
                 {
                     throw std::runtime_error(
-                        "--sp-compress on flat block is missing indexed endpoints");
+                        "flat SP-compress block is missing indexed endpoints");
                 }
                 std::vector<SpCompressInputEdge> ffi_edges_storage;
                 const SpCompressInputEdge *ffi_edges_ptr = nullptr;
@@ -17906,6 +19847,11 @@ namespace solver
                 }
                 uint32_t max_original_edge_id =
                     ffi_edges_len == 0 ? 0u : ffi_edges_len - 1u;
+                if (indexedFlatMacroDirect)
+                {
+                    max_original_edge_id =
+                        blk.flatEdgeCount == 0 ? 0u : blk.flatEdgeCount - 1u;
+                }
                 if (strictMacroDirect)
                 {
                     for (uint32_t i = 0; i < ffi_edges_len; ++i)
@@ -17928,7 +19874,7 @@ namespace solver
                     raw_handle = sp_compress_graph_ffi(
                         blk.Gblk->raw().raw(), contractible.data(), n_blk, 1);
                 }
-                else if (indexedFlatOn)
+                else if (indexedFlatDirect)
                 {
                     raw_handle = sp_compress_indexed_ffi(
                         n_blk,
@@ -17967,6 +19913,8 @@ namespace solver
                 blk.macroTreeView = sp_compress_get_tree(raw_handle);
                 blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
                 blk.coreNodeInv = sp_compress_core_node_inv(raw_handle, &blk.coreNodeInvLen);
+                // the 2 separation pairs are already found during the solve step, and extracting them
+                // again here would redo too much work
 
                 // Only blocks made only of series and parallel parts use the direct DP. Others rebuild the SPQR tree
                 const bool fullySpReducible =
@@ -17998,6 +19946,7 @@ namespace solver
                 {
                     // Free the temporary edge arrays once the compressed tree keeps every input endpoint
                     std::vector<SpCompressInputEdge>().swap(blk.flatFfiEdges);
+                    std::vector<uint32_t>().swap(blk.flatEdgeOrigIds);
                     const uint64_t neededEndpoints =
                         static_cast<uint64_t>(blk.flatEdgeCount) * 2u;
                     if (blk.macroTreeView.input_endpoints_ptr != nullptr &&
@@ -18015,6 +19964,7 @@ namespace solver
                          mode != Context::SpCompressMode::On)
                 {
                     std::vector<SpCompressInputEdge>().swap(blk.flatFfiEdges);
+                    std::vector<uint32_t>().swap(blk.flatEdgeOrigIds);
                 }
                 if (directOnAccepted)
                     return false;
@@ -18036,6 +19986,8 @@ namespace solver
                 blk.coreSpqrTree = nullptr;
                 blk.coreNodeInv = nullptr;
                 blk.coreNodeInvLen = 0;
+                blk.directMacroTreeView = false;
+                blk.directCoreLen = 0;
                 if (reconstructed)
                 {
                     materializeFlatEdges(blk);
@@ -18094,14 +20046,199 @@ namespace solver
             return true;
         }
 
+        void addFastTwoSepFromBlockVirtualEdges(BlockData &blk)
+        {
+            if (!ctx().fastTwoSepPairsEnabled || !blk.spqr)
+                return;
+
+            const auto &T = blk.spqr->tree();
+            const auto &view = blk.spqr->flatView();
+            std::uint64_t added = 0;
+
+            if (view.numNodes != 0 &&
+                view.skeletonOffsets != nullptr &&
+                view.skeletonEdges != nullptr &&
+                view.skeletonNumNodes != nullptr &&
+                view.nodeMappingOffsets != nullptr &&
+                view.nodeMapping != nullptr)
+            {
+                for (std::uint32_t tn = 0; tn < view.numNodes; ++tn)
+                {
+                    const std::uint32_t begin = view.skeletonOffsets[tn];
+                    const std::uint32_t end = view.skeletonOffsets[tn + 1u];
+                    const std::uint32_t mapOff = view.nodeMappingOffsets[tn];
+                    const std::uint32_t localNodes = view.skeletonNumNodes[tn];
+                    for (std::uint32_t i = begin; i < end; ++i)
+                    {
+                        const auto &se = view.skeletonEdges[i];
+                        if (se.real_edge != std::numeric_limits<std::uint32_t>::max())
+                            continue;
+                        if (se.twin_tree_node >= view.numNodes || tn >= se.twin_tree_node)
+                            continue;
+                        if (se.src >= localNodes || se.dst >= localNodes)
+                            continue;
+                        const spqr_compat::node uBlk{view.nodeMapping[mapOff + se.src]};
+                        const spqr_compat::node vBlk{view.nodeMapping[mapOff + se.dst]};
+                        if (!uBlk || !vBlk)
+                            continue;
+                        addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
+                                                       blockNodeToOrig(blk, vBlk));
+                        ++added;
+                    }
+                }
+                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u)
+                {
+                    std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
+                              << added << " route=flat\n";
+                }
+                return;
+            }
+
+            for (spqr_compat::edge te : T.edges)
+            {
+                spqr_compat::node owner = T.source(te);
+                spqr_compat::edge e = blk.spqr->skeletonEdgeSrc(te);
+                if (!e)
+                {
+                    owner = T.target(te);
+                    e = blk.spqr->skeletonEdgeTgt(te);
+                }
+                if (!owner || !e)
+                    continue;
+                const spqr_compat::Skeleton skel = blk.spqr->skeleton(owner);
+                spqr_compat::node uBlk = skel.original(skel.source(e));
+                spqr_compat::node vBlk = skel.original(skel.target(e));
+                if (!uBlk || !vBlk)
+                    continue;
+                addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
+                                               blockNodeToOrig(blk, vBlk));
+                ++added;
+            }
+            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u)
+            {
+                std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
+                          << added << " route=tree\n";
+            }
+        }
+
         void finishStaticBlockSpqrForDP(BlockData &blk)
         {
             SPQR_RUST_ASSERT(blk.spqr != nullptr);
 
             const auto &T = blk.spqr->tree();
+            const auto &view = blk.spqr->flatView();
+
+            addFastTwoSepFromBlockVirtualEdges(blk);
 
             blk.skel2tree.clear();
             blk.skel2tree.reserve(2 * T.numberOfEdges());
+
+            bool usedFlatView = false;
+            if (view.numNodes != 0 &&
+                view.nodeParents != nullptr &&
+                view.skeletonOffsets != nullptr &&
+                view.skeletonEdges != nullptr)
+            {
+                std::vector<spqr_compat::edge> treeEdgeForChild(
+                    view.numNodes, spqr_compat::INVALID_EDGE);
+                bool treeConsistent = true;
+                for (spqr_compat::edge te : T.edges)
+                {
+                    const spqr_compat::node src = T.source(te);
+                    const spqr_compat::node dst = T.target(te);
+                    if (!src || !dst || src.idx >= view.numNodes || dst.idx >= view.numNodes)
+                    {
+                        treeConsistent = false;
+                        break;
+                    }
+                    std::uint32_t child = spqr_index::invalid_id;
+                    if (view.nodeParents[dst.idx] == src.idx)
+                    {
+                        child = dst.idx;
+                    }
+                    else if (view.nodeParents[src.idx] == dst.idx)
+                    {
+                        child = src.idx;
+                    }
+                    else
+                    {
+                        treeConsistent = false;
+                        break;
+                    }
+                    treeEdgeForChild[child] = te;
+                }
+
+                if (treeConsistent)
+                {
+                    for (std::uint32_t tn = 0; tn < view.numNodes; ++tn)
+                    {
+                        const std::uint32_t begin = view.skeletonOffsets[tn];
+                        const std::uint32_t end = view.skeletonOffsets[tn + 1u];
+                        for (std::uint32_t i = begin; i < end; ++i)
+                        {
+                            const auto &se = view.skeletonEdges[i];
+                            if (se.real_edge != std::numeric_limits<std::uint32_t>::max())
+                                continue;
+                            const std::uint32_t twin = se.twin_tree_node;
+                            if (twin >= view.numNodes)
+                            {
+                                treeConsistent = false;
+                                break;
+                            }
+                            std::uint32_t child = spqr_index::invalid_id;
+                            if (view.nodeParents[twin] == tn)
+                            {
+                                child = twin;
+                            }
+                            else if (view.nodeParents[tn] == twin)
+                            {
+                                child = tn;
+                            }
+                            else
+                            {
+                                treeConsistent = false;
+                                break;
+                            }
+                            const spqr_compat::edge te = treeEdgeForChild[child];
+                            if (!te)
+                            {
+                                treeConsistent = false;
+                                break;
+                            }
+                            blk.skel2tree[spqr_compat::edge{i}] = te;
+                        }
+                        if (!treeConsistent)
+                            break;
+                    }
+                }
+
+                if (treeConsistent)
+                {
+                    blk.parent.init(T, nullptr);
+                    const spqr_compat::node root = blk.spqr->rootNode();
+                    for (std::uint32_t tn = 0; tn < view.numNodes; ++tn)
+                    {
+                        const std::uint32_t parent = view.nodeParents[tn];
+                        if (tn == root.idx || parent == std::numeric_limits<std::uint32_t>::max() || parent >= view.numNodes)
+                        {
+                            blk.parent[spqr_compat::node{tn}] = spqr_compat::node{tn};
+                        }
+                        else
+                        {
+                            blk.parent[spqr_compat::node{tn}] = spqr_compat::node{parent};
+                        }
+                    }
+                    if (root && root.idx < view.numNodes)
+                    {
+                        blk.parent[root] = root;
+                    }
+                    usedFlatView = true;
+                }
+            }
+
+            if (usedFlatView)
+                return;
+
             for (spqr_compat::edge te : T.edges)
             {
                 if (auto eSrc = blk.spqr->skeletonEdgeSrc(te))
@@ -18166,20 +20303,65 @@ namespace solver
             };
 
             auto &C = ctx();
+            const bool debugOffHotPath =
+                hEdgeCount >= static_cast<size_t>(1000000) &&
+                ((C.spCompressMode == Context::SpCompressMode::Off &&
+                  std::getenv("BF_DEBUG_OFF_HOTPATH") != nullptr) ||
+                 ((C.spCompressMode == Context::SpCompressMode::On ||
+                   C.spCompressMode == Context::SpCompressMode::MacroDirect) &&
+                  std::getenv("BF_DEBUG_ON_BUILD_BLOCKDATA") != nullptr));
+            const auto offHotPathStarted = std::chrono::high_resolution_clock::now();
+            auto logOffHotPath = [&](const char* phase, size_t processed) {
+                if (!debugOffHotPath) return;
+                const auto now = std::chrono::high_resolution_clock::now();
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - offHotPathStarted).count();
+                std::cerr << "[off-hotpath] phase=" << phase
+                          << " bnode=" << blk.bNode.index()
+                          << " h_edges=" << hEdgeCount
+                          << " processed=" << processed
+                          << " block_nodes=" << blockNodeCount(blk)
+                          << " block_edges=" << blockEdgeCount(blk)
+                          << " elapsed_ms=" << elapsed_ms
+                          << '\n';
+            };
+            const size_t flatEdgeThreshold =
+                (C.spCompressMode == Context::SpCompressMode::On)
+                    ? static_cast<size_t>(65536)
+                    : static_cast<size_t>(1000000);
             const bool useFlatEdges =
                 (C.spCompressMode == Context::SpCompressMode::MacroDirect ||
                  C.spCompressMode == Context::SpCompressMode::On) &&
-                hEdgeCount >= 1000000;
+                hEdgeCount >= flatEdgeThreshold;
             blk.flatEdges = useFlatEdges;
             blk.flatNodes = useFlatEdges;
             blk.flatEdgeToOrigRetained = !useFlatEdges ||
                 C.spCompressMode != Context::SpCompressMode::On;
+            const bool captureFlatOrigIdsForSpqriSnapshot =
+                useFlatEdges &&
+                C.spCompressMode == Context::SpCompressMode::On &&
+                C.spqrIndex &&
+                !C.spqrIndex->macro_cache_blocks.empty();
             if (useFlatEdges)
             {
                 if (blk.flatEdgeToOrigRetained)
                     blk.flatEdgeToOrig.reserve(hEdgeCount);
+                if (captureFlatOrigIdsForSpqriSnapshot)
+                    blk.flatEdgeOrigIds.reserve(hEdgeCount);
                 blk.flatEdgeTypes.reserve(hEdgeCount);
-                if (C.spCompressMode == Context::SpCompressMode::On)
+                if (blk.flatNodes)
+                {
+                    const size_t nodeReserve = std::min<size_t>(
+                        static_cast<size_t>(cc.Gcc->numberOfNodes()),
+                        graph_index::checked_mul_size(
+                            hEdgeCount, 2u, "flat block node reserve"));
+                    blk.flatNodeToOrig.reserve(nodeReserve);
+                    blk.flatNodeToCc.reserve(nodeReserve);
+                    blk.flatDegPlus.reserve(nodeReserve);
+                    blk.flatDegMinus.reserve(nodeReserve);
+                }
+                if (C.spCompressMode == Context::SpCompressMode::On ||
+                    C.spCompressMode == Context::SpCompressMode::MacroDirect)
                 {
                     blk.flatEdgeSrc.reserve(hEdgeCount);
                     blk.flatEdgeDst.reserve(hEdgeCount);
@@ -18189,20 +20371,32 @@ namespace solver
                     blk.flatFfiEdges.reserve(hEdgeCount);
                 }
             }
-            auto addBlockEdge = [&](spqr_compat::edge eCc, spqr_compat::node uB, spqr_compat::node vB) {
-                spqr_compat::edge eOrig = cc.edgeToOrig[eCc];
-                const auto edgeTypes = edgePartTypes(C, eOrig);
-                EdgePartType tU = edgeTypes.first;
-                EdgePartType tV = edgeTypes.second;
+            auto addBlockEdgeByOrigWithTypes = [&](spqr_compat::edge eOrig,
+                                                    spqr_compat::node uB,
+                                                    spqr_compat::node vB,
+                                                    EdgePartType tU,
+                                                    EdgePartType tV) {
                 if (blk.flatEdges)
                 {
                     uint32_t fid = blk.flatEdgeCount++;
                     if (blk.flatEdgeToOrigRetained)
                         blk.flatEdgeToOrig.push_back(eOrig);
-                    if (C.spCompressMode == Context::SpCompressMode::On)
+                    if (C.spCompressMode == Context::SpCompressMode::On ||
+                        C.spCompressMode == Context::SpCompressMode::MacroDirect)
                     {
                         blk.flatEdgeSrc.push_back(static_cast<uint32_t>(uB.idx));
                         blk.flatEdgeDst.push_back(static_cast<uint32_t>(vB.idx));
+                        if (captureFlatOrigIdsForSpqriSnapshot)
+                        {
+                            const bool validOrig =
+                                eOrig &&
+                                static_cast<std::uint64_t>(eOrig.idx) <=
+                                    std::numeric_limits<std::uint32_t>::max();
+                            blk.flatEdgeOrigIds.push_back(
+                                validOrig
+                                    ? static_cast<std::uint32_t>(eOrig.idx)
+                                    : spqr_index::invalid_id);
+                        }
                     }
                     else
                     {
@@ -18244,10 +20438,195 @@ namespace solver
                 }
             };
 
-            if (hEdgeCount >= 1000000 &&
+            auto addBlockEdgeByOrig = [&](spqr_compat::edge eOrig,
+                                          spqr_compat::node uB,
+                                          spqr_compat::node vB) {
+                const auto edgeTypes = edgePartTypes(C, eOrig);
+                addBlockEdgeByOrigWithTypes(eOrig, uB, vB,
+                                            edgeTypes.first, edgeTypes.second);
+            };
+
+            auto addBlockEdge = [&](spqr_compat::edge eCc, spqr_compat::node uB, spqr_compat::node vB) {
+                addBlockEdgeByOrig(cc.edgeToOrig[eCc], uB, vB);
+            };
+
+            auto tryMaterializeBlockInMacroCacheOrder = [&]() -> bool {
+                if (!useFlatEdges || C.spCompressMode != Context::SpCompressMode::On ||
+                    !C.spqrIndex || C.spqrIndex->macro_cache_blocks.empty()) {
+                    return false;
+                }
+                const auto &index = *C.spqrIndex;
+                if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(
+                        index.graph_view)) {
+                    return false;
+                }
+
+                std::vector<std::uint32_t> currentEdgeIds;
+                std::vector<std::uint32_t> blockNames;
+                currentEdgeIds.reserve(hEdgeCount);
+                blockNames.reserve(graph_index::checked_mul_size(
+                    hEdgeCount, 2u, "indexed block-name staging"));
+                for (size_t i = 0; i < hEdgeCount; ++i) {
+                    const spqr_compat::edge eCc = cc.bc->original(hEdgeAt(i));
+                    const spqr_compat::edge eOrig = cc.edgeToOrig[eCc];
+                    if (!eOrig ||
+                        static_cast<std::uint64_t>(eOrig.idx) >
+                            std::numeric_limits<std::uint32_t>::max()) {
+                        return false;
+                    }
+                    const std::uint32_t edgeId =
+                        static_cast<std::uint32_t>(eOrig.idx);
+                    currentEdgeIds.push_back(edgeId);
+                    std::uint32_t sName = spqr_index::invalid_id;
+                    std::uint32_t tName = spqr_index::invalid_id;
+                    if (C.inputFormat == Context::InputFormat::SpqrIndex &&
+                        C.spqrIndex && C.spqrIndex.get() == &index) {
+                        if (edgeId >= index.graph_edge_record_count()) {
+                            return false;
+                        }
+                        const auto indexedEdge =
+                            index.graph_edge_record_at(edgeId);
+                        sName = indexedEdge.src;
+                        tName = indexedEdge.dst;
+                    } else if (!findIndexedNameForContextNode(index, C, C.G.source(eOrig), sName) ||
+                               !findIndexedNameForContextNode(index, C, C.G.target(eOrig), tName)) {
+                        return false;
+                    }
+                    blockNames.push_back(sName);
+                    blockNames.push_back(tName);
+                }
+                std::sort(blockNames.begin(), blockNames.end());
+                blockNames.erase(std::unique(blockNames.begin(), blockNames.end()),
+                                 blockNames.end());
+                const std::uint32_t indexBlock =
+                    index.find_block_by_sorted_node_names(blockNames);
+                if (indexBlock == spqr_index::invalid_id ||
+                    indexBlock >= index.block_count()) {
+                    return false;
+                }
+
+                std::uint64_t inputEdgeIdBegin = 0;
+                std::uint64_t inputEdgeIdCount = 0;
+                const spqr_index::MacroCacheBlockRecord *rec =
+                    index.find_macro_cache_block(indexBlock,
+                                                 &inputEdgeIdBegin,
+                                                 &inputEdgeIdCount);
+                if (!rec || inputEdgeIdCount != hEdgeCount) {
+                    return false;
+                }
+                if (inputEdgeIdBegin > index.macro_cache_input_edge_ids.size() ||
+                    inputEdgeIdCount > index.macro_cache_input_edge_ids.size() - inputEdgeIdBegin ||
+                    rec->input_endpoint_end < rec->input_endpoint_begin ||
+                    rec->input_endpoint_end - rec->input_endpoint_begin !=
+                        2u * inputEdgeIdCount ||
+                    rec->input_endpoint_end > index.macro_cache_input_endpoints.size()) {
+                    return false;
+                }
+
+                std::vector<std::uint32_t> sortedCurrent = currentEdgeIds;
+                std::sort(sortedCurrent.begin(), sortedCurrent.end());
+                std::vector<std::uint32_t> sortedCached;
+                sortedCached.reserve(static_cast<std::size_t>(inputEdgeIdCount));
+                for (std::uint64_t i = 0; i < inputEdgeIdCount; ++i) {
+                    sortedCached.push_back(index.macro_cache_input_edge_ids[
+                        static_cast<std::size_t>(inputEdgeIdBegin + i)]);
+                }
+                std::sort(sortedCached.begin(), sortedCached.end());
+                if (sortedCurrent != sortedCached) {
+                    return false;
+                }
+
+                const auto indexedBlock = index.block_at(indexBlock);
+                const std::uint64_t nodeCount64 =
+                    indexedBlock.node_end - indexedBlock.node_begin;
+                if (indexedBlock.node_begin > indexedBlock.node_end ||
+                    indexedBlock.node_end > index.block_nodes.size() ||
+                    nodeCount64 > std::numeric_limits<std::uint32_t>::max()) {
+                    return false;
+                }
+                const std::uint32_t nodeCount =
+                    static_cast<std::uint32_t>(nodeCount64);
+                if (nodeCount == 0) return false;
+
+                std::unordered_map<std::uint32_t, spqr_compat::node> ccByIndexedName;
+                ccByIndexedName.reserve(static_cast<std::size_t>(cc.Gcc->numberOfNodes()) * 2u + 1u);
+                for (spqr_compat::node vC : cc.Gcc->nodes) {
+                    std::uint32_t name = spqr_index::invalid_id;
+                    if (!findIndexedNameForContextNode(index, C, cc.nodeToOrig[vC], name)) {
+                        continue;
+                    }
+                    ccByIndexedName.emplace(name, vC);
+                }
+
+                blk.flatNodeToOrig.clear();
+                blk.flatNodeToCc.clear();
+                blk.flatDegPlus.clear();
+                blk.flatDegMinus.clear();
+                blk.flatNodeToOrig.reserve(nodeCount);
+                blk.flatNodeToCc.reserve(nodeCount);
+                blk.flatDegPlus.assign(nodeCount, 0);
+                blk.flatDegMinus.assign(nodeCount, 0);
+
+                for (std::uint32_t local = 0; local < nodeCount; ++local) {
+                    const std::uint32_t name = index.block_nodes[
+                        static_cast<std::size_t>(indexedBlock.node_begin + local)];
+                    auto it = ccByIndexedName.find(name);
+                    if (it == ccByIndexedName.end()) {
+                        return false;
+                    }
+                    blk.flatNodeToCc.push_back(it->second);
+                    blk.flatNodeToOrig.push_back(cc.nodeToOrig[it->second]);
+                }
+
+                blk.flatEdgeCount = 0;
+                blk.flatEdgeSrc.clear();
+                blk.flatEdgeDst.clear();
+                blk.flatEdgeOrigIds.clear();
+                blk.flatEdgeTypes.clear();
+                blk.flatEdgeSrc.reserve(static_cast<std::size_t>(inputEdgeIdCount));
+                blk.flatEdgeDst.reserve(static_cast<std::size_t>(inputEdgeIdCount));
+                blk.flatEdgeOrigIds.reserve(static_cast<std::size_t>(inputEdgeIdCount));
+                blk.flatEdgeTypes.reserve(static_cast<std::size_t>(inputEdgeIdCount));
+
+                for (std::uint64_t i = 0; i < inputEdgeIdCount; ++i) {
+                    const std::uint64_t endpointBase = rec->input_endpoint_begin + 2u * i;
+                    const std::uint32_t u = index.macro_cache_input_endpoints[
+                        static_cast<std::size_t>(endpointBase)];
+                    const std::uint32_t v = index.macro_cache_input_endpoints[
+                        static_cast<std::size_t>(endpointBase + 1u)];
+                    if (u >= nodeCount || v >= nodeCount) return false;
+                    const std::uint32_t edgeId = index.macro_cache_input_edge_ids[
+                        static_cast<std::size_t>(inputEdgeIdBegin + i)];
+                    if (static_cast<std::uint64_t>(edgeId) >=
+                        directSpqrGraphEdgeTypePairCount(C)) {
+                        return false;
+                    }
+                    const auto edgeTypes = directSpqrGraphEdgeTypesAt(C, edgeId);
+                    if (edgeTypes.first == EdgePartType::NONE ||
+                        edgeTypes.second == EdgePartType::NONE) {
+                        return false;
+                    }
+                    addBlockEdgeByOrigWithTypes(spqr_compat::edge{edgeId},
+                                                spqr_compat::node{u},
+                                                spqr_compat::node{v},
+                                                edgeTypes.first,
+                                                edgeTypes.second);
+                }
+                return true;
+            };
+
+            // Turned off, because building a block in the cached edge order can break its SPQR skeletons.
+            // Kept for debugging until the index format is fixed
+            const bool materializedFromMacroCacheOrder = false;
+            (void)tryMaterializeBlockInMacroCacheOrder;
+
+            if (!materializedFromMacroCacheOrder &&
+                hEdgeCount >= 1000000 &&
                 C.spCompressMode != Context::SpCompressMode::MacroDirect)
             {
+                logOffHotPath("large_materialize_begin", 0);
                 spqr_compat::NodeArray<spqr_compat::node> cc_to_blk(*cc.Gcc, nullptr);
+                logOffHotPath("large_materialize_node_map_ready", 0);
                 auto getBlockNode = [&](spqr_compat::node vCc) -> spqr_compat::node {
                     spqr_compat::node vB = cc_to_blk[vCc];
                     if (!vB)
@@ -18258,6 +20637,11 @@ namespace solver
                             vB = spqr_compat::node{idx};
                             blk.flatNodeToCc.push_back(vCc);
                             blk.flatNodeToOrig.push_back(cc.nodeToOrig[vCc]);
+                            if (blk.flatEdges)
+                            {
+                                blk.flatDegPlus.push_back(0);
+                                blk.flatDegMinus.push_back(0);
+                                    }
                         }
                         else
                         {
@@ -18266,29 +20650,65 @@ namespace solver
                             blk.nodeToOrig[vB] = cc.nodeToOrig[vCc];
                             blk.blkDegPlus[vB] = 0;
                             blk.blkDegMinus[vB] = 0;
+                            if (blk.flatEdges)
+                            {
+                                blk.flatDegPlus.resize(static_cast<size_t>(vB.idx) + 1, 0);
+                                blk.flatDegMinus.resize(static_cast<size_t>(vB.idx) + 1, 0);
+                            }
                         }
                         cc_to_blk[vCc] = vB;
-                        if (blk.flatEdges)
-                        {
-                            blk.flatDegPlus.resize(static_cast<size_t>(vB.idx) + 1, 0);
-                            blk.flatDegMinus.resize(static_cast<size_t>(vB.idx) + 1, 0);
-                        }
                     }
                     return vB;
                 };
 
-                for (size_t i = 0; i < hEdgeCount; ++i)
                 {
-                    spqr_compat::edge hE = hEdgeAt(i);
-                    spqr_compat::edge eCc = cc.bc->original(hE);
-                    const spqr_compat::node vB =
-                        getBlockNode(cc.Gcc->target(eCc));
-                    const spqr_compat::node uB =
-                        getBlockNode(cc.Gcc->source(eCc));
-                    addBlockEdge(eCc, uB, vB);
+                    MARK_SCOPE_MEM("sn/build_block/flat_edge_materialize");
+                    std::vector<uint32_t> bulkSrc;
+                    std::vector<uint32_t> bulkDst;
+                    const bool useBulkEndpoints =
+                        blk.flatEdges &&
+                        C.spCompressMode == Context::SpCompressMode::On &&
+                        hEdgeCount != 0 && rawHEdges != nullptr;
+                    if (useBulkEndpoints)
+                    {
+                        logOffHotPath("bulk_endpoints_begin", hEdgeCount);
+                        bulkSrc.resize(hEdgeCount);
+                        bulkDst.resize(hEdgeCount);
+                        if (!spqr_graph_copy_edge_endpoints(
+                                cc.Gcc->raw().raw(),
+                                rawHEdges,
+                                rawHEdgeCount,
+                                bulkSrc.data(),
+                                bulkDst.data()))
+                        {
+                            throw std::runtime_error(
+                                "failed to bulk-copy component edge endpoints");
+                        }
+                        logOffHotPath("bulk_endpoints_end", hEdgeCount);
+                    }
+
+                    for (size_t i = 0; i < hEdgeCount; ++i)
+                    {
+                        spqr_compat::edge hE = hEdgeAt(i);
+                        spqr_compat::edge eCc = cc.bc->original(hE);
+                        const spqr_compat::node uC = useBulkEndpoints
+                            ? spqr_compat::node{bulkSrc[i]}
+                            : cc.Gcc->source(eCc);
+                        const spqr_compat::node vC = useBulkEndpoints
+                            ? spqr_compat::node{bulkDst[i]}
+                            : cc.Gcc->target(eCc);
+                        const spqr_compat::node vB = getBlockNode(vC);
+                        const spqr_compat::node uB = getBlockNode(uC);
+                        addBlockEdge(eCc, uB, vB);
+                        if (debugOffHotPath &&
+                            ((i + 1u) & ((static_cast<size_t>(1u) << 22u) - 1u)) == 0u) {
+                            logOffHotPath("large_materialize_progress", i + 1u);
+                        }
+                    }
                 }
+                logOffHotPath("large_materialize_end", hEdgeCount);
             }
-            else
+            else if (!materializedFromMacroCacheOrder)
             {
                 auto createBlockNode = [&](spqr_compat::node vCc) {
                     spqr_compat::node vB;
@@ -18298,6 +20718,11 @@ namespace solver
                         vB = spqr_compat::node{idx};
                         blk.flatNodeToCc.push_back(vCc);
                         blk.flatNodeToOrig.push_back(cc.nodeToOrig[vCc]);
+                        if (blk.flatEdges)
+                        {
+                            blk.flatDegPlus.push_back(0);
+                            blk.flatDegMinus.push_back(0);
+                        }
                     }
                     else
                     {
@@ -18306,17 +20731,83 @@ namespace solver
                         blk.nodeToOrig[vB] = cc.nodeToOrig[vCc];
                         blk.blkDegPlus[vB] = 0;
                         blk.blkDegMinus[vB] = 0;
-                    }
-                    if (blk.flatEdges)
-                    {
-                        blk.flatDegPlus.resize(static_cast<size_t>(vB.idx) + 1, 0);
-                        blk.flatDegMinus.resize(static_cast<size_t>(vB.idx) + 1, 0);
+                        if (blk.flatEdges)
+                        {
+                            blk.flatDegPlus.resize(static_cast<size_t>(vB.idx) + 1, 0);
+                            blk.flatDegMinus.resize(static_cast<size_t>(vB.idx) + 1, 0);
+                        }
                     }
                     return vB;
                 };
 
                 if (C.spCompressMode == Context::SpCompressMode::MacroDirect)
                 {
+                    const bool useDenseMacroDirectBlock =
+                        hEdgeCount >= static_cast<size_t>(1000000) &&
+                        rawHEdges != nullptr &&
+                        blk.flatEdges;
+                    if (useDenseMacroDirectBlock)
+                    {
+                        logOffHotPath("macro_dense_begin", 0);
+                        std::vector<uint32_t> edgeSrc(hEdgeCount);
+                        std::vector<uint32_t> edgeDst(hEdgeCount);
+                        uint32_t maxNodeId = 0;
+                        for (size_t i = 0; i < hEdgeCount; ++i)
+                        {
+                            const spqr_compat::edge eCc =
+                                cc.bc->original(hEdgeAt(i));
+                            const uint32_t u = static_cast<uint32_t>(
+                                cc.Gcc->source(eCc).idx);
+                            const uint32_t v = static_cast<uint32_t>(
+                                cc.Gcc->target(eCc).idx);
+                            edgeSrc[i] = u;
+                            edgeDst[i] = v;
+                            if (u > maxNodeId) maxNodeId = u;
+                            if (v > maxNodeId) maxNodeId = v;
+                        }
+                        logOffHotPath("macro_dense_edges_scanned", hEdgeCount);
+
+                        if (maxNodeId == std::numeric_limits<uint32_t>::max())
+                            throw std::runtime_error(
+                                "block node id range exceeds dense MacroDirect map");
+                        const size_t graphNodeCount = static_cast<size_t>(
+                            cc.Gcc->numberOfNodes());
+                        const size_t nodeMapSize = std::max(
+                            graphNodeCount,
+                            static_cast<size_t>(maxNodeId) + 1u);
+                        const uint32_t kUnseen =
+                            std::numeric_limits<uint32_t>::max();
+                        std::vector<uint32_t> ccToBlock(nodeMapSize, kUnseen);
+                        auto blockNodeAtCcId = [&](uint32_t nodeId) -> spqr_compat::node {
+                            uint32_t &mapped = ccToBlock[nodeId];
+                            if (mapped == kUnseen)
+                            {
+                                const spqr_compat::node vB = createBlockNode(
+                                    spqr_compat::node{static_cast<int>(nodeId)});
+                                if (static_cast<uint64_t>(vB.idx) >= kUnseen)
+                                    throw std::runtime_error(
+                                        "dense MacroDirect block node id overflow");
+                                mapped = static_cast<uint32_t>(vB.idx);
+                            }
+                            return spqr_compat::node{static_cast<int>(mapped)};
+                        };
+
+                        for (size_t i = 0; i < hEdgeCount; ++i)
+                        {
+                            const spqr_compat::node vB = blockNodeAtCcId(edgeDst[i]);
+                            const spqr_compat::node uB = blockNodeAtCcId(edgeSrc[i]);
+                            const spqr_compat::edge eCc =
+                                cc.bc->original(hEdgeAt(i));
+                            addBlockEdge(eCc, uB, vB);
+                            if (debugOffHotPath &&
+                                ((i + 1u) & ((static_cast<size_t>(1u) << 22u) - 1u)) == 0u) {
+                                logOffHotPath("macro_dense_progress", i + 1u);
+                            }
+                        }
+                        logOffHotPath("macro_dense_end", hEdgeCount);
+                    }
+                    else
+                    {
                     const size_t incidenceCount = graph_index::checked_mul_size(
                         hEdgeCount, 2u, "block vertex incidence array");
                     std::vector<uint32_t> vertexKeys(incidenceCount);
@@ -18429,6 +20920,7 @@ namespace solver
                             addBlockEdge(eCc, uB, vB);
                         }
                     }
+                    }
                 }
                 else
                 {
@@ -18482,12 +20974,24 @@ namespace solver
 
             if (blockNodeCount(blk) >= 3)
             {
-                if (!buildBlockSpqr(blk))
+                bool builtSpqr = false;
+                {
+                    MARK_SCOPE_MEM("sn/build_block/build_spqr_or_compress");
+                    logOffHotPath("static_spqr_begin", hEdgeCount);
+                    builtSpqr = buildBlockSpqr(blk);
+                    logOffHotPath("static_spqr_end", hEdgeCount);
+                }
+                if (!builtSpqr)
                 {
                     return;
                 }
 
-                finishStaticBlockSpqrForDP(blk);
+                {
+                    MARK_SCOPE_MEM("sn/build_block/finish_static_spqr");
+                    logOffHotPath("finish_static_dp_begin", hEdgeCount);
+                    finishStaticBlockSpqrForDP(blk);
+                    logOffHotPath("finish_static_dp_end", hEdgeCount);
+                }
             }
         }
 
@@ -18501,6 +21005,13 @@ namespace solver
             uint64_t edgeWeight = 0;
             uint64_t logicWeight = 0;
             bool critical = false;
+            bool directIndexedBlock = false;
+            bool directSnarlReadyBlock = false;
+            std::uint32_t directIndexBlock = spqr_index::invalid_id;
+            std::uint32_t directReadyBlock = spqr_index::invalid_id;
+            std::uint32_t directComponentNodeBegin = 0;
+            std::uint32_t directComponentNodeEnd = 0;
+            std::shared_ptr<const std::vector<std::uint32_t>> directGraphNodeToLocal;
 
             BlockPrep(CcData *cc_, spqr_compat::node b, size_t ccIndex_) : cc(cc_), bNode(b), ccIndex(ccIndex_), blk(nullptr) {}
 
@@ -18521,8 +21032,10 @@ namespace solver
             const std::vector<spqr_index::GraphComponentRecord> *records = nullptr;
             const std::vector<std::uint32_t> *nodes = nullptr;
             const std::vector<std::uint32_t> *edges = nullptr;
+            const spqr_index::IndexedSpqrTree *directIndex = nullptr;
             bool nodesIdentity = false;
             bool edgesIdentity = false;
+            bool snarlReadyStructural = false;
 
             std::size_t nodeCount(std::size_t cid) const
             {
@@ -18584,6 +21097,1014 @@ namespace solver
                 }
             }
         };
+
+        using MappedDirectTopologyView =
+            spqr_partition_index::topology_view::MappedTopologyView;
+
+        const MappedDirectTopologyView*& activeMappedDirectBlockTopologySlot()
+        {
+            static const MappedDirectTopologyView* topology = nullptr;
+            return topology;
+        }
+
+        const MappedDirectTopologyView* activeMappedDirectBlockTopology()
+        {
+            return activeMappedDirectBlockTopologySlot();
+        }
+
+        struct ScopedMappedDirectBlockTopology
+        {
+            const MappedDirectTopologyView* previous = nullptr;
+            explicit ScopedMappedDirectBlockTopology(
+                const MappedDirectTopologyView* topology)
+            {
+                previous = activeMappedDirectBlockTopologySlot();
+                activeMappedDirectBlockTopologySlot() = topology;
+            }
+            ~ScopedMappedDirectBlockTopology()
+            {
+                activeMappedDirectBlockTopologySlot() = previous;
+            }
+            ScopedMappedDirectBlockTopology(const ScopedMappedDirectBlockTopology&) = delete;
+            ScopedMappedDirectBlockTopology& operator=(const ScopedMappedDirectBlockTopology&) = delete;
+        };
+
+        struct DirectBlockTables
+        {
+            using TopologyBlockRecord =
+                spqr_partition_index::topology_view::TopologyBlockRecord;
+            using TopologyEndpointRecord =
+                spqr_partition_index::topology_view::TopologyEndpointRecord;
+            using TopologyBlockColumn =
+                spqr_partition_index::topology_view::MappedColumn<TopologyBlockRecord>;
+            using U32Column =
+                spqr_partition_index::topology_view::MappedColumn<std::uint32_t>;
+            using EndpointColumn =
+                spqr_partition_index::topology_view::MappedColumn<TopologyEndpointRecord>;
+            using U8Column =
+                spqr_partition_index::topology_view::MappedColumn<std::uint8_t>;
+
+            const spqr_index::IndexedSpqrTree& index;
+            const MappedDirectTopologyView* topology = nullptr;
+            TopologyBlockColumn mappedBlocks{};
+            U32Column mappedBlockNodes{};
+            U8Column mappedBlockNodeDegreeCodes{};
+            U32Column mappedBlockInputEdges{};
+            U8Column mappedBlockInputOrientations{};
+            EndpointColumn mappedBlockInputEndpoints{};
+
+            explicit DirectBlockTables(const spqr_index::IndexedSpqrTree& idx)
+                : index(idx)
+            {
+                topology = activeMappedDirectBlockTopology();
+                if (topology != nullptr) {
+                    mappedBlocks = topology->blocks();
+                    mappedBlockNodes = topology->block_nodes();
+                    mappedBlockNodeDegreeCodes = topology->block_node_degree_codes();
+                    mappedBlockInputEdges = topology->block_input_edge_ids();
+                    mappedBlockInputOrientations = topology->block_input_orientations();
+                    mappedBlockInputEndpoints = topology->block_input_endpoints();
+                }
+            }
+
+            bool mapped() const noexcept { return topology != nullptr; }
+
+            std::uint32_t block_count() const
+            {
+                if (!mapped()) return index.block_count();
+                return graph_index::require_spqr_count(
+                    mappedBlocks.size, "mapped direct block count");
+            }
+
+            spqr_index::BlockRecord block_at(std::uint32_t bi) const
+            {
+                if (!mapped()) return index.block_at(bi);
+                const auto& block = mappedBlocks.at(bi);
+                if (block.block != bi) {
+                    throw std::runtime_error("mapped TOPOLOGY block id is not ordinal");
+                }
+                spqr_index::BlockRecord out{};
+                out.name = block.block;
+                out.node_begin = graph_index::require_spqr_count(
+                    block.node_begin, "mapped direct block node begin");
+                out.node_end = graph_index::require_spqr_count(
+                    block.node_end, "mapped direct block node end");
+                out.real_edge_begin = graph_index::require_spqr_count(
+                    block.input_edge_begin, "mapped direct block edge begin");
+                out.real_edge_end = graph_index::require_spqr_count(
+                    block.input_edge_end, "mapped direct block edge end");
+                out.spqr_begin = 0;
+                out.spqr_end =
+                    block.node_end - block.node_begin >= 3u ? 1u : 0u;
+                out.tree_real_edge_count = graph_index::require_spqr_count(
+                    block.input_edge_end - block.input_edge_begin,
+                    "mapped direct block real-edge count");
+                out.tree_virtual_edge_count = 0;
+                return out;
+            }
+
+            std::uint64_t block_nodes_size() const
+            {
+                return mapped() ? mappedBlockNodes.size : index.block_nodes.size();
+            }
+
+            std::uint64_t block_node_degree_codes_size() const
+            {
+                return mapped() ? mappedBlockNodeDegreeCodes.size : 0;
+            }
+
+            std::uint64_t block_input_edges_size() const
+            {
+                return mapped() ? mappedBlockInputEdges.size : index.block_input_edges.size();
+            }
+
+            std::uint64_t block_input_orientations_size() const
+            {
+                return mapped() ? mappedBlockInputOrientations.size : index.block_input_edge_orientations.size();
+            }
+
+            std::uint64_t block_input_endpoints_size() const
+            {
+                return mapped() ? mappedBlockInputEndpoints.size : index.block_input_edge_local_endpoints.size();
+            }
+
+            std::uint32_t block_node_at(std::uint64_t p) const
+            {
+                if (mapped()) return mappedBlockNodes.at(p);
+                return index.block_nodes.at(static_cast<std::size_t>(p));
+            }
+
+            std::uint32_t block_input_edge_at(std::uint64_t p) const
+            {
+                if (mapped()) return mappedBlockInputEdges.at(p);
+                return index.block_input_edges.at(static_cast<std::size_t>(p));
+            }
+
+            std::uint8_t block_input_orientation_at(std::uint64_t p) const
+            {
+                if (mapped()) return mappedBlockInputOrientations.at(p);
+                if (!index.block_input_edge_orientations.empty())
+                    return index.block_input_edge_orientations.at(static_cast<std::size_t>(p));
+                const std::uint32_t graphEdgeId = block_input_edge_at(p);
+                return directSpqrGraphEdgeTypePairAt(ctx(), graphEdgeId);
+            }
+
+            spqr_index::GraphEdgeRecord block_input_endpoint_at(std::uint64_t p) const
+            {
+                if (mapped()) {
+                    const auto endpoint = mappedBlockInputEndpoints.at(p);
+                    return {endpoint.source, endpoint.target};
+                }
+                return index.block_input_edge_local_endpoints.at(static_cast<std::size_t>(p));
+            }
+
+            const std::uint32_t* mapped_block_nodes_data_at(std::uint64_t p) const
+            {
+                if (!mapped() || p > mappedBlockNodes.size) return nullptr;
+                return mappedBlockNodes.data + static_cast<std::size_t>(p);
+            }
+
+            const std::uint8_t* mapped_block_node_degree_codes_data_at(std::uint64_t p) const
+            {
+                if (!mapped() || p > mappedBlockNodeDegreeCodes.size) return nullptr;
+                return mappedBlockNodeDegreeCodes.data + static_cast<std::size_t>(p);
+            }
+
+            const std::uint32_t* mapped_block_input_edges_data_at(std::uint64_t p) const
+            {
+                if (!mapped() || p > mappedBlockInputEdges.size) return nullptr;
+                return mappedBlockInputEdges.data + static_cast<std::size_t>(p);
+            }
+
+            const std::uint8_t* mapped_block_input_orientations_data_at(std::uint64_t p) const
+            {
+                if (!mapped() || p > mappedBlockInputOrientations.size) return nullptr;
+                return mappedBlockInputOrientations.data + static_cast<std::size_t>(p);
+            }
+
+            const TopologyEndpointRecord* mapped_block_input_endpoints_data_at(std::uint64_t p) const
+            {
+                if (!mapped() || p > mappedBlockInputEndpoints.size) return nullptr;
+                return mappedBlockInputEndpoints.data + static_cast<std::size_t>(p);
+            }
+        };
+
+        inline bool directIndexedBlockInputOrderReady(
+            const spqr_index::IndexedSpqrTree &index)
+        {
+            if (const auto* topology = activeMappedDirectBlockTopology()) {
+                const auto blocks = topology->blocks();
+                const auto blockNodes = topology->block_nodes();
+                const auto inputEdges = topology->block_input_edge_ids();
+                const auto inputOrientations = topology->block_input_orientations();
+                const auto inputEndpoints = topology->block_input_endpoints();
+                if (blocks.size == 0 ||
+                    inputEdges.size != inputEndpoints.size ||
+                    inputEdges.size != inputOrientations.size)
+                    return false;
+                const auto& last = blocks.at(blocks.size - 1u);
+                return last.node_end <= blockNodes.size &&
+                       last.input_edge_end <= inputEdges.size;
+            }
+            const std::uint32_t blockCount = index.block_count();
+            return index.block_input_edge_offsets.size() ==
+                       static_cast<std::size_t>(blockCount) + 1u &&
+                   index.block_input_edge_offsets.empty() == false &&
+                   index.block_input_edges.size() ==
+                       index.block_input_edge_local_endpoints.size();
+        }
+
+        inline bool directIndexedSnarlReadyStructuralReady(
+            const spqr_index::IndexedSpqrTree &index)
+        {
+            if (index.snarl_ready_components.empty() ||
+                index.snarl_ready_blocks.empty() ||
+                index.snarl_ready_component_edge_records.empty())
+                return false;
+            if (index.snarl_ready_block_input_edges.size() !=
+                    index.snarl_ready_block_input_edge_local_endpoints.size())
+                return false;
+            if (!index.snarl_ready_block_input_edge_orientations.empty() &&
+                index.snarl_ready_block_input_edge_orientations.size() !=
+                    index.snarl_ready_block_input_edges.size())
+                return false;
+            for (const auto &block : index.snarl_ready_blocks)
+            {
+                if (block.block >= index.block_count() ||
+                    block.component >= index.snarl_ready_components.size() ||
+                    block.node_begin > block.node_end ||
+                    block.node_end > index.snarl_ready_block_nodes.size() ||
+                    block.input_edge_begin > block.input_edge_end ||
+                    block.input_edge_end > index.snarl_ready_block_input_edges.size())
+                    return false;
+            }
+            return true;
+        }
+
+        inline bool directIndexedSnarlPreparationContractVerified(
+            const spqr_index::IndexedSpqrTree &index)
+        {
+            (void)index;
+            namespace topov = spqr_partition_index::topology_view;
+            if (const auto* mappedTopology = activeMappedDirectBlockTopology()) {
+                const std::uint64_t requiredFlags =
+                    topov::required_header_flags |
+                    topov::has_snarl_ready_node_metadata_flag |
+                    topov::has_block_node_degree_codes_flag;
+                if ((mappedTopology->header().flags & requiredFlags) == requiredFlags)
+                    return true;
+            }
+            return spqri_snarl_contract::has_verified_direct_preparation_contract();
+        }
+
+        inline bool directIndexedSnarlBlocksEligible(
+            const ComponentWork &work)
+        {
+            auto &C = ctx();
+            if (!work.directIndexed || !work.records || !work.directIndex ||
+                hasBlockShardContext())
+                return false;
+            const auto &index = *work.directIndex;
+            if (!directIndexedSnarlPreparationContractVerified(index))
+                return false;
+            // Block data alone is not enough. Use this only when the .spqri also stores cut nodes and tips
+            const bool hasSnarlReadyStructural =
+                directIndexedSnarlReadyStructuralReady(index);
+            namespace topov = spqr_partition_index::topology_view;
+            const auto* mappedTopology = activeMappedDirectBlockTopology();
+            const bool mappedTopologyProvidesSnarlPrep =
+                mappedTopology != nullptr &&
+                ((mappedTopology->header().flags &
+                  (topov::has_snarl_ready_node_metadata_flag |
+                   topov::has_block_node_degree_codes_flag)) ==
+                 (topov::has_snarl_ready_node_metadata_flag |
+                  topov::has_block_node_degree_codes_flag));
+            if (mappedTopology != nullptr && !hasSnarlReadyStructural &&
+                !mappedTopologyProvidesSnarlPrep)
+                return false;
+            if (index.snarl_ready_nodes.empty() && !hasSnarlReadyStructural &&
+                !mappedTopologyProvidesSnarlPrep &&
+                std::getenv("BF_FORCE_DIRECT_INDEXED_SPQRI_SNARLS") == nullptr &&
+                std::getenv("BF_FORCE_DIRECT_INDEXED_SPQRI_SNARL_BLOCKS") == nullptr)
+                return false;
+            if (!work.nodesIdentity && !work.nodes)
+                return false;
+            if (C.inputFormat != Context::InputFormat::SpqrIndex ||
+                !C.spqrIndexInputLoaded ||
+                C.bubbleType != Context::BubbleType::SNARL ||
+                C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                C.includeTrivial ||
+                C.clsdTrees ||
+                bfcore::native_metrics::active())
+                return false;
+            if (C.spCompressMode != Context::SpCompressMode::Off &&
+                C.spCompressMode != Context::SpCompressMode::On &&
+                C.spCompressMode != Context::SpCompressMode::MacroDirect)
+                return false;
+            if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(
+                    index.graph_view))
+                return false;
+            if (index.graph_edge_record_count() != index.graph_edge_count() ||
+                directSpqrGraphEdgeTypePairCount(C) != index.graph_edge_record_count())
+                return false;
+            // Edge types are read by graph edge id, and inner skeleton edges may have none
+            return hasSnarlReadyStructural || mappedTopologyProvidesSnarlPrep ||
+                   directIndexedBlockInputOrderReady(index);
+        }
+
+        inline bool directIndexedGraphEdge(
+            const spqr_index::IndexedSpqrTree &index,
+            std::uint32_t graphEdgeId,
+            spqr_index::GraphEdgeRecord &out)
+        {
+            if (static_cast<std::uint64_t>(graphEdgeId) >= index.graph_edge_record_count())
+                return false;
+            out = index.graph_edge_record_at(graphEdgeId);
+            return true;
+        }
+
+        inline std::pair<EdgePartType, EdgePartType>
+        directIndexedGraphEdgeTypes(std::uint32_t graphEdgeId)
+        {
+            auto &C = ctx();
+            if (static_cast<std::uint64_t>(graphEdgeId) <
+                directSpqrGraphEdgeTypePairCount(C))
+            {
+                return directSpqrGraphEdgeTypesAt(C, graphEdgeId);
+            }
+            return {EdgePartType::NONE, EdgePartType::NONE};
+        }
+
+        inline bool directIndexedComponentLocal(
+            const std::vector<std::uint32_t> &graphNodeToComponent,
+            const std::vector<std::uint32_t> &graphNodeToLocal,
+            bool nodesIdentity,
+            const spqr_index::GraphComponentRecord &rec,
+            std::uint32_t graphNode,
+            std::uint32_t expectedComponent,
+            std::uint32_t &out)
+        {
+            if (graphNode >= graphNodeToComponent.size() ||
+                graphNodeToComponent[graphNode] != expectedComponent)
+                return false;
+            if (nodesIdentity)
+            {
+                if (graphNode < rec.node_begin || graphNode >= rec.node_end)
+                    return false;
+                out = graphNode - rec.node_begin;
+                return true;
+            }
+            if (graphNode >= graphNodeToLocal.size())
+                return false;
+            out = graphNodeToLocal[graphNode];
+            return out != spqr_index::invalid_id;
+        }
+
+        inline bool directIndexedLocalInComponent(
+            const std::vector<std::uint32_t> &graphNodeToComponent,
+            const std::vector<std::uint32_t> &graphNodeToLocal,
+            bool nodesIdentity,
+            const spqr_index::GraphComponentRecord &rec,
+            std::uint32_t graphNode,
+            std::uint32_t expectedComponent,
+            spqr_compat::node &out)
+        {
+            std::uint32_t local = spqr_index::invalid_id;
+            if (!directIndexedComponentLocal(graphNodeToComponent,
+                                             graphNodeToLocal,
+                                             nodesIdentity,
+                                             rec,
+                                             graphNode,
+                                             expectedComponent,
+                                             local))
+                return false;
+            out = spqr_compat::node{local};
+            return true;
+        }
+
+        bool tryPrepareDirectIndexedSnarlBlocks(
+            const ComponentWork &work,
+            std::vector<std::unique_ptr<CcData>> &components,
+            std::vector<BlockPrep> &blockPreps,
+            std::vector<std::atomic<size_t>> &ccBlocksRemaining)
+        {
+            if (std::getenv("BF_DISABLE_DIRECT_INDEXED_BLOCK_PREP") != nullptr)
+                return false;
+            const bool directPrepEligible = directIndexedSnarlBlocksEligible(work);
+            if (std::getenv("BF_DEBUG_DIRECT_PREP_ELIGIBILITY") != nullptr) {
+                auto& C_dbg = ctx();
+                namespace topov_dbg = spqr_partition_index::topology_view;
+                const auto* mappedTopologyDbg = activeMappedDirectBlockTopology();
+                const bool hasIndexDbg = work.directIndex != nullptr;
+                const bool hasSnarlReadyStructuralDbg =
+                    hasIndexDbg && directIndexedSnarlReadyStructuralReady(*work.directIndex);
+                const bool mappedTopologyProvidesSnarlPrepDbg =
+                    mappedTopologyDbg != nullptr &&
+                    ((mappedTopologyDbg->header().flags &
+                      (topov_dbg::has_snarl_ready_node_metadata_flag |
+                       topov_dbg::has_block_node_degree_codes_flag)) ==
+                     (topov_dbg::has_snarl_ready_node_metadata_flag |
+                      topov_dbg::has_block_node_degree_codes_flag));
+                const bool prepContractDbg =
+                    hasIndexDbg && directIndexedSnarlPreparationContractVerified(*work.directIndex);
+                const bool graphProfileReadyDbg =
+                    hasIndexDbg && spqr_index::graph_profile_is_raw_or_parallel_subdivided(
+                                      work.directIndex->graph_view);
+                const bool graphEdgeCountMatchDbg =
+                    hasIndexDbg && work.directIndex->graph_edge_record_count() ==
+                                      work.directIndex->graph_edge_count();
+                const bool edgeTypeCountMatchDbg =
+                    hasIndexDbg && directSpqrGraphEdgeTypePairCount(C_dbg) ==
+                                      work.directIndex->graph_edge_record_count();
+                const bool blockInputOrderReadyDbg =
+                    hasIndexDbg && directIndexedBlockInputOrderReady(*work.directIndex);
+                std::cerr << "[direct-prep-elig] eligible=" << directPrepEligible
+                          << " work_direct=" << work.directIndexed
+                          << " records=" << (work.records != nullptr)
+                          << " index=" << hasIndexDbg
+                          << " mapped_topology=" << (mappedTopologyDbg != nullptr)
+                          << " snarl_ready_struct=" << hasSnarlReadyStructuralDbg
+                          << " mapped_snarl_prep=" << mappedTopologyProvidesSnarlPrepDbg
+                          << " prep_contract=" << prepContractDbg
+                          << " graph_profile_ready=" << graphProfileReadyDbg
+                          << " graph_edge_count_match=" << graphEdgeCountMatchDbg
+                          << " edge_type_count_match=" << edgeTypeCountMatchDbg
+                          << " block_input_order_ready=" << blockInputOrderReadyDbg
+                          << " nodes_identity=" << work.nodesIdentity
+                          << " edges_identity=" << work.edgesIdentity
+                          << " input_format=" << static_cast<int>(C_dbg.inputFormat)
+                          << " index_loaded=" << C_dbg.spqrIndexInputLoaded
+                          << " bubble_type=" << static_cast<int>(C_dbg.bubbleType)
+                          << " strict=" << static_cast<int>(C_dbg.strictBubbleMode)
+                          << " include_trivial=" << C_dbg.includeTrivial
+                          << " closed=" << C_dbg.clsdTrees
+                          << " haplobubble=" << C_dbg.haplobubbleCandidateSink
+                          << " metrics=" << bfcore::native_metrics::active()
+                          << " sp_mode=" << static_cast<int>(C_dbg.spCompressMode);
+                if (hasIndexDbg) {
+                    std::cerr << " graph_view=" << work.directIndex->graph_view
+                              << " graph_edges=" << work.directIndex->graph_edge_record_count()
+                              << " graph_edge_count=" << work.directIndex->graph_edge_count()
+                              << " edge_types=" << directSpqrGraphEdgeTypePairCount(C_dbg)
+                              << " blocks=" << work.directIndex->block_count();
+                }
+                std::cerr << "\n";
+            }
+            if (!directPrepEligible)
+                return false;
+
+            const auto &index = *work.directIndex;
+            const DirectBlockTables directBlocks(index);
+            const auto *mappedTopology = activeMappedDirectBlockTopology();
+            const bool useSnarlReadyStructural =
+                work.snarlReadyStructural &&
+                directIndexedSnarlReadyStructuralReady(index);
+            const std::uint32_t graphNodeCount = index.graph_node_count();
+            const std::uint32_t componentCount =
+                graph_index::require_spqr_count_size(
+                    work.records->size(), "direct indexed snarl component count");
+            if (componentCount != components.size())
+                return false;
+
+            std::vector<std::uint32_t> graphNodeToComponent(
+                graphNodeCount, spqr_index::invalid_id);
+            std::vector<std::uint32_t> graphNodeToLocal;
+            if (!work.nodesIdentity)
+                graphNodeToLocal.assign(graphNodeCount,
+                                        spqr_index::invalid_id);
+            const std::size_t componentNodeTableSize =
+                work.nodesIdentity
+                    ? static_cast<std::size_t>(graphNodeCount)
+                    : (work.nodes ? work.nodes->size() : 0u);
+            const std::size_t componentEdgeTableSize =
+                work.edgesIdentity
+                    ? graph_index::require_spqr_count_size(
+                          index.graph_edge_record_count(),
+                          "direct indexed component edge table size")
+                    : (work.edges ? work.edges->size() : 0u);
+
+            namespace topov = spqr_partition_index::topology_view;
+            spqr_partition_index::topology_view::MappedColumn<std::uint64_t> mappedCsrOffsets{};
+            spqr_partition_index::topology_view::MappedColumn<
+                spqr_partition_index::topology_view::TopologyArcRecord> mappedCsrArcs{};
+            spqr_partition_index::topology_view::MappedColumn<
+                spqr_partition_index::topology_view::TopologyNodeRecord> mappedTopologyNodes{};
+            bool borrowTopologyCutAdj = false;
+            bool borrowTopologyNodeMetadata = false;
+            if (std::getenv("BF_ENABLE_BORROWED_CUTADJ") != nullptr &&
+                std::getenv("BF_DISABLE_BORROWED_CUTADJ") == nullptr &&
+                mappedTopology != nullptr && !useSnarlReadyStructural &&
+                work.nodesIdentity && work.edgesIdentity)
+            {
+                mappedCsrOffsets = mappedTopology->csr_offsets();
+                mappedCsrArcs = mappedTopology->csr_arcs();
+                mappedTopologyNodes = mappedTopology->nodes();
+                borrowTopologyCutAdj =
+                    mappedTopology->header().node_count == graphNodeCount &&
+                    mappedTopology->header().edge_count == index.graph_edge_record_count() &&
+                    mappedCsrOffsets.data != nullptr &&
+                    mappedCsrOffsets.size ==
+                        static_cast<std::uint64_t>(graphNodeCount) + 1u &&
+                    (mappedCsrArcs.data != nullptr || mappedCsrArcs.size == 0u) &&
+                    mappedCsrArcs.size ==
+                        index.graph_edge_record_count() * 2u;
+                borrowTopologyNodeMetadata =
+                    borrowTopologyCutAdj &&
+                    mappedTopologyNodes.data != nullptr &&
+                    mappedTopologyNodes.size == graphNodeCount &&
+                    ((mappedTopology->header().flags &
+                      topov::has_snarl_ready_node_metadata_flag) != 0u);
+            }
+
+            for (std::uint32_t cid = 0; cid < componentCount; ++cid)
+            {
+                const auto &rec = (*work.records)[cid];
+                if (rec.node_begin > rec.node_end ||
+                    rec.edge_begin > rec.edge_end ||
+                    rec.node_end > componentNodeTableSize ||
+                    rec.edge_end > componentEdgeTableSize)
+                    return false;
+                for (std::uint32_t pos = rec.node_begin;
+                     pos < rec.node_end;
+                     ++pos)
+                {
+                    const std::uint32_t graphNode =
+                        work.nodesIdentity ? pos : (*work.nodes)[pos];
+                    if (graphNode >= graphNodeCount)
+                        return false;
+                    if (graphNodeToComponent[graphNode] != spqr_index::invalid_id)
+                        return false;
+                    graphNodeToComponent[graphNode] = cid;
+                    if (!work.nodesIdentity)
+                        graphNodeToLocal[graphNode] = pos - rec.node_begin;
+                }
+            }
+
+            std::vector<std::unique_ptr<CcData>> builtComponents(componentCount);
+
+            auto applyMappedNodeMetadata = [&](CcData& cc,
+                                               spqr_compat::node vC,
+                                               std::uint32_t graphNode) -> bool {
+                if (!borrowTopologyNodeMetadata) return true;
+                if (graphNode >= mappedTopologyNodes.size) return false;
+                const auto& nodeRecord = mappedTopologyNodes.at(graphNode);
+                if ((nodeRecord.reserved & topov::node_snarl_ready_valid_mask) == 0u)
+                    return false;
+                const bool isTip = (nodeRecord.flags & topov::node_tip_flag) != 0u;
+                const bool isCut = (nodeRecord.flags & topov::node_cut_flag) != 0u;
+                const std::uint32_t badClass =
+                    (nodeRecord.reserved & topov::node_snarl_ready_bad_class_mask) >>
+                    topov::node_snarl_ready_bad_class_shift;
+                cc.isTip[vC] = isTip;
+                cc.isCutNode[vC] = isCut;
+                cc.isGoodCutNode[vC] = isCut && badClass == 0u;
+                cc.badCutCount[vC] = badClass >= 2u ? 2 : static_cast<int>(badClass);
+                cc.lastBad[vC] =
+                    badClass == 1u
+                        ? spqr_compat::node{nodeRecord.reserved & topov::node_snarl_ready_last_bad_mask}
+                        : spqr_compat::node{nullptr};
+                return true;
+            };
+
+            auto graphEdgeIdAt = [&](const spqr_index::GraphComponentRecord &rec,
+                                     std::uint32_t localEdge,
+                                     std::uint32_t &graphEdgeId) -> bool {
+                if (localEdge >= rec.edge_end - rec.edge_begin)
+                    return false;
+                if (work.edgesIdentity)
+                {
+                    graphEdgeId = rec.edge_begin + localEdge;
+                    return graphEdgeId < index.graph_edge_record_count();
+                }
+                if (!work.edges ||
+                    rec.edge_begin + localEdge >= work.edges->size())
+                    return false;
+                graphEdgeId = (*work.edges)[rec.edge_begin + localEdge];
+                return graphEdgeId < index.graph_edge_record_count();
+            };
+
+            for (std::uint32_t cid = 0; cid < componentCount; ++cid)
+            {
+                const auto &rec = (*work.records)[cid];
+                const std::uint32_t nodeCount = rec.node_end - rec.node_begin;
+                const std::uint32_t edgeCount = rec.edge_end - rec.edge_begin;
+
+                auto cc = std::make_unique<CcData>();
+                cc->Gcc = std::make_unique<spqr_compat::Graph>();
+                const bool borrowVirtualNoEdgeGraph =
+                    borrowTopologyNodeMetadata && borrowTopologyCutAdj &&
+                    work.nodesIdentity && work.edgesIdentity;
+                if (borrowVirtualNoEdgeGraph)
+                    cc->Gcc->makeVirtualNodesNoEdges(nodeCount);
+                else
+                    cc->Gcc->newNodes(nodeCount);
+                cc->edgeToOrig.init(*cc->Gcc, nullptr);
+                const bool borrowIdentityNodeToOrig =
+                    borrowTopologyNodeMetadata && work.nodesIdentity;
+                if (borrowIdentityNodeToOrig) {
+                    cc->borrowedIdentityNodeToOrig = true;
+                    cc->borrowedNodeToOrigBegin = rec.node_begin;
+                    cc->borrowedNodeToOrigEnd = rec.node_end;
+                    cc->borrowedNodeMetadata.nodes = mappedTopologyNodes.data;
+                    cc->borrowedNodeMetadata.nodeCount = mappedTopologyNodes.size;
+                    cc->borrowedNodeMetadata.graphNodeBegin = rec.node_begin;
+                    cc->borrowedNodeMetadata.graphNodeEnd = rec.node_end;
+                } else {
+                    cc->nodeToOrig.init(*cc->Gcc, nullptr);
+                }
+                if (!borrowTopologyNodeMetadata) {
+                    cc->isTip.init(*cc->Gcc, false);
+                    cc->isCutNode.init(*cc->Gcc, false);
+                    cc->isGoodCutNode.init(*cc->Gcc, false);
+                    cc->lastBad.init(*cc->Gcc, nullptr);
+                    cc->badCutCount.init(*cc->Gcc, 0);
+                    cc->degPlus.init(*cc->Gcc, 0);
+                    cc->degMinus.init(*cc->Gcc, 0);
+                }
+                if (!borrowTopologyCutAdj)
+                    cc->cutAdjOffsets.assign(static_cast<std::size_t>(nodeCount) + 1u, 0u);
+
+                if (!borrowIdentityNodeToOrig || !borrowTopologyNodeMetadata)
+                for (std::uint32_t local = 0; local < nodeCount; ++local)
+                {
+                    const std::uint32_t graphNode = work.nodesIdentity
+                        ? rec.node_begin + local
+                        : (*work.nodes)[rec.node_begin + local];
+                    if (graphNode >= graphNodeCount)
+                        return false;
+                    const spqr_compat::node vC{local};
+                    if (!borrowIdentityNodeToOrig) {
+                        cc->nodeToOrig[vC] = spqr_compat::node{graphNode};
+                    }
+                    if (!applyMappedNodeMetadata(*cc, vC, graphNode))
+                        return false;
+                }
+
+                if (!borrowTopologyNodeMetadata)
+                for (std::uint32_t localEdge = 0; localEdge < edgeCount; ++localEdge)
+                {
+                    std::uint32_t graphEdgeId = spqr_index::invalid_id;
+                    if (!graphEdgeIdAt(rec, localEdge, graphEdgeId))
+                        return false;
+                    spqr_index::GraphEdgeRecord ge{};
+                    if (!directIndexedGraphEdge(index, graphEdgeId, ge))
+                        return false;
+                    spqr_compat::node uC;
+                    spqr_compat::node vC;
+                    if (!directIndexedLocalInComponent(
+                            graphNodeToComponent, graphNodeToLocal,
+                            work.nodesIdentity, rec, ge.src, cid, uC) ||
+                        !directIndexedLocalInComponent(
+                            graphNodeToComponent, graphNodeToLocal,
+                            work.nodesIdentity, rec, ge.dst, cid, vC))
+                        return false;
+
+                    const auto types = directIndexedGraphEdgeTypes(graphEdgeId);
+                    if (types.first == EdgePartType::NONE ||
+                        types.second == EdgePartType::NONE)
+                        return false;
+                    addIncidentTypeCount(cc->degPlus, cc->degMinus, uC, types.first);
+                    addIncidentTypeCount(cc->degPlus, cc->degMinus, vC, types.second);
+                    if (!borrowTopologyCutAdj)
+                    {
+                        ++cc->cutAdjOffsets[static_cast<std::size_t>(uC.idx) + 1u];
+                        ++cc->cutAdjOffsets[static_cast<std::size_t>(vC.idx) + 1u];
+                    }
+                }
+
+                if (borrowTopologyCutAdj)
+                {
+                    cc->borrowedCutAdj.offsets = mappedCsrOffsets.data;
+                    cc->borrowedCutAdj.arcs = mappedCsrArcs.data;
+                    cc->borrowedCutAdj.offsetCount = mappedCsrOffsets.size;
+                    cc->borrowedCutAdj.arcCount = mappedCsrArcs.size;
+                    cc->borrowedCutAdj.graphNodeBegin = rec.node_begin;
+                    cc->borrowedCutAdj.graphNodeEnd = rec.node_end;
+                }
+                else
+                {
+                    std::uint64_t totalAdj = 0;
+                    for (std::uint32_t local = 0; local < nodeCount; ++local)
+                    {
+                        totalAdj += cc->cutAdjOffsets[static_cast<std::size_t>(local) + 1u];
+                        if (totalAdj > std::numeric_limits<std::uint32_t>::max())
+                            return false;
+                        cc->cutAdjOffsets[static_cast<std::size_t>(local) + 1u] =
+                            static_cast<std::uint32_t>(totalAdj);
+                    }
+                    cc->cutAdj.assign(static_cast<std::size_t>(totalAdj), {});
+                    std::vector<std::uint32_t> cutAdjWrite = cc->cutAdjOffsets;
+
+                    for (std::uint32_t localEdge = 0; localEdge < edgeCount; ++localEdge)
+                    {
+                        std::uint32_t graphEdgeId = spqr_index::invalid_id;
+                        if (!graphEdgeIdAt(rec, localEdge, graphEdgeId))
+                            return false;
+                        spqr_index::GraphEdgeRecord ge{};
+                        if (!directIndexedGraphEdge(index, graphEdgeId, ge))
+                            return false;
+                        spqr_compat::node uC;
+                        spqr_compat::node vC;
+                        if (!directIndexedLocalInComponent(
+                                graphNodeToComponent, graphNodeToLocal,
+                                work.nodesIdentity, rec, ge.src, cid, uC) ||
+                            !directIndexedLocalInComponent(
+                                graphNodeToComponent, graphNodeToLocal,
+                                work.nodesIdentity, rec, ge.dst, cid, vC))
+                            return false;
+
+                        const auto types = directIndexedGraphEdgeTypes(graphEdgeId);
+                        auto addCutAdj = [&](spqr_compat::node from,
+                                             spqr_compat::node to,
+                                             EdgePartType outType,
+                                             EdgePartType inType) {
+                            const std::uint32_t pos = cutAdjWrite[from.idx]++;
+                            cc->cutAdj[pos] = {
+                                to.idx,
+                                endpoint_visit_bit(outType),
+                                endpoint_visit_bit(inType)};
+                        };
+                        addCutAdj(uC, vC, types.first, types.second);
+                        addCutAdj(vC, uC, types.second, types.first);
+                    }
+                }
+
+                if (!borrowTopologyNodeMetadata)
+                {
+                    for (spqr_compat::node v : cc->Gcc->nodes)
+                    {
+                        cc->isTip[v] =
+                            cc->degPlus[v] == 0 || cc->degMinus[v] == 0;
+                    }
+                }
+                cc->directIndexedMetadataReady = true;
+                builtComponents[cid] = std::move(cc);
+            }
+
+            auto sharedGraphNodeToLocal = work.nodesIdentity
+                ? std::shared_ptr<const std::vector<std::uint32_t>>()
+                : std::make_shared<const std::vector<std::uint32_t>>(graphNodeToLocal);
+
+            const std::uint32_t blockCount = useSnarlReadyStructural
+                ? graph_index::require_spqr_count_size(
+                      index.snarl_ready_blocks.size(),
+                      "direct indexed snarl-ready block count")
+                : directBlocks.block_count();
+            std::vector<std::uint8_t> blockIncidenceCount(graphNodeCount, 0u);
+            std::vector<BlockPrep> preps;
+            preps.reserve(blockCount);
+
+            for (std::uint32_t bi = 0; bi < blockCount; ++bi)
+            {
+                const bool readyBlock = useSnarlReadyStructural;
+                std::uint32_t rawBlockIndex = bi;
+                std::uint32_t nodeBegin = 0;
+                std::uint32_t nodeEnd = 0;
+                std::uint32_t edgeBegin = 0;
+                std::uint32_t edgeEnd = 0;
+                const std::vector<std::uint32_t> *blockNodes = &index.block_nodes;
+                const bool mappedRawBlock = !readyBlock && directBlocks.mapped();
+                if (readyBlock)
+                {
+                    const auto &ready = index.snarl_ready_blocks[bi];
+                    rawBlockIndex = ready.block;
+                    nodeBegin = ready.node_begin;
+                    nodeEnd = ready.node_end;
+                    edgeBegin = ready.input_edge_begin;
+                    edgeEnd = ready.input_edge_end;
+                    blockNodes = &index.snarl_ready_block_nodes;
+                    if (rawBlockIndex >= index.block_count() ||
+                        nodeBegin > nodeEnd || nodeEnd > blockNodes->size() ||
+                        edgeBegin > edgeEnd ||
+                        edgeEnd > index.snarl_ready_block_input_edges.size())
+                        return false;
+                }
+                else
+                {
+                    const auto block = directBlocks.block_at(bi);
+                    nodeBegin = block.node_begin;
+                    nodeEnd = block.node_end;
+                    if (nodeBegin > nodeEnd || nodeEnd > directBlocks.block_nodes_size())
+                        return false;
+                    edgeBegin = block.real_edge_begin;
+                    edgeEnd = block.real_edge_end;
+                    if (edgeBegin > edgeEnd || edgeEnd > directBlocks.block_input_edges_size())
+                        return false;
+                }
+                if (nodeBegin == nodeEnd)
+                    continue;
+                std::uint32_t cid = readyBlock
+                    ? index.snarl_ready_blocks[bi].component
+                    : spqr_index::invalid_id;
+                for (std::uint32_t p = nodeBegin; p < nodeEnd; ++p)
+                {
+                    const std::uint32_t graphNode = mappedRawBlock
+                        ? directBlocks.block_node_at(p)
+                        : (*blockNodes)[p];
+                    if (graphNode >= graphNodeCount ||
+                        graphNodeToComponent[graphNode] == spqr_index::invalid_id)
+                        return false;
+                    if (!readyBlock)
+                    {
+                        if (cid == spqr_index::invalid_id)
+                            cid = graphNodeToComponent[graphNode];
+                        else if (cid != graphNodeToComponent[graphNode])
+                            return false;
+                    }
+                    else if (cid != graphNodeToComponent[graphNode])
+                    {
+                        return false;
+                    }
+                    if (blockIncidenceCount[graphNode] !=
+                        std::numeric_limits<std::uint8_t>::max())
+                        ++blockIncidenceCount[graphNode];
+                }
+                if (cid == spqr_index::invalid_id || cid >= componentCount)
+                    return false;
+
+                BlockPrep prep(builtComponents[cid].get(),
+                               spqr_compat::node{rawBlockIndex},
+                               cid);
+                prep.directIndexedBlock = true;
+                prep.directSnarlReadyBlock = readyBlock;
+                prep.directIndexBlock = rawBlockIndex;
+                prep.directReadyBlock = readyBlock ? bi : spqr_index::invalid_id;
+                prep.directComponentNodeBegin = (*work.records)[cid].node_begin;
+                prep.directComponentNodeEnd = (*work.records)[cid].node_end;
+                prep.directGraphNodeToLocal = sharedGraphNodeToLocal;
+                preps.emplace_back(std::move(prep));
+            }
+
+            if (borrowTopologyNodeMetadata)
+            {
+                // Already filled from the topology node data
+            }
+            else if (!index.snarl_ready_nodes.empty())
+            {
+                for (const auto &rec : index.snarl_ready_nodes)
+                {
+                    if (rec.node >= graphNodeToComponent.size())
+                        return false;
+                    const std::uint32_t cid = graphNodeToComponent[rec.node];
+                    if (cid == spqr_index::invalid_id || cid >= componentCount)
+                        return false;
+                    std::uint32_t local = spqr_index::invalid_id;
+                    if (!directIndexedComponentLocal(
+                            graphNodeToComponent, graphNodeToLocal,
+                            work.nodesIdentity, (*work.records)[cid],
+                            rec.node, cid, local))
+                        return false;
+                    auto &cc = *builtComponents[cid];
+                    const spqr_compat::node vC{local};
+                    cc.isTip[vC] =
+                        (rec.flags & spqr_index::snarl_ready_tip_flag) != 0u;
+                    cc.isCutNode[vC] =
+                        (rec.flags & spqr_index::snarl_ready_cut_flag) != 0u;
+                    cc.isGoodCutNode[vC] =
+                        (rec.flags & spqr_index::snarl_ready_good_cut_flag) != 0u;
+                    if (rec.bad_cut_count >
+                        static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
+                        return false;
+                    cc.badCutCount[vC] = static_cast<int>(rec.bad_cut_count);
+                    cc.lastBad[vC] =
+                        (rec.flags & spqr_index::snarl_ready_last_bad_valid_flag) != 0u
+                            ? spqr_compat::node{rec.last_bad_block}
+                            : spqr_compat::node{nullptr};
+                }
+            }
+            else
+            {
+                for (std::uint32_t graphNode = 0; graphNode < graphNodeCount; ++graphNode)
+                {
+                    if (blockIncidenceCount[graphNode] <= 1u)
+                        continue;
+                    const std::uint32_t cid = graphNodeToComponent[graphNode];
+                    if (cid == spqr_index::invalid_id || cid >= componentCount)
+                        return false;
+                    std::uint32_t local = spqr_index::invalid_id;
+                    if (!directIndexedComponentLocal(
+                            graphNodeToComponent, graphNodeToLocal,
+                            work.nodesIdentity, (*work.records)[cid],
+                            graphNode, cid, local))
+                        return false;
+                    const spqr_compat::node vC{local};
+                    auto &cc = *builtComponents[cid];
+                    cc.isCutNode[vC] = true;
+                    cc.isGoodCutNode[vC] = true;
+                }
+
+                std::vector<std::uint8_t> blockNodeFlags;
+                for (const BlockPrep &prep : preps)
+                {
+                    std::uint32_t nodeBegin = 0;
+                    std::uint32_t nodeEnd = 0;
+                    std::uint32_t edgeBegin = 0;
+                    std::uint32_t edgeEnd = 0;
+                    const std::vector<std::uint32_t> *blockNodes = &index.block_nodes;
+                    const std::vector<std::uint32_t> *blockInputEdges = &index.block_input_edges;
+                    const std::vector<spqr_index::GraphEdgeRecord> *blockInputEndpoints =
+                        &index.block_input_edge_local_endpoints;
+                    const bool mappedRawBlock = !prep.directSnarlReadyBlock && directBlocks.mapped();
+                    if (prep.directSnarlReadyBlock)
+                    {
+                        if (prep.directReadyBlock >= index.snarl_ready_blocks.size())
+                            return false;
+                        const auto &ready = index.snarl_ready_blocks[prep.directReadyBlock];
+                        nodeBegin = ready.node_begin;
+                        nodeEnd = ready.node_end;
+                        edgeBegin = ready.input_edge_begin;
+                        edgeEnd = ready.input_edge_end;
+                        blockNodes = &index.snarl_ready_block_nodes;
+                        blockInputEdges = &index.snarl_ready_block_input_edges;
+                        blockInputEndpoints =
+                            &index.snarl_ready_block_input_edge_local_endpoints;
+                    }
+                    else
+                    {
+                        const auto block = directBlocks.block_at(prep.directIndexBlock);
+                        nodeBegin = block.node_begin;
+                        nodeEnd = block.node_end;
+                        edgeBegin = block.real_edge_begin;
+                        edgeEnd = block.real_edge_end;
+                    }
+                    const std::uint32_t nBlock = nodeEnd - nodeBegin;
+                    blockNodeFlags.assign(nBlock, 0u);
+                    for (std::uint32_t p = edgeBegin; p < edgeEnd; ++p)
+                    {
+                        if ((!mappedRawBlock && (p >= blockInputEdges->size() ||
+                             p >= blockInputEndpoints->size())) ||
+                            (mappedRawBlock && (p >= directBlocks.block_input_edges_size() ||
+                             p >= directBlocks.block_input_endpoints_size())))
+                            return false;
+                        const std::uint32_t graphEdgeId = mappedRawBlock
+                            ? directBlocks.block_input_edge_at(p)
+                            : (*blockInputEdges)[p];
+                        const auto endpoints = mappedRawBlock
+                            ? directBlocks.block_input_endpoint_at(p)
+                            : (*blockInputEndpoints)[p];
+                        if (endpoints.src >= nBlock || endpoints.dst >= nBlock)
+                            return false;
+                        spqr_index::GraphEdgeRecord ge{};
+                        if (!directIndexedGraphEdge(index, graphEdgeId, ge))
+                            return false;
+                        const std::uint32_t srcName = mappedRawBlock
+                            ? directBlocks.block_node_at(nodeBegin + endpoints.src)
+                            : (*blockNodes)[nodeBegin + endpoints.src];
+                        const std::uint32_t dstName = mappedRawBlock
+                            ? directBlocks.block_node_at(nodeBegin + endpoints.dst)
+                            : (*blockNodes)[nodeBegin + endpoints.dst];
+                        std::uint32_t srcLocal = endpoints.src;
+                        std::uint32_t dstLocal = endpoints.dst;
+                        auto types = directIndexedGraphEdgeTypes(graphEdgeId);
+                        if (ge.src == dstName && ge.dst == srcName)
+                        {
+                            srcLocal = endpoints.dst;
+                            dstLocal = endpoints.src;
+                            std::swap(types.first, types.second);
+                        }
+                        else if (ge.src != srcName || ge.dst != dstName)
+                        {
+                            return false;
+                        }
+                        blockNodeFlags[srcLocal] |= endpoint_visit_bit(types.first);
+                        blockNodeFlags[dstLocal] |= endpoint_visit_bit(types.second);
+                    }
+
+                    CcData &cc = *prep.cc;
+                    for (std::uint32_t local = 0; local < nBlock; ++local)
+                    {
+                        if ((blockNodeFlags[local] & 3u) != 3u)
+                            continue;
+                        const std::uint32_t graphNode = mappedRawBlock
+                            ? directBlocks.block_node_at(nodeBegin + local)
+                            : (*blockNodes)[nodeBegin + local];
+                        spqr_compat::node vC;
+                        if (!directIndexedLocalInComponent(
+                                graphNodeToComponent, graphNodeToLocal,
+                                work.nodesIdentity, (*work.records)[prep.ccIndex],
+                                graphNode, static_cast<std::uint32_t>(prep.ccIndex), vC))
+                            return false;
+                        if (!cc.isCutNode[vC])
+                            continue;
+                        cc.isGoodCutNode[vC] = false;
+                        cc.lastBad[vC] = prep.bNode;
+                        cc.badCutCount[vC]++;
+                    }
+                }
+            }
+
+            components.swap(builtComponents);
+            blockPreps.swap(preps);
+            for (const auto &prep : blockPreps)
+            {
+                if (prep.ccIndex < ccBlocksRemaining.size())
+                    ccBlocksRemaining[prep.ccIndex].fetch_add(
+                        1, std::memory_order_relaxed);
+            }
+            std::cerr << "[spqri-direct] prepared " << blockPreps.size()
+                      << " snarl blocks directly from indexed block records\n";
+            return true;
+        }
 
         struct ThreadComponentArgs
         {
@@ -18666,7 +22187,36 @@ namespace solver
                         (*components)[cid]->degPlus.init(*(*components)[cid]->Gcc, 0);
                         (*components)[cid]->degMinus.init(*(*components)[cid]->Gcc, 0);
 
-                        auto& G = ctx().G;
+                        auto& Cctx = ctx();
+                        auto& G = Cctx.G;
+                        const bool useDirectIndexEdges =
+                            work->directIndexed &&
+                            !Cctx.directSpqrInputGraphEdgesMaterialized &&
+                            work->directIndex != nullptr;
+                        auto graphEdgeSource = [&](edge e) -> node {
+                            if (useDirectIndexEdges) {
+                                if (static_cast<std::uint64_t>(e.idx) >=
+                                    work->directIndex->graph_edge_record_count()) {
+                                    throw std::runtime_error(
+                                        "direct SPQRI component edge source is out of range");
+                                }
+                                return node{work->directIndex->graph_edge_record_at(
+                                    static_cast<std::uint64_t>(e.idx)).src};
+                            }
+                            return G.source(e);
+                        };
+                        auto graphEdgeTarget = [&](edge e) -> node {
+                            if (useDirectIndexEdges) {
+                                if (static_cast<std::uint64_t>(e.idx) >=
+                                    work->directIndex->graph_edge_record_count()) {
+                                    throw std::runtime_error(
+                                        "direct SPQRI component edge target is out of range");
+                                }
+                                return node{work->directIndex->graph_edge_record_at(
+                                    static_cast<std::uint64_t>(e.idx)).dst};
+                            }
+                            return G.target(e);
+                        };
                         std::vector<uint32_t> cutAdjWrite;
 
                         auto prepareCutAdj = [&](auto &&forEachMappedEdge) {
@@ -18706,6 +22256,22 @@ namespace solver
                         };
 
                         auto addCcEdge = [&](edge e, node uC, node vC) {
+                            const std::uint32_t localNodeCount =
+                                (*components)[cid]->Gcc->numberOfNodes();
+                            if (uC.idx >= localNodeCount || vC.idx >= localNodeCount) {
+                                std::ostringstream msg;
+                                msg << "component edge endpoint escaped local graph"
+                                    << " cid=" << cid
+                                    << " edge=" << e.idx
+                                    << " local_nodes=" << localNodeCount
+                                    << " uC=" << uC.idx
+                                    << " vC=" << vC.idx
+                                    << " directIndexed=" << work->directIndexed
+                                    << " useDirectIndexEdges=" << useDirectIndexEdges
+                                    << " nodesIdentity=" << work->nodesIdentity
+                                    << " edgesIdentity=" << work->edgesIdentity;
+                                throw std::runtime_error(msg.str());
+                            }
                             auto eC = (*components)[cid]->Gcc->newEdge(uC, vC);
                             (*components)[cid]->edgeToOrig[eC] = e;
 
@@ -18748,14 +22314,14 @@ namespace solver
                         auto addMappedEdges = [&](auto &&nodeInComponent) {
                             prepareCutAdj([&](auto &&visit) {
                                 work->forEachEdge(cid, [&](edge e) {
-                                    visit(nodeInComponent(G.source(e)),
-                                          nodeInComponent(G.target(e)));
+                                    visit(nodeInComponent(graphEdgeSource(e)),
+                                          nodeInComponent(graphEdgeTarget(e)));
                                 });
                             });
                             work->forEachEdge(cid, [&](edge e) {
                                 addCcEdge(e,
-                                          nodeInComponent(G.source(e)),
-                                          nodeInComponent(G.target(e)));
+                                          nodeInComponent(graphEdgeSource(e)),
+                                          nodeInComponent(graphEdgeTarget(e)));
                             });
                         };
 
@@ -18773,7 +22339,8 @@ namespace solver
 
                             addMappedEdges(orig_to_cc);
                         }
-                        else if (work->nodeCount(cid) >= 1000000)
+                        else if (work->nodeCount(cid) >= 1000000 &&
+                                 ((ctx().spCompressMode != Context::SpCompressMode::MacroDirect)))
                         {
                             spqr_compat::NodeArray<node> orig_to_cc(G, nullptr);
 
@@ -18964,12 +22531,19 @@ namespace solver
                     }
                     else
                     {
-                    findTips(*cc);
-                    if (cc->bc->numberOfCComps() > 0)
-                    {
-                        processCutNodes(*cc);
-                    }
-                    findCutSnarl(*cc);
+                        if (cc->directIndexedMetadataReady)
+                        {
+                            findCutSnarl(*cc);
+                        }
+                        else
+                        {
+                            findTips(*cc);
+                            if (cc->bc && cc->bc->numberOfCComps() > 0)
+                            {
+                                processCutNodes(*cc);
+                            }
+                            findCutSnarl(*cc);
+                        }
                     }
 
                     ++processed;
@@ -18993,6 +22567,1055 @@ namespace solver
 
             std::cout << "Thread " << tid << " built " << processed << " components (cuts tips)" << std::endl;
             return nullptr;
+        }
+
+        namespace
+        {
+            struct PartitionedSpqrViewBridgeRuntime
+            {
+                bool initialized = false;
+                bool requested = false;
+                std::uint64_t shard = 0;
+                std::shared_ptr<spqr_partition_index::MappedPartitionViews> views;
+                std::optional<spqr_partition_index::MappedPartitionViews::ShardViews> shard_views;
+            };
+
+            std::mutex& partitionedSpqrViewBridgeMutex()
+            {
+                static std::mutex mutex;
+                return mutex;
+            }
+
+            PartitionedSpqrViewBridgeRuntime& partitionedSpqrViewBridgeRuntime()
+            {
+                static PartitionedSpqrViewBridgeRuntime runtime;
+                return runtime;
+            }
+
+            bool parsePartitionedSpqrViewShard(const char* text,
+                                               std::uint64_t& out)
+            {
+                if (text == nullptr || *text == '\0') return false;
+                const char* end = text + std::strlen(text);
+                const auto parsed = std::from_chars(text, end, out);
+                return parsed.ec == std::errc() && parsed.ptr == end;
+            }
+
+            PartitionedSpqrViewBridgeRuntime& requirePartitionedSpqrViewBridge()
+            {
+                auto& runtime = partitionedSpqrViewBridgeRuntime();
+                std::lock_guard<std::mutex> lock(partitionedSpqrViewBridgeMutex());
+
+                const bool disabled =
+                    std::getenv("BF_DISABLE_MMAP_SPQRVIEW_SOLVER") != nullptr;
+                const char* bundle = std::getenv("BF_PARTITIONED_SPQRVIEW_BUNDLE");
+                const char* shard_text = std::getenv("BF_PARTITIONED_SPQRVIEW_SHARD");
+                const bool has_request = !disabled &&
+                    bundle != nullptr && *bundle != '\0' &&
+                    shard_text != nullptr && *shard_text != '\0';
+
+                std::uint64_t requested_shard = 0;
+                if (has_request &&
+                    !parsePartitionedSpqrViewShard(shard_text, requested_shard)) {
+                    throw std::runtime_error(
+                        "invalid BF_PARTITIONED_SPQRVIEW_SHARD for mmap SPQRVIEW solver bridge");
+                }
+
+                const auto clear_runtime = [&](bool release_reader = true) {
+                    runtime.shard_views.reset();
+                    if (release_reader) runtime.views.reset();
+                    runtime.shard = 0;
+                    runtime.requested = false;
+                    runtime.initialized = false;
+                };
+
+                if (runtime.initialized) {
+                    if (!has_request) {
+                        if (!runtime.requested) return runtime;
+                        clear_runtime();
+                    } else if (runtime.requested && runtime.views &&
+                               runtime.views->index().path() == bundle) {
+                        if (runtime.shard == requested_shard) return runtime;
+                        // Moving to the next index part only resets that part's data.
+                        // The mapped file and its tables stay
+                        clear_runtime(false);
+                    } else {
+                        clear_runtime();
+                    }
+                }
+
+                runtime.initialized = !has_request;
+                if (!has_request) {
+                    return runtime;
+                }
+                runtime.requested = true;
+                runtime.shard = requested_shard;
+                runtime.shard_views.reset();
+                if (!runtime.views || runtime.views->index().path() != bundle) {
+                    runtime.views = std::make_shared<spqr_partition_index::MappedPartitionViews>(bundle);
+                }
+                if (runtime.shard >= runtime.views->shard_count()) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge shard id is outside the partitioned .spqri");
+                }
+                auto shard_views = runtime.views->try_bind_shard(runtime.shard);
+                if (!shard_views) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge could not bind TOPOLOGY/SPQRVIEW for shard");
+                }
+                runtime.shard_views.emplace(std::move(*shard_views));
+                runtime.initialized = true;
+                return runtime;
+            }
+
+            std::uint32_t requireU32MappedCount(std::uint64_t value,
+                                                const char* what)
+            {
+                if (value > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::runtime_error(std::string("mmap SPQRVIEW bridge count exceeds u32: ") + what);
+                }
+                return static_cast<std::uint32_t>(value);
+            }
+
+            template<class T>
+            const T* requireMappedColumnData(
+                spqr_partition_index::spqr_view::MappedColumn<T> column,
+                const char* what)
+            {
+                if (column.size != 0 && column.data == nullptr) {
+                    throw std::runtime_error(std::string("mmap SPQRVIEW bridge column is null: ") + what);
+                }
+                return column.data;
+            }
+
+            enum class MappedPartitionedBlockSpqrResult {
+                NotAvailable,
+                StaticTree,
+                DirectMacroTree
+            };
+
+            void releaseValidatedMappedDirectEndpointArrays(
+                BlockData& blk,
+                std::uint32_t directIndexBlock)
+            {
+                if (std::getenv("BF_ENABLE_MMAP_DIRECT_ENDPOINT_RELEASE") == nullptr ||
+                    !blk.flatEdges || blk.flatEdgeSrc.empty() || blk.flatEdgeDst.empty()) {
+                    return;
+                }
+                const std::uint64_t edge_count = static_cast<std::uint64_t>(blockEdgeCount(blk));
+                if (edge_count >
+                    std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(2u)) {
+                    return;
+                }
+                const std::uint64_t needed_endpoints = edge_count * static_cast<std::uint64_t>(2u);
+                const SpCompressTreeView& view = blk.macroTreeView;
+                if (view.input_endpoints_ptr == nullptr ||
+                    view.input_endpoints_len < needed_endpoints ||
+                    blk.flatEdgeSrc.size() != edge_count ||
+                    blk.flatEdgeDst.size() != edge_count) {
+                    return;
+                }
+
+                for (std::uint64_t edge_id = 0; edge_id < edge_count; ++edge_id) {
+                    const std::uint32_t mapped_src = view.input_endpoints_ptr[2u * edge_id];
+                    const std::uint32_t mapped_dst = view.input_endpoints_ptr[2u * edge_id + 1u];
+                    if (blk.flatEdgeSrc[static_cast<std::size_t>(edge_id)] != mapped_src ||
+                        blk.flatEdgeDst[static_cast<std::size_t>(edge_id)] != mapped_dst) {
+
+                        return;
+                    }
+                }
+
+                std::vector<std::uint32_t>().swap(blk.flatEdgeSrc);
+                std::vector<std::uint32_t>().swap(blk.flatEdgeDst);
+            }
+
+            MappedPartitionedBlockSpqrResult tryBuildBlockSpqrFromMappedPartitionedView(
+                BlockData& blk,
+                const BlockPrep& prep)
+            {
+                auto& C = ctx();
+                const bool wantsStaticTree = C.spCompressMode == Context::SpCompressMode::Off;
+                bool mappedDirectMacroTreeDisabled =
+                    std::getenv("BF_DISABLE_MAPPED_DIRECT_MACRO_TREE") != nullptr;
+                if (!requiresMappedPersistedSpqr() &&
+                    C.spCompressMode == Context::SpCompressMode::On &&
+                    static_cast<std::uint64_t>(blockEdgeCount(blk)) < static_cast<std::uint64_t>(65536u)) {
+                    mappedDirectMacroTreeDisabled = true;
+                }
+                if (const char* below = std::getenv("BF_EXPERIMENTAL_DISABLE_MAPPED_DIRECT_MACRO_BELOW_EDGES")) {
+                    char* end = nullptr;
+                    const unsigned long long threshold = std::strtoull(below, &end, 10);
+                    if (end != below && threshold != 0 &&
+                        static_cast<unsigned long long>(blockEdgeCount(blk)) < threshold) {
+                        mappedDirectMacroTreeDisabled = true;
+                    }
+                }
+                const bool wantsDirectMacroTree =
+                    !mappedDirectMacroTreeDisabled &&
+                    (C.spCompressMode == Context::SpCompressMode::On ||
+                     C.spCompressMode == Context::SpCompressMode::MacroDirect);
+                if (!wantsStaticTree && !wantsDirectMacroTree) return MappedPartitionedBlockSpqrResult::NotAvailable;
+
+                auto& runtime = requirePartitionedSpqrViewBridge();
+                if (!runtime.requested) return MappedPartitionedBlockSpqrResult::NotAvailable;
+                if (!runtime.shard_views) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge was requested but no shard view is bound");
+                }
+                if (!prep.directIndexedBlock ||
+                    prep.directIndexBlock == spqr_index::invalid_id) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge requires a direct indexed block");
+                }
+                auto block = runtime.shard_views->spqr.find_block(prep.directIndexBlock);
+                if (!block.valid()) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge did not find the requested block");
+                }
+                if (block.empty()) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge found an empty SPQR tree for a solvable block");
+                }
+                if (block.input_edge_count() != blockEdgeCount(blk)) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge input-edge count disagrees with BlockData");
+                }
+
+                if (wantsDirectMacroTree) {
+                    auto mapped_snapshot_owner = std::make_unique<
+                        spqr_partition_index::spqr_view::MappedSpReductionSnapshot>();
+                    auto& mapped_snapshot = *mapped_snapshot_owner;
+                    spqr_partition_index::spqr_view::SpReductionInputCatalogView
+                        input_catalog;
+                    if (block.uses_external_input_endpoints() ||
+                        block.uses_external_input_edge_ids()) {
+                        const auto topology_blocks =
+                            runtime.shard_views->topology.blocks();
+                        if (prep.directIndexBlock >= topology_blocks.size) {
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW external input catalogue block is missing");
+                        }
+                        const auto& topology_block =
+                            topology_blocks.at(prep.directIndexBlock);
+                        if (topology_block.block != prep.directIndexBlock) {
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW external input catalogue is not ordinal");
+                        }
+                        const auto topology_endpoints =
+                            runtime.shard_views->topology.block_input_endpoints();
+                        const auto topology_ids =
+                            runtime.shard_views->topology.block_input_edge_ids();
+                        const std::uint64_t count =
+                            topology_block.input_edge_end -
+                            topology_block.input_edge_begin;
+                        if (topology_block.input_edge_begin >
+                                topology_block.input_edge_end ||
+                            topology_block.input_edge_end >
+                                topology_endpoints.size ||
+                            topology_block.input_edge_end > topology_ids.size) {
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW external input catalogue range is invalid");
+                        }
+                        static_assert(sizeof(
+                            spqr_partition_index::topology_view::TopologyEndpointRecord) ==
+                            2u * sizeof(std::uint32_t));
+                        input_catalog.endpoints = reinterpret_cast<const std::uint32_t*>(
+                            topology_endpoints.data +
+                            topology_block.input_edge_begin);
+                        input_catalog.endpoints_len = 2u * count;
+                        input_catalog.edge_ids = topology_ids.data +
+                            topology_block.input_edge_begin;
+                        input_catalog.edge_ids_len = count;
+                    }
+                    std::string bind_error;
+                    const bool has_sp_reduction_snapshot =
+                        spqr_partition_index::spqr_view::has_mapped_sp_reduction_snapshot(block);
+                    if (has_sp_reduction_snapshot &&
+                        !spqr_partition_index::spqr_view::bind_mapped_sp_reduction_snapshot(
+                            block, input_catalog, mapped_snapshot, &bind_error)) {
+                        throw std::runtime_error(
+                            std::string("mmap SPQRVIEW solver bridge cannot bind SP-reduction snapshot: ") +
+                            bind_error);
+                    }
+                    if (!has_sp_reduction_snapshot) {
+
+                    } else {
+                    if (mapped_snapshot.tree.stats.input_nodes != blockNodeCount(blk) ||
+                        mapped_snapshot.tree.stats.input_edges != blockEdgeCount(blk)) {
+                        throw std::runtime_error(
+                            "mmap SPQRVIEW solver bridge SP-reduction stats disagree with BlockData");
+                    }
+                    if (std::getenv("BF_USE_MAPPED_SP_REDUCTION_SNAPSHOT_HANDLE") != nullptr) {
+                        SpCompressHandle *raw_handle =
+                            sp_compress_from_snapshot_ffi(&mapped_snapshot.snapshot);
+                        if (!raw_handle || sp_compress_success(raw_handle) == 0) {
+                            if (raw_handle) sp_compress_free(raw_handle);
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW solver bridge failed to instantiate SP-reduction snapshot handle");
+                        }
+                        blk.spCompressHandle.reset(raw_handle);
+                        blk.directMacroTreeView = false;
+                        blk.macroTreeView = sp_compress_get_tree(raw_handle);
+                        blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
+                        blk.coreNodeInv = sp_compress_core_node_inv(raw_handle,
+                                                                    &blk.coreNodeInvLen);
+                        blk.directCoreLen = 0;
+                        blk.directCoreRoot = 0;
+                        blk.directCoreTypes = nullptr;
+                        blk.directCoreParents = nullptr;
+                        blk.directCoreChildrenOffsets = nullptr;
+                        blk.directCoreChildren = nullptr;
+                        blk.directCoreSkelOffsets = nullptr;
+                        blk.directCoreSkelEdges = nullptr;
+                        blk.directCoreMapOffsets = nullptr;
+                        blk.directCoreMapping = nullptr;
+                        blk.directCoreSkeletonNumNodes = nullptr;
+                        return MappedPartitionedBlockSpqrResult::DirectMacroTree;
+                    }
+
+                    blk.spCompressHandle.reset();
+                    blk.directMacroTreeView = true;
+                    blk.macroTreeView = mapped_snapshot.tree;
+                    blk.coreSpqrTree = nullptr;
+                    // The stored table maps block nodes to reduced block nodes, but the solver wants the reverse.
+                    // So give the solver core_nodes and keep the stored table only for checks
+                    if (mapped_snapshot.tree.core_nodes_len >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                        throw std::runtime_error(
+                            "mmap SPQRVIEW solver bridge core-node count exceeds u32");
+                    }
+                    blk.coreNodeInv = mapped_snapshot.tree.core_nodes_ptr;
+                    blk.coreNodeInvLen = static_cast<std::uint32_t>(
+                        mapped_snapshot.tree.core_nodes_len);
+                    blk.directCoreLen = 0;
+                    blk.directCoreRoot = 0;
+                    blk.directCoreTypes = nullptr;
+                    blk.directCoreParents = nullptr;
+                    blk.directCoreChildrenOffsets = nullptr;
+                    blk.directCoreChildren = nullptr;
+                    blk.directCoreSkelOffsets = nullptr;
+                    blk.directCoreSkelEdges = nullptr;
+                    blk.directCoreMapOffsets = nullptr;
+                    blk.directCoreMapping = nullptr;
+                    blk.directCoreSkeletonNumNodes = nullptr;
+                    if (mapped_snapshot.has_core_spqr) {
+                        blk.directCoreLen = mapped_snapshot.core_spqr.node_count;
+                        blk.directCoreRoot = mapped_snapshot.core_spqr.root;
+                        blk.directCoreTypes = mapped_snapshot.core_spqr.node_types_ptr;
+                        blk.directCoreParents = mapped_snapshot.core_spqr.node_parents_ptr;
+                        blk.directCoreChildrenOffsets = mapped_snapshot.core_spqr.children_offsets_ptr;
+                        blk.directCoreChildren = mapped_snapshot.core_spqr.children_ptr;
+                        blk.directCoreSkelOffsets = mapped_snapshot.core_spqr.skeleton_offsets_ptr;
+                        blk.directCoreSkelEdges = mapped_snapshot.core_spqr.skeleton_edges_ptr;
+                        blk.directCoreMapOffsets = mapped_snapshot.core_spqr.node_mapping_offsets_ptr;
+                        blk.directCoreMapping = mapped_snapshot.core_spqr.node_mapping_ptr;
+                        blk.directCoreSkeletonNumNodes = mapped_snapshot.core_spqr.skeleton_num_nodes_ptr;
+                    }
+                    const bool fullySpReducible =
+                        blk.macroTreeView.stats.fully_sp_reducible != 0;
+                    const bool macroOnlyCore =
+                        blk.macroTreeView.macros_len != 0 &&
+                        (fullySpReducible || blk.macroTreeView.core_edges_len == 0);
+                    const bool directCoreAvailable =
+                        blk.directCoreLen != 0 && blk.coreNodeInv && blk.coreNodeInvLen != 0 &&
+                        (blk.macroTreeView.core_edges_len == 0 ||
+                         blk.macroTreeView.core_edges_ptr != nullptr);
+                    std::string directCoreRejectReason;
+                    auto rejectDirectCore = [&](const char* reason) -> bool {
+                        directCoreRejectReason = reason ? reason : "unknown";
+                        return false;
+                    };
+                    auto mappedDirectCoreLooksUsable = [&]() -> bool {
+                        if (!directCoreAvailable || !mapped_snapshot.has_core_spqr) return rejectDirectCore("missing_direct_core_or_snapshot");
+                        const auto& core = mapped_snapshot.core_spqr;
+                        const std::uint32_t node_count = core.node_count;
+                        if (node_count == 0 || core.root >= node_count) return rejectDirectCore("bad_core_root_or_empty");
+                        if (!core.node_types_ptr || !core.node_parents_ptr ||
+                            !core.children_offsets_ptr || !core.skeleton_offsets_ptr ||
+                            !core.node_mapping_offsets_ptr || !core.skeleton_num_nodes_ptr) {
+                            return rejectDirectCore("missing_core_arrays");
+                        }
+                        if (core.children_offsets_len != node_count + 1u ||
+                            core.skeleton_offsets_len != node_count + 1u ||
+                            core.node_mapping_offsets_len != node_count + 1u ||
+                            core.skeleton_num_nodes_len != node_count) {
+                            return rejectDirectCore("bad_core_array_lengths");
+                        }
+                        // Don't check every element here. The file reader already checked them
+                        return true;
+                    };
+                    const bool directCoreUsable = directCoreAvailable && mappedDirectCoreLooksUsable();
+                    if (macroOnlyCore || directCoreUsable) {
+                        // Same edge order as the topology data, so the temporary endpoint arrays can be freed
+                        releaseValidatedMappedDirectEndpointArrays(
+                            blk, prep.directIndexBlock);
+                        // Move the pointer, not the snapshot, because the snapshot points into itself
+                        // Columns from file format versions 1 to 3 are still read from the mapped file
+                        blk.mappedSpReductionSnapshot = std::move(mapped_snapshot_owner);
+                        return MappedPartitionedBlockSpqrResult::DirectMacroTree;
+                    }
+
+                    blk.directMacroTreeView = false;
+                    blk.macroTreeView = SpCompressTreeView{};
+                    blk.coreSpqrTree = nullptr;
+                    blk.coreNodeInv = nullptr;
+                    blk.coreNodeInvLen = 0;
+                    blk.directCoreLen = 0;
+                    blk.directCoreRoot = 0;
+                    blk.directCoreTypes = nullptr;
+                    blk.directCoreParents = nullptr;
+                    blk.directCoreChildrenOffsets = nullptr;
+                    blk.directCoreChildren = nullptr;
+                    blk.directCoreSkelOffsets = nullptr;
+                    blk.directCoreSkelEdges = nullptr;
+                    blk.directCoreMapOffsets = nullptr;
+                    blk.directCoreMapping = nullptr;
+                    blk.directCoreSkeletonNumNodes = nullptr;
+                    }
+                }
+
+                const bool canUseMappedStaticTreeWithoutGraph =
+                    blk.flatEdges && blk.borrowedMappedFlat.available();
+                if (!blk.Gblk && blk.flatEdges && !canUseMappedStaticTreeWithoutGraph) {
+                    materializeFlatEdges(blk);
+                }
+                if (!blk.Gblk && !canUseMappedStaticTreeWithoutGraph) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge static fallback requires block endpoints");
+                }
+
+                auto node_types = block.node_types();
+                auto node_parents = block.node_parents();
+                auto child_offsets = block.child_offsets();
+                auto children = block.children();
+                auto skeleton_offsets = block.skeleton_offsets();
+                auto skeleton_edges = block.skeleton_edges();
+                auto skeleton_node_counts = block.skeleton_node_counts();
+                auto mapping_offsets = block.mapping_offsets();
+                auto mappings = block.mappings();
+                auto edge_to_tree_node = block.edge_to_tree_node();
+
+                const std::uint32_t tree_nodes = requireU32MappedCount(
+                    block.tree_node_count(), "tree nodes");
+                if (tree_nodes == 0) {
+                    throw std::runtime_error("mmap SPQRVIEW solver bridge has zero tree nodes");
+                }
+                if (block.root() >= tree_nodes) {
+                    throw std::runtime_error("mmap SPQRVIEW solver bridge root is out of range");
+                }
+                if (node_types.size != tree_nodes ||
+                    node_parents.size != tree_nodes ||
+                    skeleton_node_counts.size != tree_nodes ||
+                    child_offsets.size != static_cast<std::uint64_t>(tree_nodes) + 1u ||
+                    skeleton_offsets.size != static_cast<std::uint64_t>(tree_nodes) + 1u ||
+                    mapping_offsets.size != static_cast<std::uint64_t>(tree_nodes) + 1u ||
+                    edge_to_tree_node.size != block.input_edge_count()) {
+                    throw std::runtime_error(
+                        "mmap SPQRVIEW solver bridge column widths are inconsistent");
+                }
+
+                static_assert(sizeof(spqr_partition_index::spqr_view::SpqrSkeletonEdgeRecord) == sizeof(SkeletonEdge),
+                              "SPQRVIEW skeleton-edge layout must match StaticSPQRTree");
+                static_assert(alignof(spqr_partition_index::spqr_view::SpqrSkeletonEdgeRecord) == alignof(SkeletonEdge),
+                              "SPQRVIEW skeleton-edge alignment must match StaticSPQRTree");
+
+                spqr_compat::StaticSPQRTree::BorrowedFlatData flat;
+                flat.numNodes = tree_nodes;
+                flat.root = block.root();
+                flat.nodeTypes = requireMappedColumnData(node_types, "node types");
+                flat.nodeParents = requireMappedColumnData(node_parents, "node parents");
+                flat.childrenOffsets = requireMappedColumnData(child_offsets, "child offsets");
+                flat.children = requireMappedColumnData(children, "children");
+                flat.numChildren = requireU32MappedCount(children.size, "children");
+                flat.skeletonOffsets = requireMappedColumnData(skeleton_offsets, "skeleton offsets");
+                flat.skeletonEdges = reinterpret_cast<const SkeletonEdge*>(skeleton_edges.data);
+                if (skeleton_edges.packed) {
+                    flat.packedSkeletonEdges = reinterpret_cast<const std::uint8_t*>(
+                        skeleton_edges.packed);
+                }
+                flat.numSkeletonEdges = requireU32MappedCount(
+                    skeleton_edges.size, "skeleton edges");
+                flat.skeletonNumNodes = requireMappedColumnData(
+                    skeleton_node_counts, "skeleton node counts");
+                flat.nodeMappingOffsets = requireMappedColumnData(
+                    mapping_offsets, "mapping offsets");
+                flat.nodeMapping = requireMappedColumnData(mappings, "mappings");
+                flat.numNodeMapping = requireU32MappedCount(mappings.size, "mappings");
+                flat.edgeToTreeNode = requireMappedColumnData(
+                    edge_to_tree_node, "edge-to-tree-node");
+                flat.numEdges = requireU32MappedCount(
+                    edge_to_tree_node.size, "edge-to-tree-node");
+                flat.owner = runtime.views;
+
+                blk.spqr = std::make_unique<spqr_compat::StaticSPQRTree>(
+                    flat, canUseMappedStaticTreeWithoutGraph ? nullptr : blk.Gblk.get());
+                return MappedPartitionedBlockSpqrResult::StaticTree;
+            }
+        }
+
+        bool buildBlockDataDirectlyFromIndexedPrep(
+            BlockData &blk,
+            CcData &cc,
+            const BlockPrep &prep)
+        {
+            auto &C = ctx();
+            if (!prep.directIndexedBlock ||
+                !C.spqrIndex ||
+                prep.directIndexBlock >= C.spqrIndex->block_count())
+                return false;
+            const auto &index = *C.spqrIndex;
+            const DirectBlockTables directBlocks(index);
+            std::uint32_t nodeBegin = 0;
+            std::uint32_t nodeEnd = 0;
+            std::uint32_t edgeBegin = 0;
+            std::uint32_t edgeEnd = 0;
+            const std::vector<std::uint32_t> *blockNodes = &index.block_nodes;
+            const std::vector<std::uint32_t> *blockInputEdges = &index.block_input_edges;
+            const std::vector<spqr_index::GraphEdgeRecord> *blockInputEndpoints =
+                &index.block_input_edge_local_endpoints;
+            const bool mappedRawBlock = !prep.directSnarlReadyBlock && directBlocks.mapped();
+            if (prep.directSnarlReadyBlock)
+            {
+                if (prep.directReadyBlock >= index.snarl_ready_blocks.size())
+                    return false;
+                const auto &ready = index.snarl_ready_blocks[prep.directReadyBlock];
+                if (ready.block != prep.directIndexBlock)
+                    return false;
+                nodeBegin = ready.node_begin;
+                nodeEnd = ready.node_end;
+                edgeBegin = ready.input_edge_begin;
+                edgeEnd = ready.input_edge_end;
+                blockNodes = &index.snarl_ready_block_nodes;
+                blockInputEdges = &index.snarl_ready_block_input_edges;
+                blockInputEndpoints = &index.snarl_ready_block_input_edge_local_endpoints;
+            }
+            else
+            {
+                const auto block = directBlocks.block_at(prep.directIndexBlock);
+                nodeBegin = block.node_begin;
+                nodeEnd = block.node_end;
+                edgeBegin = block.real_edge_begin;
+                edgeEnd = block.real_edge_end;
+            }
+            blk.loadedIndexBlockHint = prep.directIndexBlock;
+            if (nodeBegin > nodeEnd ||
+                (!mappedRawBlock && nodeEnd > blockNodes->size()) ||
+                (mappedRawBlock && nodeEnd > directBlocks.block_nodes_size()))
+                return false;
+            const std::uint32_t nBlock =
+                graph_index::require_spqr_count(
+                    static_cast<std::uint64_t>(nodeEnd - nodeBegin),
+                    "direct indexed snarl block node count");
+            if (nBlock == 0)
+                return false;
+            if (edgeBegin > edgeEnd ||
+                (!mappedRawBlock && (edgeEnd > blockInputEdges->size() ||
+                 edgeEnd > blockInputEndpoints->size())) ||
+                (mappedRawBlock && (edgeEnd > directBlocks.block_input_edges_size() ||
+                 edgeEnd > directBlocks.block_input_endpoints_size() ||
+                 edgeEnd > directBlocks.block_input_orientations_size())))
+                return false;
+            const std::uint32_t edgeCount = edgeEnd - edgeBegin;
+
+            bool useExperimentalClassicDirectBlockOrder =
+                !requiresMappedPersistedSpqr() &&
+                mappedRawBlock &&
+                C.spCompressMode == Context::SpCompressMode::On &&
+                std::getenv("BF_EXPERIMENTAL_DIRECT_PREP_CLASSIC_NODE_ORDER") != nullptr;
+            if (useExperimentalClassicDirectBlockOrder) {
+                if (const char* only_block = std::getenv("BF_EXPERIMENTAL_DIRECT_PREP_CLASSIC_NODE_ORDER_BLOCK")) {
+                    char* end = nullptr;
+                    const unsigned long wanted = std::strtoul(only_block, &end, 10);
+                    if (end == only_block || prep.directIndexBlock != static_cast<std::uint32_t>(wanted)) {
+                        useExperimentalClassicDirectBlockOrder = false;
+                    }
+                }
+            }
+            if (useExperimentalClassicDirectBlockOrder)
+            {
+                blk.flatNodes = true;
+                blk.flatEdges = true;
+                blk.flatEdgeToOrigRetained = false;
+                blk.flatEdgeCount = 0;
+                blk.flatNodeToOrig.reserve(nBlock);
+                blk.flatNodeToCc.reserve(nBlock);
+                blk.flatDegPlus.reserve(nBlock);
+                blk.flatDegMinus.reserve(nBlock);
+                blk.flatEdgeSrc.reserve(edgeCount);
+                blk.flatEdgeDst.reserve(edgeCount);
+                blk.flatEdgeTypes.reserve(edgeCount);
+
+                if (prep.directComponentNodeEnd < prep.directComponentNodeBegin)
+                    return false;
+                const std::uint64_t componentSpan64 =
+                    static_cast<std::uint64_t>(prep.directComponentNodeEnd) -
+                    static_cast<std::uint64_t>(prep.directComponentNodeBegin);
+                if (componentSpan64 > std::numeric_limits<std::uint32_t>::max())
+                    return false;
+                std::vector<std::uint32_t> componentToBlockLocal(
+                    static_cast<std::size_t>(componentSpan64), spqr_index::invalid_id);
+
+                auto getClassicBlockLocal = [&](std::uint32_t graphNode,
+                                                std::uint32_t &outLocal) -> bool {
+                    if (graphNode < prep.directComponentNodeBegin ||
+                        graphNode >= prep.directComponentNodeEnd)
+                        return false;
+                    const std::uint32_t componentLocal =
+                        graphNode - prep.directComponentNodeBegin;
+                    if (static_cast<std::size_t>(componentLocal) >=
+                        cc.Gcc->numberOfNodes())
+                        return false;
+                    std::uint32_t &slot = componentToBlockLocal[componentLocal];
+                    if (slot == spqr_index::invalid_id)
+                    {
+                        if (blk.flatNodeToOrig.size() >= nBlock)
+                            return false;
+                        slot = static_cast<std::uint32_t>(blk.flatNodeToOrig.size());
+                        blk.flatNodeToOrig.push_back(spqr_compat::node{graphNode});
+                        blk.flatNodeToCc.push_back(spqr_compat::node{componentLocal});
+                        blk.flatDegPlus.push_back(0);
+                        blk.flatDegMinus.push_back(0);
+                    }
+                    outLocal = slot;
+                    return true;
+                };
+
+                for (std::uint32_t localEdge = 0; localEdge < edgeCount; ++localEdge)
+                {
+                    const std::uint32_t p = edgeBegin + localEdge;
+                    if (p >= directBlocks.block_input_edges_size())
+                        return false;
+                    const std::uint32_t graphEdgeId = directBlocks.block_input_edge_at(p);
+                    spqr_index::GraphEdgeRecord ge{};
+                    if (!directIndexedGraphEdge(index, graphEdgeId, ge))
+                        return false;
+                    std::uint32_t srcLocal = spqr_index::invalid_id;
+                    std::uint32_t dstLocal = spqr_index::invalid_id;
+                    if (!getClassicBlockLocal(ge.src, srcLocal) ||
+                        !getClassicBlockLocal(ge.dst, dstLocal))
+                        return false;
+                    auto types = directIndexedGraphEdgeTypes(graphEdgeId);
+                    if (types.first == EdgePartType::NONE ||
+                        types.second == EdgePartType::NONE)
+                        return false;
+                    blk.flatEdgeSrc.push_back(srcLocal);
+                    blk.flatEdgeDst.push_back(dstLocal);
+                    blk.flatEdgeTypes.push_back(packEdgePartTypes(types.first, types.second));
+                    ++blk.flatEdgeCount;
+                    if (types.first == EdgePartType::PLUS)
+                        ++blk.flatDegPlus[srcLocal];
+                    else if (types.first == EdgePartType::MINUS)
+                        ++blk.flatDegMinus[srcLocal];
+                    if (types.second == EdgePartType::PLUS)
+                        ++blk.flatDegPlus[dstLocal];
+                    else if (types.second == EdgePartType::MINUS)
+                        ++blk.flatDegMinus[dstLocal];
+                }
+
+                if (blk.flatNodeToOrig.size() != nBlock ||
+                    blk.flatEdgeCount != edgeCount)
+                    return false;
+
+                if (blockNodeCount(blk) >= 3)
+                {
+                    bool builtSpqr = false;
+                    {
+                        MARK_SCOPE_MEM("sn/build_block/direct_index_classic_order_spqr");
+                        builtSpqr = buildBlockSpqr(blk);
+                    }
+                    if (builtSpqr)
+                    {
+                        MARK_SCOPE_MEM("sn/build_block/direct_index_classic_order_finish_spqr");
+                        finishStaticBlockSpqrForDP(blk);
+                    }
+                }
+                return true;
+            }
+
+            const std::uint64_t directIndexedFlatEdgeThreshold =
+                (C.spCompressMode == Context::SpCompressMode::On)
+                    ? static_cast<std::uint64_t>(65536u)
+                    : static_cast<std::uint64_t>(1000000u);
+            const bool offCanUseMappedFlatBlock =
+                mappedRawBlock &&
+                C.spCompressMode == Context::SpCompressMode::Off &&
+                directBlocks.mapped();
+            const bool useFlatDirectIndexedBlock =
+                (C.spCompressMode == Context::SpCompressMode::MacroDirect ||
+                 offCanUseMappedFlatBlock ||
+                 (mappedRawBlock && requiresMappedPersistedSpqr()) ||
+                 (C.spCompressMode == Context::SpCompressMode::On &&
+                  static_cast<std::uint64_t>(edgeCount) >= directIndexedFlatEdgeThreshold)) &&
+                std::getenv("BF_DISABLE_MMAP_DIRECT_INDEX_FLAT_BLOCKS") == nullptr;
+            const bool useClassicSmallDirectBlockOrder =
+                mappedRawBlock &&
+                C.spCompressMode == Context::SpCompressMode::On &&
+                !useFlatDirectIndexedBlock;
+
+            bool useBorrowedMappedFlat =
+                mappedRawBlock &&
+                useFlatDirectIndexedBlock &&
+                std::getenv("BF_DISABLE_BORROWED_MAPPED_BLOCK_FLAT") == nullptr &&
+                nodeEnd <= directBlocks.block_nodes_size() &&
+                edgeEnd <= directBlocks.block_input_edges_size() &&
+                edgeEnd <= directBlocks.block_input_endpoints_size() &&
+                edgeEnd <= directBlocks.block_input_orientations_size() &&
+                nodeEnd <= directBlocks.block_node_degree_codes_size();
+            if (useBorrowedMappedFlat) {
+                if (const char* below = std::getenv("BF_EXPERIMENTAL_DISABLE_MAPPED_DIRECT_MACRO_BELOW_EDGES")) {
+                    char* end = nullptr;
+                    const unsigned long long threshold = std::strtoull(below, &end, 10);
+                    if (end != below && threshold != 0 &&
+                        static_cast<unsigned long long>(edgeCount) < threshold) {
+                        useBorrowedMappedFlat = false;
+                    }
+                }
+            }
+
+            if (useFlatDirectIndexedBlock)
+            {
+                blk.flatNodes = true;
+                blk.flatEdges = true;
+                blk.flatEdgeToOrigRetained = true;
+                if (useBorrowedMappedFlat)
+                {
+                    blk.borrowedMappedFlat.nodeToOrig =
+                        directBlocks.mapped_block_nodes_data_at(nodeBegin);
+                    blk.borrowedMappedFlat.nodeCount = nBlock;
+                    blk.borrowedMappedFlat.componentNodeBegin = prep.directComponentNodeBegin;
+                    blk.borrowedMappedFlat.componentNodeEnd = prep.directComponentNodeEnd;
+                    if (prep.directGraphNodeToLocal)
+                    {
+                        blk.borrowedMappedFlat.componentLocalByGraphNode =
+                            prep.directGraphNodeToLocal->data();
+                        blk.borrowedMappedFlat.componentLocalByGraphNodeCount =
+                            static_cast<std::uint32_t>(prep.directGraphNodeToLocal->size());
+                    }
+                    blk.borrowedMappedFlat.edgeToOrig =
+                        directBlocks.mapped_block_input_edges_data_at(edgeBegin);
+                    blk.borrowedMappedFlat.endpoints =
+                        directBlocks.mapped_block_input_endpoints_data_at(edgeBegin);
+                    blk.borrowedMappedFlat.orientations =
+                        directBlocks.mapped_block_input_orientations_data_at(edgeBegin);
+                    blk.borrowedMappedFlat.degreeCodes =
+                        directBlocks.mapped_block_node_degree_codes_data_at(nodeBegin);
+                    blk.borrowedMappedFlat.edgeCount = edgeCount;
+                    if (!blk.borrowedMappedFlat.available())
+                        useBorrowedMappedFlat = false;
+                }
+                if (!useBorrowedMappedFlat)
+                {
+                    blk.borrowedMappedFlat = {};
+                    blk.flatDegPlus.assign(nBlock, 0);
+                    blk.flatDegMinus.assign(nBlock, 0);
+                    blk.flatNodeToOrig.reserve(nBlock);
+                    blk.flatNodeToCc.reserve(nBlock);
+                    blk.flatEdgeSrc.reserve(edgeCount);
+                    blk.flatEdgeDst.reserve(edgeCount);
+                    blk.flatEdgeToOrig.reserve(edgeCount);
+                    blk.flatEdgeTypes.reserve(edgeCount);
+                    blk.flatEdgeCount = 0;
+                }
+                else
+                {
+                    blk.flatEdgeCount = edgeCount;
+                }
+            }
+            else
+            {
+                blk.Gblk = std::make_unique<spqr_compat::Graph>();
+                blk.Gblk->newNodes(nBlock);
+                blk.nodeToOrig.init(*blk.Gblk, nullptr);
+                blk.edgeToOrig.init(*blk.Gblk, nullptr);
+                blk.toCc.init(*blk.Gblk, nullptr);
+                blk.blkDegPlus.init(*blk.Gblk, 0);
+                blk.blkDegMinus.init(*blk.Gblk, 0);
+            }
+
+            std::vector<std::uint32_t> directLocalToBlockLocal;
+            if (useClassicSmallDirectBlockOrder)
+            {
+                struct DirectSmallBlockNodeOrder
+                {
+                    std::uint32_t componentLocal;
+                    std::uint32_t graphNode;
+                    std::uint32_t directLocal;
+                };
+                std::vector<DirectSmallBlockNodeOrder> order;
+                order.reserve(nBlock);
+                for (std::uint32_t local = 0; local < nBlock; ++local)
+                {
+                    const std::uint32_t graphNode = directBlocks.block_node_at(nodeBegin + local);
+                    std::uint32_t componentLocal = spqr_index::invalid_id;
+                    if (prep.directGraphNodeToLocal)
+                    {
+                        if (graphNode >= prep.directGraphNodeToLocal->size())
+                            return false;
+                        componentLocal = (*prep.directGraphNodeToLocal)[graphNode];
+                        if (componentLocal == spqr_index::invalid_id)
+                            return false;
+                    }
+                    else
+                    {
+                        if (graphNode < prep.directComponentNodeBegin ||
+                            graphNode >= prep.directComponentNodeEnd)
+                            return false;
+                        componentLocal = graphNode - prep.directComponentNodeBegin;
+                    }
+                    if (static_cast<std::size_t>(componentLocal) >= cc.Gcc->numberOfNodes())
+                        return false;
+                    order.push_back({componentLocal, graphNode, local});
+                }
+                std::sort(order.begin(), order.end(),
+                          [](const DirectSmallBlockNodeOrder &a,
+                             const DirectSmallBlockNodeOrder &b) {
+                              return a.componentLocal < b.componentLocal;
+                          });
+                directLocalToBlockLocal.assign(nBlock, spqr_index::invalid_id);
+                for (std::uint32_t sortedLocal = 0; sortedLocal < nBlock; ++sortedLocal)
+                {
+                    if (sortedLocal != 0 &&
+                        order[sortedLocal - 1u].componentLocal == order[sortedLocal].componentLocal)
+                        return false;
+                    directLocalToBlockLocal[order[sortedLocal].directLocal] = sortedLocal;
+                }
+            }
+
+            const bool skipBorrowedMappedNodeScan = useBorrowedMappedFlat;
+            if (!skipBorrowedMappedNodeScan)
+            for (std::uint32_t local = 0; local < nBlock; ++local)
+            {
+                const std::uint32_t graphNode = mappedRawBlock
+                    ? directBlocks.block_node_at(nodeBegin + local)
+                    : (*blockNodes)[nodeBegin + local];
+                std::uint32_t componentLocal = spqr_index::invalid_id;
+                if (prep.directGraphNodeToLocal)
+                {
+                    if (graphNode >= prep.directGraphNodeToLocal->size())
+                        return false;
+                    componentLocal = (*prep.directGraphNodeToLocal)[graphNode];
+                    if (componentLocal == spqr_index::invalid_id)
+                        return false;
+                }
+                else
+                {
+                    if (graphNode < prep.directComponentNodeBegin ||
+                        graphNode >= prep.directComponentNodeEnd)
+                        return false;
+                    componentLocal = graphNode - prep.directComponentNodeBegin;
+                }
+                std::uint32_t blockLocal = local;
+                if (useClassicSmallDirectBlockOrder)
+                {
+                    if (local >= directLocalToBlockLocal.size() ||
+                        directLocalToBlockLocal[local] == spqr_index::invalid_id)
+                        return false;
+                    blockLocal = directLocalToBlockLocal[local];
+                }
+                const spqr_compat::node vB{blockLocal};
+                if (useFlatDirectIndexedBlock)
+                {
+                    if (!useBorrowedMappedFlat)
+                    {
+                        blk.flatNodeToOrig.push_back(spqr_compat::node{graphNode});
+                        blk.flatNodeToCc.push_back(spqr_compat::node{componentLocal});
+                    }
+                }
+                else
+                {
+                    blk.nodeToOrig[vB] = spqr_compat::node{graphNode};
+                    blk.toCc[vB] = spqr_compat::node{componentLocal};
+                }
+                if (static_cast<std::size_t>(componentLocal) >=
+                    cc.Gcc->numberOfNodes())
+                    return false;
+            }
+
+            std::vector<std::uint32_t> endpoints;
+            std::vector<std::uint32_t> originalEdges;
+            if (!useFlatDirectIndexedBlock)
+            {
+                endpoints.resize(graph_index::checked_mul_size(
+                    static_cast<std::size_t>(edgeCount),
+                    2u,
+                    "direct indexed snarl block endpoint table"));
+                originalEdges.reserve(edgeCount);
+            }
+
+            const bool skipBorrowedDegreeEdgeScan =
+                useBorrowedMappedFlat && blk.borrowedMappedFlat.degreeCodes != nullptr;
+            if (!skipBorrowedDegreeEdgeScan)
+            for (std::uint32_t localEdge = 0; localEdge < edgeCount; ++localEdge)
+            {
+                const std::uint32_t p = edgeBegin + localEdge;
+                const auto localEndpoints = mappedRawBlock
+                    ? directBlocks.block_input_endpoint_at(p)
+                    : (*blockInputEndpoints)[p];
+                if (localEndpoints.src >= nBlock ||
+                    localEndpoints.dst >= nBlock)
+                    return false;
+                const std::uint32_t graphEdgeId = mappedRawBlock
+                    ? directBlocks.block_input_edge_at(p)
+                    : (*blockInputEdges)[p];
+                std::uint32_t srcLocal = localEndpoints.src;
+                std::uint32_t dstLocal = localEndpoints.dst;
+                if (useClassicSmallDirectBlockOrder)
+                {
+                    if (srcLocal >= directLocalToBlockLocal.size() ||
+                        dstLocal >= directLocalToBlockLocal.size() ||
+                        directLocalToBlockLocal[srcLocal] == spqr_index::invalid_id ||
+                        directLocalToBlockLocal[dstLocal] == spqr_index::invalid_id)
+                        return false;
+                    srcLocal = directLocalToBlockLocal[srcLocal];
+                    dstLocal = directLocalToBlockLocal[dstLocal];
+                }
+                std::pair<EdgePartType, EdgePartType> types{
+                    EdgePartType::NONE, EdgePartType::NONE};
+
+                if (useBorrowedMappedFlat)
+                {
+                    const std::uint8_t orientation = directBlocks.block_input_orientation_at(p);
+                    if ((orientation & ~static_cast<std::uint8_t>(3u)) != 0u)
+                        return false;
+                    types = {
+                        (orientation & 1u) ? EdgePartType::MINUS : EdgePartType::PLUS,
+                        (orientation & 2u) ? EdgePartType::PLUS : EdgePartType::MINUS
+                    };
+                }
+                else
+                {
+                    spqr_index::GraphEdgeRecord ge{};
+                    if (!directIndexedGraphEdge(index, graphEdgeId, ge))
+                        return false;
+                    const std::uint32_t srcName = mappedRawBlock
+                        ? directBlocks.block_node_at(nodeBegin + localEndpoints.src)
+                        : (*blockNodes)[nodeBegin + localEndpoints.src];
+                    const std::uint32_t dstName = mappedRawBlock
+                        ? directBlocks.block_node_at(nodeBegin + localEndpoints.dst)
+                        : (*blockNodes)[nodeBegin + localEndpoints.dst];
+                    if (ge.src == dstName && ge.dst == srcName)
+                    {
+                        srcLocal = localEndpoints.dst;
+                        dstLocal = localEndpoints.src;
+                    }
+                    else if (ge.src != srcName || ge.dst != dstName)
+                    {
+                        return false;
+                    }
+
+                    types = directIndexedGraphEdgeTypes(graphEdgeId);
+                    if (types.first == EdgePartType::NONE ||
+                        types.second == EdgePartType::NONE)
+                        return false;
+                    // Keep the signs in the same order as srcLocal/dstLocal above
+                }
+
+                if (useFlatDirectIndexedBlock)
+                {
+                    if (!useBorrowedMappedFlat)
+                    {
+                        blk.flatEdgeSrc.push_back(srcLocal);
+                        blk.flatEdgeDst.push_back(dstLocal);
+                        blk.flatEdgeToOrig.push_back(spqr_compat::edge{graphEdgeId});
+                        blk.flatEdgeTypes.push_back(packEdgePartTypes(types.first, types.second));
+                        ++blk.flatEdgeCount;
+                    }
+                    if (blk.borrowedMappedFlat.degreeCodes != nullptr) continue;
+                    if (types.first == EdgePartType::PLUS)
+                        ++blk.flatDegPlus[srcLocal];
+                    else if (types.first == EdgePartType::MINUS)
+                        ++blk.flatDegMinus[srcLocal];
+                    if (types.second == EdgePartType::PLUS)
+                        ++blk.flatDegPlus[dstLocal];
+                    else if (types.second == EdgePartType::MINUS)
+                        ++blk.flatDegMinus[dstLocal];
+                }
+                else
+                {
+                    endpoints[2u * localEdge] = srcLocal;
+                    endpoints[2u * localEdge + 1u] = dstLocal;
+                    originalEdges.push_back(graphEdgeId);
+                    addIncidentTypeCount(blk.blkDegPlus, blk.blkDegMinus,
+                                         spqr_compat::node{srcLocal},
+                                         types.first);
+                    addIncidentTypeCount(blk.blkDegPlus, blk.blkDegMinus,
+                                         spqr_compat::node{dstLocal},
+                                         types.second);
+                }
+            }
+
+            if (!useFlatDirectIndexedBlock)
+            {
+                const spqr_compat::edge firstEdge =
+                    edgeCount == 0
+                        ? spqr_compat::edge{blk.Gblk->numberOfEdges()}
+                        : blk.Gblk->newEdgesBatchFlat(endpoints.data(), edgeCount);
+                for (std::uint32_t localEdge = 0; localEdge < edgeCount; ++localEdge)
+                {
+                    if (localEdge >
+                        std::numeric_limits<std::uint32_t>::max() - firstEdge.idx)
+                        return false;
+                    blk.edgeToOrig[
+                        spqr_compat::edge{firstEdge.idx + localEdge}] =
+                        spqr_compat::edge{originalEdges[localEdge]};
+                }
+            }
+
+            if (blockNodeCount(blk) >= 3)
+            {
+                bool builtSpqr = false;
+                {
+                    MARK_SCOPE_MEM("sn/build_block/direct_index_spqr");
+                    bool directMacroTreeReady = false;
+                    if (C.spCompressMode == Context::SpCompressMode::Off ||
+                        C.spCompressMode == Context::SpCompressMode::On ||
+                        C.spCompressMode == Context::SpCompressMode::MacroDirect)
+                    {
+                        const auto mappedResult = tryBuildBlockSpqrFromMappedPartitionedView(
+                            blk, prep);
+                        if (requiresMappedPersistedSpqr() &&
+                            mappedResult ==
+                                MappedPartitionedBlockSpqrResult::NotAvailable) {
+                            throw std::runtime_error(
+                                "mapped block shard refused its persisted SPQR representation");
+                        }
+                        builtSpqr = mappedResult == MappedPartitionedBlockSpqrResult::StaticTree;
+                        directMacroTreeReady =
+                            mappedResult == MappedPartitionedBlockSpqrResult::DirectMacroTree;
+                        if (directMacroTreeReady && bfcore::native_metrics::active()) {
+                            const SpCompressStats &stats = blk.macroTreeView.stats;
+                            bfcore::native_metrics::BlockMetrics metrics;
+                            metrics.input_nodes = stats.input_nodes;
+                            metrics.input_edges = stats.input_edges;
+                            metrics.spqr_edges = stats.core_edges_count;
+                            metrics.largest_block_nodes = blockNodeCount(blk);
+                            metrics.largest_block_edges = blockEdgeCount(blk);
+                            const SpCompressTreeView stats_view = blk.macroTreeView;
+                            bfcore::native_metrics::record_compressed_block_metrics(
+                                metrics, stats.core_nodes, stats.core_edges_count,
+                                stats.macro_count, stats.series_reductions,
+                                stats.parallel_reductions, &stats_view);
+                        }
+                        if (!builtSpqr && !directMacroTreeReady &&
+                            C.spCompressMode == Context::SpCompressMode::Off)
+                        {
+                            builtSpqr = buildBlockSpqrFromIndex(
+                                blk, index, prep.directIndexBlock);
+                        }
+                    }
+                    if (!builtSpqr && !directMacroTreeReady)
+                    {
+                        builtSpqr = buildBlockSpqr(blk);
+                    }
+                }
+                if (builtSpqr)
+                {
+                    MARK_SCOPE_MEM("sn/build_block/direct_finish_static_spqr");
+                    finishStaticBlockSpqrForDP(blk);
+                }
+            }
+            return true;
         }
 
         void *worker_block_build(void *arg)
@@ -19019,12 +23642,25 @@ namespace solver
 
                 for (size_t bid = startIndex; bid < endIndex; ++bid)
                 {
-                    blockPreps->at(bid).blk = std::make_unique<BlockData>();
-                    BlockData &blk = *blockPreps->at(bid).blk;
-                    blk.bNode = (*blockPreps)[bid].bNode;
+                    BlockPrep &prepRef = (*blockPreps)[bid];
+                    prepRef.blk = std::make_unique<BlockData>();
+                    BlockData &blk = *prepRef.blk;
+                    blk.bNode = prepRef.bNode;
 
                     BF_INSTR(auto __build_t0 = std::chrono::high_resolution_clock::now();)
-                    buildBlockData(blk, *(*blockPreps)[bid].cc);
+                    if (prepRef.directIndexedBlock)
+                    {
+                        if (!buildBlockDataDirectlyFromIndexedPrep(
+                                blk, *prepRef.cc, prepRef))
+                        {
+                            throw std::runtime_error(
+                                "failed to build snarl BlockData directly from SPQRI block records");
+                        }
+                    }
+                    else
+                    {
+                        buildBlockData(blk, *prepRef.cc);
+                    }
                     BF_INSTR(
                     auto __build_t1 = std::chrono::high_resolution_clock::now();
                     uint64_t __dt_build = std::chrono::duration_cast<std::chrono::nanoseconds>(__build_t1 - __build_t0).count();
@@ -19035,10 +23671,9 @@ namespace solver
                     }
                     )
 
-                    BlockPrep &prepRef = (*blockPreps)[bid];
                     if (blk.spqr) {
                         prepRef.treeWeight = blk.spqr->tree().numberOfNodes();
-                    } else if (blk.spCompressHandle) {
+                    } else if (blk.spCompressHandle || blk.directMacroTreeView) {
                         prepRef.treeWeight =
                             static_cast<uint64_t>(blk.macroTreeView.macros_len) +
                             static_cast<uint64_t>(blk.macroTreeView.core_edges_len);
@@ -19181,6 +23816,32 @@ namespace solver
                     p3() << p_ms  << " ms, "; p1() << pct(p_ms,  sum) << "%)\n";
                     os << "  solveRR " << rr_calls << " calls (";
                     p3() << rr_ms << " ms, "; p1() << pct(rr_ms, sum) << "%)\n";
+                }
+            }
+
+            {
+                const uint64_t attempts = pp::spqri_macro_cache_attempts.load();
+                if (attempts > 0) {
+                    const uint64_t hits = pp::spqri_macro_cache_hits.load();
+                    os << "\nSPQRI macro-cache lookup:\n";
+                    os << "  attempts " << attempts << ", hits " << hits
+                       << ", misses " << (attempts - hits) << "\n";
+                    os << "  unavailable " << pp::spqri_macro_cache_unavailable.load()
+                       << ", wrong_mode " << pp::spqri_macro_cache_wrong_mode.load()
+                       << ", missing_index " << pp::spqri_macro_cache_missing_index.load() << "\n";
+                    os << "  bad_profile " << pp::spqri_macro_cache_bad_profile.load()
+                       << ", empty_cache " << pp::spqri_macro_cache_empty_cache.load()
+                       << ", no_index_block " << pp::spqri_macro_cache_no_index_block.load() << "\n";
+                    os << "  no_record " << pp::spqri_macro_cache_no_record.load() << "\n";
+                    os << "  edge_order_mismatch " << pp::spqri_macro_cache_edge_order_mismatch.load()
+                       << ", edge_order_remapped " << pp::spqri_macro_cache_edge_order_remapped.load()
+                       << ", range_bad " << pp::spqri_macro_cache_range_bad.load() << "\n";
+                    os << "  endpoint_mismatch " << pp::spqri_macro_cache_endpoint_mismatch.load() << "\n";
+                    os << "  empty_macro " << pp::spqri_macro_cache_empty_macro.load()
+                       << ", core_range_bad " << pp::spqri_macro_cache_core_range_bad.load()
+                       << ", core_shape_bad " << pp::spqri_macro_cache_core_shape_bad.load() << "\n";
+                    os << "  snapshot_reject " << pp::spqri_macro_cache_snapshot_reject.load()
+                       << ", no_direct_core " << pp::spqri_macro_cache_no_direct_core.load() << "\n";
                 }
             }
 
@@ -19352,6 +24013,7 @@ namespace solver
                  !bfcore::native_metrics::active());
             C.fastSnarlPairs.clear();
             C.fastSnarlCliques.clear();
+            (void)seedFastTwoSepPairsFromSpqriVirtualEdges();
             const bool streamBlockBuildSolve =
                 C.threads <= 1 ||
                 C.spCompressMode == Context::SpCompressMode::MacroDirect ||
@@ -19370,36 +24032,99 @@ namespace solver
 
             {
                 PhaseSampler io_sampler(g_stats_io);
+                const bool useDirectIndexComponentCounts =
+                    C.inputFormat == Context::InputFormat::SpqrIndex &&
+                    C.spqrIndex &&
+                    C.bubbleType == Context::BubbleType::SNARL &&
+                    C.spqrIndex->graph_edge_record_count() == C.spqrIndex->graph_edge_count() &&
+                    directSpqrGraphEdgeTypePairCount(C) == C.spqrIndex->graph_edge_record_count();
+                const std::size_t directGraphNodeCount =
+                    ((!C.directSpqrInputGraphEdgesMaterialized || useDirectIndexComponentCounts) && C.spqrIndex)
+                        ? static_cast<std::size_t>(C.spqrIndex->graph_node_count())
+                        : static_cast<std::size_t>(G.numberOfNodes());
+                const std::size_t directGraphEdgeCount =
+                    ((!C.directSpqrInputGraphEdgesMaterialized || useDirectIndexComponentCounts) && C.spqrIndex)
+                        ? static_cast<std::size_t>(C.spqrIndex->graph_edge_count())
+                        : static_cast<std::size_t>(G.numberOfEdges());
+                const bool snarlReadyStructural =
+                    C.spqrIndex && directIndexedSnarlReadyStructuralReady(*C.spqrIndex);
+                const auto *directRecords = snarlReadyStructural
+                    ? &C.spqrIndex->snarl_ready_components
+                    : &C.directSpqrGraphComponents;
+                const auto *directNodes = snarlReadyStructural
+                    ? &C.spqrIndex->snarl_ready_component_nodes
+                    : &C.directSpqrGraphComponentNodes;
+                const auto *directEdges = snarlReadyStructural
+                    ? &C.spqrIndex->snarl_ready_component_edges
+                    : &C.directSpqrGraphComponentEdges;
+                const bool directNodesIdentity = snarlReadyStructural
+                    ? C.spqrIndex->snarl_ready_component_nodes_identity
+                    : C.directSpqrGraphComponentNodesIdentity;
+                const bool directEdgesIdentity = snarlReadyStructural
+                    ? C.spqrIndex->snarl_ready_component_edges_identity
+                    : C.directSpqrGraphComponentEdgesIdentity;
+
                 const bool directNodesReady =
-                    !C.directSpqrGraphComponents.empty() &&
-                    ((C.directSpqrGraphComponentNodesIdentity &&
-                      C.directSpqrGraphComponents.back().node_end == G.numberOfNodes()) ||
-                     (!C.directSpqrGraphComponentNodesIdentity &&
-                      C.directSpqrGraphComponentNodes.size() == G.numberOfNodes()));
+                    !directRecords->empty() &&
+                    ((directNodesIdentity &&
+                      directRecords->back().node_end == directGraphNodeCount) ||
+                     (!directNodesIdentity &&
+                      directNodes->size() == directGraphNodeCount));
                 const bool directEdgesReady =
-                    !C.directSpqrGraphComponents.empty() &&
-                    ((C.directSpqrGraphComponentEdgesIdentity &&
-                      C.directSpqrGraphComponents.back().edge_end == G.numberOfEdges()) ||
-                     (!C.directSpqrGraphComponentEdgesIdentity &&
-                      C.directSpqrGraphComponentEdges.size() == G.numberOfEdges()));
+                    !directRecords->empty() &&
+                    ((directEdgesIdentity &&
+                      directRecords->back().edge_end == directGraphEdgeCount) ||
+                     (!directEdgesIdentity &&
+                      directEdges->size() == directGraphEdgeCount));
+                const bool rawDirectComponentPartition =
+                    !directRecords->empty() && directNodesReady && directEdgesReady;
+                const bool directComponentsMatchMaterializedGraph =
+                    !C.directSpqrInputGraphEdgesMaterialized ||
+                    (static_cast<std::size_t>(G.numberOfNodes()) == directGraphNodeCount &&
+                     static_cast<std::size_t>(G.numberOfEdges()) == directGraphEdgeCount);
+                namespace topov = spqr_partition_index::topology_view;
+                const auto* mappedTopologyForDirectPartition =
+                    activeMappedDirectBlockTopology();
+                const bool mappedTopologyProvidesSnarlPrepForPartition =
+                    mappedTopologyForDirectPartition != nullptr &&
+                    ((mappedTopologyForDirectPartition->header().flags &
+                      (topov::has_snarl_ready_node_metadata_flag |
+                       topov::has_block_node_degree_codes_flag)) ==
+                     (topov::has_snarl_ready_node_metadata_flag |
+                      topov::has_block_node_degree_codes_flag));
+                // Component tables are only safe if they match the graph the solver walks.
+                // The snarl graph may add middle nodes for parallel edges.
                 const bool directComponentPartition =
-                    !C.directSpqrGraphComponents.empty() &&
-                    directNodesReady &&
-                    directEdgesReady;
+                    rawDirectComponentPartition &&
+                    (snarlReadyStructural || mappedTopologyProvidesSnarlPrepForPartition) &&
+                    directComponentsMatchMaterializedGraph;
+                if (rawDirectComponentPartition && !directComponentPartition &&
+                    std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
+                    std::cerr << "[spqri-direct] ignoring indexed component partition"
+                              << " snarlReady=" << snarlReadyStructural
+                              << " countsMatch=" << directComponentsMatchMaterializedGraph
+                              << " materializedNodes=" << G.numberOfNodes()
+                              << " indexedNodes=" << directGraphNodeCount
+                              << " materializedEdges=" << G.numberOfEdges()
+                              << " indexedEdges=" << directGraphEdgeCount
+                              << "; recomputing CC from materialized graph\n";
+                }
 
                 if (directComponentPartition)
                 {
                     nCC = graph_index::require_spqr_count_size(
-                        C.directSpqrGraphComponents.size(),
-                        "direct SPQRI graph component count");
+                        directRecords->size(),
+                        snarlReadyStructural
+                            ? "direct SPQRI snarl-ready component count"
+                            : "direct SPQRI graph component count");
                     componentWork.directIndexed = true;
-                    componentWork.records = &C.directSpqrGraphComponents;
-                    componentWork.nodes = &C.directSpqrGraphComponentNodes;
-                    componentWork.edges = &C.directSpqrGraphComponentEdges;
-                    componentWork.nodesIdentity =
-                        C.directSpqrGraphComponentNodesIdentity;
-                    componentWork.edgesIdentity =
-                        C.directSpqrGraphComponentEdgesIdentity;
+                    componentWork.records = directRecords;
+                    componentWork.nodes = directNodes;
+                    componentWork.edges = directEdges;
+                    componentWork.directIndex = C.spqrIndex.get();
+                    componentWork.nodesIdentity = directNodesIdentity;
+                    componentWork.edgesIdentity = directEdgesIdentity;
+                    componentWork.snarlReadyStructural = snarlReadyStructural;
                 }
                 else
                 {
@@ -19433,8 +24158,17 @@ namespace solver
             std::vector<std::unique_ptr<CcData>> components(nCC);
             std::vector<BlockPrep> blockPreps;
             std::vector<std::atomic<size_t>> ccBlocksRemaining(nCC);
+            bool directIndexedBlocksPrepared = false;
             {
                 PhaseSampler build_sampler(g_stats_build);
+                directIndexedBlocksPrepared =
+                    tryPrepareDirectIndexedSnarlBlocks(
+                        componentWork,
+                        components,
+                        blockPreps,
+                        ccBlocksRemaining);
+
+                if (!directIndexedBlocksPrepared)
                 {
                     size_t numThreads = std::thread::hardware_concurrency();
                     numThreads = std::min({(size_t)C.threads, (size_t)nCC, numThreads});
@@ -19498,7 +24232,9 @@ namespace solver
                     }
                 }
 
-                if (!componentWork.directIndexed && C.threads > 1)
+                if (!directIndexedBlocksPrepared &&
+                    !componentWork.directIndexed &&
+                    C.threads > 1)
                 {
                     decltype(bucket)().swap(bucket);
                     decltype(edgeBuckets)().swap(edgeBuckets);
@@ -19510,14 +24246,21 @@ namespace solver
                         const size_t n = cc_ptr->Gcc->numberOfNodes();
                         if (n == 0) continue;
                         const spqr_compat::node last{static_cast<uint32_t>(n - 1)};
-                        (void)cc_ptr->isTip[last];
-                        (void)cc_ptr->isCutNode[last];
-                        (void)cc_ptr->isGoodCutNode[last];
-                        (void)cc_ptr->lastBad[last];
-                        (void)cc_ptr->badCutCount[last];
-                        (void)cc_ptr->nodeToOrig[last];
-                        (void)cc_ptr->degPlus[last];
-                        (void)cc_ptr->degMinus[last];
+                        if (cc_ptr->borrowedNodeMetadata.available()) {
+                            (void)ccBorrowedNodeMetadataRecord(*cc_ptr, last);
+                        } else {
+                            (void)cc_ptr->isTip[last];
+                            (void)cc_ptr->isCutNode[last];
+                            (void)cc_ptr->isGoodCutNode[last];
+                            (void)cc_ptr->lastBad[last];
+                            (void)cc_ptr->badCutCount[last];
+                            (void)cc_ptr->degPlus[last];
+                            (void)cc_ptr->degMinus[last];
+                        }
+                        if (cc_ptr->borrowedIdentityNodeToOrig)
+                            (void)ccNodeToOrig(*cc_ptr, last);
+                        else
+                            (void)cc_ptr->nodeToOrig[last];
                     }
 
                     if (componentWork.directIndexed)
@@ -19530,10 +24273,13 @@ namespace solver
                         componentWork.records = nullptr;
                         componentWork.nodes = nullptr;
                         componentWork.edges = nullptr;
+                        componentWork.directIndex = nullptr;
                         componentWork.nodesIdentity = false;
                         componentWork.edgesIdentity = false;
+                        componentWork.snarlReadyStructural = false;
                     }
 
+                    if (!directIndexedBlocksPrepared)
                     {
                         MARK_SCOPE_MEM("sn/phase/bcTrees");
 
@@ -19619,7 +24365,7 @@ namespace solver
                 if (!streamBlockBuildSolve)
                 {
                     MARK_SCOPE_MEM("sn/phase/block_SPQR_build");
-                    if (C.spqrIndex)
+                    if (C.spqrIndex && activeMappedDirectBlockTopology() == nullptr)
                         C.spqrIndex->prepare_block_hash_lookup();
 
                     BF_INSTR(profiling_patch::reset_block_timings(blockPreps.size());)
@@ -19686,6 +24432,22 @@ namespace solver
 
             {
                 PhaseSampler logic_sampler(g_stats_logic);
+                const bool debugLogicPhases =
+                    std::getenv("BF_DEBUG_LOGIC_PHASES") != nullptr;
+                auto logicPhaseT0 = std::chrono::high_resolution_clock::now();
+                auto logLogicPhase = [&](const char* phase) {
+                    if (!debugLogicPhases) return;
+                    const auto t1 = std::chrono::high_resolution_clock::now();
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        t1 - logicPhaseT0).count();
+                    logicPhaseT0 = t1;
+                    std::cerr << "[logic-phase] phase=" << phase
+                              << " ms=" << (static_cast<double>(us) / 1000.0)
+                              << " nCC=" << nCC
+                              << " blocks=" << blockPreps.size()
+                              << " fast_pairs=" << C.fastSnarlPairsEnabled
+                              << "\n";
+                };
                 {
                     MARK_SCOPE_MEM("sn/phase/tips_cuts");
 
@@ -19747,6 +24509,7 @@ namespace solver
                         }
                     }
                 }
+                logLogicPhase("tips_cuts");
 
                 auto releaseBlockComponent = [&](BlockPrep &prep) {
                     if (C.threads <= 1) return;
@@ -19774,7 +24537,8 @@ namespace solver
                     if (streamBlockBuildSolve)
                     {
                         if (C.spqrIndex &&
-                            C.spCompressMode != Context::SpCompressMode::MacroDirect)
+                            C.spCompressMode != Context::SpCompressMode::MacroDirect &&
+                            activeMappedDirectBlockTopology() == nullptr)
                             C.spqrIndex->prepare_block_hash_lookup();
                         BF_INSTR(profiling_patch::reset_block_timings(blockPreps.size());)
 
@@ -19782,11 +24546,41 @@ namespace solver
                         const uint64_t Q = 1;
                         std::atomic<size_t> nextStreamBlock{0};
                         std::atomic<int> activeIntraTaskloops{0};
+                        const bool debugStreamBlockPhases =
+                            std::getenv("BF_DEBUG_STREAM_BLOCK_PHASES") != nullptr;
+                        const bool debugStreamBlockPhasesAll =
+                            std::getenv("BF_DEBUG_STREAM_BLOCK_PHASES_ALL") != nullptr;
+                        auto logStreamBlockPhase = [&](const char* phase,
+                                                       size_t bid,
+                                                       const BlockData* blk_ptr,
+                                                       long long us) {
+                            if (!debugStreamBlockPhases) return;
+                            if (!debugStreamBlockPhasesAll && us < 10000) return;
+                            std::cerr << "[stream-block-phase] phase=" << phase
+                                      << " bid=" << bid
+                                      << " ms=" << (static_cast<double>(us) / 1000.0);
+                            if (blk_ptr) {
+                                std::cerr << " index_block=" << blk_ptr->loadedIndexBlockHint
+                                          << " nodes=" << blockNodeCount(*blk_ptr)
+                                          << " edges=" << blockEdgeCount(*blk_ptr)
+                                          << " direct_macro=" << blk_ptr->directMacroTreeView
+                                          << " macros=" << blk_ptr->macroTreeView.macros_len
+                                          << " core_edges=" << blk_ptr->macroTreeView.core_edges_len;
+                            }
+                            std::cerr << "\n";
+                        };
 
                         auto runStreamWorker = [&]() {
                             std::vector<std::vector<std::string>> localSnarls;
                             std::vector<uint64_t> localFastSnarlPairs;
                             std::vector<std::vector<uint32_t>> localFastSnarlCliques;
+                            if (P <= 1 && C.fastSnarlPairsEnabled) {
+                                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                                // Keeps the same output order as a serial run. The final flush is only a few swaps
+                                localFastSnarlPairs.swap(C.fastSnarlPairs);
+                                localFastSnarlCliques.swap(C.fastSnarlCliques);
+                                localFastTwoSepPairs.swap(C.fastTwoSepPairs);
+                            }
                             tls_snarl_buffer = &localSnarls;
                             tls_fast_snarl_pair_buffer =
                                 C.fastSnarlPairsEnabled ? &localFastSnarlPairs : nullptr;
@@ -19819,8 +24613,37 @@ namespace solver
                                     BlockData &blk = *prep.blk;
                                     blk.bNode = prep.bNode;
 
+                                    const auto streamBuildT0 = std::chrono::high_resolution_clock::now();
+                                    if (debugStreamBlockPhases) {
+                                        std::cerr << "[stream-block-phase] phase=begin_build"
+                                                  << " bid=" << bid
+                                                  << " direct_index_block=" << prep.directIndexBlock
+                                                  << " direct_ready_block=" << prep.directReadyBlock
+                                                  << " direct_indexed=" << prep.directIndexedBlock
+                                                  << " direct_snarl_ready=" << prep.directSnarlReadyBlock
+                                                  << '\n';
+                                    }
                                     BF_INSTR(auto __build_t0 = std::chrono::high_resolution_clock::now();)
-                                    buildBlockData(blk, *prep.cc);
+                                    if (prep.directIndexedBlock)
+                                    {
+                                        if (!buildBlockDataDirectlyFromIndexedPrep(
+                                                blk, *prep.cc, prep))
+                                        {
+                                            throw std::runtime_error(
+                                                "failed to build snarl BlockData directly from SPQRI block records");
+                                        }
+                                    }
+                                    else
+                                    {
+                                        buildBlockData(blk, *prep.cc);
+                                    }
+                                    {
+                                        const auto streamBuildT1 = std::chrono::high_resolution_clock::now();
+                                        const auto streamBuildUs =
+                                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                                streamBuildT1 - streamBuildT0).count();
+                                        logStreamBlockPhase("build_blockdata", bid, &blk, streamBuildUs);
+                                    }
                                     BF_INSTR(
                                     auto __build_t1 = std::chrono::high_resolution_clock::now();
                                     uint64_t __dt_build = std::chrono::duration_cast<std::chrono::nanoseconds>(__build_t1 - __build_t0).count();
@@ -19833,7 +24656,7 @@ namespace solver
 
                                     if (blk.spqr) {
                                         prep.treeWeight = blk.spqr->tree().numberOfNodes();
-                                    } else if (blk.spCompressHandle) {
+                                    } else if (blk.spCompressHandle || blk.directMacroTreeView) {
                                         prep.treeWeight =
                                             static_cast<uint64_t>(blk.macroTreeView.macros_len) +
                                             static_cast<uint64_t>(blk.macroTreeView.core_edges_len);
@@ -19843,11 +24666,11 @@ namespace solver
                                     prep.edgeWeight = ((blk.Gblk || blk.flatEdges) ? blockEdgeCount(blk) : 0);
                                     prep.logicWeight = prep.treeWeight + prep.edgeWeight;
 
-                                    if ((blk.Gblk || blk.spCompressHandle || blk.flatEdges) &&
+                                    if ((blk.Gblk || blk.spCompressHandle || blk.directMacroTreeView || blk.flatEdges) &&
                                         blockNodeCount(blk) >= 3)
                                     {
                                         const int blockPlanThreads =
-                                            (blk.spCompressHandle &&
+                                            ((blk.spCompressHandle || blk.directMacroTreeView) &&
                                              blk.macroTreeView.macros_len >= 1000000u)
                                             ? P
                                             : planThreads;
@@ -19858,8 +24681,16 @@ namespace solver
                                         plan.activeIntraTaskloops = &activeIntraTaskloops;
                                         plan.bid = bid;
 
+                                        const auto streamSolveT0 = std::chrono::high_resolution_clock::now();
                                         BF_INSTR(auto __solve_t0 = std::chrono::high_resolution_clock::now();)
                                         SPQRsolve::solveSPQR(blk, *prep.cc, plan);
+                                        {
+                                            const auto streamSolveT1 = std::chrono::high_resolution_clock::now();
+                                            const auto streamSolveUs =
+                                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    streamSolveT1 - streamSolveT0).count();
+                                            logStreamBlockPhase("solve_spqr", bid, &blk, streamSolveUs);
+                                        }
                                         BF_INSTR(
                                             auto __solve_t1 = std::chrono::high_resolution_clock::now();
                                             uint64_t __dt_solve = std::chrono::duration_cast<std::chrono::nanoseconds>(__solve_t1 - __solve_t0).count();
@@ -19868,9 +24699,17 @@ namespace solver
                                         )
                                     }
 
+                                    const auto streamDestructT0 = std::chrono::high_resolution_clock::now();
                                     BF_INSTR(auto __destr_t0 = std::chrono::high_resolution_clock::now();)
                                     prep.blk.reset();
                                     releaseBlockComponent(prep);
+                                    {
+                                        const auto streamDestructT1 = std::chrono::high_resolution_clock::now();
+                                        const auto streamDestructUs =
+                                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                                streamDestructT1 - streamDestructT0).count();
+                                        logStreamBlockPhase("destruct_release", bid, nullptr, streamDestructUs);
+                                    }
                                     BF_INSTR(
                                         auto __destr_t1 = std::chrono::high_resolution_clock::now();
                                         uint64_t __dt_destr = std::chrono::duration_cast<std::chrono::nanoseconds>(__destr_t1 - __destr_t0).count();
@@ -19900,6 +24739,7 @@ namespace solver
                             tls_fast_snarl_clique_buffer = nullptr;
                             flushThreadLocalFastSnarlPairs(localFastSnarlPairs);
                             flushThreadLocalFastSnarlCliques(localFastSnarlCliques);
+                            flushThreadLocalFastTwoSepPairs(localFastTwoSepPairs);
                             flushThreadLocalSnarls(localSnarls);
                         };
 
@@ -19967,6 +24807,7 @@ namespace solver
                         std::vector<std::vector<std::string>> localSnarls;
                         std::vector<uint64_t> localFastSnarlPairs;
                         std::vector<std::vector<uint32_t>> localFastSnarlCliques;
+                        std::vector<uint64_t> localFastTwoSepPairs;
                         tls_snarl_buffer = &localSnarls;
                         tls_fast_snarl_pair_buffer =
                             C.fastSnarlPairsEnabled ? &localFastSnarlPairs : nullptr;
@@ -19984,7 +24825,7 @@ namespace solver
                                     BlockPrep &prep = blockPreps[bid];
                                     if (prep.blk) {
                                         BlockData &blk = *prep.blk;
-                                        if ((blk.Gblk || blk.spCompressHandle || blk.flatEdges) &&
+                                        if ((blk.Gblk || blk.spCompressHandle || blk.directMacroTreeView || blk.flatEdges) &&
                                             blockNodeCount(blk) >= 3) {
                                             IntraPlan plan;
                                             plan.critical = true;
@@ -20030,7 +24871,7 @@ namespace solver
                                 BlockPrep &prep = blockPreps[bid];
                                 if (!prep.blk) continue;
                                 BlockData &blk = *prep.blk;
-                                if ((blk.Gblk || blk.spCompressHandle || blk.flatEdges) &&
+                                if ((blk.Gblk || blk.spCompressHandle || blk.directMacroTreeView || blk.flatEdges) &&
                                     blockNodeCount(blk) >= 3) {
                                     IntraPlan plan;
                                     plan.critical = false;
@@ -20081,10 +24922,12 @@ namespace solver
                         tls_fast_snarl_clique_buffer = nullptr;
                         flushThreadLocalFastSnarlPairs(localFastSnarlPairs);
                         flushThreadLocalFastSnarlCliques(localFastSnarlCliques);
+                        flushThreadLocalFastTwoSepPairs(localFastTwoSepPairs);
                         flushThreadLocalSnarls(localSnarls);
                     }
                     }
                 }
+                logLogicPhase("block_SPQR_solve");
             }
 
             auto to_ms = [](uint64_t us)
@@ -20116,6 +24959,9 @@ namespace solver
             std::cerr << "[spqr-tree] Writing SPQR-tree representation of the graph\n";
 
             auto &C = ctx();
+            const std::uint32_t rustSpqrThreads =
+                static_cast<std::uint32_t>(std::max<std::size_t>(1u, C.threads));
+            (void)::spqr_set_thread_count(rustSpqrThreads);
             std::ostream *out_ptr = nullptr;
             std::ofstream out_file;
             std::unique_ptr<spqr_index::IndexedSpqrTree> directIndex;
@@ -20133,11 +24979,24 @@ namespace solver
                     C.spqrTreeView);
             const std::size_t directGraphNodeCount =
                 static_cast<std::size_t>(C.G.numberOfNodes());
-            const bool directCompactGraphNames =
-                directBinaryIndex &&
+            const bool directNumericGraphNamesComplete =
                 C.node2name.empty() &&
                 C.nodeNumericNamesByIndex.size() == directGraphNodeCount &&
-                spqr_index::graph_profile_is_oriented_double(C.spqrTreeView);
+                (C.nodeNumericNameValidByIndex.empty() ||
+                 (C.nodeNumericNameValidByIndex.size() >= directGraphNodeCount &&
+                  std::all_of(C.nodeNumericNameValidByIndex.begin(),
+                              C.nodeNumericNameValidByIndex.begin() +
+                                  static_cast<std::ptrdiff_t>(directGraphNodeCount),
+                              [](std::uint8_t v) { return v != 0u; })));
+            const bool directCompactGraphNames =
+                directBinaryIndex &&
+                directNumericGraphNamesComplete &&
+                (spqr_index::graph_profile_is_oriented_double(C.spqrTreeView) ||
+                 (!C.retainSpqrReadyState &&
+                  spqr_index::graph_profile_is_raw_or_parallel_subdivided(
+                      C.spqrTreeView)));
+            const bool directPreindexedSpqri =
+                directCompactGraphNames && !C.retainSpqrReadyState;
 
             if (directBinaryIndex)
             {
@@ -20157,17 +25016,14 @@ namespace solver
                 const std::size_t edgeCount =
                     static_cast<std::size_t>(C.G.numberOfEdges());
                 directIndex->strings.reserve(graph_index::checked_add_size(
-                    graph_index::checked_add_size(
-                        directCompactGraphNames ? 0u : nodeCount,
-                        edgeCount,
-                        "spqr-tree direct index string reserve"),
+                    directCompactGraphNames ? 0u : nodeCount,
                     1024u, "spqr-tree direct index string reserve"));
                 directIndex->component_nodes.reserve(nodeCount);
                 directIndex->real_edges.reserve(edgeCount);
                 directIndex->graph_edges.reserve(edgeCount);
                 if (writeEndpointEdgeTypes) {
                     directIndex->graph_edge_type_pairs.reserve(edgeCount);
-                    directIndex->bubble_edge_types.reserve(edgeCount);
+                    directIndex->real_edge_type_pairs.reserve(edgeCount);
                 }
 
                 if (C.retainSpqrReadyState) {
@@ -20237,6 +25093,13 @@ namespace solver
             {
                 return prefix + tag + std::to_string(x);
             };
+            auto makeStoredOnlyId =
+                [&](const char *tag, uint64_t &counter) -> std::string
+            {
+                const uint64_t value = counter++;
+                if (directPreindexedSpqri) return std::string();
+                return makeId(tag, value);
+            };
 
             std::vector<std::string> spqrOutputNodeName;
             if (!directCompactGraphNames)
@@ -20279,7 +25142,8 @@ namespace solver
             uint64_t edgeCtr = 0;
             const bool writeMacroTreeCache =
                 directBinaryIndex &&
-                spqr_index::graph_profile_is_parallel_subdivided(C.spqrTreeView);
+                C.spqriMacroTreeCache &&
+                spqr_index::graph_profile_is_raw_or_parallel_subdivided(C.spqrTreeView);
             static constexpr uint64_t macroTreeCacheMinEdges = 64;
             std::string line;
             line.reserve(256);
@@ -20289,6 +25153,43 @@ namespace solver
                 if (type == EdgePartType::PLUS) return '+';
                 if (type == EdgePartType::MINUS) return '-';
                 return '.';
+            };
+
+            auto appendSnarlReadyNodeRecord = [&](spqr_compat::node vOrig,
+                                                  bool isTip,
+                                                  bool isCut,
+                                                  bool isGoodCut,
+                                                  std::uint32_t badCutCount,
+                                                  std::uint32_t lastBadBlock)
+            {
+                if (!directBinaryIndex)
+                    return;
+                std::uint8_t flags = 0;
+                if (isTip) flags |= spqr_index::snarl_ready_tip_flag;
+                if (isCut) flags |= spqr_index::snarl_ready_cut_flag;
+                if (isGoodCut) flags |= spqr_index::snarl_ready_good_cut_flag;
+                if (lastBadBlock != spqr_index::invalid_id)
+                    flags |= spqr_index::snarl_ready_last_bad_valid_flag;
+                if (flags == 0 && badCutCount == 0)
+                    return;
+                spqr_index::SnarlReadyNodeRecord rec;
+                rec.node = graph_index::require_spqr_count_size(
+                    static_cast<std::size_t>(vOrig.idx),
+                    "SPQR direct index snarl-ready graph node id");
+                rec.last_bad_block = lastBadBlock;
+                rec.bad_cut_count = badCutCount;
+                rec.flags = flags;
+                directIndex->snarl_ready_nodes.push_back(rec);
+            };
+
+            auto addSnarlReadyIncidentCount = [](int &plusCnt,
+                                                 int &minusCnt,
+                                                 EdgePartType type)
+            {
+                if (type == EdgePartType::PLUS)
+                    ++plusCnt;
+                else if (type == EdgePartType::MINUS)
+                    ++minusCnt;
             };
 
             if (directBinaryIndex)
@@ -20372,7 +25273,9 @@ namespace solver
                 if (directBinaryIndex)
                 {
                     spqr_index::ComponentRecord rec;
-                    rec.name = directIndex->intern(compName);
+                    rec.name = directPreindexedSpqri
+                        ? spqr_index::invalid_id
+                        : directIndex->intern(compName);
                     rec.node_begin = rangeBegin(directIndex->component_nodes.size(),
                                                 "SPQR direct index component node range");
                     for (spqr_compat::node v : nodes)
@@ -20403,7 +25306,9 @@ namespace solver
                 if (directBinaryIndex)
                 {
                     spqr_index::BlockRecord rec;
-                    rec.name = directIndex->intern(blockName);
+                    rec.name = directPreindexedSpqri
+                        ? spqr_index::invalid_id
+                        : directIndex->intern(blockName);
                     rec.node_begin = rangeBegin(directIndex->block_nodes.size(),
                                                 "SPQR direct index block node range");
                     for (spqr_compat::node v : nodes)
@@ -20434,11 +25339,16 @@ namespace solver
                 if (directBinaryIndex)
                 {
                     spqr_index::CutRecord rec;
-                    rec.name = directIndex->intern(cutName);
+                    rec.name = directPreindexedSpqri
+                        ? spqr_index::invalid_id
+                        : directIndex->intern(cutName);
                     rec.block_begin = rangeBegin(directIndex->cut_blocks.size(),
                                                  "SPQR direct index cut block range");
-                    for (const std::string &blockName : blockNames)
-                        directIndex->cut_blocks.push_back(directIndex->intern(blockName));
+                    if (!directPreindexedSpqri)
+                    {
+                        for (const std::string &blockName : blockNames)
+                            directIndex->cut_blocks.push_back(directIndex->intern(blockName));
+                    }
                     rec.block_end = rangeBegin(directIndex->cut_blocks.size(),
                                                "SPQR direct index cut block range");
                     directIndex->cuts.push_back(rec);
@@ -20460,14 +25370,21 @@ namespace solver
             auto emitTreeNode = [&](char typeChar,
                                     const std::string &spqrName,
                                     const std::string &blockName,
+                                    std::uint32_t directBlockIndex,
                                     const std::vector<spqr_compat::node> &nodes,
                                     const auto &origNodeOf)
             {
                 if (directBinaryIndex)
                 {
                     spqr_index::TreeNodeRecord rec;
-                    rec.name = directIndex->intern(spqrName);
-                    rec.block = directIndex->intern(blockName);
+                    rec.name = directPreindexedSpqri
+                        ? spqr_index::invalid_id
+                        : directIndex->intern(spqrName);
+                    rec.block = directPreindexedSpqri
+                        ? spqr_index::invalid_id
+                        : directIndex->intern(blockName);
+                    if (directPreindexedSpqri)
+                        rec.block_index = directBlockIndex;
                     rec.type = static_cast<std::uint8_t>(typeChar);
                     rec.node_begin = rangeBegin(directIndex->tree_node_original_nodes.size(),
                                                 "SPQR direct index tree-node original range");
@@ -20499,7 +25416,11 @@ namespace solver
                             const std::string &container,
                             spqr_compat::node uOrig,
                             spqr_compat::node vOrig,
-                            spqr_compat::edge originalEdge)
+                            spqr_compat::edge originalEdge,
+                            spqr_index::ContainerKind directContainerKind =
+                                spqr_index::ContainerKind::Unknown,
+                            std::uint32_t directContainerIndex =
+                                spqr_index::invalid_id)
             {
                 if (originalEdge)
                 {
@@ -20517,22 +25438,32 @@ namespace solver
                     if (directBinaryIndex)
                     {
                         spqr_index::RealEdgeRecord rec;
-                        rec.name = directIndex->intern(edgeName);
-                        rec.container = directIndex->intern(container);
+                        rec.name = spqr_index::invalid_id;
+                        if (directPreindexedSpqri)
+                        {
+                            rec.container = spqr_index::invalid_id;
+                            rec.container_kind = directContainerKind;
+                            rec.container_index = directContainerIndex;
+                        }
+                        else
+                        {
+                            rec.container = directIndex->intern(container);
+                        }
                         rec.src = graphNodeNameId(uOrig);
                         rec.dst = graphNodeNameId(vOrig);
                         directIndex->real_edges.push_back(rec);
 
-                        if (types.first != EdgePartType::NONE &&
-                            types.second != EdgePartType::NONE)
+                        if (writeEndpointEdgeTypes)
                         {
-                            spqr_index::BubbleEdgeTypeRecord typeRec;
-                            typeRec.edge = rec.name;
-                            typeRec.src_type =
-                                edgePartTypeToStoredEndpointType(types.first);
-                            typeRec.dst_type =
-                                edgePartTypeToStoredEndpointType(types.second);
-                            directIndex->bubble_edge_types.push_back(typeRec);
+                            std::uint8_t packed = 0;
+                            if (types.first != EdgePartType::NONE &&
+                                types.second != EdgePartType::NONE)
+                            {
+                                packed = static_cast<std::uint8_t>(
+                                    (edgePartTypeToStoredEndpointType(types.first) << 4u) |
+                                    (edgePartTypeToStoredEndpointType(types.second) & 0x0fu));
+                            }
+                            directIndex->real_edge_type_pairs.push_back(packed);
                         }
                         return;
                     }
@@ -20568,11 +25499,22 @@ namespace solver
                 if (directBinaryIndex)
                 {
                     spqr_index::RealEdgeRecord rec;
-                    rec.name = directIndex->intern(edgeName);
-                    rec.container = directIndex->intern(container);
+                    rec.name = spqr_index::invalid_id;
+                    if (directPreindexedSpqri)
+                    {
+                        rec.container = spqr_index::invalid_id;
+                        rec.container_kind = directContainerKind;
+                        rec.container_index = directContainerIndex;
+                    }
+                    else
+                    {
+                        rec.container = directIndex->intern(container);
+                    }
                     rec.src = graphNodeNameId(uOrig);
                     rec.dst = graphNodeNameId(vOrig);
                     directIndex->real_edges.push_back(rec);
+                    if (writeEndpointEdgeTypes)
+                        directIndex->real_edge_type_pairs.push_back(0);
                     return;
                 }
 
@@ -20594,14 +25536,29 @@ namespace solver
                             const std::string &a,
                             const std::string &b,
                             spqr_compat::node uOrig,
-                            spqr_compat::node vOrig)
+                            spqr_compat::node vOrig,
+                            std::uint32_t directNode1Index =
+                                spqr_index::invalid_id,
+                            std::uint32_t directNode2Index =
+                                spqr_index::invalid_id)
             {
                 if (directBinaryIndex)
                 {
                     spqr_index::VirtualEdgeRecord rec;
-                    rec.name = directIndex->intern(vName);
-                    rec.node1 = directIndex->intern(a);
-                    rec.node2 = directIndex->intern(b);
+                    if (directPreindexedSpqri)
+                    {
+                        rec.name = spqr_index::invalid_id;
+                        rec.node1 = spqr_index::invalid_id;
+                        rec.node2 = spqr_index::invalid_id;
+                        rec.node1_index = directNode1Index;
+                        rec.node2_index = directNode2Index;
+                    }
+                    else
+                    {
+                        rec.name = directIndex->intern(vName);
+                        rec.node1 = directIndex->intern(a);
+                        rec.node2 = directIndex->intern(b);
+                    }
                     rec.pole1 = graphNodeNameId(uOrig);
                     rec.pole2 = graphNodeNameId(vOrig);
                     directIndex->virtual_edges.push_back(rec);
@@ -20629,15 +25586,27 @@ namespace solver
                     const spqr_compat::Graph &blockGraph,
                     const std::vector<std::uint32_t> &inputEdgeIds) -> bool
                 {
+                    ++macroCacheAttempts;
                     if (!writeMacroTreeCache || !directIndex) return false;
                     const std::uint32_t n_blk = graph_index::require_spqr_count_size(
                         blockGraph.numberOfNodes(), "SPQR macro-cache block node count");
                     const std::uint32_t edge_count = graph_index::require_spqr_count_size(
                         blockGraph.numberOfEdges(), "SPQR macro-cache block edge count");
                     if (static_cast<std::uint64_t>(edge_count) < macroTreeCacheMinEdges)
+                    {
+                        ++macroCacheSkippedSmall;
                         return false;
-                    if (n_blk < 3 || edge_count == 0) return false;
-                    if (inputEdgeIds.size() != edge_count) return false;
+                    }
+                    if (n_blk < 3 || edge_count == 0)
+                    {
+                        ++macroCacheBadShape;
+                        return false;
+                    }
+                    if (inputEdgeIds.size() != edge_count)
+                    {
+                        ++macroCacheInputMismatch;
+                        return false;
+                    }
 
                     std::vector<std::uint8_t> contractible(n_blk, 0);
                     for (spqr_compat::node vB : blockGraph.nodes)
@@ -20667,6 +25636,7 @@ namespace solver
                                         1);
                     if (!raw_handle || sp_compress_success(raw_handle) == 0)
                     {
+                        ++macroCacheFfiFail;
                         if (raw_handle) sp_compress_free(raw_handle);
                         return false;
                     }
@@ -20674,10 +25644,16 @@ namespace solver
                         handle(raw_handle);
                     SpCompressTreeView view = sp_compress_get_tree(raw_handle);
                     if (view.macros_len == 0)
+                    {
+                        ++macroCacheEmptyMacro;
                         return false;
+                    }
                     if (view.input_endpoints_len !=
                         2u * static_cast<std::uint64_t>(edge_count))
+                    {
+                        ++macroCacheEndpointMismatch;
                         return false;
+                    }
 
                     spqr_index::MacroCacheBlockRecord rec{};
                     rec.block = blockIndex;
@@ -20920,6 +25896,7 @@ namespace solver
                     }
 
                     directIndex->macro_cache_blocks.push_back(rec);
+                    ++macroCacheWritten;
                     return true;
                 };
 
@@ -20947,6 +25924,12 @@ namespace solver
             for (uint32_t ccIdx = 0; ccIdx < numCC; ++ccIdx)
             {
                 std::string compName = makeId("G", compCtr++);
+                const std::uint32_t directComponentIndex =
+                    directBinaryIndex
+                        ? graph_index::require_spqr_count_size(
+                              directIndex->components.size(),
+                              "SPQR direct index component count")
+                        : spqr_index::invalid_id;
 
                 std::cerr << "[spqr-tree] CC " << (ccIdx + 1) << "/" << numCC
                         << " (" << compName << "), nodes=" << ccNodes[ccIdx].size()
@@ -20959,12 +25942,42 @@ namespace solver
                 spqr_compat::NodeArray<spqr_compat::node> origToCc(C.G, nullptr);
                 spqr_compat::EdgeArray<spqr_compat::edge> ccEdgeToOrig(ccGraph, nullptr);
 
-                for (spqr_compat::node vOrig : ccNodes[ccIdx])
+                const std::uint32_t ccNodeCount =
+                    graph_index::require_spqr_count_size(
+                        ccNodes[ccIdx].size(), "SPQR component node count");
+                ccGraph.newNodes(ccNodeCount);
+                ccToOrig.resize(ccNodeCount);
+                for (std::uint32_t local = 0; local < ccNodeCount; ++local)
                 {
-                    spqr_compat::node vCc = ccGraph.newNode();
+                    spqr_compat::node vOrig = ccNodes[ccIdx][local];
+                    spqr_compat::node vCc{local};
                     ccToOrig[vCc] = vOrig;
                     origToCc[vOrig] = vCc;
                 }
+
+                constexpr std::size_t kCcEdgeBatchEdges = 1ull << 20;
+                std::vector<std::uint32_t> ccEdgeEndpointBatch;
+                std::vector<spqr_compat::edge> ccEdgeOrigBatch;
+                ccEdgeEndpointBatch.reserve(2ull * kCcEdgeBatchEdges);
+                ccEdgeOrigBatch.reserve(kCcEdgeBatchEdges);
+                auto flushCcEdgeBatch = [&]()
+                {
+                    if (ccEdgeOrigBatch.empty()) return;
+                    const std::uint32_t batchEdgeCount =
+                        graph_index::require_spqr_count_size(
+                            ccEdgeOrigBatch.size(),
+                            "SPQR component edge batch count");
+                    spqr_compat::edge firstEdge = ccGraph.newEdgesBatchFlat(
+                        ccEdgeEndpointBatch.data(), batchEdgeCount);
+                    ccEdgeToOrig.resize(ccGraph.numberOfEdges(), nullptr);
+                    for (std::uint32_t i = 0; i < batchEdgeCount; ++i)
+                    {
+                        ccEdgeToOrig[spqr_compat::edge(firstEdge.idx + i)] =
+                            ccEdgeOrigBatch[i];
+                    }
+                    ccEdgeEndpointBatch.clear();
+                    ccEdgeOrigBatch.clear();
+                };
 
                 for (spqr_compat::node vOrig : ccNodes[ccIdx])
                 {
@@ -20990,8 +26003,11 @@ namespace solver
                         spqr_compat::node tgtCc = origToCc[tgt];
                         if (srcCc && tgtCc)
                         {
-                            spqr_compat::edge eCc = ccGraph.newEdge(srcCc, tgtCc);
-                            ccEdgeToOrig[eCc] = e;
+                            ccEdgeEndpointBatch.push_back(srcCc.idx);
+                            ccEdgeEndpointBatch.push_back(tgtCc.idx);
+                            ccEdgeOrigBatch.push_back(e);
+                            if (ccEdgeOrigBatch.size() >= kCcEdgeBatchEdges)
+                                flushCcEdgeBatch();
                         }
                         else
                         {
@@ -20999,6 +26015,9 @@ namespace solver
                         }
                     });
                 }
+                flushCcEdgeBatch();
+                std::vector<std::uint32_t>().swap(ccEdgeEndpointBatch);
+                std::vector<spqr_compat::edge>().swap(ccEdgeOrigBatch);
 
                 std::cerr << "[spqr-tree]   subgraph |V|=" << ccGraph.numberOfNodes()
                         << " |E|=" << ccGraph.numberOfEdges() << "\n";
@@ -21018,8 +26037,38 @@ namespace solver
                         spqr_compat::node vOrig = ccToOrig[ccGraph.target(eCc)];
                         (void)localE;
 
-                        std::string eName = makeId("E", edgeCtr++);
-                        writeE(eName, compName, uOrig, vOrig, ccEdgeToOrig[eCc]);
+                        std::string eName = makeStoredOnlyId("E", edgeCtr);
+                        writeE(eName, compName, uOrig, vOrig, ccEdgeToOrig[eCc],
+                               spqr_index::ContainerKind::Component,
+                               directComponentIndex);
+                    }
+
+                    if (directBinaryIndex)
+                    {
+                        for (spqr_compat::node vCc : ccGraph.nodes)
+                        {
+                            int plusCnt = 0;
+                            int minusCnt = 0;
+                            ccGraph.forEachAdj(vCc, [&](spqr_compat::node,
+                                                        spqr_compat::edge eCc) {
+                                spqr_compat::edge eOrig = ccEdgeToOrig[eCc];
+                                if (!eOrig) return;
+                                const auto types = edgePartTypes(C, eOrig);
+                                const EdgePartType outType =
+                                    (ccGraph.source(eCc) == vCc)
+                                        ? types.first
+                                        : types.second;
+                                addSnarlReadyIncidentCount(
+                                    plusCnt, minusCnt, outType);
+                            });
+                            appendSnarlReadyNodeRecord(
+                                ccToOrig[vCc],
+                                plusCnt == 0 || minusCnt == 0,
+                                false,
+                                false,
+                                0u,
+                                spqr_index::invalid_id);
+                        }
                     }
 
                     std::cerr << "[spqr-tree]   CC done (single-node component)\n";
@@ -21078,8 +26127,9 @@ namespace solver
                         if (!eCc)
                             continue;
 
-                        spqr_compat::node a = ccGraph.source(eCc);
-                        spqr_compat::node b = ccGraph.target(eCc);
+                        // Visit target before source, like the snarl solver, because the cache depends on this order
+                        spqr_compat::node a = ccGraph.target(eCc);
+                        spqr_compat::node b = ccGraph.source(eCc);
 
                         if (markCc[a] != stampCc)
                         {
@@ -21197,6 +26247,121 @@ namespace solver
                             cutBlockNamesByOrdinal[i]);
                 }
 
+                if (directBinaryIndex)
+                {
+                    spqr_compat::NodeArray<int> readyDegPlus(ccGraph, 0);
+                    spqr_compat::NodeArray<int> readyDegMinus(ccGraph, 0);
+                    for (spqr_compat::edge eCc : ccGraph.edges)
+                    {
+                        spqr_compat::edge eOrig = ccEdgeToOrig[eCc];
+                        if (!eOrig) continue;
+                        const auto types = edgePartTypes(C, eOrig);
+                        addSnarlReadyIncidentCount(
+                            readyDegPlus[ccGraph.source(eCc)],
+                            readyDegMinus[ccGraph.source(eCc)],
+                            types.first);
+                        addSnarlReadyIncidentCount(
+                            readyDegPlus[ccGraph.target(eCc)],
+                            readyDegMinus[ccGraph.target(eCc)],
+                            types.second);
+                    }
+
+                    spqr_compat::EdgeArray<std::uint32_t> readyEdgeToBlock(
+                        ccGraph, spqr_index::invalid_id);
+                    for (spqr_compat::node bNode : bc.bcTree().nodes)
+                    {
+                        if (bc.typeOfBNode(bNode) !=
+                            spqr_compat::BCTree::BNodeType::BComp)
+                            continue;
+                        const auto found = bcNodeToBlockIndex.find(bNode);
+                        if (found == bcNodeToBlockIndex.end())
+                            continue;
+                        const std::uint32_t blockIndex = found->second;
+                        for (spqr_compat::edge hEdge : blockHEdges[bNode.idx])
+                        {
+                            spqr_compat::edge eCc = bc.original(hEdge);
+                            if (eCc) readyEdgeToBlock[eCc] = blockIndex;
+                        }
+                    }
+
+                    std::vector<std::uint8_t> readyBlockFlags(
+                        directIndex->blocks.size(), 0u);
+                    std::vector<std::uint32_t> readyTouchedBlocks;
+                    readyTouchedBlocks.reserve(8);
+                    constexpr std::uint8_t readyHasPlus = 1u;
+                    constexpr std::uint8_t readyHasMinus = 2u;
+
+                    for (spqr_compat::node vCc : ccGraph.nodes)
+                    {
+                        const bool isTip =
+                            readyDegPlus[vCc] == 0 || readyDegMinus[vCc] == 0;
+                        const bool isCut =
+                            bc.typeOfGNode(vCc) ==
+                            spqr_compat::BCTree::GNodeType::CutVertex;
+                        bool isGoodCut = false;
+                        std::uint32_t badCutCount = 0;
+                        std::uint32_t lastBadBlock = spqr_index::invalid_id;
+                        if (isCut)
+                        {
+                            readyTouchedBlocks.clear();
+                            auto addReadyBlockFlags = [&](std::uint32_t blockIndex,
+                                                          std::uint8_t flags) {
+                                if (blockIndex == spqr_index::invalid_id ||
+                                    blockIndex >= readyBlockFlags.size())
+                                    return;
+                                if (readyBlockFlags[blockIndex] == 0u)
+                                    readyTouchedBlocks.push_back(blockIndex);
+                                readyBlockFlags[blockIndex] |= flags;
+                            };
+                            ccGraph.forEachAdj(
+                                vCc,
+                                [&](spqr_compat::node,
+                                    spqr_compat::edge eCc) {
+                                    spqr_compat::edge eOrig = ccEdgeToOrig[eCc];
+                                    if (!eOrig) return;
+                                    const auto edgeTypes = edgePartTypes(C, eOrig);
+                                    const std::uint32_t blockIndex =
+                                        readyEdgeToBlock[eCc];
+                                    if (ccGraph.source(eCc) == vCc &&
+                                        ccGraph.target(eCc) == vCc) {
+                                        if (edgeTypes.first != edgeTypes.second) {
+                                            addReadyBlockFlags(
+                                                blockIndex,
+                                                readyHasPlus | readyHasMinus);
+                                        }
+                                        return;
+                                    }
+                                    const EdgePartType outType =
+                                        (ccGraph.source(eCc) == vCc)
+                                            ? edgeTypes.first
+                                            : edgeTypes.second;
+                                    if (outType == EdgePartType::PLUS)
+                                        addReadyBlockFlags(blockIndex, readyHasPlus);
+                                    if (outType == EdgePartType::MINUS)
+                                        addReadyBlockFlags(blockIndex, readyHasMinus);
+                                });
+                            isGoodCut = true;
+                            for (const std::uint32_t blockIndex : readyTouchedBlocks)
+                            {
+                                if (readyBlockFlags[blockIndex] ==
+                                    (readyHasPlus | readyHasMinus)) {
+                                    isGoodCut = false;
+                                    lastBadBlock = blockIndex;
+                                    ++badCutCount;
+                                }
+                                readyBlockFlags[blockIndex] = 0u;
+                            }
+                        }
+                        appendSnarlReadyNodeRecord(
+                            ccToOrig[vCc],
+                            isTip,
+                            isCut,
+                            isGoodCut,
+                            badCutCount,
+                            lastBadBlock);
+                    }
+                }
+
                 const size_t totalBlocks = bcNodeToBlockName.size();
                 size_t processedBlocks = 0;
 
@@ -21225,8 +26390,9 @@ namespace solver
                         if (!eCc)
                             continue;
 
-                        spqr_compat::node a = ccGraph.source(eCc);
-                        spqr_compat::node b = ccGraph.target(eCc);
+                        // Take target before source, as in the snarl solver. The compressed tree cache depends on this order
+                        spqr_compat::node a = ccGraph.target(eCc);
+                        spqr_compat::node b = ccGraph.source(eCc);
 
                         if (markCc[a] != stampCc)
                         {
@@ -21251,6 +26417,18 @@ namespace solver
                     // Blocks with <=2 nodes: no SPQR nodes/virtual edges in v0.4 edges assigned to the block
                     if (tmpNodes.size() < 3)
                     {
+                        const auto directBlockIndexIt =
+                            bcNodeToBlockIndex.find(bNode);
+                        if (directBinaryIndex &&
+                            directBlockIndexIt == bcNodeToBlockIndex.end())
+                        {
+                            throw std::runtime_error(
+                                "SPQR direct index block owner missing");
+                        }
+                        const std::uint32_t directBlockIndexForEdges =
+                            directBinaryIndex
+                                ? directBlockIndexIt->second
+                                : spqr_index::invalid_id;
                         for (spqr_compat::edge hEdge : hEdgesForBlock)
                         {
                             spqr_compat::edge eCc = bc.original(hEdge);
@@ -21260,8 +26438,10 @@ namespace solver
                             spqr_compat::node uOrig = ccToOrig[ccGraph.source(eCc)];
                             spqr_compat::node vOrig = ccToOrig[ccGraph.target(eCc)];
 
-                            std::string eName = makeId("E", edgeCtr++);
-                            writeE(eName, blockName, uOrig, vOrig, ccEdgeToOrig[eCc]);
+                            std::string eName = makeStoredOnlyId("E", edgeCtr);
+                            writeE(eName, blockName, uOrig, vOrig, ccEdgeToOrig[eCc],
+                                   spqr_index::ContainerKind::Block,
+                                   directBlockIndexForEdges);
                         }
 
                         // The BC tree contains no self-loops, hence we need to output self-loops manually.
@@ -21282,8 +26462,10 @@ namespace solver
                                     self_loops_output.insert(e);
                                 }
 
-                                std::string eName = makeId("E", edgeCtr++);
-                                writeE(eName, blockName, vOrig, vOrig, e);
+                                std::string eName = makeStoredOnlyId("E", edgeCtr);
+                                writeE(eName, blockName, vOrig, vOrig, e,
+                                       spqr_index::ContainerKind::Block,
+                                       directBlockIndexForEdges);
                             });
                         }
 
@@ -21306,33 +26488,90 @@ namespace solver
                         macroCacheInputEdgeIds.reserve(hEdgesForBlock.size());
                     }
 
-                    // Map cc node -> block node using an unordered_map sized to block
-                    // (ccGraph is huge; we cannot use NodeArray per block)
-                    std::unordered_map<spqr_compat::node, spqr_compat::node> ccToBlock;
-                    ccToBlock.reserve(graph_index::checked_mul_size(
-                        tmpNodes.size(), 2u, "spqr-tree block node map"));
-
-                    for (spqr_compat::node vCc : tmpNodes)
+                    // Batch it. Giant blocks have tens of millions of edges and FFI calls are slow
+                    const std::uint32_t blockNodeCount =
+                        graph_index::require_spqr_count_size(
+                            tmpNodes.size(), "SPQR direct block node count");
+                    blockGraph.newNodes(blockNodeCount);
+                    blockToCC.resize(blockNodeCount);
+                    for (std::uint32_t local = 0; local < blockNodeCount; ++local)
                     {
-                        spqr_compat::node vB = blockGraph.newNode();
-                        blockToCC[vB] = vCc;
-                        ccToBlock.emplace(vCc, vB);
+                        spqr_compat::node vCc = tmpNodes[local];
+                        blockToCC[local] = vCc;
+                        blockLocalCc[vCc] = local;
                     }
 
-                    // Second pass: add edges
+                    const bool useSpqriSpCompressReconstruct =
+                        directBinaryIndex &&
+                        C.explicitBinarySpqriOutput &&
+                        C.spCompressMode == Context::SpCompressMode::On &&
+                        spqr_index::graph_profile_is_parallel_subdivided(
+                            C.spqrTreeView) &&
+                        hEdgesForBlock.size() >= 65536u;
+                    std::vector<std::uint8_t> blockDegreeCapped;
+                    if (useSpqriSpCompressReconstruct)
+                        blockDegreeCapped.assign(blockNodeCount, 0);
+                    auto bumpBlockDegree = [&](std::uint32_t v)
+                    {
+                        if (!blockDegreeCapped.empty() && blockDegreeCapped[v] < 3u)
+                            ++blockDegreeCapped[v];
+                    };
+
+                    constexpr std::size_t kBlockEdgeBatchEdges = 1ull << 20;
+                    std::vector<std::uint32_t> blockEdgeEndpointBatch;
+                    std::vector<spqr_compat::edge> blockEdgeCcBatch;
+                    blockEdgeEndpointBatch.reserve(
+                        2ull * std::min<std::size_t>(kBlockEdgeBatchEdges,
+                                                      hEdgesForBlock.size()));
+                    blockEdgeCcBatch.reserve(
+                        std::min<std::size_t>(kBlockEdgeBatchEdges,
+                                              hEdgesForBlock.size()));
+                    blockEdgeToCC.resize(hEdgesForBlock.size());
+
+                    auto flushBlockEdgeBatch = [&]()
+                    {
+                        if (blockEdgeCcBatch.empty()) return;
+                        const std::uint32_t batchEdgeCount =
+                            graph_index::require_spqr_count_size(
+                                blockEdgeCcBatch.size(),
+                                "SPQR direct block edge batch count");
+                        spqr_compat::edge firstEdge = blockGraph.newEdgesBatchFlat(
+                            blockEdgeEndpointBatch.data(), batchEdgeCount);
+                        for (std::uint32_t i = 0; i < batchEdgeCount; ++i)
+                        {
+                            blockEdgeToCC[spqr_compat::edge{firstEdge.idx + i}] =
+                                blockEdgeCcBatch[i];
+                        }
+                        blockEdgeEndpointBatch.clear();
+                        blockEdgeCcBatch.clear();
+                    };
+
+                    // Second pass. Add edges in batches, keeping ids dense for blockEdgeToCC
                     for (spqr_compat::edge hEdge : hEdgesForBlock)
                     {
                         spqr_compat::edge eCc = bc.original(hEdge);
                         if (!eCc)
                             continue;
 
-                        auto itS = ccToBlock.find(ccGraph.source(eCc));
-                        auto itT = ccToBlock.find(ccGraph.target(eCc));
-                        if (itS == ccToBlock.end() || itT == ccToBlock.end())
+                        const spqr_compat::node srcCc = ccGraph.source(eCc);
+                        const spqr_compat::node dstCc = ccGraph.target(eCc);
+                        const std::uint32_t srcLocal = blockLocalCc[srcCc];
+                        const std::uint32_t dstLocal = blockLocalCc[dstCc];
+                        if (srcLocal == spqr_index::invalid_id ||
+                            dstLocal == spqr_index::invalid_id ||
+                            srcLocal >= blockNodeCount ||
+                            dstLocal >= blockNodeCount ||
+                            blockToCC[srcLocal] != srcCc ||
+                            blockToCC[dstLocal] != dstCc)
+                        {
                             continue;
+                        }
 
-                        spqr_compat::edge eB = blockGraph.newEdge(itS->second, itT->second);
-                        blockEdgeToCC[eB] = eCc;
+                        blockEdgeEndpointBatch.push_back(srcLocal);
+                        blockEdgeEndpointBatch.push_back(dstLocal);
+                        blockEdgeCcBatch.push_back(eCc);
+                        bumpBlockDegree(srcLocal);
+                        bumpBlockDegree(dstLocal);
                         if (writeMacroTreeCache)
                         {
                             spqr_compat::edge eOrig = ccEdgeToOrig[eCc];
@@ -21346,7 +26585,12 @@ namespace solver
                             macroCacheInputEdgeIds.push_back(
                                 static_cast<std::uint32_t>(eOrig.idx));
                         }
+                        if (blockEdgeCcBatch.size() >= kBlockEdgeBatchEdges)
+                            flushBlockEdgeBatch();
                     }
+                    flushBlockEdgeBatch();
+                    std::vector<std::uint32_t>().swap(blockEdgeEndpointBatch);
+                    std::vector<spqr_compat::edge>().swap(blockEdgeCcBatch);
 
                     const bool logThisBlock =
                         (totalBlocks <= kLogEachBlockIfLeq) ||
@@ -21378,13 +26622,73 @@ namespace solver
                                                      macroCacheInputEdgeIds);
                             }
                         }
-                        spqr_compat::StaticSPQRTree spqr(blockGraph);
+                        std::unique_ptr<spqr_compat::StaticSPQRTree> spqrOwner;
+                        if (useSpqriSpCompressReconstruct)
+                        {
+                            for (std::uint32_t v = 0; v < blockNodeCount; ++v)
+                                blockDegreeCapped[v] =
+                                    static_cast<std::uint8_t>(blockDegreeCapped[v] == 2u);
+                            SpCompressStats spqriSpStats{};
+                            SpCompressTimings spqriSpTimings{};
+                            spqrOwner = std::make_unique<spqr_compat::StaticSPQRTree>(
+                                blockGraph, blockDegreeCapped.data(), blockNodeCount,
+                                &spqriSpStats, &spqriSpTimings);
+                            if (logThisBlock)
+                            {
+                                auto ms = [](std::uint64_t us) -> double {
+                                    return static_cast<double>(us) / 1000.0;
+                                };
+                                std::cerr
+                                    << "[spqri-create][spcompress] block " << blockName
+                                    << " input_nodes=" << spqriSpStats.input_nodes
+                                    << " input_edges=" << spqriSpStats.input_edges
+                                    << " core_nodes=" << spqriSpStats.core_nodes
+                                    << " core_edges=" << spqriSpStats.core_edges_count
+                                    << " macros=" << spqriSpStats.macro_count
+                                    << " series_reductions=" << spqriSpStats.series_reductions
+                                    << " parallel_reductions=" << spqriSpStats.parallel_reductions
+                                    << " fully_sp=" << static_cast<unsigned>(spqriSpStats.fully_sp_reducible)
+                                    << " total_ms=" << ms(spqriSpTimings.t_total_us)
+                                    << " compress_ms=" << ms(spqriSpTimings.t_compress_us)
+                                    << " core_spqr_ms=" << ms(spqriSpTimings.t_build_spqr_core_us)
+                                    << " reconstruct_ms=" << ms(spqriSpTimings.t_reconstruct_us)
+                                    << " normalize_ms=" << ms(spqriSpTimings.t_normalize_us)
+                                    << " triconn_ms=" << ms(spqriSpTimings.t_spqr_triconn_us)
+                                    << " assemble_ms=" << ms(spqriSpTimings.t_spqr_assemble_us)
+                                    << " tree_total_ms=" << ms(spqriSpTimings.t_spqr_tree_total_us)
+                                    << " tree_nodes=" << spqriSpTimings.c_spqr_tree_nodes
+                                    << " tree_skel_edges=" << spqriSpTimings.c_spqr_tree_skeleton_edges
+                                    << "\n";
+                            }
+                            std::vector<std::uint8_t>().swap(blockDegreeCapped);
+                        }
+                        else
+                        {
+                            spqrOwner = std::make_unique<spqr_compat::StaticSPQRTree>(
+                                blockGraph);
+                        }
+                        spqr_compat::StaticSPQRTree &spqr = *spqrOwner;
                         const auto& spqrTree = spqr.tree();
                         graph_index::require_spqr_graph(spqrTree.numberOfNodes(),
                                                         spqrTree.numberOfEdges(),
                                                         "spqr-tree output tree graph");
 
+                        const auto directCurrentBlockIndexIt =
+                            bcNodeToBlockIndex.find(bNode);
+                        if (directBinaryIndex &&
+                            directCurrentBlockIndexIt == bcNodeToBlockIndex.end())
+                        {
+                            throw std::runtime_error(
+                                "SPQR direct index block owner missing");
+                        }
+                        const std::uint32_t directCurrentBlockIndex =
+                            directBinaryIndex
+                                ? directCurrentBlockIndexIt->second
+                                : spqr_index::invalid_id;
                         std::map<spqr_compat::node, std::string> spqrNodeNames;
+                        const std::string directPreindexedEmptyName;
+                        spqr_compat::NodeArray<std::uint32_t> spqrNodeDirectIndex(
+                            spqrTree, spqr_index::invalid_id);
 
                         spqr_compat::NodeArray<uint32_t> markBlk(blockGraph, 0);
                         uint32_t stampBlk = 1;
@@ -21411,8 +26715,24 @@ namespace solver
                                 break;
                             }
 
-                            std::string spqrName = prefix + std::string(1, typeChar) + std::to_string(spqrNodeCtr++);
-                            spqrNodeNames[treeNode] = spqrName;
+                            std::string spqrName;
+                            if (directPreindexedSpqri)
+                            {
+                                ++spqrNodeCtr;
+                            }
+                            else
+                            {
+                                spqrName = prefix + std::string(1, typeChar) +
+                                           std::to_string(spqrNodeCtr++);
+                                spqrNodeNames[treeNode] = spqrName;
+                            }
+                            if (directBinaryIndex)
+                            {
+                                spqrNodeDirectIndex[treeNode] =
+                                    graph_index::require_spqr_count_size(
+                                        directIndex->tree_nodes.size(),
+                                        "SPQR direct index tree-node count");
+                            }
 
                             ++stampBlk;
                             treeOriginalNodes.clear();
@@ -21438,6 +26758,7 @@ namespace solver
                                 treeOriginalNodes.push_back(vOrig);
                             }
                             emitTreeNode(typeChar, spqrName, blockName,
+                                         directCurrentBlockIndex,
                                          treeOriginalNodes,
                                          [&](spqr_compat::node vOrig) -> spqr_compat::node
                                          {
@@ -21451,20 +26772,16 @@ namespace solver
                             spqr_compat::node src = spqrTree.source(te);
                             spqr_compat::node tgt = spqrTree.target(te);
 
-                            std::string vName = makeId("V", virtEdgeCtr++);
+                            std::string vName = makeStoredOnlyId("V", virtEdgeCtr);
 
                             spqr_compat::edge eSrc = spqr.skeletonEdgeSrc(te);
 
                             if (eSrc)
                             {
                                 const spqr_compat::Skeleton &skelSrc = spqr.skeleton(src);
-                                const auto& skelGraph = skelSrc.getGraph();
 
-                                spqr_compat::node uSk = skelGraph.source(eSrc);
-                                spqr_compat::node vSk = skelGraph.target(eSrc);
-
-                                spqr_compat::node uB = skelSrc.original(uSk);
-                                spqr_compat::node vB = skelSrc.original(vSk);
+                                spqr_compat::node uB = skelSrc.original(skelSrc.source(eSrc));
+                                spqr_compat::node vB = skelSrc.original(skelSrc.target(eSrc));
 
                                 if (uB && vB)
                                 {
@@ -21474,31 +26791,34 @@ namespace solver
                                     spqr_compat::node vOrig = ccToOrig[vCc];
 
                                     writeV(vName,
-                                        spqrNodeNames[src],
-                                        spqrNodeNames[tgt],
+                                        directPreindexedSpqri ? directPreindexedEmptyName : spqrNodeNames[src],
+                                        directPreindexedSpqri ? directPreindexedEmptyName : spqrNodeNames[tgt],
                                         uOrig,
-                                        vOrig);
+                                        vOrig,
+                                        spqrNodeDirectIndex[src],
+                                        spqrNodeDirectIndex[tgt]);
                                 }
                                 continue;
                             }
 
                             // Fallback (should be rare): scan src skeleton for the virtual edge to tgt
                             const spqr_compat::Skeleton &skelSrc = spqr.skeleton(src);
-                            const auto& skelGraphSrc = skelSrc.getGraph();
                             spqr_compat::edge virtualEdge = nullptr;
-                            for (spqr_compat::edge e : skelGraphSrc.edges)
+                            skelSrc.forEachEdge([&](spqr_compat::edge e,
+                                                    spqr_compat::node,
+                                                    spqr_compat::node)
                             {
-                                if (skelSrc.isVirtual(e) && skelSrc.twinTreeNode(e) == tgt)
+                                if (!virtualEdge && skelSrc.isVirtual(e) &&
+                                    skelSrc.twinTreeNode(e) == tgt)
                                 {
                                     virtualEdge = e;
-                                    break;
                                 }
-                            }
+                            });
                             if (!virtualEdge)
                                 continue;
 
-                            spqr_compat::node uB = skelSrc.original(skelGraphSrc.source(virtualEdge));
-                            spqr_compat::node vB = skelSrc.original(skelGraphSrc.target(virtualEdge));
+                            spqr_compat::node uB = skelSrc.original(skelSrc.source(virtualEdge));
+                            spqr_compat::node vB = skelSrc.original(skelSrc.target(virtualEdge));
                             if (!uB || !vB)
                                 continue;
 
@@ -21508,43 +26828,49 @@ namespace solver
                             spqr_compat::node vOrig = ccToOrig[vCc];
 
                             writeV(vName,
-                                spqrNodeNames[src],
-                                spqrNodeNames[tgt],
+                                directPreindexedSpqri ? directPreindexedEmptyName : spqrNodeNames[src],
+                                directPreindexedSpqri ? directPreindexedEmptyName : spqrNodeNames[tgt],
                                 uOrig,
-                                vOrig);
+                                vOrig,
+                                spqrNodeDirectIndex[src],
+                                spqrNodeDirectIndex[tgt]);
                         }
 
                         // Write E-lines (real edges), assigned to their containing SPQR node
                         for (spqr_compat::node treeNode : spqrTree.nodes)
                         {
                             const spqr_compat::Skeleton &skel = spqr.skeleton(treeNode);
-                            for (spqr_compat::edge skelEdge : skel.getGraph().edges)
+                            skel.forEachEdge([&](spqr_compat::edge skelEdge,
+                                                 spqr_compat::node,
+                                                 spqr_compat::node)
                             {
                                 if (skel.isVirtual(skelEdge))
-                                    continue;
+                                    return;
 
                                 spqr_compat::edge eB = skel.realEdge(skelEdge);
                                 if (!eB)
-                                    continue;
+                                    return;
 
                                 spqr_compat::edge eCc = blockEdgeToCC[eB];
                                 if (!eCc)
-                                    continue;
+                                    return;
 
                                 spqr_compat::node uOrig = ccToOrig[ccGraph.source(eCc)];
                                 spqr_compat::node vOrig = ccToOrig[ccGraph.target(eCc)];
 
-                                std::string eName = makeId("E", edgeCtr++);
+                                std::string eName = makeStoredOnlyId("E", edgeCtr);
                                 writeE(eName,
-                                    spqrNodeNames[treeNode],
+                                    directPreindexedSpqri ? directPreindexedEmptyName : spqrNodeNames[treeNode],
                                     uOrig,
                                     vOrig,
-                                    ccEdgeToOrig[eCc]);
-                            }
+                                    ccEdgeToOrig[eCc],
+                                    spqr_index::ContainerKind::SpqrNode,
+                                    spqrNodeDirectIndex[treeNode]);
+                            });
 
                             // The SPQR tree contains no self-loops, hence we need to output self-loops manually.
-                            for (spqr_compat::node skelNode : skel.getGraph().nodes) {
-                                spqr_compat::node vB = skel.original(skelNode);
+                            for (std::uint32_t h = 0; h < skel.numberOfNodes(); ++h) {
+                                spqr_compat::node vB = skel.original(spqr_compat::node(h));
                                 spqr_compat::node vCc = blockToCC[vB];
                                 spqr_compat::node vOrig = ccToOrig[vCc];
 
@@ -21562,8 +26888,12 @@ namespace solver
                                         self_loops_output.insert(e);
                                     }
 
-                                    std::string eName = makeId("E", edgeCtr++);
-                                    writeE(eName, spqrNodeNames[treeNode], vOrig, vOrig, e);
+                                    std::string eName = makeStoredOnlyId("E", edgeCtr);
+                                    writeE(eName,
+                                           directPreindexedSpqri ? directPreindexedEmptyName : spqrNodeNames[treeNode],
+                                           vOrig, vOrig, e,
+                                           spqr_index::ContainerKind::SpqrNode,
+                                           spqrNodeDirectIndex[treeNode]);
                                 });
                             }
                         }
@@ -21597,9 +26927,28 @@ namespace solver
                 const auto finalizationStarted = std::chrono::steady_clock::now();
                 if (g_spqr_command_live_progress)
                     g_spqr_command_live_progress->set_phase("index_finalization");
-                appendHaplotypesToDirectIndex();
-                directIndex->build_indices();
-                if (directCompactGraphNames)
+                if (directBinaryIndex && C.spqriMacroTreeCache)
+                {
+                    std::cerr << "[spqri] direct macro-tree cache summary: "
+                              << "enabled=" << static_cast<unsigned>(writeMacroTreeCache)
+                              << " attempts=" << macroCacheAttempts
+                              << " written=" << macroCacheWritten
+                              << " skipped_small=" << macroCacheSkippedSmall
+                              << " bad_shape=" << macroCacheBadShape
+                              << " input_mismatch=" << macroCacheInputMismatch
+                              << " ffi_fail=" << macroCacheFfiFail
+                              << " empty_macro=" << macroCacheEmptyMacro
+                              << " endpoint_mismatch=" << macroCacheEndpointMismatch
+                              << " records=" << directIndex->macro_cache_blocks.size()
+                              << '\n';
+                }
+
+                auto dropUnorderedLookup = [](auto &table) {
+                    using Table = std::remove_reference_t<decltype(table)>;
+                    Table empty;
+                    table.swap(empty);
+                };
+                if (directPreindexedSpqri)
                 {
                     directIndex->compact_graph_node_count =
                         graph_index::require_spqr_count_size(
@@ -21608,12 +26957,63 @@ namespace solver
                     directIndex->graph_node_numeric_names =
                         std::move(C.nodeNumericNamesByIndex);
                     directIndex->graph_node_numeric_name_valid.clear();
-                    directIndex->node_names.resize(directGraphNodeCount);
-                    std::iota(directIndex->node_names.begin(),
-                              directIndex->node_names.end(),
-                              0u);
+                    directIndex->node_names.clear();
+                    dropUnorderedLookup(directIndex->string_to_id);
+                    directIndex->finalize_direct_preindexed();
+                }
+                else
+                {
+                    // build_indices() only needs ids, so drop the big reverse string table first
+                    dropUnorderedLookup(directIndex->string_to_id);
+                    directIndex->build_indices();
+                    if (directCompactGraphNames)
+                    {
+                        directIndex->compact_graph_node_count =
+                            graph_index::require_spqr_count_size(
+                                directGraphNodeCount,
+                                "SPQR direct compact graph node count");
+                        directIndex->graph_node_numeric_names =
+                            std::move(C.nodeNumericNamesByIndex);
+                        directIndex->graph_node_numeric_name_valid.clear();
+                        directIndex->node_names.resize(directGraphNodeCount);
+                        std::iota(directIndex->node_names.begin(),
+                                  directIndex->node_names.end(),
+                                  0u);
+                    }
+                }
+                if (!directIndex->snarl_ready_nodes.empty())
+                {
+                    std::sort(
+                        directIndex->snarl_ready_nodes.begin(),
+                        directIndex->snarl_ready_nodes.end(),
+                        [](const auto &left, const auto &right) {
+                            return left.node < right.node;
+                        });
+                    auto duplicateReadyNode = std::adjacent_find(
+                        directIndex->snarl_ready_nodes.begin(),
+                        directIndex->snarl_ready_nodes.end(),
+                        [](const auto &left, const auto &right) {
+                            return left.node == right.node;
+                        });
+                    if (duplicateReadyNode != directIndex->snarl_ready_nodes.end())
+                        throw std::runtime_error(
+                            "SPQR direct index snarl-ready node metadata duplicated");
+                    std::cerr << "[spqri] snarl-ready records: "
+                              << directIndex->snarl_ready_nodes.size() << '\n';
                 }
                 directIndex->drop_bubble_edge_type_records();
+                if (!C.retainSpqrReadyState)
+                {
+                    // The writer does not need these lookup tables, so drop them before writing to save RAM
+                    dropUnorderedLookup(directIndex->component_by_name);
+                    dropUnorderedLookup(directIndex->block_by_name);
+                    dropUnorderedLookup(directIndex->tree_node_by_name);
+                    dropUnorderedLookup(directIndex->node_ordinal_by_name);
+                    dropUnorderedLookup(directIndex->graph_node_by_name);
+                    dropUnorderedLookup(directIndex->graph_node_by_numeric_name);
+                    std::vector<std::uint32_t>().swap(directIndex->blocks_by_node_hash);
+                    std::vector<std::uint32_t>().swap(directIndex->graph_node_by_dense_numeric_name);
+                }
                 if (g_spqr_command_live_progress)
                     g_spqr_command_live_progress->add_phase_time(
                         "index_finalization", static_cast<std::uint64_t>(
@@ -26219,7 +31619,7 @@ PreparedBlockSolve prepareBlockSolve(
         }
         prepared.cut_snarls.push_back(std::move(snarl));
     }
-    if (!compact_strict) {
+    {
         std::sort(prepared.cut_snarls.begin(), prepared.cut_snarls.end(),
                   [](const PreparedSnarl& left, const PreparedSnarl& right) {
                       return left.names < right.names;
@@ -26298,8 +31698,7 @@ std::vector<PreparedRawSnarl> solveWideCutSnarls(
     const std::vector<std::uint64_t>& bad_global_cuts,
     std::size_t threads)
 {
-    const bool compact_strict =
-        ctx().strictBubbleMode != Context::StrictBubbleMode::None;
+
     std::vector<std::uint64_t> bad_local_cuts;
     bad_local_cuts.reserve(
         std::min(component.cut_vertices.size(), bad_global_cuts.size()));
@@ -26332,7 +31731,7 @@ std::vector<PreparedRawSnarl> solveWideCutSnarls(
                 {node, static_cast<std::uint8_t>(endpoint.plus ? 0 : 1)});
         }
         if (prepared.snarl.names.size() < 2) continue;
-        if (!compact_strict) {
+        {
             std::vector<std::size_t> order(prepared.snarl.names.size());
             std::iota(order.begin(), order.end(), 0);
             std::sort(order.begin(), order.end(), [&](std::size_t left, std::size_t right) {
@@ -26349,7 +31748,7 @@ std::vector<PreparedRawSnarl> solveWideCutSnarls(
         }
         result.push_back(std::move(prepared));
     }
-    if (!compact_strict) {
+    {
         std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
             return left.snarl.names < right.snarl.names;
         });
