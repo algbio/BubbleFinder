@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -154,7 +155,7 @@ namespace haplobubble
             validate_name(candidate.first.name, "candidate");
             validate_name(candidate.second.name, "candidate");
             constexpr std::uint8_t known_topologies =
-                TopologySnarl | TopologySuperbubble | TopologyUltrabubble;
+                TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep;
             if (candidate.first.name == candidate.second.name || candidate.topology_mask == 0 ||
                 (candidate.topology_mask & ~known_topologies) != 0 ||
                 (candidate.nontrivial_topology_mask & ~candidate.topology_mask) != 0)
@@ -167,7 +168,7 @@ namespace haplobubble
                               std::uint64_t eligible_path_count)
         {
             const auto validate_list =
-                [&](const std::vector<std::uint64_t> &postings, const char *kind)
+                [&](const std::vector<CompactPathId> &postings, const char *kind)
             {
                 std::uint64_t previous = 0;
                 for (std::size_t i = 0; i < postings.size(); ++i)
@@ -244,7 +245,7 @@ namespace haplobubble
         void validate_pair_record(const CompactPairRecord &pair, std::size_t endpoint_count)
         {
             constexpr std::uint8_t known_topologies =
-                TopologySnarl | TopologySuperbubble | TopologyUltrabubble;
+                TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep;
             const std::uint64_t first = pair.first_side >> 1u;
             const std::uint64_t second = pair.second_side >> 1u;
             if (first >= endpoint_count || second >= endpoint_count || first == second ||
@@ -270,6 +271,85 @@ namespace haplobubble
             }
         }
 
+        class BufferedFileWriter
+        {
+          public:
+            explicit BufferedFileWriter(std::FILE *output) : output_(output)
+            {
+                if (output_ == nullptr)
+                    throw std::logic_error("null haplobubble compact output");
+            }
+
+            void write(const void *data, std::size_t size)
+            {
+                const auto *bytes = static_cast<const unsigned char *>(data);
+                while (size != 0)
+                {
+                    if (size >= buffer_.size())
+                    {
+                        flush();
+                        write_all(output_, bytes, size);
+                        return;
+                    }
+                    const std::size_t available = buffer_.size() - used_;
+                    if (available == 0)
+                    {
+                        flush();
+                        continue;
+                    }
+                    const std::size_t chunk = std::min(size, available);
+                    std::copy_n(bytes, chunk, buffer_.begin() + static_cast<std::ptrdiff_t>(used_));
+                    used_ += chunk;
+                    bytes += chunk;
+                    size -= chunk;
+                }
+            }
+
+            void flush()
+            {
+                if (used_ == 0)
+                    return;
+                write_all(output_, buffer_.data(), used_);
+                used_ = 0;
+            }
+
+          private:
+            std::FILE *output_ = nullptr;
+            std::array<unsigned char, 1024u * 1024u> buffer_{};
+            std::size_t used_ = 0;
+        };
+
+        void write_all(BufferedFileWriter &output, const void *data, std::size_t size)
+        {
+            output.write(data, size);
+        }
+
+        void write_byte(BufferedFileWriter &output, std::uint8_t value)
+        {
+            write_all(output, &value, 1);
+        }
+
+        void write_varuint(BufferedFileWriter &output, std::uint64_t value)
+        {
+            unsigned char bytes[10];
+            std::size_t count = 0;
+            while (value >= 0x80u)
+            {
+                bytes[count++] =
+                    static_cast<unsigned char>(static_cast<std::uint8_t>(value) | 0x80u);
+                value >>= 7u;
+            }
+            bytes[count++] = static_cast<unsigned char>(value);
+            write_all(output, bytes, count);
+        }
+
+        void write_string(BufferedFileWriter &output, std::string_view value)
+        {
+            write_varuint(output, value.size());
+            if (!value.empty())
+                write_all(output, value.data(), value.size());
+        }
+
         void write_byte(std::FILE *output, std::uint8_t value)
         {
             write_all(output, &value, 1);
@@ -277,15 +357,19 @@ namespace haplobubble
 
         void write_varuint(std::FILE *output, std::uint64_t value)
         {
+            unsigned char bytes[10];
+            std::size_t count = 0;
             while (value >= 0x80u)
             {
-                write_byte(output, static_cast<std::uint8_t>(value) | 0x80u);
+                bytes[count++] =
+                    static_cast<unsigned char>(static_cast<std::uint8_t>(value) | 0x80u);
                 value >>= 7u;
             }
-            write_byte(output, static_cast<std::uint8_t>(value));
+            bytes[count++] = static_cast<unsigned char>(value);
+            write_all(output, bytes, count);
         }
 
-        void write_string(std::FILE *output, const std::string &value)
+        void write_string(std::FILE *output, std::string_view value)
         {
             write_varuint(output, value.size());
             if (!value.empty())
@@ -501,7 +585,7 @@ namespace haplobubble
             }
         }
 
-        void write_path_list(std::FILE *output, const std::vector<std::uint64_t> &paths)
+        void write_path_list(std::FILE *output, const std::vector<CompactPathId> &paths)
         {
             write_varuint(output, paths.size());
             std::uint64_t previous = 0;
@@ -515,33 +599,6 @@ namespace haplobubble
                 write_varuint(output, i == 0 ? path : path - previous);
                 previous = path;
             }
-        }
-
-        std::vector<std::uint64_t> read_path_list(std::istream &input, std::uint64_t path_count,
-                                                  const char *what)
-        {
-            const std::size_t count = read_size(input, what);
-            std::vector<std::uint64_t> result;
-            result.reserve(count);
-            std::uint64_t previous = 0;
-            for (std::size_t i = 0; i < count; ++i)
-            {
-                const std::uint64_t delta = read_varuint(input, what);
-                if ((i != 0 && delta == 0) ||
-                    (i != 0 && previous > std::numeric_limits<std::uint64_t>::max() - delta))
-                {
-                    throw std::runtime_error(std::string("invalid haplobubble compact ") + what);
-                }
-                const std::uint64_t path = i == 0 ? delta : previous + delta;
-                if (path >= path_count)
-                {
-                    throw std::runtime_error(std::string("haplobubble compact ") + what +
-                                             " references an unknown path");
-                }
-                result.push_back(path);
-                previous = path;
-            }
-            return result;
         }
 
         std::uint64_t pack_side(std::size_t endpoint_id, bool reverse)
@@ -672,6 +729,54 @@ namespace haplobubble
                     {pack_side(first.first, first.second), pack_side(second.first, second.second),
                      source.topology_mask, source.nontrivial_topology_mask});
             }
+            if (result.explicit_pairs.size() > 1u)
+            {
+                const auto endpoint_key = [](const CompactPairRecord &pair)
+                {
+                    std::uint64_t first = pair.first_side >> 1u;
+                    std::uint64_t second = pair.second_side >> 1u;
+                    if (second < first)
+                        std::swap(first, second);
+                    return std::make_pair(first, second);
+                };
+                std::sort(result.explicit_pairs.begin(), result.explicit_pairs.end(),
+                          [&](const CompactPairRecord &left, const CompactPairRecord &right)
+                          {
+                              const auto left_key = endpoint_key(left);
+                              const auto right_key = endpoint_key(right);
+                              if (left_key.first != right_key.first)
+                              {
+                                  return left_key.first < right_key.first;
+                              }
+                              if (left_key.second != right_key.second)
+                              {
+                                  return left_key.second < right_key.second;
+                              }
+                              if (left.topology_mask != right.topology_mask)
+                              {
+                                  return left.topology_mask < right.topology_mask;
+                              }
+                              return left.nontrivial_topology_mask < right.nontrivial_topology_mask;
+                          });
+                std::size_t out = 0u;
+                for (const CompactPairRecord &source : result.explicit_pairs)
+                {
+                    if (out != 0u &&
+                        endpoint_key(result.explicit_pairs[out - 1u]) == endpoint_key(source))
+                    {
+                        CompactPairRecord &destination = result.explicit_pairs[out - 1u];
+                        destination.topology_mask = static_cast<std::uint8_t>(
+                            destination.topology_mask | source.topology_mask);
+                        destination.nontrivial_topology_mask = static_cast<std::uint8_t>(
+                            destination.nontrivial_topology_mask | source.nontrivial_topology_mask);
+                    }
+                    else
+                    {
+                        result.explicit_pairs[out++] = source;
+                    }
+                }
+                result.explicit_pairs.resize(out);
+            }
         }
 
         template <class Paths, class StepCount, class EndpointAt>
@@ -687,8 +792,9 @@ namespace haplobubble
                     continue;
                 touched.clear();
                 const std::size_t steps = step_count(paths[path_id]);
-                if (touched.capacity() < steps)
-                    touched.reserve(steps);
+                const std::size_t touch_bound = std::min(steps, result.endpoints.size());
+                if (touched.capacity() < touch_bound)
+                    touched.reserve(touch_bound);
                 for (std::size_t step = 0u; step < steps; ++step)
                 {
                     const std::size_t endpoint_id = endpoint_at(paths[path_id], path_id, step);
@@ -714,6 +820,250 @@ namespace haplobubble
                 }
                 ++posting_path_id;
             }
+        }
+
+        bool parse_canonical_uint64_name_for_dense_index(std::string_view value,
+                                                         std::uint64_t &output)
+        {
+            if (value.empty())
+                return false;
+            if (value.size() > 1u && value.front() == '0')
+                return false;
+            std::uint64_t result = 0u;
+            for (char ch : value)
+            {
+                if (ch < '0' || ch > '9')
+                    return false;
+                const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+                if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10u)
+                {
+                    return false;
+                }
+                result = result * 10u + digit;
+            }
+            output = result;
+            return true;
+        }
+
+        std::size_t dense_numeric_endpoint_lookup(const std::vector<std::uint64_t> &endpoint_values,
+                                                  const std::vector<std::uint32_t> &dense_lookup,
+                                                  std::uint64_t value, std::size_t no_endpoint)
+        {
+            constexpr std::uint32_t no_endpoint32 = std::numeric_limits<std::uint32_t>::max();
+            if (!dense_lookup.empty())
+            {
+                if (value >= dense_lookup.size())
+                    return no_endpoint;
+                const std::uint32_t endpoint = dense_lookup[static_cast<std::size_t>(value)];
+                return endpoint == no_endpoint32 ? no_endpoint : static_cast<std::size_t>(endpoint);
+            }
+            const auto found =
+                std::lower_bound(endpoint_values.begin(), endpoint_values.end(), value);
+            if (found == endpoint_values.end() || *found != value)
+                return no_endpoint;
+            return static_cast<std::size_t>(found - endpoint_values.begin());
+        }
+
+        CompactIndex build_compact_index_dense_numeric(const CompactEvidence &evidence,
+                                                       const CompactIdCandidates &candidates,
+                                                       CompactSelection selection,
+                                                       bool include_trivial,
+                                                       bool include_superbubbles,
+                                                       bool include_ultrabubbles)
+        {
+            if (!evidence.names.empty())
+            {
+                throw std::runtime_error(
+                    "haplobubble dense numeric evidence must not carry a string name table");
+            }
+            CompactIndex result =
+                make_compact_index(evidence.paths.size(), selection, include_trivial,
+                                   include_superbubbles, include_ultrabubbles);
+
+            constexpr std::size_t no_endpoint = std::numeric_limits<std::size_t>::max();
+            constexpr std::uint32_t no_endpoint32 = std::numeric_limits<std::uint32_t>::max();
+            constexpr std::uint64_t k_max_dense_slots = 250000000ull;
+
+            std::vector<std::uint8_t> candidate_name_used(candidates.names.size(), 0u);
+            const auto check_candidate_side = [&](const CompactSide &side)
+            {
+                if (side.name >= candidates.names.size())
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact candidate references an unknown local name");
+                }
+                candidate_name_used[side.name] = 1u;
+            };
+            for (const CompactIdSnarlClique &clique : candidates.snarls)
+            {
+                for (const CompactSide &side : clique.endpoints)
+                    check_candidate_side(side);
+            }
+            constexpr std::uint8_t known_topologies =
+                TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep;
+            for (const CompactIdPair &pair : candidates.explicit_pairs)
+            {
+                check_candidate_side(pair.first);
+                check_candidate_side(pair.second);
+                if (pair.topology_mask == 0u || (pair.topology_mask & ~known_topologies) != 0u ||
+                    (pair.nontrivial_topology_mask & ~pair.topology_mask) != 0u)
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact candidate has an invalid topology");
+                }
+            }
+
+            std::vector<std::uint64_t> candidate_numeric(candidates.names.size(), 0u);
+            std::vector<std::uint64_t> endpoint_values;
+            endpoint_values.reserve(candidates.names.size());
+            for (std::size_t i = 0u; i < candidates.names.size(); ++i)
+            {
+                validate_name(candidates.names[i], "candidate name table");
+                if (candidate_name_used[i] == 0u)
+                    continue;
+                std::uint64_t value = 0u;
+                if (!parse_canonical_uint64_name_for_dense_index(candidates.names[i], value))
+                {
+                    throw std::runtime_error(
+                        "haplobubble dense numeric evidence requires numeric candidate names");
+                }
+                candidate_numeric[i] = value;
+                endpoint_values.push_back(value);
+            }
+            std::sort(endpoint_values.begin(), endpoint_values.end());
+            endpoint_values.erase(std::unique(endpoint_values.begin(), endpoint_values.end()),
+                                  endpoint_values.end());
+            if (endpoint_values.size() >= static_cast<std::size_t>(no_endpoint32))
+            {
+                throw std::length_error("too many haplobubble compact endpoints");
+            }
+
+            for (const std::uint64_t value : endpoint_values)
+            {
+                result.endpoints.push_back({std::to_string(value), {}, {}});
+            }
+
+            std::vector<std::uint32_t> dense_lookup;
+            if (!endpoint_values.empty())
+            {
+                const std::uint64_t max_value = endpoint_values.back();
+                const std::uint64_t dense_slots = max_value + 1u;
+                const std::uint64_t endpoint_budget =
+                    static_cast<std::uint64_t>(endpoint_values.size()) * 8u + 1000000u;
+                if (max_value <
+                        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) &&
+                    dense_slots <= k_max_dense_slots && dense_slots <= endpoint_budget)
+                {
+                    dense_lookup.assign(static_cast<std::size_t>(dense_slots), no_endpoint32);
+                    for (std::size_t endpoint_id = 0u; endpoint_id < endpoint_values.size();
+                         ++endpoint_id)
+                    {
+                        dense_lookup[static_cast<std::size_t>(endpoint_values[endpoint_id])] =
+                            static_cast<std::uint32_t>(endpoint_id);
+                    }
+                }
+            }
+
+            std::vector<std::size_t> candidate_ids(candidates.names.size(), no_endpoint);
+            for (std::size_t i = 0u; i < candidates.names.size(); ++i)
+            {
+                if (candidate_name_used[i] == 0u)
+                    continue;
+                candidate_ids[i] = dense_numeric_endpoint_lookup(endpoint_values, dense_lookup,
+                                                                 candidate_numeric[i], no_endpoint);
+                if (candidate_ids[i] == no_endpoint)
+                {
+                    throw std::logic_error(
+                        "haplobubble dense numeric candidate endpoint disappeared");
+                }
+            }
+
+            append_compact_cliques(
+                result, candidates.snarls,
+                [&](const CompactIdSnarlClique &source, std::size_t, std::size_t j)
+                {
+                    const CompactSide &side = source.endpoints[j];
+                    return std::make_pair(candidate_ids[side.name], side.reverse);
+                });
+            append_compact_pairs(result, candidates.explicit_pairs,
+                                 [&](const CompactIdPair &source, std::size_t, bool first)
+                                 {
+                                     const CompactSide &side = first ? source.first : source.second;
+                                     return std::make_pair(candidate_ids[side.name], side.reverse);
+                                 });
+
+            std::size_t previous_end = 0u;
+            for (const CompactEvidencePath &path : evidence.paths)
+            {
+                if (path.step_begin != previous_end || path.step_end < path.step_begin ||
+                    path.step_end > evidence.steps.size())
+                {
+                    throw std::runtime_error("haplobubble compact path has an invalid step range");
+                }
+                previous_end = static_cast<std::size_t>(path.step_end);
+                if (!path.eligible)
+                    ++result.excluded_path_count;
+            }
+            if (previous_end != evidence.steps.size())
+            {
+                throw std::runtime_error(
+                    "haplobubble compact path ranges do not cover their steps");
+            }
+
+            std::vector<std::uint8_t> local_counts(result.endpoints.size(), 0u);
+            std::vector<std::size_t> touched;
+            std::uint64_t posting_path_id = 0u;
+            for (const CompactEvidencePath &path : evidence.paths)
+            {
+                if (!path.eligible)
+                    continue;
+                touched.clear();
+                const std::size_t step_count =
+                    static_cast<std::size_t>(path.step_end - path.step_begin);
+                const std::size_t touch_bound = std::min(step_count, result.endpoints.size());
+                if (touched.capacity() < touch_bound)
+                    touched.reserve(touch_bound);
+                for (std::size_t step = 0u; step < step_count; ++step)
+                {
+                    const NameId name =
+                        evidence.steps[static_cast<std::size_t>(path.step_begin) + step];
+                    if (static_cast<std::uint64_t>(name) >= evidence.dense_numeric_count)
+                    {
+                        throw std::runtime_error(
+                            "haplobubble compact path step references an unknown local name");
+                    }
+                    if (evidence.dense_numeric_base > std::numeric_limits<std::uint64_t>::max() -
+                                                          static_cast<std::uint64_t>(name))
+                    {
+                        throw std::overflow_error("haplobubble dense numeric graph name overflow");
+                    }
+                    const std::uint64_t value =
+                        evidence.dense_numeric_base + static_cast<std::uint64_t>(name);
+                    const std::size_t endpoint_id = dense_numeric_endpoint_lookup(
+                        endpoint_values, dense_lookup, value, no_endpoint);
+                    if (endpoint_id == no_endpoint)
+                        continue;
+                    std::uint8_t &count = local_counts[endpoint_id];
+                    if (count == 0u)
+                        touched.push_back(endpoint_id);
+                    if (count < 2u)
+                        ++count;
+                }
+                for (const std::size_t endpoint_id : touched)
+                {
+                    if (local_counts[endpoint_id] == 1u)
+                    {
+                        result.endpoints[endpoint_id].single_paths.push_back(posting_path_id);
+                    }
+                    else
+                    {
+                        result.endpoints[endpoint_id].multivisit_paths.push_back(posting_path_id);
+                    }
+                    local_counts[endpoint_id] = 0u;
+                }
+                ++posting_path_id;
+            }
+            return result;
         }
 
     }
@@ -818,6 +1168,13 @@ namespace haplobubble
                                      CompactSelection selection, bool include_trivial,
                                      bool include_superbubbles, bool include_ultrabubbles)
     {
+        if (evidence.dense_numeric_names)
+        {
+            return build_compact_index_dense_numeric(evidence, candidates, selection,
+                                                     include_trivial, include_superbubbles,
+                                                     include_ultrabubbles);
+        }
+
         CompactIndex result = make_compact_index(evidence.paths.size(), selection, include_trivial,
                                                  include_superbubbles, include_ultrabubbles);
 
@@ -838,7 +1195,7 @@ namespace haplobubble
                 check_candidate_side(side);
         }
         constexpr std::uint8_t known_topologies =
-            TopologySnarl | TopologySuperbubble | TopologyUltrabubble;
+            TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep;
         for (const CompactIdPair &pair : candidates.explicit_pairs)
         {
             check_candidate_side(pair.first);
@@ -914,6 +1271,797 @@ namespace haplobubble
                 return evidence_ids[name];
             });
         return result;
+    }
+
+    bool parse_canonical_uint64_name(std::string_view value, std::uint64_t &output)
+    {
+        if (value.empty())
+            return false;
+        if (value.size() > 1u && value.front() == '0')
+            return false;
+        std::uint64_t result = 0;
+        for (char ch : value)
+        {
+            if (ch < '0' || ch > '9')
+                return false;
+            const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+            if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10u)
+            {
+                return false;
+            }
+            result = result * 10u + digit;
+        }
+        output = result;
+        return true;
+    }
+
+    void write_uint64_decimal_string(BufferedFileWriter &output, std::uint64_t value)
+    {
+        unsigned char reversed[20];
+        std::size_t count = 0;
+        do
+        {
+            reversed[count++] = static_cast<unsigned char>('0' + (value % 10u));
+            value /= 10u;
+        } while (value != 0u);
+
+        unsigned char digits[20];
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            digits[i] = reversed[count - 1u - i];
+        }
+        write_varuint(output, count);
+        write_all(output, digits, count);
+    }
+
+    bool try_write_compact_index_numeric_dense(BufferedFileWriter &sink,
+                                               const CompactEvidence &evidence,
+                                               const CompactIdCandidates &candidates,
+                                               const std::vector<std::uint8_t> &candidate_name_used,
+                                               CompactSelection selection, bool include_trivial,
+                                               bool include_superbubbles, bool include_ultrabubbles)
+    {
+        constexpr std::uint32_t no_endpoint32 = std::numeric_limits<std::uint32_t>::max();
+        constexpr std::uint64_t k_max_dense_slots = 250000000ull;
+
+        std::vector<std::uint64_t> candidate_numeric(candidates.names.size(), 0u);
+        std::vector<std::uint64_t> endpoint_values;
+        endpoint_values.reserve(candidates.names.size());
+        for (std::size_t i = 0; i < candidates.names.size(); ++i)
+        {
+            validate_name(candidates.names[i], "candidate name table");
+            if (candidate_name_used[i] == 0u)
+                continue;
+            std::uint64_t value = 0;
+            if (!parse_canonical_uint64_name(candidates.names[i], value))
+                return false;
+            candidate_numeric[i] = value;
+            endpoint_values.push_back(value);
+        }
+        if (endpoint_values.empty())
+            return false;
+
+        std::sort(endpoint_values.begin(), endpoint_values.end());
+        endpoint_values.erase(std::unique(endpoint_values.begin(), endpoint_values.end()),
+                              endpoint_values.end());
+        if (endpoint_values.size() >= static_cast<std::size_t>(no_endpoint32))
+        {
+            return false;
+        }
+
+        const std::uint64_t max_value = endpoint_values.back();
+        if (max_value >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            return false;
+        }
+        const std::uint64_t dense_slots = max_value + 1u;
+        const std::uint64_t endpoint_budget =
+            static_cast<std::uint64_t>(endpoint_values.size()) * 8u + 1000000u;
+        if (dense_slots > k_max_dense_slots || dense_slots > endpoint_budget)
+        {
+            return false;
+        }
+
+        std::vector<std::uint32_t> numeric_to_endpoint(static_cast<std::size_t>(dense_slots),
+                                                       no_endpoint32);
+        for (std::size_t endpoint_id = 0; endpoint_id < endpoint_values.size(); ++endpoint_id)
+        {
+            numeric_to_endpoint[static_cast<std::size_t>(endpoint_values[endpoint_id])] =
+                static_cast<std::uint32_t>(endpoint_id);
+        }
+
+        std::vector<std::uint32_t> candidate_ids(candidates.names.size(), no_endpoint32);
+        for (std::size_t i = 0; i < candidates.names.size(); ++i)
+        {
+            if (candidate_name_used[i] == 0u)
+                continue;
+            const std::uint64_t value = candidate_numeric[i];
+            if (value >= dense_slots)
+                return false;
+            const std::uint32_t endpoint_id = numeric_to_endpoint[static_cast<std::size_t>(value)];
+            if (endpoint_id == no_endpoint32)
+                return false;
+            candidate_ids[i] = endpoint_id;
+        }
+        candidate_numeric.clear();
+        candidate_numeric.shrink_to_fit();
+
+        std::vector<std::uint32_t> evidence_ids;
+        if (!evidence.dense_numeric_names)
+        {
+            evidence_ids.assign(evidence.names.size(), no_endpoint32);
+            for (std::size_t i = 0; i < evidence.names.size(); ++i)
+            {
+                validate_name(evidence.names[i], "path name table");
+                std::uint64_t value = 0;
+                if (!parse_canonical_uint64_name(evidence.names[i], value))
+                    return false;
+                if (value < dense_slots)
+                {
+                    evidence_ids[i] = numeric_to_endpoint[static_cast<std::size_t>(value)];
+                }
+            }
+        }
+        else
+        {
+            if (evidence.dense_numeric_count >
+                static_cast<std::uint64_t>(std::numeric_limits<NameId>::max()) + 1u)
+            {
+                throw std::length_error("too many dense numeric haplobubble evidence names");
+            }
+            if (!evidence.names.empty())
+                return false;
+        }
+
+        std::uint64_t excluded_path_count = 0;
+        std::size_t previous_end = 0u;
+        for (const CompactEvidencePath &path : evidence.paths)
+        {
+            if (path.step_begin != previous_end || path.step_end < path.step_begin ||
+                path.step_end > evidence.steps.size())
+            {
+                throw std::runtime_error("haplobubble compact path has an invalid step range");
+            }
+            previous_end = static_cast<std::size_t>(path.step_end);
+            if (!path.eligible)
+                ++excluded_path_count;
+        }
+        if (previous_end != evidence.steps.size())
+        {
+            throw std::runtime_error("haplobubble compact path ranges do not cover their steps");
+        }
+        if (excluded_path_count > evidence.paths.size())
+        {
+            throw std::runtime_error("haplobubble compact excluded path count is invalid");
+        }
+        const std::uint64_t eligible_count =
+            static_cast<std::uint64_t>(evidence.paths.size()) - excluded_path_count;
+
+        const std::size_t endpoint_count = endpoint_values.size();
+        std::vector<std::uint8_t> local_counts(endpoint_count, 0u);
+        std::vector<std::uint32_t> touched;
+        std::vector<std::uint64_t> single_counts(endpoint_count, 0u);
+        std::vector<std::uint64_t> multi_counts(endpoint_count, 0u);
+
+        const auto visit_profiles = [&](auto &&observe)
+        {
+            std::uint64_t posting_path_id = 0u;
+            for (const CompactEvidencePath &path : evidence.paths)
+            {
+                if (!path.eligible)
+                    continue;
+                touched.clear();
+                const std::size_t step_count =
+                    static_cast<std::size_t>(path.step_end - path.step_begin);
+                const std::size_t touch_bound = std::min(step_count, endpoint_count);
+                if (touched.capacity() < touch_bound)
+                    touched.reserve(touch_bound);
+                for (std::size_t step = 0u; step < step_count; ++step)
+                {
+                    const NameId name =
+                        evidence.steps[static_cast<std::size_t>(path.step_begin) + step];
+                    std::uint32_t endpoint_id = no_endpoint32;
+                    if (evidence.dense_numeric_names)
+                    {
+                        if (static_cast<std::uint64_t>(name) >= evidence.dense_numeric_count)
+                        {
+                            throw std::runtime_error(
+                                "haplobubble compact path step references an unknown local name");
+                        }
+                        const std::uint64_t value =
+                            evidence.dense_numeric_base + static_cast<std::uint64_t>(name);
+                        if (value < dense_slots)
+                        {
+                            endpoint_id = numeric_to_endpoint[static_cast<std::size_t>(value)];
+                        }
+                    }
+                    else
+                    {
+                        if (name >= evidence_ids.size())
+                        {
+                            throw std::runtime_error(
+                                "haplobubble compact path step references an unknown local name");
+                        }
+                        endpoint_id = evidence_ids[name];
+                    }
+                    if (endpoint_id == no_endpoint32)
+                        continue;
+                    std::uint8_t &count = local_counts[endpoint_id];
+                    if (count == 0u)
+                        touched.push_back(endpoint_id);
+                    if (count < 2u)
+                        ++count;
+                }
+                for (const std::uint32_t endpoint_id : touched)
+                {
+                    observe(static_cast<std::size_t>(endpoint_id), local_counts[endpoint_id],
+                            posting_path_id);
+                    local_counts[endpoint_id] = 0u;
+                }
+                ++posting_path_id;
+            }
+        };
+
+        visit_profiles(
+            [&](std::size_t endpoint_id, std::uint8_t count, std::uint64_t)
+            {
+                if (count == 1u)
+                {
+                    ++single_counts[endpoint_id];
+                }
+                else
+                {
+                    ++multi_counts[endpoint_id];
+                }
+            });
+
+        std::vector<std::uint64_t> single_offsets(endpoint_count + 1u, 0u);
+        std::vector<std::uint64_t> multi_offsets(endpoint_count + 1u, 0u);
+        for (std::size_t i = 0; i < endpoint_count; ++i)
+        {
+            single_offsets[i + 1u] = single_offsets[i] + single_counts[i];
+            multi_offsets[i + 1u] = multi_offsets[i] + multi_counts[i];
+        }
+        single_counts.clear();
+        single_counts.shrink_to_fit();
+        multi_counts.clear();
+        multi_counts.shrink_to_fit();
+
+        write_all(sink, k_index_magic.data(), k_index_magic.size());
+        write_byte(sink, static_cast<std::uint8_t>(selection));
+        std::uint8_t flags = 0;
+        if (include_trivial)
+            flags |= k_flag_include_trivial;
+        if (include_superbubbles)
+            flags |= k_flag_include_superbubbles;
+        if (include_ultrabubbles)
+            flags |= k_flag_include_ultrabubbles;
+        write_byte(sink, flags);
+        write_varuint(sink, excluded_path_count);
+        write_varuint(sink, evidence.paths.size());
+
+        const auto write_profiles_with_posting_type = [&](auto posting_zero)
+        {
+            using PostingId = decltype(posting_zero);
+            const std::uint64_t posting_max =
+                static_cast<std::uint64_t>(std::numeric_limits<PostingId>::max());
+            if (eligible_count != 0u && eligible_count - 1u > posting_max)
+            {
+                throw std::logic_error("haplobubble compact posting type is too small");
+            }
+
+            std::vector<PostingId> single_paths(static_cast<std::size_t>(single_offsets.back()));
+            std::vector<PostingId> multi_paths(static_cast<std::size_t>(multi_offsets.back()));
+            visit_profiles(
+                [&](std::size_t endpoint_id, std::uint8_t count, std::uint64_t posting_path_id)
+                {
+                    if (count == 1u)
+                    {
+                        single_paths[static_cast<std::size_t>(single_offsets[endpoint_id]++)] =
+                            static_cast<PostingId>(posting_path_id);
+                    }
+                    else
+                    {
+                        multi_paths[static_cast<std::size_t>(multi_offsets[endpoint_id]++)] =
+                            static_cast<PostingId>(posting_path_id);
+                    }
+                });
+            for (std::size_t i = endpoint_count; i > 0u; --i)
+            {
+                single_offsets[i] = single_offsets[i - 1u];
+                multi_offsets[i] = multi_offsets[i - 1u];
+            }
+            single_offsets[0] = 0u;
+            multi_offsets[0] = 0u;
+
+            const auto write_path_range =
+                [&](const auto &paths, std::uint64_t begin, std::uint64_t end)
+            {
+                write_varuint(sink, end - begin);
+                std::uint64_t previous = 0;
+                for (std::uint64_t offset = begin; offset < end; ++offset)
+                {
+                    const std::uint64_t path =
+                        static_cast<std::uint64_t>(paths[static_cast<std::size_t>(offset)]);
+                    if ((offset != begin && path <= previous) || path >= eligible_count)
+                    {
+                        throw std::runtime_error("haplobubble compact path postings are invalid");
+                    }
+                    write_varuint(sink, offset == begin ? path : path - previous);
+                    previous = path;
+                }
+            };
+
+            write_varuint(sink, endpoint_count);
+            for (std::size_t endpoint_id = 0; endpoint_id < endpoint_count; ++endpoint_id)
+            {
+                write_uint64_decimal_string(sink, endpoint_values[endpoint_id]);
+                write_path_range(single_paths, single_offsets[endpoint_id],
+                                 single_offsets[endpoint_id + 1u]);
+                write_path_range(multi_paths, multi_offsets[endpoint_id],
+                                 multi_offsets[endpoint_id + 1u]);
+            }
+        };
+
+        if (eligible_count <=
+            static_cast<std::uint64_t>(std::numeric_limits<std::uint8_t>::max()) + 1u)
+        {
+            write_profiles_with_posting_type(std::uint8_t{0});
+        }
+        else if (eligible_count <=
+                 static_cast<std::uint64_t>(std::numeric_limits<std::uint16_t>::max()) + 1u)
+        {
+            write_profiles_with_posting_type(std::uint16_t{0});
+        }
+        else if (eligible_count <=
+                 static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1u)
+        {
+            write_profiles_with_posting_type(std::uint32_t{0});
+        }
+        else
+        {
+            write_profiles_with_posting_type(std::uint64_t{0});
+        }
+
+        numeric_to_endpoint.clear();
+        numeric_to_endpoint.shrink_to_fit();
+        endpoint_values.clear();
+        endpoint_values.shrink_to_fit();
+        single_offsets.clear();
+        single_offsets.shrink_to_fit();
+        multi_offsets.clear();
+        multi_offsets.shrink_to_fit();
+
+        std::size_t clique_count = 0u;
+        for (const CompactIdSnarlClique &clique : candidates.snarls)
+        {
+            if (clique.endpoints.size() >= 2u)
+                ++clique_count;
+        }
+        write_varuint(sink, clique_count);
+        for (const CompactIdSnarlClique &clique : candidates.snarls)
+        {
+            if (clique.endpoints.size() < 2u)
+                continue;
+            write_byte(sink, clique.default_nontrivial ? 1u : 0u);
+            write_varuint(sink, clique.endpoints.size());
+            for (const CompactSide &side : clique.endpoints)
+            {
+                const std::uint32_t endpoint_id = candidate_ids[side.name];
+                if (endpoint_id == no_endpoint32)
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact snarl references an unresolved endpoint");
+                }
+                write_varuint(sink, pack_side(endpoint_id, side.reverse));
+            }
+            write_varuint(sink, clique.trivial_pairs.size());
+            for (const auto &pair : clique.trivial_pairs)
+            {
+                if (pair.first >= clique.endpoints.size() ||
+                    pair.second >= clique.endpoints.size() || pair.first == pair.second)
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact snarl has an invalid trivial pair");
+                }
+                write_varuint(sink, pair.first);
+                write_varuint(sink, pair.second);
+            }
+        }
+
+        std::size_t pair_count = 0u;
+        for (const CompactIdPair &pair : candidates.explicit_pairs)
+        {
+            const std::uint32_t first = candidate_ids[pair.first.name];
+            const std::uint32_t second = candidate_ids[pair.second.name];
+            if (first != no_endpoint32 && second != no_endpoint32 && first != second)
+            {
+                ++pair_count;
+            }
+        }
+        write_varuint(sink, pair_count);
+        for (const CompactIdPair &pair : candidates.explicit_pairs)
+        {
+            const std::uint32_t first = candidate_ids[pair.first.name];
+            const std::uint32_t second = candidate_ids[pair.second.name];
+            if (first == no_endpoint32 || second == no_endpoint32 || first == second)
+                continue;
+            write_varuint(sink, pack_side(first, pair.first.reverse));
+            write_varuint(sink, pack_side(second, pair.second.reverse));
+            write_byte(sink, pair.topology_mask);
+            write_byte(sink, pair.nontrivial_topology_mask);
+        }
+
+        sink.flush();
+        return true;
+    }
+
+    void write_compact_index(std::FILE *output, const CompactEvidence &evidence,
+                             const CompactIdCandidates &candidates, CompactSelection selection,
+                             bool include_trivial, bool include_superbubbles,
+                             bool include_ultrabubbles)
+    {
+        if (output == nullptr)
+            throw std::logic_error("null haplobubble compact output");
+        validate_selection(selection);
+        BufferedFileWriter sink(output);
+
+        constexpr std::size_t no_endpoint = std::numeric_limits<std::size_t>::max();
+        std::vector<std::uint8_t> candidate_name_used(candidates.names.size(), 0u);
+        const auto check_candidate_side = [&](const CompactSide &side)
+        {
+            if (side.name >= candidates.names.size())
+            {
+                throw std::runtime_error(
+                    "haplobubble compact candidate references an unknown local name");
+            }
+            candidate_name_used[side.name] = 1u;
+        };
+        for (const CompactIdSnarlClique &clique : candidates.snarls)
+        {
+            for (const CompactSide &side : clique.endpoints)
+                check_candidate_side(side);
+        }
+        constexpr std::uint8_t known_topologies =
+            TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep;
+        for (const CompactIdPair &pair : candidates.explicit_pairs)
+        {
+            check_candidate_side(pair.first);
+            check_candidate_side(pair.second);
+            if (pair.topology_mask == 0u || (pair.topology_mask & ~known_topologies) != 0u ||
+                (pair.nontrivial_topology_mask & ~pair.topology_mask) != 0u)
+            {
+                throw std::runtime_error("haplobubble compact candidate has an invalid topology");
+            }
+        }
+
+        if (try_write_compact_index_numeric_dense(sink, evidence, candidates, candidate_name_used,
+                                                  selection, include_trivial, include_superbubbles,
+                                                  include_ultrabubbles))
+        {
+            return;
+        }
+        if (evidence.dense_numeric_names)
+        {
+            throw std::runtime_error(
+                "haplobubble dense numeric evidence could not use the numeric compact writer");
+        }
+
+        std::vector<StringReference> names;
+        names.reserve(candidates.names.size() + evidence.names.size());
+        for (std::size_t i = 0; i < candidates.names.size(); ++i)
+        {
+            validate_name(candidates.names[i], "candidate name table");
+            if (candidate_name_used[i] != 0u)
+            {
+                names.push_back({candidates.names[i], i, StringReferenceKind::CandidateEndpoint});
+            }
+        }
+        for (std::size_t i = 0; i < evidence.names.size(); ++i)
+        {
+            validate_name(evidence.names[i], "path name table");
+            names.push_back({evidence.names[i], i, StringReferenceKind::PathEndpoint});
+        }
+
+        std::vector<std::size_t> candidate_ids(candidates.names.size(), no_endpoint);
+        std::vector<std::size_t> evidence_ids(evidence.names.size(), no_endpoint);
+        std::vector<std::string_view> endpoint_names;
+        radix_sort_string_references(names);
+        for (std::size_t begin = 0; begin < names.size();)
+        {
+            std::size_t end = begin + 1u;
+            while (end < names.size() && names[begin].value == names[end].value)
+                ++end;
+            bool is_candidate_endpoint = false;
+            for (std::size_t i = begin; i < end; ++i)
+            {
+                if (names[i].kind == StringReferenceKind::CandidateEndpoint)
+                {
+                    is_candidate_endpoint = true;
+                    break;
+                }
+            }
+            if (is_candidate_endpoint)
+            {
+                const std::size_t endpoint_id = endpoint_names.size();
+                endpoint_names.emplace_back(names[begin].value);
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    if (names[i].kind == StringReferenceKind::CandidateEndpoint)
+                    {
+                        candidate_ids[names[i].index] = endpoint_id;
+                    }
+                    else if (names[i].kind == StringReferenceKind::PathEndpoint)
+                    {
+                        evidence_ids[names[i].index] = endpoint_id;
+                    }
+                }
+            }
+            begin = end;
+        }
+        names.clear();
+        names.shrink_to_fit();
+
+        std::uint64_t excluded_path_count = 0;
+        std::size_t previous_end = 0u;
+        for (const CompactEvidencePath &path : evidence.paths)
+        {
+            if (path.step_begin != previous_end || path.step_end < path.step_begin ||
+                path.step_end > evidence.steps.size())
+            {
+                throw std::runtime_error("haplobubble compact path has an invalid step range");
+            }
+            previous_end = static_cast<std::size_t>(path.step_end);
+            if (!path.eligible)
+                ++excluded_path_count;
+        }
+        if (previous_end != evidence.steps.size())
+        {
+            throw std::runtime_error("haplobubble compact path ranges do not cover their steps");
+        }
+        if (excluded_path_count > evidence.paths.size())
+        {
+            throw std::runtime_error("haplobubble compact excluded path count is invalid");
+        }
+        const std::uint64_t eligible_count =
+            static_cast<std::uint64_t>(evidence.paths.size()) - excluded_path_count;
+
+        const std::size_t endpoint_count = endpoint_names.size();
+        std::vector<std::uint8_t> local_counts(endpoint_count, 0u);
+        std::vector<std::size_t> touched;
+        std::vector<std::uint64_t> single_counts(endpoint_count, 0u);
+        std::vector<std::uint64_t> multi_counts(endpoint_count, 0u);
+
+        const auto visit_profiles = [&](auto &&observe)
+        {
+            std::uint64_t posting_path_id = 0u;
+            for (const CompactEvidencePath &path : evidence.paths)
+            {
+                if (!path.eligible)
+                    continue;
+                touched.clear();
+                const std::size_t step_count =
+                    static_cast<std::size_t>(path.step_end - path.step_begin);
+                const std::size_t touch_bound = std::min(step_count, endpoint_count);
+                if (touched.capacity() < touch_bound)
+                    touched.reserve(touch_bound);
+                for (std::size_t step = 0u; step < step_count; ++step)
+                {
+                    const NameId name =
+                        evidence.steps[static_cast<std::size_t>(path.step_begin) + step];
+                    if (name >= evidence_ids.size())
+                    {
+                        throw std::runtime_error(
+                            "haplobubble compact path step references an unknown local name");
+                    }
+                    const std::size_t endpoint_id = evidence_ids[name];
+                    if (endpoint_id == no_endpoint)
+                        continue;
+                    std::uint8_t &count = local_counts[endpoint_id];
+                    if (count == 0u)
+                        touched.push_back(endpoint_id);
+                    if (count < 2u)
+                        ++count;
+                }
+                for (const std::size_t endpoint_id : touched)
+                {
+                    observe(endpoint_id, local_counts[endpoint_id], posting_path_id);
+                    local_counts[endpoint_id] = 0u;
+                }
+                ++posting_path_id;
+            }
+        };
+
+        visit_profiles(
+            [&](std::size_t endpoint_id, std::uint8_t count, std::uint64_t)
+            {
+                if (count == 1u)
+                {
+                    ++single_counts[endpoint_id];
+                }
+                else
+                {
+                    ++multi_counts[endpoint_id];
+                }
+            });
+
+        std::vector<std::uint64_t> single_offsets(endpoint_count + 1u, 0u);
+        std::vector<std::uint64_t> multi_offsets(endpoint_count + 1u, 0u);
+        for (std::size_t i = 0; i < endpoint_count; ++i)
+        {
+            single_offsets[i + 1u] = single_offsets[i] + single_counts[i];
+            multi_offsets[i + 1u] = multi_offsets[i] + multi_counts[i];
+        }
+        single_counts.clear();
+        single_counts.shrink_to_fit();
+        multi_counts.clear();
+        multi_counts.shrink_to_fit();
+
+        write_all(sink, k_index_magic.data(), k_index_magic.size());
+        write_byte(sink, static_cast<std::uint8_t>(selection));
+        std::uint8_t flags = 0;
+        if (include_trivial)
+            flags |= k_flag_include_trivial;
+        if (include_superbubbles)
+            flags |= k_flag_include_superbubbles;
+        if (include_ultrabubbles)
+            flags |= k_flag_include_ultrabubbles;
+        write_byte(sink, flags);
+        write_varuint(sink, excluded_path_count);
+        write_varuint(sink, evidence.paths.size());
+
+        const auto write_profiles_with_posting_type = [&](auto posting_zero)
+        {
+            using PostingId = decltype(posting_zero);
+            const std::uint64_t posting_max =
+                static_cast<std::uint64_t>(std::numeric_limits<PostingId>::max());
+            if (eligible_count != 0u && eligible_count - 1u > posting_max)
+            {
+                throw std::logic_error("haplobubble compact posting type is too small");
+            }
+
+            std::vector<PostingId> single_paths(static_cast<std::size_t>(single_offsets.back()));
+            std::vector<PostingId> multi_paths(static_cast<std::size_t>(multi_offsets.back()));
+            // Use the prefix arrays as write positions while filling, then shift them back to the starts
+            visit_profiles(
+                [&](std::size_t endpoint_id, std::uint8_t count, std::uint64_t posting_path_id)
+                {
+                    if (count == 1u)
+                    {
+                        single_paths[static_cast<std::size_t>(single_offsets[endpoint_id]++)] =
+                            static_cast<PostingId>(posting_path_id);
+                    }
+                    else
+                    {
+                        multi_paths[static_cast<std::size_t>(multi_offsets[endpoint_id]++)] =
+                            static_cast<PostingId>(posting_path_id);
+                    }
+                });
+            for (std::size_t i = endpoint_count; i > 0u; --i)
+            {
+                single_offsets[i] = single_offsets[i - 1u];
+                multi_offsets[i] = multi_offsets[i - 1u];
+            }
+            single_offsets[0] = 0u;
+            multi_offsets[0] = 0u;
+
+            const auto write_path_range =
+                [&](const auto &paths, std::uint64_t begin, std::uint64_t end)
+            {
+                write_varuint(sink, end - begin);
+                std::uint64_t previous = 0;
+                for (std::uint64_t offset = begin; offset < end; ++offset)
+                {
+                    const std::uint64_t path =
+                        static_cast<std::uint64_t>(paths[static_cast<std::size_t>(offset)]);
+                    if ((offset != begin && path <= previous) || path >= eligible_count)
+                    {
+                        throw std::runtime_error("haplobubble compact path postings are invalid");
+                    }
+                    write_varuint(sink, offset == begin ? path : path - previous);
+                    previous = path;
+                }
+            };
+
+            write_varuint(sink, endpoint_count);
+            for (std::size_t endpoint_id = 0; endpoint_id < endpoint_count; ++endpoint_id)
+            {
+                write_string(sink, endpoint_names[endpoint_id]);
+                write_path_range(single_paths, single_offsets[endpoint_id],
+                                 single_offsets[endpoint_id + 1u]);
+                write_path_range(multi_paths, multi_offsets[endpoint_id],
+                                 multi_offsets[endpoint_id + 1u]);
+            }
+        };
+
+        if (eligible_count <=
+            static_cast<std::uint64_t>(std::numeric_limits<std::uint8_t>::max()) + 1u)
+        {
+            write_profiles_with_posting_type(std::uint8_t{0});
+        }
+        else if (eligible_count <=
+                 static_cast<std::uint64_t>(std::numeric_limits<std::uint16_t>::max()) + 1u)
+        {
+            write_profiles_with_posting_type(std::uint16_t{0});
+        }
+        else if (eligible_count <=
+                 static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1u)
+        {
+            write_profiles_with_posting_type(std::uint32_t{0});
+        }
+        else
+        {
+            write_profiles_with_posting_type(std::uint64_t{0});
+        }
+
+        endpoint_names.clear();
+        endpoint_names.shrink_to_fit();
+        single_offsets.clear();
+        single_offsets.shrink_to_fit();
+        multi_offsets.clear();
+        multi_offsets.shrink_to_fit();
+
+        std::size_t clique_count = 0u;
+        for (const CompactIdSnarlClique &clique : candidates.snarls)
+        {
+            if (clique.endpoints.size() >= 2u)
+                ++clique_count;
+        }
+        write_varuint(sink, clique_count);
+        for (const CompactIdSnarlClique &clique : candidates.snarls)
+        {
+            if (clique.endpoints.size() < 2u)
+                continue;
+            write_byte(sink, clique.default_nontrivial ? 1u : 0u);
+            write_varuint(sink, clique.endpoints.size());
+            for (const CompactSide &side : clique.endpoints)
+            {
+                const std::size_t endpoint_id = candidate_ids[side.name];
+                if (endpoint_id == no_endpoint)
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact snarl references an unresolved endpoint");
+                }
+                write_varuint(sink, pack_side(endpoint_id, side.reverse));
+            }
+            write_varuint(sink, clique.trivial_pairs.size());
+            for (const auto &pair : clique.trivial_pairs)
+            {
+                if (pair.first >= clique.endpoints.size() ||
+                    pair.second >= clique.endpoints.size() || pair.first == pair.second)
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact snarl has an invalid trivial pair");
+                }
+                write_varuint(sink, pair.first);
+                write_varuint(sink, pair.second);
+            }
+        }
+
+        std::size_t pair_count = 0u;
+        for (const CompactIdPair &pair : candidates.explicit_pairs)
+        {
+            const std::size_t first = candidate_ids[pair.first.name];
+            const std::size_t second = candidate_ids[pair.second.name];
+            if (first != no_endpoint && second != no_endpoint && first != second)
+            {
+                ++pair_count;
+            }
+        }
+        write_varuint(sink, pair_count);
+        for (const CompactIdPair &pair : candidates.explicit_pairs)
+        {
+            const std::size_t first = candidate_ids[pair.first.name];
+            const std::size_t second = candidate_ids[pair.second.name];
+            if (first == no_endpoint || second == no_endpoint || first == second)
+                continue;
+            write_varuint(sink, pack_side(first, pair.first.reverse));
+            write_varuint(sink, pack_side(second, pair.second.reverse));
+            write_byte(sink, pair.topology_mask);
+            write_byte(sink, pair.nontrivial_topology_mask);
+        }
+
+        sink.flush();
     }
 
     void append_compact_candidates(CompactCandidates &destination, CompactCandidates &&source)
@@ -1012,6 +2160,556 @@ namespace haplobubble
             write_varuint(output, pair.second_side);
             write_byte(output, pair.topology_mask);
             write_byte(output, pair.nontrivial_topology_mask);
+        }
+    }
+
+    namespace
+    {
+
+        struct TsvIntersectionCounts
+        {
+            std::size_t n11 = 0;
+            std::size_t n12 = 0;
+            std::size_t n21 = 0;
+            std::size_t n22 = 0;
+        };
+
+        struct TsvPairKey
+        {
+            std::size_t first = 0;
+            std::size_t second = 0;
+
+            bool operator==(const TsvPairKey &other) const noexcept
+            {
+                return first == other.first && second == other.second;
+            }
+        };
+
+        struct TsvPairKeyHash
+        {
+            std::size_t operator()(const TsvPairKey &key) const noexcept
+            {
+                return key.first ^
+                       (key.second + 0x9e3779b97f4a7c15ull + (key.first << 6u) + (key.first >> 2u));
+            }
+        };
+
+        struct TsvProfileInfo
+        {
+            std::size_t representative = 0;
+            std::size_t endpoint_count = 0;
+        };
+
+        void tsv_write_all(std::FILE *output, const char *data, std::size_t size)
+        {
+            while (size != 0u)
+            {
+                const std::size_t written = std::fwrite(data, 1u, size, output);
+                if (written == 0u)
+                {
+                    throw std::runtime_error("failed while writing haplobubble TSV output");
+                }
+                data += written;
+                size -= written;
+            }
+        }
+
+        void tsv_write_literal(std::FILE *output, const char *value)
+        {
+            std::fputs(value, output);
+            if (std::ferror(output))
+            {
+                throw std::runtime_error("failed while writing haplobubble TSV output");
+            }
+        }
+
+        void tsv_append_field(std::string &row, const std::string &value)
+        {
+            for (char ch : value)
+            {
+                if (ch == '\t')
+                {
+                    row += "\\t";
+                }
+                else if (ch == '\n')
+                {
+                    row += "\\n";
+                }
+                else if (ch == '\r')
+                {
+                    row += "\\r";
+                }
+                else if (ch == '\\')
+                {
+                    row += "\\\\";
+                }
+                else
+                {
+                    row.push_back(ch);
+                }
+            }
+        }
+
+        void tsv_append_u64(std::string &row, std::uint64_t value)
+        {
+            char buffer[32];
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+            if (result.ec != std::errc{})
+            {
+                throw std::runtime_error("failed while formatting haplobubble TSV integer");
+            }
+            row.append(buffer, result.ptr);
+        }
+
+        void tsv_append_size(std::string &row, std::size_t value)
+        {
+            tsv_append_u64(row, static_cast<std::uint64_t>(value));
+        }
+
+        void tsv_append_topology_class(std::string &row, std::uint8_t mask)
+        {
+            bool wrote = false;
+            const auto add = [&](const char *name)
+            {
+                if (wrote)
+                    row.push_back(',');
+                row += name;
+                wrote = true;
+            };
+            if ((mask & TopologySnarl) != 0u)
+                add("snarl");
+            if ((mask & TopologyTwoSep) != 0u)
+                add("2sep");
+            if ((mask & TopologySuperbubble) != 0u)
+                add("superbubble");
+            if ((mask & TopologyUltrabubble) != 0u)
+                add("ultrabubble");
+        }
+
+        std::uint8_t tsv_enabled_topologies(const CompactIndex &index)
+        {
+            std::uint8_t result = TopologySnarl | TopologyTwoSep;
+            if (index.include_superbubbles)
+                result |= TopologySuperbubble;
+            if (index.include_ultrabubbles)
+                result |= TopologyUltrabubble;
+            return result;
+        }
+
+        bool tsv_trivial_pair(const CompactCliqueRecord &clique, std::size_t left,
+                              std::size_t right)
+        {
+            for (const auto &pair : clique.trivial_pairs)
+            {
+                if ((pair.first == left && pair.second == right) ||
+                    (pair.first == right && pair.second == left))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::size_t tsv_profile_hash(const CompactEndpointProfile &profile)
+        {
+            std::size_t hash = profile.single_paths.size() + 0x9e3779b97f4a7c15ull;
+            const auto mix = [&](std::uint64_t value)
+            {
+                const std::size_t item = static_cast<std::size_t>(value ^ (value >> 32u));
+                hash ^= item + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            };
+            mix(profile.multivisit_paths.size());
+            for (const std::uint64_t path : profile.single_paths)
+                mix(path << 1u);
+            for (const std::uint64_t path : profile.multivisit_paths)
+                mix((path << 1u) | 1u);
+            return hash;
+        }
+
+        bool tsv_profiles_equal(const CompactEndpointProfile &left,
+                                const CompactEndpointProfile &right)
+        {
+            return left.single_paths == right.single_paths &&
+                   left.multivisit_paths == right.multivisit_paths;
+        }
+
+        std::size_t tsv_count_intersection(const std::vector<CompactPathId> &left,
+                                           const std::vector<CompactPathId> &right)
+        {
+            std::size_t total = 0u;
+            std::size_t i = 0u;
+            std::size_t j = 0u;
+            while (i < left.size() && j < right.size())
+            {
+                if (left[i] < right[j])
+                {
+                    ++i;
+                }
+                else if (right[j] < left[i])
+                {
+                    ++j;
+                }
+                else
+                {
+                    ++total;
+                    ++i;
+                    ++j;
+                }
+            }
+            return total;
+        }
+
+        TsvIntersectionCounts tsv_count_profile_intersections(const CompactEndpointProfile &first,
+                                                              const CompactEndpointProfile &second)
+        {
+            return {tsv_count_intersection(first.single_paths, second.single_paths),
+                    tsv_count_intersection(first.single_paths, second.multivisit_paths),
+                    tsv_count_intersection(first.multivisit_paths, second.single_paths),
+                    tsv_count_intersection(first.multivisit_paths, second.multivisit_paths)};
+        }
+
+        std::vector<std::size_t>
+        tsv_profile_ids(const std::vector<CompactEndpointProfile> &endpoints,
+                        std::vector<TsvProfileInfo> &profiles)
+        {
+            std::vector<std::size_t> profile_ids(endpoints.size(), 0u);
+            std::unordered_map<std::size_t, std::vector<std::size_t>> by_hash;
+            by_hash.reserve(endpoints.size());
+            profiles.reserve(endpoints.size());
+            for (std::size_t endpoint_id = 0u; endpoint_id < endpoints.size(); ++endpoint_id)
+            {
+                std::vector<std::size_t> &matches =
+                    by_hash[tsv_profile_hash(endpoints[endpoint_id])];
+                std::size_t profile_id = profiles.size();
+                for (const std::size_t candidate : matches)
+                {
+                    if (tsv_profiles_equal(endpoints[profiles[candidate].representative],
+                                           endpoints[endpoint_id]))
+                    {
+                        profile_id = candidate;
+                        break;
+                    }
+                }
+                if (profile_id == profiles.size())
+                {
+                    profiles.push_back({endpoint_id, 0u});
+                    matches.push_back(profile_id);
+                }
+                profile_ids[endpoint_id] = profile_id;
+                ++profiles[profile_id].endpoint_count;
+            }
+            return profile_ids;
+        }
+
+        StrengthClass tsv_strength_from_counts(std::size_t h_first, std::size_t h_second,
+                                               std::size_t h_first_only, std::size_t h_second_only)
+        {
+            if (h_first == 0u || h_second == 0u)
+                return StrengthClass::Unknown;
+            if (h_first_only == 0u && h_second_only == 0u)
+                return StrengthClass::Iso;
+            return StrengthClass::Allo;
+        }
+
+        bool tsv_keep_for_selection(CompactSelection selection, StrengthClass strength)
+        {
+            switch (selection)
+            {
+            case CompactSelection::Iso:
+                return strength == StrengthClass::Iso;
+            case CompactSelection::Allo:
+                return strength == StrengthClass::Allo;
+            case CompactSelection::All:
+                return true;
+            }
+            return false;
+        }
+
+        const char *tsv_strength_class_name(StrengthClass strength) noexcept
+        {
+            switch (strength)
+            {
+            case StrengthClass::Iso:
+                return "isobubbles";
+            case StrengthClass::Allo:
+                return "allobubbles";
+            case StrengthClass::Unknown:
+                return "unknown";
+            }
+            return "unknown";
+        }
+
+    }
+
+    void write_compact_tsv(std::FILE *output, const CompactIndex &index)
+    {
+        if (output == nullptr)
+            throw std::logic_error("null haplobubble TSV output");
+        std::vector<char> output_buffer(4u * 1024u * 1024u);
+        (void)std::setvbuf(output, output_buffer.data(), _IOFBF, output_buffer.size());
+        validate_selection(index.selection);
+        if (index.excluded_path_count > index.path_count)
+        {
+            throw std::runtime_error("haplobubble compact excluded path count is invalid");
+        }
+        validate_endpoint_table(index.endpoints);
+        const std::uint64_t eligible_count = index.path_count - index.excluded_path_count;
+        for (const CompactEndpointProfile &endpoint : index.endpoints)
+        {
+            validate_profile(endpoint, eligible_count);
+        }
+        for (const CompactCliqueRecord &clique : index.snarls)
+        {
+            if (clique.sides.size() < 2u)
+            {
+                throw std::runtime_error(
+                    "haplobubble compact snarl clique has fewer than two endpoints");
+            }
+            for (const std::uint64_t side : clique.sides)
+            {
+                if ((side >> 1u) >= index.endpoints.size())
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact snarl references an unknown endpoint");
+                }
+            }
+        }
+        for (const CompactPairRecord &pair : index.explicit_pairs)
+        {
+            validate_pair_record(pair, index.endpoints.size());
+        }
+
+        std::vector<TsvProfileInfo> profiles;
+        const std::vector<std::size_t> profile_ids = tsv_profile_ids(index.endpoints, profiles);
+        std::unordered_map<TsvPairKey, TsvIntersectionCounts, TsvPairKeyHash> cached_intersections;
+        cached_intersections.reserve(index.endpoints.size());
+
+        struct PairStats
+        {
+            StrengthClass strength = StrengthClass::Unknown;
+            std::size_t h_first = 0;
+            std::size_t h_second = 0;
+            std::size_t h_shared = 0;
+            std::size_t h_first_only = 0;
+            std::size_t h_second_only = 0;
+        };
+
+        const auto classify_pair = [&](std::size_t first, std::size_t second) -> PairStats
+        {
+            const CompactEndpointProfile &first_profile = index.endpoints[first];
+            const CompactEndpointProfile &second_profile = index.endpoints[second];
+            const std::size_t first_profile_id = profile_ids[first];
+            const std::size_t second_profile_id = profile_ids[second];
+            TsvIntersectionCounts intersections;
+            if (first_profile_id == second_profile_id)
+            {
+                intersections.n11 = first_profile.single_paths.size();
+                intersections.n22 = first_profile.multivisit_paths.size();
+            }
+            else if (profiles[first_profile_id].endpoint_count == 1u &&
+                     profiles[second_profile_id].endpoint_count == 1u)
+            {
+                intersections = tsv_count_profile_intersections(first_profile, second_profile);
+            }
+            else
+            {
+                const bool reverse_profiles = first_profile_id > second_profile_id;
+                const TsvPairKey key{reverse_profiles ? second_profile_id : first_profile_id,
+                                     reverse_profiles ? first_profile_id : second_profile_id};
+                const auto found = cached_intersections.find(key);
+                if (found == cached_intersections.end())
+                {
+                    const auto inserted = cached_intersections.emplace(
+                        key, tsv_count_profile_intersections(
+                                 index.endpoints[profiles[key.first].representative],
+                                 index.endpoints[profiles[key.second].representative]));
+                    intersections = inserted.first->second;
+                }
+                else
+                {
+                    intersections = found->second;
+                }
+                if (reverse_profiles)
+                    std::swap(intersections.n12, intersections.n21);
+            }
+
+            const std::size_t Ua = first_profile.single_paths.size();
+            const std::size_t Ub = second_profile.single_paths.size();
+            const std::size_t Ma = first_profile.multivisit_paths.size();
+            const std::size_t Mb = second_profile.multivisit_paths.size();
+            const std::size_t first_haplotype_count = Ua + Ma;
+            const std::size_t second_haplotype_count = Ub + Mb;
+            const std::size_t shared_haplotype_count =
+                intersections.n11 + intersections.n12 + intersections.n21 + intersections.n22;
+            PairStats stats;
+            stats.h_first = first_haplotype_count;
+            stats.h_second = second_haplotype_count;
+            stats.h_shared = shared_haplotype_count;
+            stats.h_first_only = first_haplotype_count - shared_haplotype_count;
+            stats.h_second_only = second_haplotype_count - shared_haplotype_count;
+            stats.strength = tsv_strength_from_counts(stats.h_first, stats.h_second,
+                                                      stats.h_first_only, stats.h_second_only);
+            return stats;
+        };
+
+        const auto count_selected =
+            [&](std::size_t iso_count, std::size_t allo_count, std::size_t unknown_count)
+        {
+            switch (index.selection)
+            {
+            case CompactSelection::Iso:
+                return iso_count;
+            case CompactSelection::Allo:
+                return allo_count;
+            case CompactSelection::All:
+                return iso_count + allo_count + unknown_count;
+            }
+            return std::size_t{0};
+        };
+
+        const auto aggregate_class =
+            [](std::size_t iso_count, std::size_t allo_count, std::size_t unknown_count)
+        {
+            const std::size_t nonzero =
+                (iso_count != 0u) + (allo_count != 0u) + (unknown_count != 0u);
+            if (nonzero != 1u)
+                return "mixed";
+            if (iso_count != 0u)
+                return "isobubbles";
+            if (allo_count != 0u)
+                return "allobubbles";
+            return "unknown";
+        };
+
+        const auto append_oriented_side = [&](std::string &row, std::uint64_t side)
+        {
+            const std::size_t endpoint_id = static_cast<std::size_t>(side >> 1u);
+            tsv_append_field(row, index.endpoints[endpoint_id].name);
+            row.push_back((side & 1u) != 0u ? '-' : '+');
+        };
+
+        const auto append_endpoint_list = [&](std::string &row, const CompactCliqueRecord &clique)
+        {
+            for (std::size_t i = 0u; i < clique.sides.size(); ++i)
+            {
+                if (i != 0u)
+                    row.push_back(';');
+                append_oriented_side(row, clique.sides[i]);
+            }
+        };
+
+        tsv_write_literal(output,
+                          "row_type\ttopology_class\thaplotype_class\tendpoints\tleft\tright\t"
+                          "n_total_pairs\tn_isobubble_pairs\tn_allobubble_pairs\tn_unknown_pairs\t"
+                          "n_haplotypes_left\tn_haplotypes_right\n");
+
+        std::string clique_row;
+        clique_row.reserve(512u);
+        for (const CompactCliqueRecord &clique : index.snarls)
+        {
+            std::size_t pair_count = 0u;
+            std::size_t iso_count = 0u;
+            std::size_t allo_count = 0u;
+            std::size_t unknown_count = 0u;
+            for (std::size_t left = 0u; left < clique.sides.size(); ++left)
+            {
+                for (std::size_t right = left + 1u; right < clique.sides.size(); ++right)
+                {
+                    const std::size_t first = static_cast<std::size_t>(clique.sides[left] >> 1u);
+                    const std::size_t second = static_cast<std::size_t>(clique.sides[right] >> 1u);
+                    if (first == second)
+                        continue;
+                    const bool trivial =
+                        !clique.default_nontrivial || tsv_trivial_pair(clique, left, right);
+                    if (!index.include_trivial && trivial)
+                        continue;
+                    ++pair_count;
+                    const PairStats stats = classify_pair(first, second);
+                    if (stats.strength == StrengthClass::Iso)
+                    {
+                        ++iso_count;
+                    }
+                    else if (stats.strength == StrengthClass::Allo)
+                    {
+                        ++allo_count;
+                    }
+                    else
+                    {
+                        ++unknown_count;
+                    }
+                }
+            }
+            const std::size_t selected = count_selected(iso_count, allo_count, unknown_count);
+            if (selected == 0u)
+                continue;
+
+            clique_row.clear();
+            clique_row += "clique\t";
+            if (clique.default_nontrivial)
+                clique_row += "snarl";
+            clique_row.push_back('\t');
+            clique_row += aggregate_class(iso_count, allo_count, unknown_count);
+            clique_row.push_back('\t');
+            append_endpoint_list(clique_row, clique);
+            clique_row += "\t\t\t";
+            tsv_append_size(clique_row, pair_count);
+            clique_row.push_back('\t');
+            tsv_append_size(clique_row, iso_count);
+            clique_row.push_back('\t');
+            tsv_append_size(clique_row, allo_count);
+            clique_row.push_back('\t');
+            tsv_append_size(clique_row, unknown_count);
+            clique_row += "\t\t\n";
+            tsv_write_all(output, clique_row.data(), clique_row.size());
+        }
+
+        const std::uint8_t enabled = tsv_enabled_topologies(index);
+        std::string pair_row;
+        pair_row.reserve(192u);
+        for (const CompactPairRecord &pair : index.explicit_pairs)
+        {
+            const std::uint8_t topology = static_cast<std::uint8_t>(pair.topology_mask & enabled);
+            if (topology == 0u)
+                continue;
+            const std::size_t first = static_cast<std::size_t>(pair.first_side >> 1u);
+            const std::size_t second = static_cast<std::size_t>(pair.second_side >> 1u);
+            if (first >= index.endpoints.size() || second >= index.endpoints.size() ||
+                first == second)
+            {
+                throw std::runtime_error("haplobubble compact explicit pair is invalid");
+            }
+            const PairStats stats = classify_pair(first, second);
+            if (!tsv_keep_for_selection(index.selection, stats.strength))
+                continue;
+            pair_row.clear();
+            pair_row += "pair\t";
+            tsv_append_topology_class(pair_row, pair.topology_mask);
+            pair_row.push_back('\t');
+            pair_row += tsv_strength_class_name(stats.strength);
+            pair_row += "\t\t";
+            tsv_append_field(pair_row, index.endpoints[first].name);
+            pair_row.push_back((pair.first_side & 1u) != 0u ? '-' : '+');
+            pair_row.push_back('\t');
+            tsv_append_field(pair_row, index.endpoints[second].name);
+            pair_row.push_back((pair.second_side & 1u) != 0u ? '-' : '+');
+            pair_row.push_back('\t');
+            tsv_append_size(pair_row, 1u);
+            pair_row.push_back('\t');
+            tsv_append_size(pair_row, stats.strength == StrengthClass::Iso ? 1u : 0u);
+            pair_row.push_back('\t');
+            tsv_append_size(pair_row, stats.strength == StrengthClass::Allo ? 1u : 0u);
+            pair_row.push_back('\t');
+            tsv_append_size(pair_row, stats.strength == StrengthClass::Unknown ? 1u : 0u);
+            pair_row.push_back('\t');
+            tsv_append_size(pair_row, stats.h_first);
+            pair_row.push_back('\t');
+            tsv_append_size(pair_row, stats.h_second);
+            pair_row.push_back('\n');
+            tsv_write_all(output, pair_row.data(), pair_row.size());
+        }
+        if (std::fflush(output) != 0 || std::ferror(output))
+        {
+            throw std::runtime_error("failed while finalizing haplobubble TSV output");
         }
     }
 
