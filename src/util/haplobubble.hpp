@@ -198,6 +198,11 @@ namespace haplobubble
         std::string name;
         std::vector<CompactPathId> single_paths;
         std::vector<CompactPathId> multivisit_paths;
+
+        // Fast path for TSV output. It only needs |H(x)| and whether two H sets are equal
+        bool presence_compact = false;
+        std::uint32_t presence_profile_id = 0;
+        std::uint64_t presence_count = 0;
     };
 
     struct CompactCliqueRecord
@@ -227,6 +232,9 @@ namespace haplobubble
         std::vector<CompactEndpointProfile> endpoints;
         std::vector<CompactCliqueRecord> snarls;
         std::vector<CompactPairRecord> explicit_pairs;
+
+        // TSV only. If set, [i] is the class of explicit_pairs[i], but it is not saved in the archive
+        std::vector<StrengthClass> explicit_pair_strengths;
     };
 
     // One pass over the path steps. Snarl cliques are never expanded into all pairs
@@ -252,6 +260,8 @@ namespace haplobubble
     CompactIndex read_compact_index(std::istream &input);
 
     void write_compact_tsv(std::FILE *output, const CompactIndex &index);
+    void write_compact_tsv(std::FILE *output, const CompactIndex &index,
+                           CompactSelection selection);
 
     void write_compact_candidates(std::ostream &output, const CompactCandidates &candidates);
     CompactCandidates read_compact_candidates(std::istream &input);
@@ -273,13 +283,16 @@ namespace haplobubble
         explicit GbzPathParseError(const std::string &message) : std::runtime_error(message) {}
     };
 
+    // Reads a debug limit on the number of roots from the environment. Unset or 0 means the normal loader
+    std::uint64_t memo_da_probe_roots_from_environment();
+
     // Returns every forward GBWT path and keeps duplicates.
     // The position in the vector is the GBWT path id
     std::vector<Path> extract_gbz_paths(const gbwtgraph::GBZ &gbz);
     CompactEvidence extract_gbz_compact_evidence(const gbwtgraph::GBZ &gbz);
 
     // Builds the index from GBZ paths for the given candidate pairs. Only forward paths are read
-    CompactIndex build_gbz_compact_index_targeted(const gbwtgraph::GBZ &gbz,
+    CompactIndex build_gbz_compact_index_targeted(gbwtgraph::GBZ &gbz,
                                                   CompactIdCandidates candidates,
                                                   CompactSelection selection, bool include_trivial,
                                                   bool include_superbubbles,

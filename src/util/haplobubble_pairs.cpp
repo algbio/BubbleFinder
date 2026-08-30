@@ -3779,6 +3779,28 @@ namespace haplobubble
             return (static_cast<std::uint64_t>(first) << 32u) | static_cast<std::uint64_t>(second);
         }
 
+        bool packed_pair_is_trivial(std::uint64_t pair,
+                                    const std::vector<std::uint32_t> &unique_plus,
+                                    const std::vector<std::uint32_t> &unique_minus)
+        {
+            const std::uint32_t first_side = static_cast<std::uint32_t>(pair >> 32u);
+            const std::uint32_t second_side = static_cast<std::uint32_t>(pair);
+            const std::uint32_t first_node = first_side >> 1u;
+            const std::uint32_t second_node = second_side >> 1u;
+            const std::uint8_t first_sign = static_cast<std::uint8_t>(first_side & 1u);
+            const std::uint8_t second_sign = static_cast<std::uint8_t>(second_side & 1u);
+            if (first_node >= unique_plus.size() || second_node >= unique_plus.size() ||
+                unique_minus.size() != unique_plus.size())
+            {
+                return false;
+            }
+            const std::uint32_t first_neighbor =
+                first_sign == 0u ? unique_plus[first_node] : unique_minus[first_node];
+            const std::uint32_t second_neighbor =
+                second_sign == 0u ? unique_plus[second_node] : unique_minus[second_node];
+            return first_neighbor == second_node && second_neighbor == first_node;
+        }
+
         ParsedIdEndpoint lazy_packed_id_endpoint(const Context &context, std::uint32_t side,
                                                  CompactIdCandidates &result,
                                                  std::vector<NameId> &node_name_ids,
@@ -4020,6 +4042,8 @@ namespace haplobubble
         const std::size_t fast_two_sep_pair_count =
             unique_two_sep_pairs == nullptr ? 0u : unique_two_sep_pairs->size();
         const bool use_two_sep_universe = context.fastTwoSepPairsEnabled;
+        const bool pure_two_sep_universe =
+            use_two_sep_universe && fast_pair_count == 0u && fast_clique_count == 0u;
         // In 2 separation mode the candidates are the 2 separation pairs, so no pair means no result
         if (use_two_sep_universe && fast_two_sep_pair_count == 0u)
             return result;
@@ -4033,8 +4057,12 @@ namespace haplobubble
         std::vector<std::uint32_t> unique_minus;
         const bool debug_timing = haplobubble_detail_timing_enabled();
         const auto unique_start = haplobubble_now();
-        const UniqueNeighborBuildStats unique_stats =
-            build_unique_real_neighbors_adaptive(context, unique_plus, unique_minus);
+        UniqueNeighborBuildStats unique_stats;
+        unique_stats.node_count = context.G.numberOfNodes();
+        if (!pure_two_sep_universe)
+        {
+            unique_stats = build_unique_real_neighbors_adaptive(context, unique_plus, unique_minus);
+        }
         if (debug_timing)
         {
             std::cerr << "[HAPLOBUBBLE_DETAIL] unique_real_neighbors ms="
@@ -4042,7 +4070,8 @@ namespace haplobubble
                       << " nodes=" << unique_stats.node_count
                       << " active=" << unique_stats.active_count
                       << " sparse=" << (unique_stats.sparse_active_route ? 1 : 0)
-                      << " needed_trash=" << unique_stats.needed_trash_count << "\n";
+                      << " needed_trash=" << unique_stats.needed_trash_count
+                      << " pure_two_sep=" << (pure_two_sep_universe ? 1 : 0) << "\n";
         }
         release_graph_storage_after_unique_neighbors(context);
 
@@ -4069,40 +4098,43 @@ namespace haplobubble
             side_positions.assign(unique_plus.size() * 2u, -1);
         }
         constexpr NameId invalid_name = std::numeric_limits<NameId>::max();
-        std::vector<NameId> node_name_ids(unique_plus.size(), invalid_name);
-        std::vector<std::uint8_t> node_trash(unique_plus.size(), 0u);
+        const std::size_t node_lookup_size =
+            pure_two_sep_universe ? unique_stats.node_count : unique_plus.size();
+        std::vector<NameId> node_name_ids(node_lookup_size, invalid_name);
+        std::vector<std::uint8_t> node_trash(node_lookup_size, 0u);
 
         std::vector<std::uint64_t> snarl_pair_node_keys;
-        if (use_two_sep_universe && (!context.fastSnarlPairs.empty() || fast_clique_count != 0u))
+        std::vector<std::uint64_t> snarl_nontrivial_pair_node_keys;
+        if (use_two_sep_universe && unique_two_sep_pairs != nullptr &&
+            (!context.fastSnarlPairs.empty() || fast_clique_count != 0u))
         {
             std::vector<std::uint64_t> two_sep_node_keys;
-            if (fast_clique_count != 0u)
+            two_sep_node_keys.reserve(unique_two_sep_pairs->size());
+            for (const std::uint64_t pair : *unique_two_sep_pairs)
             {
-                two_sep_node_keys.reserve(unique_two_sep_pairs->size());
-                for (const std::uint64_t pair : *unique_two_sep_pairs)
-                {
-                    two_sep_node_keys.push_back(packed_pair_unoriented_node_key(pair));
-                }
-                std::sort(two_sep_node_keys.begin(), two_sep_node_keys.end());
-                two_sep_node_keys.erase(
-                    std::unique(two_sep_node_keys.begin(), two_sep_node_keys.end()),
-                    two_sep_node_keys.end());
+                two_sep_node_keys.push_back(packed_pair_unoriented_node_key(pair));
             }
+            std::sort(two_sep_node_keys.begin(), two_sep_node_keys.end());
+            two_sep_node_keys.erase(std::unique(two_sep_node_keys.begin(), two_sep_node_keys.end()),
+                                    two_sep_node_keys.end());
             const auto in_two_sep_universe = [&](std::uint64_t key)
-            {
-                return two_sep_node_keys.empty() ||
-                       std::binary_search(two_sep_node_keys.begin(), two_sep_node_keys.end(), key);
-            };
+            { return std::binary_search(two_sep_node_keys.begin(), two_sep_node_keys.end(), key); };
             const auto append_snarl_key = [&](std::uint32_t first_side, std::uint32_t second_side)
             {
                 const std::uint64_t packed = (static_cast<std::uint64_t>(first_side) << 32u) |
                                              static_cast<std::uint64_t>(second_side);
                 const std::uint64_t key = packed_pair_unoriented_node_key(packed);
-                if (in_two_sep_universe(key))
-                    snarl_pair_node_keys.push_back(key);
+                if (!in_two_sep_universe(key))
+                    return;
+                snarl_pair_node_keys.push_back(key);
+                if (!packed_pair_is_trivial(packed, unique_plus, unique_minus))
+                {
+                    snarl_nontrivial_pair_node_keys.push_back(key);
+                }
             };
             snarl_pair_node_keys.reserve(std::min<std::size_t>(
                 fast_two_sep_pair_count, context.fastSnarlPairs.size() + 1024u));
+            snarl_nontrivial_pair_node_keys.reserve(snarl_pair_node_keys.capacity());
             for (const std::uint64_t pair : context.fastSnarlPairs)
             {
                 append_snarl_key(static_cast<std::uint32_t>(pair >> 32u),
@@ -4122,10 +4154,18 @@ namespace haplobubble
             snarl_pair_node_keys.erase(
                 std::unique(snarl_pair_node_keys.begin(), snarl_pair_node_keys.end()),
                 snarl_pair_node_keys.end());
+            std::sort(snarl_nontrivial_pair_node_keys.begin(),
+                      snarl_nontrivial_pair_node_keys.end());
+            snarl_nontrivial_pair_node_keys.erase(
+                std::unique(snarl_nontrivial_pair_node_keys.begin(),
+                            snarl_nontrivial_pair_node_keys.end()),
+                snarl_nontrivial_pair_node_keys.end());
             if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr)
             {
                 std::cerr << "[HAPLOBUBBLE_DETAIL] snarl_pair_node_keys unique="
                           << snarl_pair_node_keys.size()
+                          << " nontrivial=" << snarl_nontrivial_pair_node_keys.size()
+                          << " two_sep_keys=" << two_sep_node_keys.size()
                           << " from_pairs=" << context.fastSnarlPairs.size()
                           << " from_cliques=" << fast_clique_count << "\n";
             }
@@ -4152,15 +4192,30 @@ namespace haplobubble
                                             result, node_name_ids, node_trash);
                 ParsedIdEndpoint second = lazy_packed_id_endpoint(
                     context, static_cast<std::uint32_t>(pair), result, node_name_ids, node_trash);
+                const std::uint64_t bare_key = packed_pair_unoriented_node_key(pair);
                 std::uint8_t topology_mask = TopologyTwoSep;
+                std::uint8_t nontrivial_topology_mask = TopologyTwoSep;
                 if (!snarl_pair_node_keys.empty() &&
                     std::binary_search(snarl_pair_node_keys.begin(), snarl_pair_node_keys.end(),
-                                       packed_pair_unoriented_node_key(pair)))
+                                       bare_key))
                 {
                     topology_mask = static_cast<std::uint8_t>(topology_mask | TopologySnarl);
                 }
+                if (!snarl_nontrivial_pair_node_keys.empty() &&
+                    std::binary_search(snarl_nontrivial_pair_node_keys.begin(),
+                                       snarl_nontrivial_pair_node_keys.end(), bare_key))
+                {
+                    nontrivial_topology_mask =
+                        static_cast<std::uint8_t>(nontrivial_topology_mask | TopologySnarl);
+                }
+                const std::size_t before_append = result.explicit_pairs.size();
                 append_compact_id_pair(result, first, second, unique_plus, unique_minus,
                                        topology_mask, true);
+                if (result.explicit_pairs.size() != before_append)
+                {
+                    result.explicit_pairs.back().nontrivial_topology_mask =
+                        nontrivial_topology_mask;
+                }
             }
         }
         if (!use_two_sep_universe)
@@ -4619,6 +4674,17 @@ namespace haplobubble
                 atomic_output::write_file(context.outputPath, "haplobubble compact cache output",
                                           [&](std::FILE *output)
                                           { write_compact_index(output, index); });
+                return;
+            }
+            if ((path_ends_with_separator(context.outputPath) ||
+                 path_is_existing_directory(context.outputPath)) &&
+                context.strictBubbleMode == Context::StrictBubbleMode::All)
+            {
+                const std::string bubbles_path =
+                    join_output_path(context.outputPath, "bubbles.tsv");
+                atomic_output::write_file(
+                    bubbles_path, "haplobubble all TSV output", [&](std::FILE *output)
+                    { write_compact_tsv(output, index, CompactSelection::All); });
                 return;
             }
             const std::string output_path = strict_visible_output_path(context);
@@ -6049,7 +6115,41 @@ namespace haplobubble
 
         const std::uint64_t source_step_count =
             static_cast<std::uint64_t>(index.haplotype_steps.size());
-        result.paths.reserve(index.haplotype_paths.size());
+
+        struct LogicalPathKey
+        {
+            std::uint32_t sample = spqr_index::invalid_id;
+            std::uint64_t haplotype = spqr_index::invalid_u64;
+
+            bool operator==(const LogicalPathKey &other) const noexcept
+            {
+                return sample == other.sample && haplotype == other.haplotype;
+            }
+        };
+        struct LogicalPathKeyHash
+        {
+            std::size_t operator()(const LogicalPathKey &key) const noexcept
+            {
+                std::uint64_t hash = 1469598103934665603ull;
+                hash ^= static_cast<std::uint64_t>(key.sample);
+                hash *= 1099511628211ull;
+                hash ^= key.haplotype + 0x9e3779b97f4a7c15ull;
+                hash *= 1099511628211ull;
+                return static_cast<std::size_t>(hash);
+            }
+        };
+        struct LogicalPathGroup
+        {
+            std::vector<std::size_t> records;
+            std::size_t output_step_count = 0u;
+            bool eligible = true;
+        };
+
+        std::unordered_map<LogicalPathKey, std::size_t, LogicalPathKeyHash> logical_groups_by_key;
+        logical_groups_by_key.reserve(index.haplotype_paths.size());
+        std::vector<LogicalPathGroup> logical_groups;
+        logical_groups.reserve(index.haplotype_paths.size());
+
         std::size_t output_step_count = 0u;
         for (std::size_t path_index = 0u; path_index < index.haplotype_paths.size(); ++path_index)
         {
@@ -6058,42 +6158,78 @@ namespace haplobubble
             validate_haplotype_path_record(path, path_ordinal, source_step_count);
             const std::size_t begin = static_cast<std::size_t>(path.step_begin);
             const std::size_t end = static_cast<std::size_t>(path.step_end);
-            if (output_step_count > std::numeric_limits<std::size_t>::max() - (end - begin))
+            const std::size_t record_step_count = end - begin;
+            if (output_step_count > std::numeric_limits<std::size_t>::max() - record_step_count)
             {
                 throw std::length_error("too many SPQRI haplotype steps");
             }
-            output_step_count += end - begin;
-        }
-        result.steps.reserve(output_step_count);
-        for (std::size_t path_index = 0u; path_index < index.haplotype_paths.size(); ++path_index)
-        {
-            const auto &path = index.haplotype_paths[path_index];
-            const std::uint64_t path_ordinal = static_cast<std::uint64_t>(path_index) + 1u;
-            const std::size_t begin = static_cast<std::size_t>(path.step_begin);
-            const std::size_t end = static_cast<std::size_t>(path.step_end);
-            const std::uint64_t output_begin = static_cast<std::uint64_t>(result.steps.size());
-            for (std::size_t step_index = begin; step_index < end; ++step_index)
+            output_step_count += record_step_count;
+
+            std::size_t group_id = logical_groups.size();
+            if (path.sample != spqr_index::invalid_id && path.haplotype != spqr_index::invalid_u64)
             {
-                const auto &step = index.haplotype_steps[step_index];
-                if (step.node >= node_count || step.is_reverse > 1u)
+                const LogicalPathKey key{path.sample, path.haplotype};
+                const auto inserted = logical_groups_by_key.emplace(key, group_id);
+                if (!inserted.second)
                 {
-                    std::ostringstream message;
-                    message << "invalid SPQRI haplotype step at record " << path_ordinal << " step "
-                            << (step_index - begin + 1u);
-                    throw std::runtime_error(message.str());
+                    group_id = inserted.first->second;
                 }
-                if (generated[step.node] != 0u)
+                else
                 {
-                    std::ostringstream message;
-                    message << "SPQRI haplotype record " << path_ordinal << " step "
-                            << (step_index - begin + 1u) << " references a generated graph node";
-                    throw std::runtime_error(message.str());
+                    logical_groups.push_back({});
                 }
-                result.steps.push_back(node_name_ids[step.node]);
+            }
+            else
+            {
+                logical_groups.push_back({});
+            }
+
+            LogicalPathGroup &group = logical_groups[group_id];
+            group.records.push_back(path_index);
+            if (group.output_step_count >
+                std::numeric_limits<std::size_t>::max() - record_step_count)
+            {
+                throw std::length_error("too many SPQRI haplotype steps in a logical path");
+            }
+            group.output_step_count += record_step_count;
+            group.eligible =
+                group.eligible && ((path.flags & spqr_index::haplotype_path_ineligible_flag) == 0u);
+        }
+
+        result.paths.reserve(logical_groups.size());
+        result.steps.reserve(output_step_count);
+        for (const LogicalPathGroup &group : logical_groups)
+        {
+            const std::uint64_t output_begin = static_cast<std::uint64_t>(result.steps.size());
+            for (const std::size_t path_index : group.records)
+            {
+                const auto &path = index.haplotype_paths[path_index];
+                const std::uint64_t path_ordinal = static_cast<std::uint64_t>(path_index) + 1u;
+                const std::size_t begin = static_cast<std::size_t>(path.step_begin);
+                const std::size_t end = static_cast<std::size_t>(path.step_end);
+                for (std::size_t step_index = begin; step_index < end; ++step_index)
+                {
+                    const auto &step = index.haplotype_steps[step_index];
+                    if (step.node >= node_count || step.is_reverse > 1u)
+                    {
+                        std::ostringstream message;
+                        message << "invalid SPQRI haplotype step at record " << path_ordinal
+                                << " step " << (step_index - begin + 1u);
+                        throw std::runtime_error(message.str());
+                    }
+                    if (generated[step.node] != 0u)
+                    {
+                        std::ostringstream message;
+                        message << "SPQRI haplotype record " << path_ordinal << " step "
+                                << (step_index - begin + 1u)
+                                << " references a generated graph node";
+                        throw std::runtime_error(message.str());
+                    }
+                    result.steps.push_back(node_name_ids[step.node]);
+                }
             }
             result.paths.push_back(
-                {output_begin, static_cast<std::uint64_t>(result.steps.size()),
-                 (path.flags & spqr_index::haplotype_path_ineligible_flag) == 0u});
+                {output_begin, static_cast<std::uint64_t>(result.steps.size()), group.eligible});
         }
         return result;
     }

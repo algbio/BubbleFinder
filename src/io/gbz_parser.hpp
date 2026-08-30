@@ -79,16 +79,44 @@ public:
     // Keeps the paths it already read and frees the length table early, so the GBWT is loaded only once
     static StreamedParseResult parse_dynamic_streamed_file(
         const std::string& path, int threads = 1,
-        bool direct_u32_only = false, bool keep_path_metadata = true) {
+        bool direct_u32_only = false, bool keep_path_metadata = true,
+        bool keep_da_samples = false,
+        bool trim_graph_for_targeted_presence = false) {
         StreamedParseResult result;
         result.path_source = std::make_shared<gbwtgraph::GBZ>();
         std::ifstream in(path, std::ios::binary);
         if (!in) throw std::runtime_error("Cannot open GBZ file: " + path);
+        const bool retain_sequence_lengths = !direct_u32_only;
         load_gbz_topology_only(
-            *result.path_source, in, threads, false, true, keep_path_metadata);
+            *result.path_source, in, threads, false, retain_sequence_lengths,
+            keep_path_metadata, keep_da_samples);
         result.graph = parse_loaded_gbz(
             *result.path_source, threads, false, direct_u32_only);
-        release_graph_sequence_lengths(result.path_source->graph);
+        if (trim_graph_for_targeted_presence) {
+            release_graph_payload_for_targeted_presence(result.path_source->graph);
+        } else {
+            release_graph_sequence_lengths(result.path_source->graph);
+        }
+        return result;
+    }
+
+    // Reuses the GBZ loaded for the paths. Only the graph is converted, paths are not expanded
+    static gfa_wide::Graph parse_partitioned_source(
+        const StreamedPathSource& source, int threads = 1) {
+        if (!source) {
+            throw std::invalid_argument(
+                "GBZ partitioned path source is empty");
+        }
+        ParsedGraph parsed = parse_loaded_gbz(
+            *source, threads, false, false, true);
+        if (!std::holds_alternative<gfa_wide::Graph>(parsed)) {
+            throw std::runtime_error(
+                "GBZ partitioned source did not select the wide backend");
+        }
+        gfa_wide::Graph result =
+            std::get<gfa_wide::Graph>(std::move(parsed));
+        collect_haplotype_metadata(source->graph, result);
+        release_graph_sequence_lengths(source->graph);
         return result;
     }
 
@@ -109,6 +137,9 @@ public:
         bool include_superbubbles, bool include_ultrabubbles,
         bool presence_only_for_tsv = false) {
         gbwtgraph::GBZ gbz = load_path_file(path, threads);
+        if (presence_only_for_tsv) {
+            release_graph_payload_for_targeted_presence(gbz.graph);
+        }
         return haplobubble::build_gbz_compact_index_targeted(
             gbz, std::move(candidates), selection, include_trivial,
             include_superbubbles, include_ultrabubbles, presence_only_for_tsv);
@@ -150,7 +181,12 @@ private:
 
     static ParsedGraph parse_loaded_gbz(gbwtgraph::GBZ& gbz, int threads,
                                         bool load_haplotypes,
-                                        bool direct_u32_only) {
+                                        bool direct_u32_only,
+                                        bool force_wide_backend = false) {
+
+        if (threads < 1) {
+            throw std::invalid_argument("GBZ parser thread count must be positive");
+        }
 
         auto& graph = gbz.graph;
         BiGraph bg;
@@ -158,7 +194,14 @@ private:
         if (has_segment_names) {
             build_from_segments(graph, bg, map_entries, edge_count, threads, load_haplotypes);
         } else {
-            build_from_nodes(graph, bg, edge_count, threads, load_haplotypes);
+            build_from_nodes(graph, bg, edge_count, edge_count_known, threads, load_haplotypes);
+        }
+        if (direct_u32_only &&
+            gfa_wide::needs_wide_ids(static_cast<std::uint64_t>(bg.n_nodes),
+                                     static_cast<std::uint64_t>(bg.links.size()))) {
+            throw std::runtime_error(
+                "GBZ strict bubble mode requires a dense 32-bit graph; "
+                "this GBZ exceeded the dense edge budget while loading");
         }
 
         return bg;
@@ -352,8 +395,54 @@ private:
         gbz.header.set_version();
 
         gbz.tags.simple_sds_load(in);
-        load_gbwt_topology_only(gbz.index, in);
-        load_gbz_graph_topology_only(gbz.graph, gbz.index, in, threads);
+        load_gbwt_topology_only(gbz.index, in, retain_path_metadata,
+                                 retain_da_samples);
+        load_gbz_graph_topology_only(
+            gbz.graph, gbz.index, in, threads, retain_sequences,
+            retain_sequence_lengths);
+    }
+
+    static gbwtgraph::GBZ load_path_file(const std::string& path, int threads) {
+        gbwtgraph::GBZ gbz;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("Cannot open GBZ file: " + path);
+        const char* presence_locate_env = std::getenv("BF_HAPLOBUBBLE_GBZ_PRESENCE_LOCATE");
+        const char* range_lf_env = std::getenv("BF_HAPLOBUBBLE_GBZ_PRESENCE_RANGE_LF");
+        const char* batch_da_env = std::getenv("BF_HAPLOBUBBLE_GBZ_PRESENCE_BATCH_DA");
+        const bool retain_da_samples = (presence_locate_env != nullptr &&
+             !(presence_locate_env[0] == '0' && presence_locate_env[1] == '\0')) ||
+            (range_lf_env != nullptr &&
+             !(range_lf_env[0] == '0' && range_lf_env[1] == '\0')) ||
+            (batch_da_env != nullptr &&
+             !(batch_da_env[0] == '0' && batch_da_env[1] == '\0'));
+        load_gbz_topology_only(gbz, in, threads, false, false, true, retain_da_samples);
+        return gbz;
+    }
+
+    static void release_graph_sequence_lengths(gbwtgraph::GBWTGraph& graph) {
+        const std::size_t sequence_count = graph.sequences.size();
+        if (sequence_count == std::numeric_limits<std::size_t>::max()) {
+            throw std::overflow_error("GBZ sequence-count sentinel overflow");
+        }
+        graph.sequences.index = sdsl::int_vector<>(sequence_count + 1u, 0u, 1u);
+        std::vector<char>().swap(graph.sequences.strings);
+    }
+
+    static void release_graph_payload_for_targeted_presence(
+        gbwtgraph::GBWTGraph& graph) {
+        // Without segment names, node names are just GBWT ids, so the graph data can be freed
+        if (!graph.has_segment_names()) {
+            gbwtgraph::GBWTGraph empty;
+            graph.swap(empty);
+            return;
+        }
+        // With segment names, keep only the node to segment table
+        release_graph_sequence_lengths(graph);
+        graph.real_nodes = sdsl::bit_vector();
+        graph.named_paths.clear();
+        graph.name_to_path.clear();
+        graph.id_to_path.clear();
+        graph.reference_samples.clear();
     }
 
     static void set_worker_count(int threads) {
@@ -417,6 +506,97 @@ private:
         return static_cast<std::uint64_t>(value);
     }
 
+    template <typename PathRecord>
+    static void populate_haplotype_metadata(
+        gbwtgraph::GBWTGraph& graph,
+        const handlegraph::path_handle_t& path,
+        std::uint64_t input_ordinal,
+        PathRecord& rec) {
+        rec.kind = 'G';
+        rec.input_ordinal = input_ordinal;
+        rec.name = graph.get_path_name(path);
+        rec.sample = graph.get_sample_name(path);
+        rec.locus = graph.get_locus_name(path);
+        rec.haplotype =
+            encode_optional_path_number(graph.get_haplotype(path));
+        rec.phase_block =
+            encode_optional_path_number(graph.get_phase_block(path));
+        rec.sense = static_cast<std::uint8_t>(graph.get_sense(path));
+        const auto subrange = graph.get_subrange(path);
+        rec.range_begin = encode_optional_path_number(subrange.first);
+        rec.range_end = encode_optional_path_number(subrange.second);
+    }
+
+    static void collect_haplotype_metadata(
+        gbwtgraph::GBWTGraph& graph,
+        gfa_wide::Graph& result) {
+        if (!result.haplotype_paths.empty() ||
+            !result.haplotype_steps.empty()) {
+            throw std::runtime_error(
+                "GBZ partitioned metadata destination is not empty");
+        }
+        if (graph.index == nullptr) {
+            throw std::runtime_error(
+                "GBZ partitioned metadata has no GBWT index");
+        }
+        const gbwt::size_type sequences = graph.index->sequences();
+        if (!graph.index->bidirectional() || (sequences & 1u) != 0u) {
+            throw std::runtime_error(
+                "GBZ partitioned metadata requires a bidirectional GBWT");
+        }
+        const gbwt::size_type physical_paths = sequences / 2u;
+        if (physical_paths > static_cast<gbwt::size_type>(
+                                 std::numeric_limits<std::size_t>::max())) {
+            throw std::overflow_error(
+                "GBZ partitioned metadata path count exceeds memory");
+        }
+        result.haplotype_paths.reserve(
+            static_cast<std::size_t>(physical_paths));
+
+        if (graph.index->hasMetadata() &&
+            graph.index->metadata.hasPathNames()) {
+            if (graph.index->metadata.paths() != physical_paths) {
+                throw std::runtime_error(
+                    "GBZ metadata path count does not match forward paths");
+            }
+            graph.for_each_path_handle(
+                [&](const handlegraph::path_handle_t& path) {
+                    const auto input_ordinal =
+                        static_cast<gbwt::size_type>(
+                            result.haplotype_paths.size());
+                    if (graph.handle_to_path(path) != input_ordinal) {
+                        throw std::runtime_error(
+                            "GBZ metadata enumeration changed path ordinal");
+                    }
+                    auto rec = make_haplotype_path(result);
+                    populate_haplotype_metadata(
+                        graph, path, static_cast<std::uint64_t>(input_ordinal),
+                        rec);
+                    rec.step_begin = 0;
+                    rec.step_end = 0;
+                    result.haplotype_paths.push_back(std::move(rec));
+                    return true;
+                });
+            if (result.haplotype_paths.size() !=
+                static_cast<std::size_t>(physical_paths)) {
+                throw std::runtime_error(
+                    "GBZ metadata enumeration changed path count");
+            }
+            return;
+        }
+
+        // No path names, so keep one unnamed record per forward path
+        for (gbwt::size_type path = 0; path != physical_paths; ++path) {
+            auto rec = make_haplotype_path(result);
+            rec.kind = 'G';
+            rec.input_ordinal = static_cast<std::uint64_t>(path);
+            rec.step_begin = 0;
+            rec.step_end = 0;
+            rec.eligible = true;
+            result.haplotype_paths.push_back(std::move(rec));
+        }
+    }
+
     template <typename Result, typename MapNodeFn>
     static void collect_haplotype_paths(gbwtgraph::GBWTGraph& graph,
                                         BiGraph& bg,
@@ -425,19 +605,11 @@ private:
         graph.for_each_path_handle(
             [&](const handlegraph::path_handle_t& path) {
                 auto rec = make_haplotype_path(result);
-                rec.kind = 'G';
-                rec.input_ordinal = static_cast<std::uint64_t>(result.haplotype_paths.size());
-                rec.name = graph.get_path_name(path);
-                rec.sample = graph.get_sample_name(path);
-                rec.locus = graph.get_locus_name(path);
-                rec.haplotype =
-                    encode_optional_path_number(graph.get_haplotype(path));
-                rec.phase_block =
-                    encode_optional_path_number(graph.get_phase_block(path));
-                rec.sense = static_cast<std::uint8_t>(graph.get_sense(path));
-                const auto subrange = graph.get_subrange(path);
-                rec.range_begin = encode_optional_path_number(subrange.first);
-                rec.range_end = encode_optional_path_number(subrange.second);
+                populate_haplotype_metadata(
+                    graph, path,
+                    static_cast<std::uint64_t>(
+                        result.haplotype_paths.size()),
+                    rec);
                 rec.step_begin = static_cast<uint64_t>(result.haplotype_steps.size());
 
                 uint32_t last_node = UINT32_MAX;
@@ -928,6 +1100,59 @@ private:
         return edge_count;
     }
 
+    static std::size_t count_node_edges_from_gbwt(gbwtgraph::GBWTGraph& graph) {
+        if (graph.index == nullptr || graph.index->empty() || graph.real_nodes.size() == 0) {
+            return graph.get_edge_count();
+        }
+
+        const gbwt::node_type first_node = graph.index->firstNode();
+        const gbwt::node_type sigma = graph.index->sigma();
+        if (sigma < first_node) {
+            throw std::runtime_error("invalid GBZ alphabet while counting edges");
+        }
+
+        sdsl::bit_vector::select_1_type real_select(&graph.real_nodes);
+        const std::size_t real_node_count = sdsl::util::cnt_one_bits(graph.real_nodes);
+        std::size_t edge_count = 0;
+
+        for (std::size_t rank_i = 1; rank_i <= real_node_count; ++rank_i) {
+            const std::size_t rel = real_select(rank_i);
+            const gbwt::node_type node = first_node + static_cast<gbwt::node_type>(2 * rel);
+            if (node >= sigma) {
+                throw std::runtime_error("invalid GBZ real-node select while counting edges");
+            }
+            const handlegraph::nid_t nid = static_cast<handlegraph::nid_t>(gbwt::Node::id(node));
+
+            gbwt::CompressedRecord record = graph.index->record(node);
+            const gbwt::size_type outdegree = record.outdegree();
+            for (gbwt::size_type outrank = 0; outrank < outdegree; ++outrank) {
+                const gbwt::node_type next = record.successor(outrank);
+                if (next == gbwt::ENDMARKER) continue;
+                const handlegraph::nid_t next_nid = static_cast<handlegraph::nid_t>(gbwt::Node::id(next));
+                if (nid <= next_nid) {
+                    edge_count = checked_size_add(
+                        edge_count, 1, "GBZ has too many links");
+                }
+            }
+
+            const gbwt::node_type rev_node = gbwt::Node::reverse(node);
+            record = graph.index->record(rev_node);
+            const gbwt::size_type indegree = record.outdegree();
+            for (gbwt::size_type outrank = 0; outrank < indegree; ++outrank) {
+                gbwt::node_type prev = record.successor(outrank);
+                if (prev == gbwt::ENDMARKER) continue;
+                prev = gbwt::Node::reverse(prev);
+                const handlegraph::nid_t prev_nid = static_cast<handlegraph::nid_t>(gbwt::Node::id(prev));
+                if (nid < prev_nid ||
+                    (nid == prev_nid && gbwt::Node::is_reverse(prev))) {
+                    edge_count = checked_size_add(
+                        edge_count, 1, "GBZ has too many links");
+                }
+            }
+        }
+        return edge_count;
+    }
+
     static void store_wide_segment_names(gbwtgraph::GBWTGraph& graph,
                                          const gbz_parser_detail::NodeMap<handlegraph::nid_t>& ids,
                                          gfa_wide::Graph& result,
@@ -978,7 +1203,9 @@ private:
 
     static gfa_wide::Graph build_wide_from_segments(gbwtgraph::GBWTGraph& graph,
                                                      std::size_t segment_count,
+                                                     int threads,
                                                      bool load_haplotypes) {
+        set_worker_count(threads);
         using nid_t = handlegraph::nid_t;
         const nid_t min_nid = graph.min_node_id();
         const nid_t max_nid = graph.max_node_id();
@@ -1016,22 +1243,56 @@ private:
         result.node_bp_length_known.resize(wide_size(nodes, "GBZ has too many segments"), 0);
         // Loads that need only the graph shape keep the node lengths but not the bases
         const bool have_sequence_lengths = !graph.sequences.empty();
-        for_each_segment(graph, [&](gbwt::size_type, nid_t first, nid_t last) {
-            const std::uint64_t node = ids.at(first);
+        std::atomic<bool> length_overflow{false};
+        std::atomic<bool> invalid_length_mapping{false};
+        const gbwt::size_type boundaries = graph.node_to_segment.ones();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1)
+#endif
+        for (gbwt::size_type boundary = 0;
+             boundary < boundaries; ++boundary) {
+            const auto current =
+                graph.node_to_segment.select_iter(boundary + 1u);
+            const auto next = boundary + 1u < boundaries
+                ? graph.node_to_segment.select_iter(boundary + 2u)
+                : graph.node_to_segment.one_end();
+            const nid_t first = current->second;
+            const nid_t last = next->second;
+            if (last <= first || !graph.has_node(first)) continue;
+            std::uint64_t output = 0;
+            if (!ids.find(first, output) ||
+                output >= result.node_bp_lengths.size()) {
+                invalid_length_mapping.store(true, std::memory_order_relaxed);
+                continue;
+            }
             std::uint64_t length = 0;
             if (have_sequence_lengths) {
                 for (nid_t nid = first; nid < last; ++nid) {
                     if (!graph.has_node(nid)) continue;
-                    add_wide_count(length,
-                        static_cast<std::uint64_t>(
-                            graph.get_length(graph.get_handle(nid, false))),
-                        "GBZ segment sequence is too long");
+                    const std::uint64_t node_length =
+                        static_cast<std::uint64_t>(graph.get_length(
+                            graph.get_handle(nid, false)));
+                    if (node_length >
+                        std::numeric_limits<std::uint64_t>::max() - length) {
+                        length_overflow.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    length += node_length;
                 }
             }
-            const std::size_t index = wide_size(node, "GBZ has too many segments");
-            result.node_bp_lengths[index] = length;
-            result.node_bp_length_known[index] = have_sequence_lengths ? 1u : 0u;
-        });
+            const std::size_t output_index =
+                static_cast<std::size_t>(output);
+            result.node_bp_lengths[output_index] = length;
+            result.node_bp_length_known[output_index] =
+                have_sequence_lengths ? 1u : 0u;
+        }
+        if (invalid_length_mapping.load(std::memory_order_relaxed)) {
+            throw std::runtime_error(
+                "GBZ segment mapping changed during parallel length scan");
+        }
+        if (length_overflow.load(std::memory_order_relaxed)) {
+            throw std::overflow_error("GBZ segment sequence is too long");
+        }
 
         const auto for_each_boundary_edge = [&](auto&& emit) {
             gbwt::CachedGBWT cache = graph.get_single_cache();
@@ -1085,7 +1346,9 @@ private:
 
     static gfa_wide::Graph build_wide_from_nodes(gbwtgraph::GBWTGraph& graph,
                                                   std::size_t edge_count,
+                                                  int threads,
                                                   bool load_haplotypes) {
+        set_worker_count(threads);
         using nid_t = handlegraph::nid_t;
         const nid_t min_nid = graph.min_node_id();
         const nid_t max_nid = graph.max_node_id();
@@ -1121,16 +1384,26 @@ private:
         result.node_bp_lengths.resize(wide_size(nodes, "GBZ has too many nodes"), 0);
         result.node_bp_length_known.resize(wide_size(nodes, "GBZ has too many nodes"), 0);
         const bool have_sequence_lengths = !graph.sequences.empty();
+        std::atomic<bool> invalid_node_mapping{false};
         graph.for_each_handle([&](const handlegraph::handle_t& handle) {
-            const std::size_t node = wide_size(ids.at(graph.get_id(handle)),
-                                               "GBZ has too many nodes");
+            std::uint64_t output = 0;
+            if (!ids.find(graph.get_id(handle), output) ||
+                output >= result.node_bp_lengths.size()) {
+                invalid_node_mapping.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            const std::size_t node = static_cast<std::size_t>(output);
             if (have_sequence_lengths) {
                 result.node_bp_lengths[node] = static_cast<std::uint64_t>(
                     graph.get_length(handle));
                 result.node_bp_length_known[node] = 1u;
             }
             return true;
-        });
+        }, threads > 1);
+        if (invalid_node_mapping.load(std::memory_order_relaxed)) {
+            throw std::runtime_error(
+                "GBZ node mapping changed during parallel length scan");
+        }
 
         result.edges.resize(wide_size(static_cast<std::uint64_t>(edge_count),
                                       "GBZ has too many links"),

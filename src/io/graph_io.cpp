@@ -331,10 +331,12 @@ bool useCompactSnarlNameTables(const Context &C)
         return C.includeTrivial ||
                C.strictBubbleMode != Context::StrictBubbleMode::None;
     }
-    return C.strictBubbleMode == Context::StrictBubbleMode::None &&
-           !C.haplobubbleCandidateSink &&
-           (C.spCompressMode == Context::SpCompressMode::Off ||
-            C.spCompressMode == Context::SpCompressMode::On);
+    const bool off_or_on =
+        C.spCompressMode == Context::SpCompressMode::Off ||
+        C.spCompressMode == Context::SpCompressMode::On;
+    return off_or_on &&
+           (C.strictBubbleMode != Context::StrictBubbleMode::None ||
+            !C.haplobubbleCandidateSink);
 }
 
 bool useCompactSuperbubbleNameTables(const Context &C,
@@ -2084,11 +2086,39 @@ std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
         logger::info("GBZ parser: reading '{}'", path);
         GBZParser::ParsedGraph parsed;
         if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+            // Read the debug probe setting from the environment before loading the GBZ
+            // If it is above 0, the GBZ must stay loaded
+            const std::uint64_t memo_da_probe_roots =
+                haplobubble::memo_da_probe_roots_from_environment();
+            const bool memo_da_probe_requested = memo_da_probe_roots != 0u;
+            const char* keep_gbz_source_env =
+                std::getenv("BF_HAPLOBUBBLE_GBZ_KEEP_SOURCE_FOR_TARGETED");
+            const bool keep_gbz_source_for_targeted =
+                memo_da_probe_requested ||
+                (keep_gbz_source_env != nullptr &&
+                 !(keep_gbz_source_env[0] == '0' &&
+                   keep_gbz_source_env[1] == '\0'));
+            const char* presence_locate_env = std::getenv("BF_HAPLOBUBBLE_GBZ_PRESENCE_LOCATE");
+            const char* range_lf_env = std::getenv("BF_HAPLOBUBBLE_GBZ_PRESENCE_RANGE_LF");
+            const char* batch_da_env = std::getenv("BF_HAPLOBUBBLE_GBZ_PRESENCE_BATCH_DA");
+            const bool retain_da_samples = keep_gbz_source_for_targeted &&
+                (memo_da_probe_requested ||
+                 (presence_locate_env != nullptr &&
+                  !(presence_locate_env[0] == '0' && presence_locate_env[1] == '\0')) ||
+                 (range_lf_env != nullptr &&
+                  !(range_lf_env[0] == '0' && range_lf_env[1] == '\0')) ||
+                 (batch_da_env != nullptr &&
+                  !(batch_da_env[0] == '0' && batch_da_env[1] == '\0')));
             auto streamed = GBZParser::parse_dynamic_streamed_file(
-                path, threads, true, false);
+                path, threads, true,
+                keep_gbz_source_for_targeted /* keep_path_metadata */,
+                retain_da_samples,
+                true /* trim_graph_for_targeted_presence */);
             parsed = std::move(streamed.graph);
-            haplobubble::store_prepared_direct_gbz_source(
-                C, std::move(streamed.path_source));
+            if (keep_gbz_source_for_targeted) {
+                haplobubble::store_prepared_direct_gbz_source(
+                    C, std::move(streamed.path_source));
+            }
         } else if (bfcore::native_metrics::active() && !load_haplotypes) {
             auto streamed = GBZParser::parse_dynamic_streamed_file(
                 path, threads, false);
