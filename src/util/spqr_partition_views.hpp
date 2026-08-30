@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "io/partitioned_input.hpp"
@@ -2402,6 +2403,105 @@ namespace spqr_partition_index
 
       private:
         MappedOuterV4Index index_;
+    };
+
+    // Reads the node names section of a mapped index file in place, without copying it
+
+    // a node name, read in place without copying, must not outlive the mmap
+    class BorrowedGlobalNodeName
+    {
+      public:
+        enum class Kind : std::uint8_t
+        {
+            string,
+            numeric,
+        };
+
+        static BorrowedGlobalNodeName from_string(std::string_view value) noexcept;
+        static BorrowedGlobalNodeName from_numeric(std::uint64_t value) noexcept;
+
+        Kind kind() const noexcept { return kind_; }
+        bool is_string() const noexcept { return kind_ == Kind::string; }
+        bool is_numeric() const noexcept { return kind_ == Kind::numeric; }
+
+        std::string_view string_view_value() const;
+        std::uint64_t numeric_value() const;
+
+        friend bool operator==(const BorrowedGlobalNodeName &left,
+                               const BorrowedGlobalNodeName &right) noexcept;
+        friend bool operator!=(const BorrowedGlobalNodeName &left,
+                               const BorrowedGlobalNodeName &right) noexcept
+        {
+            return !(left == right);
+        }
+
+      private:
+        Kind kind_ = Kind::string;
+        std::uint64_t numeric_ = 0;
+        std::string_view string_{};
+    };
+
+    // hashes the printed name, so number 12 and string "12" are equal and hash the same
+    struct BorrowedGlobalNodeNameHash
+    {
+        std::size_t operator()(const BorrowedGlobalNodeName &value) const noexcept;
+    };
+
+    struct GlobalNameAliasCertificate
+    {
+        std::uint64_t ordinal_count = 0;
+        std::uint64_t canonical_name_count = 0;
+        std::uint64_t aliased_ordinal_count = 0;
+        std::uint64_t alias_class_count = 0;
+
+        bool injective() const noexcept { return aliased_ordinal_count == 0; }
+        bool has_aliases() const noexcept { return !injective(); }
+    };
+
+    // Reads the stored node names in place. The mapping must outlive it and every name it returns.
+    // The u64 offsets sit at unaligned offsets 28 and 44, so read them with memcpy
+    class MappedGlobalNodeNamesView
+    {
+      public:
+        using ByteSpan = MappedOuterV4Index::ByteSpan;
+
+        MappedGlobalNodeNamesView() = default;
+        explicit MappedGlobalNodeNamesView(ByteSpan payload);
+
+        static MappedGlobalNodeNamesView bind_shallow(ByteSpan payload)
+        {
+            return MappedGlobalNodeNamesView(payload);
+        }
+
+        bool valid() const noexcept { return valid_; }
+        std::uint32_t source_version() const noexcept { return source_version_; }
+        gfa_wide::NodeNameMode mode() const noexcept { return mode_; }
+        std::uint64_t count() const noexcept { return count_; }
+        std::uint64_t trash_begin() const noexcept { return trash_begin_; }
+        std::uint64_t numeric_base() const noexcept { return numeric_base_; }
+        bool has_stored_names() const noexcept { return mode_ == gfa_wide::NodeNameMode::stored; }
+
+        BorrowedGlobalNodeName name(std::uint64_t ordinal) const;
+
+        // Numeric names take O(1) memory. Stored names cost one 64 bit hash and two 32 bit order entries each
+        GlobalNameAliasCertificate alias_certificate() const;
+
+      private:
+        void parse(ByteSpan payload);
+        void require_valid() const;
+        std::uint64_t stored_offset(std::uint64_t index) const;
+
+        ByteSpan payload_{};
+        bool valid_ = false;
+        std::uint32_t source_version_ = 0;
+        gfa_wide::NodeNameMode mode_ = gfa_wide::NodeNameMode::stored;
+        std::uint64_t count_ = 0;
+        std::uint64_t trash_begin_ = 0;
+        std::uint64_t numeric_base_ = 0;
+        std::uint64_t offsets_offset_ = 0;
+        std::uint64_t offset_count_ = 0;
+        std::uint64_t bytes_offset_ = 0;
+        std::uint64_t byte_count_ = 0;
     };
 
 }

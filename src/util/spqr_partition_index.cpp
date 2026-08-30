@@ -10,8 +10,10 @@
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <unistd.h>
+#include <vector>
 
 #include "util/spqr_partition_index.hpp"
 #include "util/spqr_partition_views.hpp"
@@ -1985,6 +1987,495 @@ namespace spqr_partition_index
             component.edges.orientation[edge] = orientation;
         }
         return component;
+    }
+
+    // Reads the section of node names in a partition index, and finds names by hash.
+    namespace
+    {
+
+        constexpr std::array<std::uint8_t, 8> names_magic = {'B', 'F', 'N', 'A',
+                                                             'M', 'E', 'S', '\0'};
+        constexpr std::uint32_t legacy_version = 1;
+        constexpr std::uint32_t current_version = 2;
+        constexpr std::uint64_t legacy_header_bytes = 28;
+        constexpr std::uint64_t current_header_bytes = 44;
+        constexpr std::string_view trash_name = "_trash";
+
+        [[noreturn]] void fail(const char *detail)
+        {
+            throw std::runtime_error(std::string("invalid mapped global node names: ") + detail);
+        }
+
+        const std::uint8_t *bytes_at(MappedOuterV4Index::ByteSpan payload, std::uint64_t offset,
+                                     std::uint64_t size)
+        {
+            if (payload.data == nullptr || offset > payload.size || size > payload.size - offset ||
+                offset > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+                size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                fail("out-of-bounds byte range");
+            }
+            return payload.data + static_cast<std::size_t>(offset);
+        }
+
+        std::uint32_t read_le_u32(MappedOuterV4Index::ByteSpan payload, std::uint64_t offset)
+        {
+            std::array<std::uint8_t, sizeof(std::uint32_t)> encoded{};
+            std::memcpy(encoded.data(), bytes_at(payload, offset, encoded.size()), encoded.size());
+            std::uint32_t value = 0;
+            for (std::size_t i = 0; i < encoded.size(); ++i)
+            {
+                value |= static_cast<std::uint32_t>(encoded[i]) << (8u * i);
+            }
+            return value;
+        }
+
+        std::uint64_t read_le_u64(MappedOuterV4Index::ByteSpan payload, std::uint64_t offset)
+        {
+            std::array<std::uint8_t, sizeof(std::uint64_t)> encoded{};
+            std::memcpy(encoded.data(), bytes_at(payload, offset, encoded.size()), encoded.size());
+            std::uint64_t value = 0;
+            for (std::size_t i = 0; i < encoded.size(); ++i)
+            {
+                value |= static_cast<std::uint64_t>(encoded[i]) << (8u * i);
+            }
+            return value;
+        }
+
+        std::uint64_t view_checked_add(std::uint64_t left, std::uint64_t right, const char *detail)
+        {
+            if (right > std::numeric_limits<std::uint64_t>::max() - left)
+                fail(detail);
+            return left + right;
+        }
+
+        std::uint64_t view_checked_multiply(std::uint64_t left, std::uint64_t right,
+                                            const char *detail)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                fail(detail);
+            }
+            return left * right;
+        }
+
+        std::size_t decimal_digits(std::uint64_t value, char *output) noexcept
+        {
+            char reversed[20];
+            std::size_t size = 0;
+            do
+            {
+                reversed[size++] = static_cast<char>('0' + value % 10u);
+                value /= 10u;
+            } while (value != 0);
+            for (std::size_t i = 0; i < size; ++i)
+                output[i] = reversed[size - i - 1u];
+            return size;
+        }
+
+        bool numeric_equals_string(std::uint64_t numeric, std::string_view string) noexcept
+        {
+            char digits[20];
+            const std::size_t size = decimal_digits(numeric, digits);
+            return string.size() == size && std::memcmp(string.data(), digits, size) == 0;
+        }
+
+        std::uint64_t hash_bytes(std::string_view value) noexcept
+        {
+            std::uint64_t hash = 1469598103934665603ull;
+            for (const unsigned char byte : value)
+            {
+                hash ^= static_cast<std::uint64_t>(byte);
+                hash *= 1099511628211ull;
+            }
+            return hash;
+        }
+
+        std::size_t fold_hash(std::uint64_t hash) noexcept
+        {
+            if (sizeof(std::size_t) >= sizeof(hash))
+                return static_cast<std::size_t>(hash);
+            return static_cast<std::size_t>(hash ^ (hash >> 32u));
+        }
+
+        std::uint64_t rendered_hash(const BorrowedGlobalNodeName &value) noexcept
+        {
+            if (value.is_string())
+                return hash_bytes(value.string_view_value());
+            char digits[20];
+            const std::size_t size = decimal_digits(value.numeric_value(), digits);
+            return hash_bytes(std::string_view(digits, size));
+        }
+
+        void stable_radix_sort_hashes(const std::vector<std::uint64_t> &hashes,
+                                      std::vector<std::uint32_t> &order,
+                                      std::vector<std::uint32_t> &scratch)
+        {
+            std::array<std::size_t, 256> positions{};
+            for (unsigned pass = 0; pass != 8; ++pass)
+            {
+                positions.fill(0);
+                const unsigned shift = pass * 8u;
+                for (const std::uint32_t ordinal : order)
+                {
+                    const std::size_t byte =
+                        static_cast<std::size_t>((hashes[ordinal] >> shift) & 0xffu);
+                    ++positions[byte];
+                }
+                std::size_t next = 0;
+                for (std::size_t byte = 0; byte < positions.size(); ++byte)
+                {
+                    const std::size_t count = positions[byte];
+                    positions[byte] = next;
+                    next += count;
+                }
+                for (const std::uint32_t ordinal : order)
+                {
+                    const std::size_t byte =
+                        static_cast<std::size_t>((hashes[ordinal] >> shift) & 0xffu);
+                    scratch[positions[byte]++] = ordinal;
+                }
+                order.swap(scratch);
+            }
+        }
+
+        bool stored_name_less(const MappedGlobalNodeNamesView &view, std::uint32_t left,
+                              std::uint32_t right)
+        {
+            return view.name(left).string_view_value() < view.name(right).string_view_value();
+        }
+
+        void stable_sort_hash_group(const MappedGlobalNodeNamesView &view,
+                                    std::vector<std::uint32_t> &order,
+                                    std::vector<std::uint32_t> &scratch, std::size_t begin,
+                                    std::size_t end)
+        {
+            const std::size_t length = end - begin;
+            if (length < 2u)
+                return;
+
+            bool source_is_order = true;
+            for (std::size_t width = 1u; width < length;)
+            {
+                const std::vector<std::uint32_t> &source = source_is_order ? order : scratch;
+                std::vector<std::uint32_t> &destination = source_is_order ? scratch : order;
+                std::size_t block = begin;
+                while (block < end)
+                {
+                    const std::size_t middle = block + std::min(width, end - block);
+                    const std::size_t block_end = middle + std::min(width, end - middle);
+                    std::size_t left = block;
+                    std::size_t right = middle;
+                    for (std::size_t output = block; output < block_end; ++output)
+                    {
+                        if (left == middle)
+                        {
+                            destination[output] = source[right++];
+                        }
+                        else if (right == block_end ||
+                                 !stored_name_less(view, source[right], source[left]))
+                        {
+                            destination[output] = source[left++];
+                        }
+                        else
+                        {
+                            destination[output] = source[right++];
+                        }
+                    }
+                    block = block_end;
+                }
+                source_is_order = !source_is_order;
+                if (width > length / 2u)
+                    break;
+                width *= 2u;
+            }
+            if (!source_is_order)
+            {
+                std::copy(scratch.begin() + static_cast<std::ptrdiff_t>(begin),
+                          scratch.begin() + static_cast<std::ptrdiff_t>(end),
+                          order.begin() + static_cast<std::ptrdiff_t>(begin));
+            }
+        }
+
+    }
+
+    BorrowedGlobalNodeName BorrowedGlobalNodeName::from_string(std::string_view value) noexcept
+    {
+        BorrowedGlobalNodeName result;
+        result.kind_ = Kind::string;
+        result.string_ = value;
+        return result;
+    }
+
+    BorrowedGlobalNodeName BorrowedGlobalNodeName::from_numeric(std::uint64_t value) noexcept
+    {
+        BorrowedGlobalNodeName result;
+        result.kind_ = Kind::numeric;
+        result.numeric_ = value;
+        return result;
+    }
+
+    std::string_view BorrowedGlobalNodeName::string_view_value() const
+    {
+        if (!is_string())
+            throw std::logic_error("borrowed global node name is numeric");
+        return string_;
+    }
+
+    std::uint64_t BorrowedGlobalNodeName::numeric_value() const
+    {
+        if (!is_numeric())
+            throw std::logic_error("borrowed global node name is a string");
+        return numeric_;
+    }
+
+    bool operator==(const BorrowedGlobalNodeName &left,
+                    const BorrowedGlobalNodeName &right) noexcept
+    {
+        if (left.kind_ == BorrowedGlobalNodeName::Kind::numeric &&
+            right.kind_ == BorrowedGlobalNodeName::Kind::numeric)
+        {
+            return left.numeric_ == right.numeric_;
+        }
+        if (left.kind_ == BorrowedGlobalNodeName::Kind::string &&
+            right.kind_ == BorrowedGlobalNodeName::Kind::string)
+        {
+            return left.string_ == right.string_;
+        }
+        if (left.kind_ == BorrowedGlobalNodeName::Kind::numeric)
+        {
+            return numeric_equals_string(left.numeric_, right.string_);
+        }
+        return numeric_equals_string(right.numeric_, left.string_);
+    }
+
+    std::size_t
+    BorrowedGlobalNodeNameHash::operator()(const BorrowedGlobalNodeName &value) const noexcept
+    {
+        return fold_hash(rendered_hash(value));
+    }
+
+    MappedGlobalNodeNamesView::MappedGlobalNodeNamesView(ByteSpan payload)
+    {
+        parse(payload);
+    }
+
+    void MappedGlobalNodeNamesView::parse(ByteSpan payload)
+    {
+        if (payload.size < legacy_header_bytes)
+            fail("truncated header");
+        if (std::memcmp(bytes_at(payload, 0, names_magic.size()), names_magic.data(),
+                        names_magic.size()) != 0)
+        {
+            fail("magic");
+        }
+
+        const std::uint32_t source_version = read_le_u32(payload, 8);
+        if (source_version != legacy_version && source_version != current_version)
+        {
+            fail("version");
+        }
+        const std::uint64_t header_bytes =
+            source_version == legacy_version ? legacy_header_bytes : current_header_bytes;
+        if (payload.size < header_bytes)
+            fail("truncated header");
+
+        const std::uint8_t mode_byte = *bytes_at(payload, 12, 1);
+        for (std::uint64_t offset = 13; offset != 20; ++offset)
+        {
+            if (*bytes_at(payload, offset, 1) != 0)
+                fail("reserved header flags");
+        }
+        if (mode_byte > static_cast<std::uint8_t>(gfa_wide::NodeNameMode::dense_numeric))
+        {
+            fail("name mode");
+        }
+        const auto mode = static_cast<gfa_wide::NodeNameMode>(mode_byte);
+        const std::uint64_t count = read_le_u64(payload, 20);
+        const std::uint64_t trash_begin =
+            source_version == legacy_version ? count : read_le_u64(payload, 28);
+        const std::uint64_t numeric_base =
+            source_version == legacy_version
+                ? (mode == gfa_wide::NodeNameMode::dense_one_based ? 1u : 0u)
+                : read_le_u64(payload, 36);
+        if (trash_begin > count)
+            fail("trash range");
+
+        std::uint64_t offsets_offset = 0;
+        std::uint64_t offset_count = 0;
+        std::uint64_t bytes_offset = 0;
+        std::uint64_t byte_count = 0;
+        if (mode == gfa_wide::NodeNameMode::stored)
+        {
+            if (numeric_base != 0 || trash_begin == std::numeric_limits<std::uint64_t>::max())
+            {
+                fail("stored name metadata");
+            }
+            offsets_offset = header_bytes;
+            offset_count = trash_begin + 1u;
+            const std::uint64_t offsets_bytes = view_checked_multiply(
+                offset_count, sizeof(std::uint64_t), "stored offset table size");
+            const std::uint64_t byte_count_offset =
+                view_checked_add(offsets_offset, offsets_bytes, "stored offset table end");
+            bytes_offset = view_checked_add(byte_count_offset, sizeof(std::uint64_t),
+                                            "stored byte payload offset");
+            bytes_at(payload, byte_count_offset, sizeof(std::uint64_t));
+            byte_count = read_le_u64(payload, byte_count_offset);
+            if (bytes_offset > payload.size || byte_count != payload.size - bytes_offset)
+            {
+                fail("stored byte payload size");
+            }
+
+            std::uint64_t previous = 0;
+            for (std::uint64_t i = 0; i < offset_count; ++i)
+            {
+                const std::uint64_t offset = read_le_u64(
+                    payload, view_checked_add(offsets_offset,
+                                              view_checked_multiply(i, sizeof(std::uint64_t),
+                                                                    "stored offset index"),
+                                              "stored offset address"));
+                if ((i == 0 && offset != 0) || offset < previous || offset > byte_count)
+                {
+                    fail("stored name offsets");
+                }
+                previous = offset;
+            }
+            if (previous != byte_count)
+                fail("stored name terminal offset");
+        }
+        else
+        {
+            const std::uint64_t expected_base =
+                mode == gfa_wide::NodeNameMode::dense_one_based ? 1u : 0u;
+            if ((mode != gfa_wide::NodeNameMode::dense_numeric && numeric_base != expected_base) ||
+                payload.size != header_bytes)
+            {
+                fail("dense name metadata");
+            }
+            if (trash_begin != 0 &&
+                numeric_base > std::numeric_limits<std::uint64_t>::max() - (trash_begin - 1u))
+            {
+                fail("dense numeric range");
+            }
+        }
+
+        payload_ = payload;
+        source_version_ = source_version;
+        mode_ = mode;
+        count_ = count;
+        trash_begin_ = trash_begin;
+        numeric_base_ = numeric_base;
+        offsets_offset_ = offsets_offset;
+        offset_count_ = offset_count;
+        bytes_offset_ = bytes_offset;
+        byte_count_ = byte_count;
+        valid_ = true;
+    }
+
+    void MappedGlobalNodeNamesView::require_valid() const
+    {
+        if (!valid_)
+            throw std::logic_error("mapped global node names view is not bound");
+    }
+
+    std::uint64_t MappedGlobalNodeNamesView::stored_offset(std::uint64_t index) const
+    {
+        if (index >= offset_count_)
+            throw std::out_of_range("stored global name offset");
+        const std::uint64_t relative =
+            view_checked_multiply(index, sizeof(std::uint64_t), "stored global name offset index");
+        return read_le_u64(payload_, view_checked_add(offsets_offset_, relative,
+                                                      "stored global name offset address"));
+    }
+
+    BorrowedGlobalNodeName MappedGlobalNodeNamesView::name(std::uint64_t ordinal) const
+    {
+        require_valid();
+        if (ordinal >= count_)
+            throw std::out_of_range("global node name ordinal");
+        if (ordinal >= trash_begin_)
+        {
+            return BorrowedGlobalNodeName::from_string(trash_name);
+        }
+        if (mode_ != gfa_wide::NodeNameMode::stored)
+        {
+            return BorrowedGlobalNodeName::from_numeric(numeric_base_ + ordinal);
+        }
+
+        const std::uint64_t begin = stored_offset(ordinal);
+        const std::uint64_t end = stored_offset(ordinal + 1u);
+        const std::uint64_t size = end - begin;
+        const std::uint8_t *data = bytes_at(
+            payload_, view_checked_add(bytes_offset_, begin, "stored global name begin"), size);
+        return BorrowedGlobalNodeName::from_string(
+            std::string_view(reinterpret_cast<const char *>(data), static_cast<std::size_t>(size)));
+    }
+
+    GlobalNameAliasCertificate MappedGlobalNodeNamesView::alias_certificate() const
+    {
+        require_valid();
+        GlobalNameAliasCertificate result;
+        result.ordinal_count = count_;
+
+        if (mode_ != gfa_wide::NodeNameMode::stored)
+        {
+            const std::uint64_t trash_count = count_ - trash_begin_;
+            result.canonical_name_count = trash_begin_ + (trash_count == 0 ? 0u : 1u);
+            result.aliased_ordinal_count = trash_count <= 1u ? 0u : trash_count - 1u;
+            result.alias_class_count = trash_count <= 1u ? 0u : 1u;
+            return result;
+        }
+
+        if (count_ > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) ||
+            count_ > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            throw std::length_error(
+                "stored global name alias certificate exceeds u32 ordinal space");
+        }
+        const std::size_t size = static_cast<std::size_t>(count_);
+        std::vector<std::uint64_t> hashes(size);
+        std::vector<std::uint32_t> order(size);
+        std::vector<std::uint32_t> scratch(size);
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            order[i] = static_cast<std::uint32_t>(i);
+            hashes[i] = rendered_hash(name(static_cast<std::uint64_t>(i)));
+        }
+        stable_radix_sort_hashes(hashes, order, scratch);
+
+        std::size_t hash_begin = 0;
+        while (hash_begin < size)
+        {
+            std::size_t hash_end = hash_begin + 1u;
+            while (hash_end < size && hashes[order[hash_end]] == hashes[order[hash_begin]])
+            {
+                ++hash_end;
+            }
+            stable_sort_hash_group(*this, order, scratch, hash_begin, hash_end);
+
+            ++result.canonical_name_count;
+            std::uint64_t class_size = 1u;
+            std::string_view previous = name(order[hash_begin]).string_view_value();
+            for (std::size_t i = hash_begin + 1u; i < hash_end; ++i)
+            {
+                const std::string_view current = name(order[i]).string_view_value();
+                if (current == previous)
+                {
+                    if (class_size == 1u)
+                        ++result.alias_class_count;
+                    ++class_size;
+                    ++result.aliased_ordinal_count;
+                }
+                else
+                {
+                    ++result.canonical_name_count;
+                    class_size = 1u;
+                    previous = current;
+                }
+            }
+            hash_begin = hash_end;
+        }
+        return result;
     }
 
     // Writes and reads the block and cut vertex list of the graph in the index.
