@@ -4,28 +4,42 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <functional>
 #include <gbwt/gbwt.h>
+#include <gbwt/support.h>
 #include <gbwtgraph/gbwtgraph.h>
 #include <istream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <openssl/evp.h>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "util/index_haplotypes.hpp"
+#include "util/spqr_partition_embedded_gbwt.hpp"
+#include "util/spqr_partition_index.hpp"
 #include "util/safe_files.hpp"
 #include "io/partitioned_input.hpp"
 
@@ -706,6 +720,876 @@ namespace spqr_partition_index::logical_haplotypes
     LogicalHaplotypePartition group_logical_haplotypes(const GlobalHaplotypes &source)
     {
         return group_paths(source.paths, provenance_of(source));
+    }
+
+}
+
+// Writes and reads the haplotype section of the partition index, version 3.
+namespace spqr_partition_index::haplotypes_v3
+{
+    namespace
+    {
+
+        constexpr std::array<char, 8> magic = {'B', 'F', 'H', 'A', 'P', 'S', '\0', '\0'};
+
+        constexpr std::uint32_t explicit_eligibility_flag = 1u << 0;
+        constexpr std::uint32_t metadata_sha256_flag = 1u << 1;
+        constexpr std::uint32_t header_sha256_flag = 1u << 2;
+        constexpr std::uint32_t producer_receipts_flag = 1u << 3;
+        constexpr std::uint32_t required_flags = explicit_eligibility_flag | metadata_sha256_flag |
+                                                 header_sha256_flag | producer_receipts_flag;
+
+        constexpr std::size_t off_version = 8;
+        constexpr std::size_t off_header_bytes = 12;
+        constexpr std::size_t off_evidence_kind = 16;
+        constexpr std::size_t off_flags = 20;
+        constexpr std::size_t off_total_bytes = 24;
+        constexpr std::size_t off_graph_nodes = 32;
+        constexpr std::size_t off_record_count = 40;
+        constexpr std::size_t off_forward_steps = 48;
+        constexpr std::size_t off_metadata_offset = 56;
+        constexpr std::size_t off_metadata_bytes = 64;
+        constexpr std::size_t off_simple_sds_elements = 72;
+        constexpr std::size_t off_index_size = 80;
+        constexpr std::size_t off_sequences = 88;
+        constexpr std::size_t off_paths = 96;
+        constexpr std::size_t off_alphabet_size = 104;
+        constexpr std::size_t off_first_node = 112;
+        constexpr std::size_t off_effective_records = 120;
+        constexpr std::size_t off_da_samples = 128;
+        constexpr std::size_t off_metadata_paths = 136;
+        constexpr std::size_t off_metadata_samples = 144;
+        constexpr std::size_t off_metadata_haplotypes = 152;
+        constexpr std::size_t off_metadata_contigs = 160;
+        constexpr std::size_t off_projection_source = 168;
+        constexpr std::size_t off_projection_mode = 169;
+        constexpr std::size_t off_projection_storage = 170;
+        constexpr std::size_t off_projection_orientation = 171;
+        constexpr std::size_t off_projection_reserved = 172;
+        constexpr std::size_t projection_reserved_bytes = 4;
+        constexpr std::size_t off_mapped_raw_nodes = 176;
+        constexpr std::size_t off_global_ordinal_count = 184;
+        constexpr std::size_t off_many_to_one = 192;
+        constexpr std::size_t off_forward_continuations = 200;
+        constexpr std::size_t off_reverse_continuations = 208;
+        constexpr std::size_t off_raw_id_min = 216;
+        constexpr std::size_t off_raw_id_max = 224;
+        constexpr std::size_t off_raw_id_span = 232;
+        constexpr std::size_t off_global_ordinal_min = 240;
+        constexpr std::size_t off_global_ordinal_max = 248;
+        constexpr std::size_t off_global_ordinal_span = 256;
+        constexpr std::size_t off_hapgbwt_header_sha256 = 264;
+        constexpr std::size_t off_hapgbwt_payload_sha256 = 296;
+        constexpr std::size_t off_hapgbwt_projection_sha256 = 328;
+        constexpr std::size_t off_projection_mapping_sha256 = 360;
+        constexpr std::size_t off_projection_globnam_sha256 = 392;
+        constexpr std::size_t off_metadata_sha256 = 424;
+        constexpr std::size_t off_header_sha256 = 456;
+        constexpr std::size_t off_reserved_tail = 488;
+        constexpr std::size_t reserved_tail_bytes = 24;
+        constexpr std::uint64_t minimum_record_bytes = 72;
+
+        [[noreturn]] void fail(const char *detail)
+        {
+            throw std::runtime_error(std::string("invalid GLOBHAPS v3: ") + detail);
+        }
+
+        [[noreturn]] void build_fail(const char *detail)
+        {
+            throw std::runtime_error(std::string("cannot write GLOBHAPS v3: ") + detail);
+        }
+
+        std::uint64_t checked_add(std::uint64_t left, std::uint64_t right, const char *detail)
+        {
+            if (right > std::numeric_limits<std::uint64_t>::max() - left)
+            {
+                build_fail(detail);
+            }
+            return left + right;
+        }
+
+        std::uint64_t checked_incremental_span(std::uint64_t first, std::uint64_t last,
+                                               const char *detail)
+        {
+            if (last < first || last - first == std::numeric_limits<std::uint64_t>::max())
+            {
+                fail(detail);
+            }
+            return last - first + 1u;
+        }
+
+        std::size_t as_size(std::uint64_t value, const char *detail)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                fail(detail);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        std::uint64_t as_u64(std::size_t value, const char *detail)
+        {
+            if constexpr (sizeof(std::size_t) > sizeof(std::uint64_t))
+            {
+                if (value > static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))
+                {
+                    build_fail(detail);
+                }
+            }
+            return static_cast<std::uint64_t>(value);
+        }
+
+        bool is_zero_digest(const Sha256Digest &digest) noexcept
+        {
+            return std::all_of(digest.begin(), digest.end(),
+                               [](std::uint8_t value) { return value == 0; });
+        }
+
+        class Sha256
+        {
+          public:
+            Sha256() : context_(EVP_MD_CTX_new(), &EVP_MD_CTX_free)
+            {
+                if (!context_ || EVP_DigestInit_ex(context_.get(), EVP_sha256(), nullptr) != 1)
+                {
+                    throw std::runtime_error("cannot initialize GLOBHAPS v3 SHA-256");
+                }
+            }
+
+            void update(const void *data, std::size_t size)
+            {
+                if (finished_)
+                {
+                    throw std::runtime_error("GLOBHAPS v3 SHA-256 finalized twice");
+                }
+                if (size != 0 && EVP_DigestUpdate(context_.get(), data, size) != 1)
+                {
+                    throw std::runtime_error("cannot update GLOBHAPS v3 SHA-256");
+                }
+            }
+
+            Sha256Digest finish()
+            {
+                if (finished_)
+                {
+                    throw std::runtime_error("GLOBHAPS v3 SHA-256 finalized twice");
+                }
+                finished_ = true;
+                Sha256Digest result{};
+                unsigned int size = 0;
+                if (EVP_DigestFinal_ex(context_.get(), result.data(), &size) != 1 ||
+                    size != result.size())
+                {
+                    throw std::runtime_error("cannot finalize GLOBHAPS v3 SHA-256");
+                }
+                return result;
+            }
+
+          private:
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context_;
+            bool finished_ = false;
+        };
+
+        Sha256Digest sha256(const void *data, std::size_t size)
+        {
+            Sha256 digest;
+            digest.update(data, size);
+            return digest.finish();
+        }
+
+        void write_bytes(std::ostream &out, const void *data, std::size_t size)
+        {
+            constexpr std::size_t chunk_bytes = 1u << 20;
+            const char *cursor = static_cast<const char *>(data);
+            while (size != 0)
+            {
+                const std::size_t chunk = std::min(size, chunk_bytes);
+                out.write(cursor, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    build_fail("output stream");
+                cursor += chunk;
+                size -= chunk;
+            }
+        }
+
+        void read_bytes(std::istream &in, void *data, std::size_t size)
+        {
+            constexpr std::size_t chunk_bytes = 1u << 20;
+            char *cursor = static_cast<char *>(data);
+            while (size != 0)
+            {
+                const std::size_t chunk = std::min(size, chunk_bytes);
+                in.read(cursor, static_cast<std::streamsize>(chunk));
+                if (!in)
+                    fail("truncated section");
+                cursor += chunk;
+                size -= chunk;
+            }
+        }
+
+        template <std::size_t Size>
+        void put_u32(std::array<std::uint8_t, Size> &bytes, std::size_t offset, std::uint32_t value)
+        {
+            for (unsigned index = 0; index != 4; ++index)
+            {
+                bytes[offset + index] = static_cast<std::uint8_t>(value >> (index * 8u));
+            }
+        }
+
+        template <std::size_t Size>
+        void put_u64(std::array<std::uint8_t, Size> &bytes, std::size_t offset, std::uint64_t value)
+        {
+            for (unsigned index = 0; index != 8; ++index)
+            {
+                bytes[offset + index] = static_cast<std::uint8_t>(value >> (index * 8u));
+            }
+        }
+
+        std::uint32_t read_u32(const std::array<std::uint8_t, disk_header_bytes> &bytes,
+                               std::size_t offset)
+        {
+            return static_cast<std::uint32_t>(bytes[offset]) |
+                   (static_cast<std::uint32_t>(bytes[offset + 1]) << 8u) |
+                   (static_cast<std::uint32_t>(bytes[offset + 2]) << 16u) |
+                   (static_cast<std::uint32_t>(bytes[offset + 3]) << 24u);
+        }
+
+        std::uint64_t read_u64(const std::array<std::uint8_t, disk_header_bytes> &bytes,
+                               std::size_t offset)
+        {
+            std::uint64_t value = 0;
+            for (unsigned index = 0; index != 8; ++index)
+            {
+                value |= static_cast<std::uint64_t>(bytes[offset + index]) << (index * 8u);
+            }
+            return value;
+        }
+
+        void require_zero(const std::array<std::uint8_t, disk_header_bytes> &bytes,
+                          std::size_t offset, std::size_t count, const char *detail)
+        {
+            for (std::size_t index = 0; index != count; ++index)
+            {
+                if (bytes[offset + index] != 0)
+                    fail(detail);
+            }
+        }
+
+        template <std::size_t Size>
+        void put_digest(std::array<std::uint8_t, Size> &bytes, std::size_t offset,
+                        const Sha256Digest &digest)
+        {
+            std::copy(digest.begin(), digest.end(), bytes.begin() + offset);
+        }
+
+        Sha256Digest read_digest(const std::array<std::uint8_t, disk_header_bytes> &bytes,
+                                 std::size_t offset)
+        {
+            Sha256Digest result{};
+            std::copy_n(bytes.begin() + offset, result.size(), result.begin());
+            return result;
+        }
+
+        struct HashSink
+        {
+            explicit HashSink(Sha256 &value) : digest(value) {}
+            void put(const void *data, std::size_t size) { digest.update(data, size); }
+            Sha256 &digest;
+        };
+
+        struct StreamSink
+        {
+            explicit StreamSink(std::ostream &value) : out(value) {}
+            void put(const void *data, std::size_t size) { write_bytes(out, data, size); }
+            std::ostream &out;
+        };
+
+        template <class Sink> void emit_u64(Sink &sink, std::uint64_t value)
+        {
+            std::array<std::uint8_t, 8> bytes{};
+            for (unsigned index = 0; index != bytes.size(); ++index)
+            {
+                bytes[index] = static_cast<std::uint8_t>(value >> (index * 8u));
+            }
+            sink.put(bytes.data(), bytes.size());
+        }
+
+        template <class Sink> void emit_string(Sink &sink, const std::string &value)
+        {
+            emit_u64(sink, as_u64(value.size(), "string is too large"));
+            sink.put(value.data(), value.size());
+        }
+
+        template <class Sink> void emit_record(Sink &sink, const Record &record)
+        {
+            emit_u64(sink, record.record_ordinal);
+            emit_string(sink, record.name);
+            emit_string(sink, record.sample);
+            emit_string(sink, record.locus);
+            emit_u64(sink, record.haplotype);
+            emit_u64(sink, record.phase_block);
+            const std::array<std::uint8_t, 8> flags = {
+                record.sense,
+                static_cast<std::uint8_t>(record.eligible ? 1u : 0u),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0};
+            sink.put(flags.data(), flags.size());
+            emit_u64(sink, record.range_begin);
+            emit_u64(sink, record.range_end);
+        }
+
+        std::uint64_t serialized_record_bytes(const Record &record)
+        {
+            std::uint64_t result = minimum_record_bytes;
+            result = checked_add(result, record.name.size(), "record size overflow");
+            result = checked_add(result, record.sample.size(), "record size overflow");
+            result = checked_add(result, record.locus.size(), "record size overflow");
+            return result;
+        }
+
+        struct RecordValidation
+        {
+            std::uint64_t metadata_bytes = 0;
+            std::uint64_t forward_steps = 0;
+        };
+
+        RecordValidation validate_records(const std::vector<Record> &records)
+        {
+            RecordValidation result;
+            std::uint64_t expected_begin = 0;
+            for (std::size_t index = 0; index != records.size(); ++index)
+            {
+                const Record &record = records[index];
+                if (record.record_ordinal != index)
+                {
+                    build_fail("record ordinals must be dense and ordered");
+                }
+                if (record.sense > 2)
+                    build_fail("record sense");
+                if (record.range_begin != expected_begin || record.range_end <= record.range_begin)
+                {
+                    build_fail("record ranges must be nonempty and contiguous");
+                }
+                expected_begin = record.range_end;
+                result.metadata_bytes =
+                    checked_add(result.metadata_bytes, serialized_record_bytes(record),
+                                "metadata size overflow");
+            }
+            result.forward_steps = expected_begin;
+            return result;
+        }
+
+        bool same_counts(const embedded_gbwt::Counts &left,
+                         const embedded_gbwt::Counts &right) noexcept
+        {
+            return left.simple_sds_elements == right.simple_sds_elements &&
+                   left.index_size == right.index_size && left.sequences == right.sequences &&
+                   left.paths == right.paths && left.alphabet_size == right.alphabet_size &&
+                   left.first_node == right.first_node &&
+                   left.effective_records == right.effective_records &&
+                   left.da_samples == right.da_samples &&
+                   left.metadata_paths == right.metadata_paths &&
+                   left.metadata_samples == right.metadata_samples &&
+                   left.metadata_haplotypes == right.metadata_haplotypes &&
+                   left.metadata_contigs == right.metadata_contigs;
+        }
+
+        bool same_digests(const embedded_gbwt::Digests &left,
+                          const embedded_gbwt::Digests &right) noexcept
+        {
+            return left.header_sha256 == right.header_sha256 &&
+                   left.payload_sha256 == right.payload_sha256;
+        }
+
+        bool same_projection(const spqr_haplotype_projection::ProjectionReceipt &left,
+                             const spqr_haplotype_projection::ProjectionReceipt &right) noexcept
+        {
+            return left.source == right.source && left.mode == right.mode &&
+                   left.storage == right.storage && left.orientation == right.orientation &&
+                   left.mapped_raw_nodes == right.mapped_raw_nodes &&
+                   left.global_ordinal_count == right.global_ordinal_count &&
+                   left.many_to_one_global_ordinals == right.many_to_one_global_ordinals &&
+                   left.forward_continuations == right.forward_continuations &&
+                   left.reverse_continuations == right.reverse_continuations &&
+                   left.raw_id_min == right.raw_id_min && left.raw_id_max == right.raw_id_max &&
+                   left.raw_id_span == right.raw_id_span &&
+                   left.global_ordinal_min == right.global_ordinal_min &&
+                   left.global_ordinal_max == right.global_ordinal_max &&
+                   left.global_ordinal_span == right.global_ordinal_span &&
+                   left.mapping_sha256 == right.mapping_sha256 &&
+                   left.globnam_sha256 == right.globnam_sha256;
+        }
+
+        void validate_projection(const spqr_haplotype_projection::ProjectionReceipt &projection,
+                                 std::uint64_t graph_nodes, bool building)
+        {
+            const auto reject = [&](const char *detail)
+            {
+                if (building)
+                    build_fail(detail);
+                fail(detail);
+            };
+            using namespace spqr_haplotype_projection;
+            if (projection.source != ProjectionSource::Gbwt)
+            {
+                reject("projection source is not GBWT");
+            }
+            if (projection.mode != ProjectionMode::NodeOnly &&
+                projection.mode != ProjectionMode::SegmentManyToOne)
+            {
+                reject("projection mode");
+            }
+            if (projection.storage != ProjectionStorage::Dense32 &&
+                projection.storage != ProjectionStorage::Rank)
+            {
+                reject("projection storage");
+            }
+            if (projection.orientation !=
+                OrientationPolicy::RawIdWithExplicitForwardReverseContinuation)
+            {
+                reject("projection orientation");
+            }
+            if (projection.global_ordinal_count != graph_nodes)
+            {
+                reject("projection global count");
+            }
+            if (is_zero_digest(projection.mapping_sha256) ||
+                is_zero_digest(projection.globnam_sha256))
+            {
+                reject("missing projection digest");
+            }
+            if (projection.forward_continuations > projection.mapped_raw_nodes ||
+                projection.reverse_continuations > projection.mapped_raw_nodes ||
+                projection.many_to_one_global_ordinals > graph_nodes)
+            {
+                reject("projection counters");
+            }
+            if (projection.mapped_raw_nodes == 0)
+            {
+                if (projection.raw_id_min != 0 || projection.raw_id_max != 0 ||
+                    projection.raw_id_span != 0 || graph_nodes != 0)
+                {
+                    reject("empty raw projection bounds");
+                }
+            }
+            else
+            {
+                if (projection.raw_id_max < projection.raw_id_min ||
+                    projection.raw_id_span != checked_incremental_span(projection.raw_id_min,
+                                                                       projection.raw_id_max,
+                                                                       "raw projection span") ||
+                    projection.mapped_raw_nodes > projection.raw_id_span)
+                {
+                    reject("raw projection bounds");
+                }
+            }
+            if (graph_nodes == 0)
+            {
+                if (projection.global_ordinal_min != 0 || projection.global_ordinal_max != 0 ||
+                    projection.global_ordinal_span != 0)
+                {
+                    reject("empty global projection bounds");
+                }
+            }
+            else if (projection.global_ordinal_min != 0 ||
+                     projection.global_ordinal_max != graph_nodes - 1u ||
+                     projection.global_ordinal_span != graph_nodes)
+            {
+                reject("global projection bounds");
+            }
+        }
+
+        void validate_producer_binding(
+            std::uint64_t graph_nodes, std::uint64_t record_count, std::uint64_t forward_step_count,
+            const embedded_gbwt::Counts &counts, const embedded_gbwt::Digests &digests,
+            const embedded_gbwt::ProjectionDigest &hapgbwt_projection,
+            const spqr_haplotype_projection::ProjectionReceipt &projection, bool building)
+        {
+            const auto reject = [&](const char *detail)
+            {
+                if (building)
+                    build_fail(detail);
+                fail(detail);
+            };
+            if (record_count > std::numeric_limits<std::uint64_t>::max() / 2u)
+            {
+                reject("record count overflow");
+            }
+            if (forward_step_count > std::numeric_limits<std::uint64_t>::max() / 2u)
+            {
+                reject("forward step count overflow");
+            }
+            if (record_count > std::numeric_limits<std::uint64_t>::max() - forward_step_count ||
+                record_count + forward_step_count > std::numeric_limits<std::uint64_t>::max() / 2u)
+            {
+                reject("HAPGBWT node-plus-endmarker count overflow");
+            }
+            const std::uint64_t expected_index_size = (forward_step_count + record_count) * 2u;
+            if (counts.paths != record_count || counts.metadata_paths != record_count ||
+                counts.sequences != record_count * 2u)
+            {
+                reject("HAPGBWT path counts");
+            }
+            if (counts.index_size != expected_index_size)
+            {
+                reject("HAPGBWT forward step count");
+            }
+            if (is_zero_digest(digests.header_sha256) || is_zero_digest(digests.payload_sha256) ||
+                is_zero_digest(hapgbwt_projection.sha256))
+            {
+                reject("missing HAPGBWT digest");
+            }
+            validate_projection(projection, graph_nodes, building);
+            if (hapgbwt_projection.sha256 != projection.mapping_sha256)
+            {
+                reject("HAPGBWT/projection digest mismatch");
+            }
+        }
+
+        template <std::size_t Size>
+        void encode_counts(std::array<std::uint8_t, Size> &header,
+                           const embedded_gbwt::Counts &counts)
+        {
+            put_u64(header, off_simple_sds_elements, counts.simple_sds_elements);
+            put_u64(header, off_index_size, counts.index_size);
+            put_u64(header, off_sequences, counts.sequences);
+            put_u64(header, off_paths, counts.paths);
+            put_u64(header, off_alphabet_size, counts.alphabet_size);
+            put_u64(header, off_first_node, counts.first_node);
+            put_u64(header, off_effective_records, counts.effective_records);
+            put_u64(header, off_da_samples, counts.da_samples);
+            put_u64(header, off_metadata_paths, counts.metadata_paths);
+            put_u64(header, off_metadata_samples, counts.metadata_samples);
+            put_u64(header, off_metadata_haplotypes, counts.metadata_haplotypes);
+            put_u64(header, off_metadata_contigs, counts.metadata_contigs);
+        }
+
+        embedded_gbwt::Counts
+        decode_counts(const std::array<std::uint8_t, disk_header_bytes> &header)
+        {
+            embedded_gbwt::Counts result;
+            result.simple_sds_elements = read_u64(header, off_simple_sds_elements);
+            result.index_size = read_u64(header, off_index_size);
+            result.sequences = read_u64(header, off_sequences);
+            result.paths = read_u64(header, off_paths);
+            result.alphabet_size = read_u64(header, off_alphabet_size);
+            result.first_node = read_u64(header, off_first_node);
+            result.effective_records = read_u64(header, off_effective_records);
+            result.da_samples = read_u64(header, off_da_samples);
+            result.metadata_paths = read_u64(header, off_metadata_paths);
+            result.metadata_samples = read_u64(header, off_metadata_samples);
+            result.metadata_haplotypes = read_u64(header, off_metadata_haplotypes);
+            result.metadata_contigs = read_u64(header, off_metadata_contigs);
+            return result;
+        }
+
+        template <std::size_t Size>
+        void encode_projection(std::array<std::uint8_t, Size> &header,
+                               const spqr_haplotype_projection::ProjectionReceipt &projection)
+        {
+            header[off_projection_source] = static_cast<std::uint8_t>(projection.source);
+            header[off_projection_mode] = static_cast<std::uint8_t>(projection.mode);
+            header[off_projection_storage] = static_cast<std::uint8_t>(projection.storage);
+            header[off_projection_orientation] = static_cast<std::uint8_t>(projection.orientation);
+            put_u64(header, off_mapped_raw_nodes, projection.mapped_raw_nodes);
+            put_u64(header, off_global_ordinal_count, projection.global_ordinal_count);
+            put_u64(header, off_many_to_one, projection.many_to_one_global_ordinals);
+            put_u64(header, off_forward_continuations, projection.forward_continuations);
+            put_u64(header, off_reverse_continuations, projection.reverse_continuations);
+            put_u64(header, off_raw_id_min, projection.raw_id_min);
+            put_u64(header, off_raw_id_max, projection.raw_id_max);
+            put_u64(header, off_raw_id_span, projection.raw_id_span);
+            put_u64(header, off_global_ordinal_min, projection.global_ordinal_min);
+            put_u64(header, off_global_ordinal_max, projection.global_ordinal_max);
+            put_u64(header, off_global_ordinal_span, projection.global_ordinal_span);
+            put_digest(header, off_projection_mapping_sha256, projection.mapping_sha256);
+            put_digest(header, off_projection_globnam_sha256, projection.globnam_sha256);
+        }
+
+        spqr_haplotype_projection::ProjectionReceipt
+        decode_projection(const std::array<std::uint8_t, disk_header_bytes> &header)
+        {
+            using namespace spqr_haplotype_projection;
+            ProjectionReceipt result;
+            result.source = static_cast<ProjectionSource>(header[off_projection_source]);
+            result.mode = static_cast<ProjectionMode>(header[off_projection_mode]);
+            result.storage = static_cast<ProjectionStorage>(header[off_projection_storage]);
+            result.orientation = static_cast<OrientationPolicy>(header[off_projection_orientation]);
+            result.mapped_raw_nodes = read_u64(header, off_mapped_raw_nodes);
+            result.global_ordinal_count = read_u64(header, off_global_ordinal_count);
+            result.many_to_one_global_ordinals = read_u64(header, off_many_to_one);
+            result.forward_continuations = read_u64(header, off_forward_continuations);
+            result.reverse_continuations = read_u64(header, off_reverse_continuations);
+            result.raw_id_min = read_u64(header, off_raw_id_min);
+            result.raw_id_max = read_u64(header, off_raw_id_max);
+            result.raw_id_span = read_u64(header, off_raw_id_span);
+            result.global_ordinal_min = read_u64(header, off_global_ordinal_min);
+            result.global_ordinal_max = read_u64(header, off_global_ordinal_max);
+            result.global_ordinal_span = read_u64(header, off_global_ordinal_span);
+            result.mapping_sha256 = read_digest(header, off_projection_mapping_sha256);
+            result.globnam_sha256 = read_digest(header, off_projection_globnam_sha256);
+            return result;
+        }
+
+        std::array<std::uint8_t, disk_header_bytes>
+        make_header(std::uint64_t graph_nodes, std::uint64_t record_count,
+                    const RecordValidation &record_validation,
+                    const embedded_gbwt::Receipt &hapgbwt,
+                    const spqr_haplotype_projection::ProjectionReceipt &projection,
+                    const Sha256Digest &metadata_digest)
+        {
+            std::array<std::uint8_t, disk_header_bytes> header{};
+            std::copy(magic.begin(), magic.end(), header.begin());
+            put_u32(header, off_version, format_version);
+            put_u32(header, off_header_bytes, disk_header_bytes);
+            put_u32(header, off_evidence_kind,
+                    static_cast<std::uint32_t>(EvidenceKind::embedded_hapgbwt));
+            put_u32(header, off_flags, required_flags);
+            put_u64(header, off_total_bytes,
+                    checked_add(disk_header_bytes, record_validation.metadata_bytes,
+                                "section size overflow"));
+            put_u64(header, off_graph_nodes, graph_nodes);
+            put_u64(header, off_record_count, record_count);
+            put_u64(header, off_forward_steps, record_validation.forward_steps);
+            put_u64(header, off_metadata_offset, disk_header_bytes);
+            put_u64(header, off_metadata_bytes, record_validation.metadata_bytes);
+
+            encode_counts(header, hapgbwt.counts());
+            encode_projection(header, projection);
+            put_digest(header, off_hapgbwt_header_sha256, hapgbwt.digests().header_sha256);
+            put_digest(header, off_hapgbwt_payload_sha256, hapgbwt.digests().payload_sha256);
+            put_digest(header, off_hapgbwt_projection_sha256, hapgbwt.projection_digest().sha256);
+            put_digest(header, off_metadata_sha256, metadata_digest);
+
+            const Sha256Digest header_digest = sha256(header.data(), header.size());
+            put_digest(header, off_header_sha256, header_digest);
+            return header;
+        }
+
+        void read_hashed(std::istream &in, void *data, std::size_t size, std::uint64_t &remaining,
+                         Sha256 &digest)
+        {
+            if (size > remaining)
+                fail("truncated metadata");
+            read_bytes(in, data, size);
+            digest.update(data, size);
+            remaining -= size;
+        }
+
+        std::uint64_t read_hashed_u64(std::istream &in, std::uint64_t &remaining, Sha256 &digest)
+        {
+            std::array<std::uint8_t, 8> bytes{};
+            read_hashed(in, bytes.data(), bytes.size(), remaining, digest);
+            std::uint64_t value = 0;
+            for (unsigned index = 0; index != bytes.size(); ++index)
+            {
+                value |= static_cast<std::uint64_t>(bytes[index]) << (index * 8u);
+            }
+            return value;
+        }
+
+        std::string read_hashed_string(std::istream &in, std::uint64_t &remaining, Sha256 &digest)
+        {
+            const std::uint64_t length = read_hashed_u64(in, remaining, digest);
+            if (length > remaining)
+                fail("string length");
+            std::string result(as_size(length, "string size"), '\0');
+            read_hashed(in, result.data(), result.size(), remaining, digest);
+            return result;
+        }
+
+        Record read_record(std::istream &in, std::uint64_t &remaining, Sha256 &digest)
+        {
+            Record result;
+            result.record_ordinal = read_hashed_u64(in, remaining, digest);
+            result.name = read_hashed_string(in, remaining, digest);
+            result.sample = read_hashed_string(in, remaining, digest);
+            result.locus = read_hashed_string(in, remaining, digest);
+            result.haplotype = read_hashed_u64(in, remaining, digest);
+            result.phase_block = read_hashed_u64(in, remaining, digest);
+
+            std::array<std::uint8_t, 8> flags{};
+            read_hashed(in, flags.data(), flags.size(), remaining, digest);
+            result.sense = flags[0];
+            if (flags[1] > 1)
+                fail("eligibility byte");
+            result.eligible = flags[1] != 0;
+            for (std::size_t index = 2; index != flags.size(); ++index)
+            {
+                if (flags[index] != 0)
+                    fail("record reserved bytes");
+            }
+
+            result.range_begin = read_hashed_u64(in, remaining, digest);
+            result.range_end = read_hashed_u64(in, remaining, digest);
+            return result;
+        }
+
+        void validate_loaded_records(const std::vector<Record> &records,
+                                     std::uint64_t forward_steps)
+        {
+            std::uint64_t expected_begin = 0;
+            for (std::size_t index = 0; index != records.size(); ++index)
+            {
+                const Record &record = records[index];
+                if (record.record_ordinal != index)
+                    fail("record ordinal");
+                if (record.sense > 2)
+                    fail("record sense");
+                if (record.range_begin != expected_begin || record.range_end <= record.range_begin)
+                {
+                    fail("record range");
+                }
+                expected_begin = record.range_end;
+            }
+            if (expected_begin != forward_steps)
+                fail("forward step count");
+        }
+
+    }
+
+    void Receipt::require_bound_sources(
+        const embedded_gbwt::Receipt &hapgbwt,
+        const spqr_haplotype_projection::ProjectionCapability &projection) const
+    {
+        if (evidence_kind_ != EvidenceKind::embedded_hapgbwt ||
+            !same_counts(hapgbwt_counts_, hapgbwt.counts()) ||
+            !same_digests(hapgbwt_digests_, hapgbwt.digests()) ||
+            hapgbwt_projection_.sha256 != hapgbwt.projection_digest().sha256 ||
+            !same_projection(projection_, projection.receipt()))
+        {
+            throw std::runtime_error("GLOBHAPS v3 producer receipt mismatch");
+        }
+        validate_producer_binding(graph_nodes_, record_count_, forward_step_count_,
+                                  hapgbwt.counts(), hapgbwt.digests(), hapgbwt.projection_digest(),
+                                  projection.receipt(), false);
+    }
+
+    void
+    write_global_haplotypes_v3(std::ostream &out, std::uint64_t graph_nodes,
+                               const std::vector<Record> &records,
+                               const embedded_gbwt::Receipt &hapgbwt,
+                               const spqr_haplotype_projection::ProjectionCapability &projection)
+    {
+        const std::uint64_t record_count = as_u64(records.size(), "record count");
+        const RecordValidation validation = validate_records(records);
+        validate_producer_binding(graph_nodes, record_count, validation.forward_steps,
+                                  hapgbwt.counts(), hapgbwt.digests(), hapgbwt.projection_digest(),
+                                  projection.receipt(), true);
+
+        Sha256 metadata_hash;
+        HashSink hash_sink(metadata_hash);
+        for (const Record &record : records)
+            emit_record(hash_sink, record);
+        const Sha256Digest metadata_digest = metadata_hash.finish();
+
+        const auto header = make_header(graph_nodes, record_count, validation, hapgbwt,
+                                        projection.receipt(), metadata_digest);
+        write_bytes(out, header.data(), header.size());
+
+        StreamSink stream_sink(out);
+        for (const Record &record : records)
+            emit_record(stream_sink, record);
+        if (!out)
+            build_fail("finish output");
+    }
+
+    Metadata read_global_haplotypes_v3(std::istream &in)
+    {
+        return read_global_haplotypes_v3(in, detail::remaining_stream_size(in));
+    }
+
+    Metadata read_global_haplotypes_v3(std::istream &in, std::uint64_t size)
+    {
+        if (size < disk_header_bytes)
+            fail("truncated header");
+        std::array<std::uint8_t, disk_header_bytes> header{};
+        read_bytes(in, header.data(), header.size());
+
+        if (!std::equal(magic.begin(), magic.end(), header.begin()) ||
+            read_u32(header, off_version) != format_version ||
+            read_u32(header, off_header_bytes) != disk_header_bytes)
+        {
+            fail("magic or version");
+        }
+        if (read_u32(header, off_evidence_kind) !=
+            static_cast<std::uint32_t>(EvidenceKind::embedded_hapgbwt))
+        {
+            fail("evidence kind");
+        }
+        if (read_u32(header, off_flags) != required_flags)
+        {
+            fail("flags");
+        }
+        require_zero(header, off_projection_reserved, projection_reserved_bytes,
+                     "projection reserved bytes");
+        require_zero(header, off_reserved_tail, reserved_tail_bytes, "reserved header bytes");
+
+        const Sha256Digest stored_header_digest = read_digest(header, off_header_sha256);
+        std::fill_n(header.begin() + off_header_sha256, stored_header_digest.size(),
+                    std::uint8_t{0});
+        if (stored_header_digest != sha256(header.data(), header.size()))
+        {
+            fail("header digest");
+        }
+        put_digest(header, off_header_sha256, stored_header_digest);
+
+        const std::uint64_t total_bytes = read_u64(header, off_total_bytes);
+        const std::uint64_t metadata_offset = read_u64(header, off_metadata_offset);
+        const std::uint64_t metadata_bytes = read_u64(header, off_metadata_bytes);
+        if (total_bytes != size || metadata_offset != disk_header_bytes ||
+            metadata_bytes != size - disk_header_bytes)
+        {
+            fail("section size");
+        }
+
+        Receipt receipt;
+        receipt.evidence_kind_ = EvidenceKind::embedded_hapgbwt;
+        receipt.graph_nodes_ = read_u64(header, off_graph_nodes);
+        receipt.record_count_ = read_u64(header, off_record_count);
+        receipt.forward_step_count_ = read_u64(header, off_forward_steps);
+        receipt.metadata_bytes_ = metadata_bytes;
+        receipt.hapgbwt_counts_ = decode_counts(header);
+        receipt.hapgbwt_digests_.header_sha256 = read_digest(header, off_hapgbwt_header_sha256);
+        receipt.hapgbwt_digests_.payload_sha256 = read_digest(header, off_hapgbwt_payload_sha256);
+        receipt.hapgbwt_projection_.sha256 = read_digest(header, off_hapgbwt_projection_sha256);
+        receipt.projection_ = decode_projection(header);
+        receipt.metadata_sha256_ = read_digest(header, off_metadata_sha256);
+        receipt.header_sha256_ = stored_header_digest;
+
+        if (is_zero_digest(receipt.metadata_sha256_) || is_zero_digest(receipt.header_sha256_))
+        {
+            fail("missing section digest");
+        }
+        validate_producer_binding(receipt.graph_nodes_, receipt.record_count_,
+                                  receipt.forward_step_count_, receipt.hapgbwt_counts_,
+                                  receipt.hapgbwt_digests_, receipt.hapgbwt_projection_,
+                                  receipt.projection_, false);
+
+        if (receipt.record_count_ > metadata_bytes / minimum_record_bytes)
+        {
+            fail("record count");
+        }
+        std::vector<Record> records;
+        records.reserve(as_size(receipt.record_count_, "record count"));
+        std::uint64_t remaining = metadata_bytes;
+        Sha256 metadata_hash;
+        for (std::uint64_t index = 0; index != receipt.record_count_; ++index)
+        {
+            records.push_back(read_record(in, remaining, metadata_hash));
+        }
+        if (remaining != 0)
+            fail("trailing metadata bytes");
+        if (metadata_hash.finish() != receipt.metadata_sha256_)
+        {
+            fail("metadata digest");
+        }
+        validate_loaded_records(records, receipt.forward_step_count_);
+        return Metadata(std::move(records), std::move(receipt));
     }
 
 }
@@ -1829,4 +2713,1165 @@ namespace spqr_haplotype_projection
         }
 
     }
+}
+
+// Builds the haplotype presence bits for each graph edge, from a GBZ or GFA file.
+namespace gbz_presence_profiles
+{
+    namespace
+    {
+
+        [[noreturn]] void fail(const std::string &message)
+        {
+            throw std::runtime_error("GBZ presence profiles: " + message);
+        }
+
+        std::uint64_t checked_add(std::uint64_t left, std::uint64_t right, const char *what)
+        {
+            if (right > std::numeric_limits<std::uint64_t>::max() - left)
+                fail(what);
+            return left + right;
+        }
+
+        std::uint64_t checked_mul(std::uint64_t left, std::uint64_t right, const char *what)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                fail(what);
+            }
+            return left * right;
+        }
+
+        std::size_t as_size(std::uint64_t value, const char *what)
+        {
+            if (value > std::numeric_limits<std::size_t>::max())
+                fail(what);
+            return static_cast<std::size_t>(value);
+        }
+
+        std::uint64_t words_for(std::uint64_t bits)
+        {
+            return bits / 64u + static_cast<std::uint64_t>((bits & 63u) != 0u);
+        }
+
+        std::uint64_t ceil_chunks(std::uint64_t units, std::uint64_t per_chunk)
+        {
+            return units / per_chunk + static_cast<std::uint64_t>((units % per_chunk) != 0u);
+        }
+
+        struct PhysicalEdgeKey
+        {
+            std::uint64_t first = 0;
+            std::uint64_t second = 0;
+        };
+
+        bool operator<(const PhysicalEdgeKey &left, const PhysicalEdgeKey &right) noexcept
+        {
+            return left.first < right.first ||
+                   (left.first == right.first && left.second < right.second);
+        }
+
+        bool operator==(const PhysicalEdgeKey &left, const PhysicalEdgeKey &right) noexcept
+        {
+            return left.first == right.first && left.second == right.second;
+        }
+
+        std::uint64_t endpoint_key(std::uint64_t node, bool right_side)
+        {
+            if (node > std::numeric_limits<std::uint64_t>::max() / 2u)
+            {
+                fail("topology endpoint overflow");
+            }
+            return node * 2u + static_cast<std::uint64_t>(right_side);
+        }
+
+        PhysicalEdgeKey canonical_edge_key(std::uint64_t left, bool left_right_side,
+                                           std::uint64_t right, bool right_right_side)
+        {
+            PhysicalEdgeKey result{endpoint_key(left, left_right_side),
+                                   endpoint_key(right, right_right_side)};
+            if (result.second < result.first)
+                std::swap(result.first, result.second);
+            return result;
+        }
+
+        std::uint64_t available_bytes(const struct statvfs &info)
+        {
+            const std::uint64_t blocks = static_cast<std::uint64_t>(info.f_bavail);
+            const std::uint64_t unit =
+                static_cast<std::uint64_t>(info.f_frsize == 0 ? info.f_bsize : info.f_frsize);
+            if (blocks != 0 && unit > std::numeric_limits<std::uint64_t>::max() / blocks)
+            {
+                return std::numeric_limits<std::uint64_t>::max();
+            }
+            return blocks * unit;
+        }
+
+        class PlaneStorage
+        {
+          public:
+            PlaneStorage() = default;
+            PlaneStorage(const PlaneStorage &) = delete;
+            PlaneStorage &operator=(const PlaneStorage &) = delete;
+
+            PlaneStorage(PlaneStorage &&other) noexcept { move_from(std::move(other)); }
+
+            PlaneStorage &operator=(PlaneStorage &&other) noexcept
+            {
+                if (this != &other)
+                {
+                    reset();
+                    move_from(std::move(other));
+                }
+                return *this;
+            }
+
+            ~PlaneStorage() { reset(); }
+
+            static PlaneStorage create(const Options &options, std::uint64_t words,
+                                       BuildStatistics &statistics)
+            {
+                PlaneStorage result;
+                const std::uint64_t bytes =
+                    checked_mul(words, sizeof(std::uint64_t), "bit-plane byte size overflow");
+                statistics.plane_bytes = bytes;
+
+                if (options.scratch_storage == ScratchStorage::Memory)
+                {
+                    if (bytes > options.memory_limit_bytes)
+                    {
+                        fail("bit-plane exceeds explicit memory admission");
+                    }
+                    statistics.admitted_memory_bytes = bytes;
+                    result.memory_.assign(
+                        as_size(words, "bit-plane word count exceeds address space"), 0u);
+                    result.data_ = result.memory_.empty() ? nullptr : result.memory_.data();
+                    result.bytes_ = bytes;
+                    return result;
+                }
+
+                if (options.scratch_storage != ScratchStorage::TemporaryFile)
+                {
+                    fail("unknown scratch storage");
+                }
+                if (bytes > options.disk_limit_bytes)
+                {
+                    fail("bit-plane exceeds explicit disk admission");
+                }
+                if (bytes == 0)
+                {
+                    statistics.admitted_disk_bytes = 0;
+                    statistics.disk_reserve_bytes = options.disk_reserve_bytes;
+                    return result;
+                }
+                if (options.scratch_directory.empty())
+                {
+                    fail("temporary-file scratch directory is empty");
+                }
+
+                struct statvfs info
+                {
+                };
+                if (::statvfs(options.scratch_directory.c_str(), &info) != 0)
+                {
+                    fail("cannot inspect scratch capacity: " + std::string(std::strerror(errno)));
+                }
+                const std::uint64_t available = available_bytes(info);
+                statistics.disk_available_bytes = available;
+                statistics.disk_reserve_bytes = options.disk_reserve_bytes;
+                if (options.disk_reserve_bytes > available ||
+                    bytes > available - options.disk_reserve_bytes)
+                {
+                    fail("temporary bit-plane violates disk reserve");
+                }
+                if (bytes > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+                {
+                    fail("temporary bit-plane exceeds off_t");
+                }
+
+                std::filesystem::path pattern =
+                    options.scratch_directory / "gbz-presence-plane-XXXXXX";
+                std::string mutable_pattern = pattern.string();
+                mutable_pattern.push_back('\0');
+                const int descriptor = ::mkstemp(mutable_pattern.data());
+                if (descriptor < 0)
+                {
+                    fail("cannot create temporary bit-plane: " + std::string(std::strerror(errno)));
+                }
+                const std::string created_path(mutable_pattern.data());
+                if (::unlink(created_path.c_str()) != 0)
+                {
+                    const int saved_errno = errno;
+                    ::close(descriptor);
+                    ::unlink(created_path.c_str());
+                    fail("cannot unlink temporary bit-plane: " +
+                         std::string(std::strerror(saved_errno)));
+                }
+                if (::ftruncate(descriptor, static_cast<off_t>(bytes)) != 0)
+                {
+                    const int saved_errno = errno;
+                    ::close(descriptor);
+                    fail("cannot size temporary bit-plane: " +
+                         std::string(std::strerror(saved_errno)));
+                }
+                void *mapping =
+                    ::mmap(nullptr, as_size(bytes, "mapping size exceeds address space"),
+                           PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+                const int mapping_errno = errno;
+                if (::close(descriptor) != 0 && mapping != MAP_FAILED)
+                {
+                    ::munmap(mapping, as_size(bytes, "mapping size exceeds address space"));
+                    fail("cannot close temporary bit-plane");
+                }
+                if (mapping == MAP_FAILED)
+                {
+                    fail("cannot map temporary bit-plane: " +
+                         std::string(std::strerror(mapping_errno)));
+                }
+                result.mapping_ = mapping;
+                result.data_ = static_cast<std::uint64_t *>(mapping);
+                result.bytes_ = bytes;
+                statistics.admitted_disk_bytes = bytes;
+                return result;
+            }
+
+            std::uint64_t *data() noexcept { return data_; }
+            const std::uint64_t *data() const noexcept { return data_; }
+
+          private:
+            void reset() noexcept
+            {
+                if (mapping_ != MAP_FAILED)
+                {
+                    ::munmap(mapping_, static_cast<std::size_t>(bytes_));
+                }
+                mapping_ = MAP_FAILED;
+                data_ = nullptr;
+                bytes_ = 0;
+                std::vector<std::uint64_t>().swap(memory_);
+            }
+
+            void move_from(PlaneStorage &&other) noexcept
+            {
+                memory_ = std::move(other.memory_);
+                mapping_ = other.mapping_;
+                bytes_ = other.bytes_;
+                if (mapping_ != MAP_FAILED)
+                {
+                    data_ = static_cast<std::uint64_t *>(mapping_);
+                }
+                else
+                {
+                    data_ = memory_.empty() ? nullptr : memory_.data();
+                }
+                other.mapping_ = MAP_FAILED;
+                other.data_ = nullptr;
+                other.bytes_ = 0;
+            }
+
+            std::vector<std::uint64_t> memory_;
+            void *mapping_ = MAP_FAILED;
+            std::uint64_t *data_ = nullptr;
+            std::uint64_t bytes_ = 0;
+        };
+
+        class GbwtForwardSource
+        {
+          public:
+            explicit GbwtForwardSource(const gbwt::GBWT &index) : index_(index)
+            {
+                if (!index_.bidirectional())
+                    fail("GBWT is not bidirectional");
+            }
+
+            std::uint64_t sequence_domain_size() const
+            {
+                return static_cast<std::uint64_t>(index_.sequences());
+            }
+
+            std::string fingerprint() const
+            {
+                return "gbwt-lf-forward-v1:" + std::to_string(sequence_domain_size());
+            }
+
+            void validate_forward_sequence(std::uint64_t sequence) const
+            {
+                if (sequence >= sequence_domain_size())
+                {
+                    fail("forward GBWT sequence id is out of range");
+                }
+                const auto encoded = static_cast<gbwt::size_type>(sequence);
+                if (gbwt::Path::is_reverse(encoded))
+                {
+                    fail("GBWT sequence id is a reverse mate");
+                }
+                if (gbwt::Path::reverse(encoded) >= index_.sequences())
+                {
+                    fail("GBWT sequence is missing its reverse mate");
+                }
+            }
+
+            template <class Visit> std::uint64_t scan(std::uint64_t sequence, Visit &&visit) const
+            {
+                const auto encoded = static_cast<gbwt::size_type>(sequence);
+                gbwt::edge_type position = index_.start(encoded);
+                if (position == gbwt::invalid_edge() || !index_.contains(position))
+                {
+                    fail("forward GBWT sequence is empty or invalid");
+                }
+                std::uint64_t steps = 0;
+                while (position.first != gbwt::ENDMARKER)
+                {
+                    visit(static_cast<std::uint64_t>(gbwt::Node::id(position.first)),
+                          gbwt::Node::is_reverse(position.first));
+                    ++steps;
+                    position = index_.LF(position);
+                    if (position == gbwt::invalid_edge())
+                    {
+                        fail("GBWT forward scan encountered an invalid LF edge");
+                    }
+                }
+                if (steps == 0)
+                    fail("forward GBWT sequence is empty");
+                return steps;
+            }
+
+          private:
+            const gbwt::GBWT &index_;
+        };
+
+        class GfaForwardSource
+        {
+          public:
+            explicit GfaForwardSource(const GfaPathStepsView &paths) : paths_(paths)
+            {
+                if (paths_.path_offsets == nullptr || paths_.node_ids == nullptr)
+                {
+                    fail("GFA path-step view is null");
+                }
+                if (paths_.source_fingerprint.empty())
+                {
+                    fail("GFA path-step source fingerprint is empty");
+                }
+                const auto &offsets = *paths_.path_offsets;
+                if (offsets.empty() || offsets.front() != 0u ||
+                    offsets.back() != paths_.node_ids->size())
+                {
+                    fail("invalid GFA path-step CSR");
+                }
+                for (std::size_t path = 0; path + 1u < offsets.size(); ++path)
+                {
+                    if (offsets[path] >= offsets[path + 1u])
+                    {
+                        fail("GFA forward path is empty or offsets are not increasing");
+                    }
+                }
+            }
+
+            std::uint64_t sequence_domain_size() const { return paths_.path_offsets->size() - 1u; }
+
+            const std::string &fingerprint() const { return paths_.source_fingerprint; }
+
+            void validate_forward_sequence(std::uint64_t sequence) const
+            {
+                if (sequence >= sequence_domain_size())
+                {
+                    fail("forward GFA sequence id is out of range");
+                }
+            }
+
+            template <class Visit> std::uint64_t scan(std::uint64_t sequence, Visit &&visit) const
+            {
+                const auto &offsets = *paths_.path_offsets;
+                const auto &nodes = *paths_.node_ids;
+                const std::size_t path = as_size(sequence, "GFA path id exceeds address space");
+                const std::uint64_t begin = offsets[path];
+                const std::uint64_t end = offsets[path + 1u];
+                for (std::uint64_t step = begin; step != end; ++step)
+                {
+                    visit(nodes[as_size(step, "GFA step offset exceeds address space")], false);
+                }
+                return end - begin;
+            }
+
+          private:
+            GfaPathStepsView paths_;
+        };
+
+        template <class Source>
+        void validate_grouping(const Source &source, const LogicalGroupingView &grouping)
+        {
+            if (grouping.group_offsets == nullptr || grouping.forward_sequence_ids == nullptr)
+            {
+                fail("logical grouping view is null");
+            }
+            if (grouping.fingerprint.empty())
+            {
+                fail("logical grouping fingerprint is empty");
+            }
+            const auto &offsets = *grouping.group_offsets;
+            const auto &sequences = *grouping.forward_sequence_ids;
+            if (offsets.empty() || offsets.front() != 0u || offsets.back() != sequences.size())
+            {
+                fail("invalid logical grouping CSR");
+            }
+            std::vector<std::uint8_t> seen(as_size(source.sequence_domain_size(),
+                                                   "source sequence count exceeds address space"),
+                                           0u);
+            for (std::size_t group = 0; group + 1u < offsets.size(); ++group)
+            {
+                if (offsets[group] >= offsets[group + 1u])
+                {
+                    fail("logical group has no physical forward fragment");
+                }
+                for (std::uint64_t at = offsets[group]; at != offsets[group + 1u]; ++at)
+                {
+                    const std::uint64_t sequence =
+                        sequences[as_size(at, "grouping offset exceeds address space")];
+                    source.validate_forward_sequence(sequence);
+                    std::uint8_t &was_seen =
+                        seen[as_size(sequence, "forward sequence id exceeds address space")];
+                    if (was_seen != 0u)
+                    {
+                        fail("forward sequence occurs in more than one logical group");
+                    }
+                    was_seen = 1u;
+                }
+            }
+        }
+
+        void validate_complete_gbwt_grouping(const gbwt::GBWT &index,
+                                             const LogicalGroupingView &grouping)
+        {
+            if (!index.bidirectional() || (index.sequences() & 1u) != 0u)
+            {
+                fail("source GBWT is not a complete bidirectional index");
+            }
+            const std::uint64_t records = static_cast<std::uint64_t>(index.sequences() / 2u);
+            if (grouping.forward_sequence_ids == nullptr ||
+                grouping.forward_sequence_ids->size() != records)
+            {
+                fail("source-bound grouping does not cover every physical record");
+            }
+            std::vector<std::uint8_t> seen(
+                as_size(records, "physical record count exceeds address space"), 0u);
+            for (const std::uint64_t sequence : *grouping.forward_sequence_ids)
+            {
+                const auto encoded = static_cast<gbwt::size_type>(sequence);
+                if (gbwt::Path::is_reverse(encoded))
+                {
+                    fail("source-bound grouping contains a reverse mate");
+                }
+                const std::uint64_t record = static_cast<std::uint64_t>(gbwt::Path::id(encoded));
+                if (record >= records)
+                {
+                    fail("source-bound grouping record id is out of range");
+                }
+                std::uint8_t &slot =
+                    seen[as_size(record, "physical record id exceeds address space")];
+                if (slot != 0u)
+                {
+                    fail("source-bound grouping repeats a physical record");
+                }
+                slot = 1u;
+            }
+            if (std::find(seen.begin(), seen.end(), std::uint8_t{0}) != seen.end())
+            {
+                fail("source-bound grouping omits a physical record");
+            }
+        }
+
+        std::vector<PhysicalEdgeKey> build_graph_edge_keys(const gfa_wide::Graph &graph)
+        {
+            if (graph.edges.source.size() != graph.edges.target.size() ||
+                graph.edges.source.size() != graph.edges.orientation.size())
+            {
+                fail("topology edge columns differ in length");
+            }
+            std::vector<PhysicalEdgeKey> result;
+            result.reserve(
+                as_size(graph.edge_count(), "topology edge count exceeds address space"));
+            for (std::uint64_t edge = 0; edge != graph.edge_count(); ++edge)
+            {
+                const std::size_t index =
+                    as_size(edge, "topology edge index exceeds address space");
+                const std::uint64_t source = graph.edges.source[index];
+                const std::uint64_t target = graph.edges.target[index];
+                const std::uint8_t orientation = graph.edges.orientation[index];
+                if (source >= graph.node_count() || target >= graph.node_count() ||
+                    orientation > 3u)
+                {
+                    fail("invalid topology edge");
+                }
+                result.push_back(canonical_edge_key(source, (orientation & 1u) == 0u, target,
+                                                    (orientation & 2u) != 0u));
+            }
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
+            return result;
+        }
+
+        std::string hash_forward_path_lengths(const std::vector<std::uint64_t> &lengths,
+                                              std::uint64_t forward_steps)
+        {
+            bfcore::Sha256 digest;
+            digest.update_framed("spqr.hapgbwt.forward-path-lengths.v1");
+            digest.update_u64_be(lengths.size());
+            digest.update_u64_be(forward_steps);
+            for (std::uint64_t record = 0; record != lengths.size(); ++record)
+            {
+                digest.update_u64_be(record);
+                digest.update_u64_be(
+                    lengths[as_size(record, "forward path-length index exceeds address space")]);
+            }
+            return digest.finish_hex();
+        }
+
+        struct TopologyScanContext
+        {
+            const std::vector<PhysicalEdgeKey> *graph_edges = nullptr;
+            std::vector<std::uint64_t> *forward_path_lengths = nullptr;
+            std::uint64_t physical_records = 0;
+        };
+
+        struct GroupStatistics
+        {
+            std::uint64_t scanned_steps = 0;
+            std::uint64_t unique_bits = 0;
+            std::uint64_t duplicate_visits = 0;
+            std::uint64_t checked_transitions = 0;
+        };
+
+        struct BuildComponents
+        {
+            PlaneStorage storage;
+            BuildStatistics statistics;
+            std::uint64_t checked_transitions = 0;
+        };
+
+        template <class Source>
+        BuildComponents
+        build_for_source(const Source &source,
+                         const spqr_haplotype_projection::ProjectionView &projection,
+                         const LogicalGroupingView &grouping, const Options &options,
+                         TopologyScanContext *topology = nullptr)
+        {
+            if (options.workers == 0)
+                fail("worker count is zero");
+            validate_grouping(source, grouping);
+
+            BuildComponents result;
+            BuildStatistics &statistics = result.statistics;
+            statistics.scratch_storage = options.scratch_storage;
+            statistics.workers_requested = options.workers;
+            statistics.logical_groups = grouping.group_offsets->size() - 1u;
+            statistics.forward_sequences = grouping.forward_sequence_ids->size();
+            statistics.raw_nodes = projection.global_ordinal_count();
+            statistics.row_words = words_for(statistics.raw_nodes);
+            statistics.scan_chunks =
+                ceil_chunks(statistics.logical_groups, logical_groups_per_scan_chunk);
+            statistics.projection_mode = projection.mode();
+            statistics.projection_fingerprint = projection.fingerprint();
+            statistics.grouping_fingerprint = grouping.fingerprint;
+            statistics.source_fingerprint = source.fingerprint();
+            statistics.build_index_seconds = 0.0;
+
+            const std::uint64_t plane_words = checked_mul(
+                statistics.logical_groups, statistics.row_words, "bit-plane word count overflow");
+            result.storage = PlaneStorage::create(options, plane_words, statistics);
+
+            const std::size_t workers_used =
+                statistics.scan_chunks == 0
+                    ? 0u
+                    : std::min<std::size_t>(options.workers,
+                                            as_size(statistics.scan_chunks,
+                                                    "scan chunk count exceeds address space"));
+            statistics.workers_used = workers_used;
+            std::vector<GroupStatistics> group_statistics(
+                as_size(statistics.logical_groups, "logical group count exceeds address space"));
+            std::vector<std::exception_ptr> chunk_errors(
+                as_size(statistics.scan_chunks, "scan chunk count exceeds address space"));
+            std::atomic<std::uint64_t> next_chunk{0u};
+            std::vector<std::thread> workers;
+            workers.reserve(workers_used);
+
+            const auto scan_start = std::chrono::steady_clock::now();
+            const auto worker_body = [&]()
+            {
+                while (true)
+                {
+                    const std::uint64_t chunk = next_chunk.fetch_add(1u, std::memory_order_relaxed);
+                    if (chunk >= statistics.scan_chunks)
+                        return;
+                    try
+                    {
+                        const std::uint64_t first_group = checked_mul(
+                            chunk, logical_groups_per_scan_chunk, "scan chunk offset overflow");
+                        const std::uint64_t end_group =
+                            std::min(statistics.logical_groups,
+                                     checked_add(first_group, logical_groups_per_scan_chunk,
+                                                 "scan chunk end overflow"));
+                        for (std::uint64_t group = first_group; group != end_group; ++group)
+                        {
+                            GroupStatistics local;
+                            std::uint64_t *row =
+                                statistics.row_words == 0
+                                    ? nullptr
+                                    : result.storage.data() +
+                                          as_size(checked_mul(group, statistics.row_words,
+                                                              "bit-plane row offset overflow"),
+                                                  "bit-plane row offset exceeds address space");
+                            const std::uint64_t fragment_begin = (*grouping.group_offsets)[as_size(
+                                group, "group id exceeds address space")];
+                            const std::uint64_t fragment_end = (*grouping.group_offsets)[as_size(
+                                group + 1u, "group id exceeds address space")];
+                            for (std::uint64_t fragment = fragment_begin; fragment != fragment_end;
+                                 ++fragment)
+                            {
+                                const std::uint64_t sequence =
+                                    (*grouping.forward_sequence_ids)[as_size(
+                                        fragment, "fragment id exceeds address space")];
+                                spqr_haplotype_projection::ProjectionHit previous;
+                                bool have_previous = false;
+                                bool previous_reverse = false;
+                                const std::uint64_t steps = source.scan(
+                                    sequence,
+                                    [&](std::uint64_t raw_node, bool reverse)
+                                    {
+                                        spqr_haplotype_projection::ProjectionHit hit;
+                                        if (!projection.try_project(raw_node, hit))
+                                        {
+                                            fail("path contains a node unknown to "
+                                                 "authoritative projection");
+                                        }
+                                        const std::uint64_t ordinal = hit.global_ordinal;
+                                        if (topology != nullptr && have_previous)
+                                        {
+                                            const bool continuation =
+                                                previous.global_ordinal == ordinal &&
+                                                previous_reverse == reverse &&
+                                                (reverse ? hit.continues_reverse()
+                                                         : hit.continues_forward());
+                                            if (!continuation)
+                                            {
+                                                const PhysicalEdgeKey key = canonical_edge_key(
+                                                    previous.global_ordinal, !previous_reverse,
+                                                    ordinal, reverse);
+                                                if (!std::binary_search(
+                                                        topology->graph_edges->begin(),
+                                                        topology->graph_edges->end(), key))
+                                                {
+                                                    fail("projected GBWT transition "
+                                                         "is absent from topology");
+                                                }
+                                                local.checked_transitions =
+                                                    checked_add(local.checked_transitions, 1u,
+                                                                "topology transition count "
+                                                                "overflow");
+                                            }
+                                        }
+                                        previous = hit;
+                                        previous_reverse = reverse;
+                                        have_previous = true;
+
+                                        const std::size_t word =
+                                            as_size(ordinal >> 6u,
+                                                    "raw ordinal word exceeds address space");
+                                        const std::uint64_t mask =
+                                            std::uint64_t{1}
+                                            << static_cast<unsigned>(ordinal & 63u);
+                                        if ((row[word] & mask) == 0u)
+                                        {
+                                            row[word] |= mask;
+                                            ++local.unique_bits;
+                                        }
+                                        else
+                                        {
+                                            ++local.duplicate_visits;
+                                        }
+                                    });
+                                local.scanned_steps = checked_add(local.scanned_steps, steps,
+                                                                  "group step count overflow");
+                                if (topology != nullptr)
+                                {
+                                    const std::uint64_t record = static_cast<std::uint64_t>(
+                                        gbwt::Path::id(static_cast<gbwt::size_type>(sequence)));
+                                    if (record >= topology->physical_records)
+                                    {
+                                        fail("forward GBWT record id is out of range");
+                                    }
+                                    std::uint64_t &stored =
+                                        (*topology->forward_path_lengths)[as_size(
+                                            record, "forward GBWT record exceeds address space")];
+                                    if (stored != 0u)
+                                    {
+                                        fail("forward GBWT record was scanned twice");
+                                    }
+                                    stored = steps;
+                                }
+                            }
+                            group_statistics[as_size(group, "group id exceeds address space")] =
+                                local;
+                        }
+                    }
+                    catch (...)
+                    {
+                        chunk_errors[as_size(chunk, "scan chunk id exceeds address space")] =
+                            std::current_exception();
+                    }
+                }
+            };
+
+            try
+            {
+                for (std::size_t worker = 0; worker != workers_used; ++worker)
+                {
+                    workers.emplace_back(worker_body);
+                }
+            }
+            catch (...)
+            {
+                for (auto &worker : workers)
+                {
+                    if (worker.joinable())
+                        worker.join();
+                }
+                throw;
+            }
+            for (auto &worker : workers)
+                worker.join();
+            statistics.scan_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - scan_start)
+                    .count();
+
+            for (const auto &error : chunk_errors)
+            {
+                if (error)
+                    std::rethrow_exception(error);
+            }
+            for (const auto &group : group_statistics)
+            {
+                statistics.scanned_steps = checked_add(
+                    statistics.scanned_steps, group.scanned_steps, "total step count overflow");
+                statistics.unique_group_node_bits =
+                    checked_add(statistics.unique_group_node_bits, group.unique_bits,
+                                "unique presence bit count overflow");
+                statistics.duplicate_group_node_visits =
+                    checked_add(statistics.duplicate_group_node_visits, group.duplicate_visits,
+                                "duplicate presence visit count overflow");
+                result.checked_transitions =
+                    checked_add(result.checked_transitions, group.checked_transitions,
+                                "total topology transition count overflow");
+            }
+            return result;
+        }
+
+        struct TileResult
+        {
+            std::uint64_t first = 0;
+            std::uint64_t count = 0;
+            std::vector<std::uint64_t> profiles;
+            std::vector<std::uint64_t> cardinalities;
+        };
+
+    }
+
+    ForwardScanTopologyReceipt::ForwardScanTopologyReceipt(
+        const gfa_wide::Graph *graph_identity, const gbwt::GBWT *gbwt_identity,
+        spqr_haplotype_projection::ProjectionReceipt projection_receipt, std::uint64_t graph_nodes,
+        std::uint64_t graph_edges, std::uint64_t physical_records, std::uint64_t forward_steps,
+        std::uint64_t checked_transitions, std::vector<std::uint64_t> forward_path_lengths,
+        std::string forward_path_lengths_sha256, std::string grouping_fingerprint)
+        : graph_identity_(graph_identity), gbwt_identity_(gbwt_identity),
+          projection_receipt_(std::move(projection_receipt)), graph_nodes_(graph_nodes),
+          graph_edges_(graph_edges), physical_records_(physical_records),
+          forward_steps_(forward_steps), checked_transitions_(checked_transitions),
+          forward_path_lengths_(std::move(forward_path_lengths)),
+          forward_path_lengths_sha256_(std::move(forward_path_lengths_sha256)),
+          grouping_fingerprint_(std::move(grouping_fingerprint))
+    {
+        if (graph_identity_ == nullptr || gbwt_identity_ == nullptr)
+        {
+            fail("topology receipt has a null source identity");
+        }
+    }
+
+    void ForwardScanTopologyReceipt::require_sources(
+        const gfa_wide::Graph &graph, const gbwt::GBWT &index,
+        const spqr_haplotype_projection::ProjectionCapability &projection) const
+    {
+        if (graph_identity_ != &graph || gbwt_identity_ != &index)
+        {
+            fail("topology receipt source identity mismatch");
+        }
+        projection.require_global_source(graph);
+        projection.require_gbwt_source(index);
+        if (projection.receipt().mapping_sha256 != projection_receipt_.mapping_sha256)
+        {
+            fail("topology receipt projection mismatch");
+        }
+    }
+
+    struct PresenceBitPlane::Impl
+    {
+        Impl(PlaneStorage &&input_storage, BuildStatistics input_statistics,
+             std::unique_ptr<ForwardScanTopologyReceipt> input_topology = nullptr)
+            : storage(std::move(input_storage)), statistics(std::move(input_statistics)),
+              topology(std::move(input_topology))
+        {
+        }
+
+        PlaneStorage storage;
+        BuildStatistics statistics;
+        std::unique_ptr<ForwardScanTopologyReceipt> topology;
+    };
+
+    PresenceBitPlane::PresenceBitPlane(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+    PresenceBitPlane::PresenceBitPlane(PresenceBitPlane &&) noexcept = default;
+    PresenceBitPlane &PresenceBitPlane::operator=(PresenceBitPlane &&) noexcept = default;
+    PresenceBitPlane::~PresenceBitPlane() = default;
+
+    const BuildStatistics &PresenceBitPlane::statistics() const noexcept
+    {
+        return impl_->statistics;
+    }
+
+    bool PresenceBitPlane::has_topology_receipt() const noexcept
+    {
+        return impl_ != nullptr && impl_->topology != nullptr;
+    }
+
+    const ForwardScanTopologyReceipt &PresenceBitPlane::topology_receipt() const
+    {
+        if (!has_topology_receipt())
+        {
+            fail("presence plane has no topology receipt");
+        }
+        return *impl_->topology;
+    }
+
+    TransposeStatistics PresenceBitPlane::transpose(ProfileSink &sink,
+                                                    std::size_t workers_requested) const
+    {
+        if (workers_requested == 0)
+            fail("transpose worker count is zero");
+        const BuildStatistics &build = impl_->statistics;
+        TransposeStatistics statistics;
+        statistics.workers_requested = workers_requested;
+        statistics.raw_profiles = build.raw_nodes;
+        statistics.tiles = ceil_chunks(build.raw_nodes, raw_nodes_per_transpose_tile);
+        statistics.workers_used =
+            statistics.tiles == 0
+                ? 0u
+                : std::min<std::size_t>(
+                      workers_requested,
+                      as_size(statistics.tiles, "transpose tile count exceeds address space"));
+
+        const std::uint64_t profile_words = words_for(build.logical_groups);
+        std::vector<std::unique_ptr<TileResult>> completed(
+            as_size(statistics.tiles, "transpose tile count exceeds address space"));
+        std::vector<std::exception_ptr> errors(completed.size());
+        std::atomic<std::uint64_t> next_tile{0u};
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool stop = false;
+        std::vector<std::thread> workers;
+        workers.reserve(statistics.workers_used);
+
+        const auto transpose_start = std::chrono::steady_clock::now();
+        const auto worker_body = [&]()
+        {
+            while (true)
+            {
+                const std::uint64_t tile = next_tile.fetch_add(1u, std::memory_order_relaxed);
+                if (tile >= statistics.tiles)
+                    return;
+                auto result = std::make_unique<TileResult>();
+                try
+                {
+                    result->first = checked_mul(tile, raw_nodes_per_transpose_tile,
+                                                "transpose tile offset overflow");
+                    result->count =
+                        std::min(build.raw_nodes - result->first,
+                                 static_cast<std::uint64_t>(raw_nodes_per_transpose_tile));
+                    const std::uint64_t tile_words =
+                        checked_mul(result->count, profile_words, "transpose tile buffer overflow");
+                    result->profiles.assign(
+                        as_size(tile_words, "transpose tile buffer exceeds address space"), 0u);
+                    result->cardinalities.assign(
+                        as_size(result->count, "transpose tile cardinalities exceed address space"),
+                        0u);
+
+                    for (std::uint64_t group = 0; group != build.logical_groups; ++group)
+                    {
+                        const std::uint64_t *row =
+                            impl_->storage.data() +
+                            as_size(checked_mul(group, build.row_words,
+                                                "transpose row offset overflow"),
+                                    "transpose row offset exceeds address space");
+                        const std::uint64_t destination_word = group >> 6u;
+                        const std::uint64_t destination_mask =
+                            std::uint64_t{1} << static_cast<unsigned>(group & 63u);
+                        for (std::uint64_t local = 0; local != result->count; ++local)
+                        {
+                            const std::uint64_t raw = result->first + local;
+                            if ((row[as_size(raw >> 6u,
+                                             "transpose source word exceeds address space")] &
+                                 (std::uint64_t{1} << static_cast<unsigned>(raw & 63u))) == 0u)
+                            {
+                                continue;
+                            }
+                            result->profiles[as_size(
+                                checked_add(checked_mul(local, profile_words,
+                                                        "transpose destination overflow"),
+                                            destination_word, "transpose destination overflow"),
+                                "transpose destination exceeds address space")] |= destination_mask;
+                            ++result->cardinalities[as_size(
+                                local, "transpose local index exceeds address space")];
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    errors[as_size(tile, "transpose tile id exceeds address space")] =
+                        std::current_exception();
+                    changed.notify_all();
+                    return;
+                }
+
+                std::unique_lock<std::mutex> lock(mutex);
+                if (stop)
+                    return;
+                completed[as_size(tile, "transpose tile id exceeds address space")] =
+                    std::move(result);
+                changed.notify_all();
+                changed.wait(lock,
+                             [&]() {
+                                 return stop ||
+                                        completed[as_size(
+                                            tile, "transpose tile id exceeds address space")] ==
+                                            nullptr;
+                             });
+                if (stop)
+                    return;
+            }
+        };
+
+        try
+        {
+            for (std::size_t worker = 0; worker != statistics.workers_used; ++worker)
+            {
+                workers.emplace_back(worker_body);
+            }
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+            }
+            changed.notify_all();
+            for (auto &worker : workers)
+            {
+                if (worker.joinable())
+                    worker.join();
+            }
+            throw;
+        }
+
+        bfcore::Sha256 digest;
+        digest.update_framed("gbz-presence-profiles-v1");
+        digest.update_framed(build.grouping_fingerprint);
+        digest.update_u64_be(build.raw_nodes);
+        digest.update_u64_be(build.logical_groups);
+
+        std::exception_ptr commit_error;
+        for (std::uint64_t tile = 0; tile != statistics.tiles && !commit_error; ++tile)
+        {
+            std::unique_ptr<TileResult> result;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock,
+                             [&]()
+                             {
+                                 const std::size_t index =
+                                     as_size(tile, "transpose tile id exceeds address space");
+                                 return completed[index] != nullptr || errors[index] != nullptr;
+                             });
+                const std::size_t index = as_size(tile, "transpose tile id exceeds address space");
+                if (errors[index])
+                {
+                    commit_error = errors[index];
+                    stop = true;
+                }
+                else
+                {
+                    result = std::move(completed[index]);
+                }
+            }
+            changed.notify_all();
+            if (commit_error)
+                break;
+
+            try
+            {
+                for (std::uint64_t local = 0; local != result->count; ++local)
+                {
+                    const std::uint64_t raw_ordinal = result->first + local;
+                    const std::uint64_t cardinality = result->cardinalities[as_size(
+                        local, "transpose local index exceeds address space")];
+                    const std::uint64_t *profile =
+                        profile_words == 0
+                            ? nullptr
+                            : result->profiles.data() +
+                                  as_size(checked_mul(local, profile_words,
+                                                      "transpose profile offset overflow"),
+                                          "transpose profile offset exceeds address space");
+                    digest.update_u64_be(raw_ordinal);
+                    digest.update_u64_be(profile_words);
+                    for (std::uint64_t word = 0; word != profile_words; ++word)
+                    {
+                        digest.update_u64_be(
+                            profile[as_size(word, "profile word exceeds address space")]);
+                    }
+                    sink.consume(raw_ordinal, profile,
+                                 as_size(profile_words, "profile width exceeds address space"),
+                                 cardinality);
+                    if (cardinality != 0u)
+                        ++statistics.nonempty_profiles;
+                    statistics.profile_bits = checked_add(statistics.profile_bits, cardinality,
+                                                          "transposed profile bit count overflow");
+                }
+            }
+            catch (...)
+            {
+                commit_error = std::current_exception();
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stop = true;
+                }
+                changed.notify_all();
+            }
+        }
+
+        if (commit_error)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+            }
+            changed.notify_all();
+        }
+        for (auto &worker : workers)
+            worker.join();
+        if (commit_error)
+            std::rethrow_exception(commit_error);
+        if (statistics.profile_bits != build.unique_group_node_bits)
+        {
+            fail("transpose cardinality differs from bit-plane population");
+        }
+        statistics.profile_content_sha256 = digest.finish_hex();
+        statistics.projection_receipt_sha256 = build.projection_fingerprint;
+        statistics.transpose_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - transpose_start)
+                .count();
+        return statistics;
+    }
+
+    PresenceBitPlane
+    build_forward_presence_bit_plane(const gbwt::GBWT &index,
+                                     const spqr_haplotype_projection::ProjectionView &projection,
+                                     const LogicalGroupingView &grouping, const Options &options)
+    {
+        projection.require_source(spqr_haplotype_projection::ProjectionSource::Gbwt);
+        const GbwtForwardSource source(index);
+        BuildComponents components = build_for_source(source, projection, grouping, options);
+        return PresenceBitPlane(std::make_unique<PresenceBitPlane::Impl>(
+            std::move(components.storage), std::move(components.statistics)));
+    }
+
+    PresenceBitPlane build_forward_presence_bit_plane(
+        const gbwt::GBWT &index, const gfa_wide::Graph &graph,
+        const spqr_haplotype_projection::ProjectionCapability &projection,
+        const LogicalGroupingView &grouping, const Options &options)
+    {
+        projection.require_global_source(graph);
+        projection.require_gbwt_source(index);
+        const spqr_haplotype_projection::ProjectionView view = projection.view();
+        view.require_source(spqr_haplotype_projection::ProjectionSource::Gbwt);
+        if (graph.node_count() != view.global_ordinal_count())
+        {
+            fail("global graph node count differs from projection domain");
+        }
+        if (!index.bidirectional() || (index.sequences() & 1u) != 0u)
+        {
+            fail("source GBWT is not a complete bidirectional index");
+        }
+        const std::uint64_t records = static_cast<std::uint64_t>(index.sequences() / 2u);
+        if (graph.haplotype_paths.size() != records)
+        {
+            fail("metadata-only graph path count differs from GBWT records");
+        }
+        if (!graph.haplotype_steps.nodes.empty() || !graph.haplotype_steps.reverse.empty())
+        {
+            fail("source-bound scan requires a metadata-only global graph");
+        }
+        for (const auto &path : graph.haplotype_paths)
+        {
+            if (path.step_begin != 0u || path.step_end != 0u)
+            {
+                fail("metadata-only graph path contains materialized steps");
+            }
+        }
+
+        const GbwtForwardSource source(index);
+        validate_complete_gbwt_grouping(index, grouping);
+        std::vector<PhysicalEdgeKey> graph_edges = build_graph_edge_keys(graph);
+        std::vector<std::uint64_t> forward_path_lengths(
+            as_size(records, "physical record count exceeds address space"), 0u);
+        TopologyScanContext topology{&graph_edges, &forward_path_lengths, records};
+        BuildComponents components = build_for_source(source, view, grouping, options, &topology);
+
+        const std::uint64_t expected_index_size =
+            checked_mul(checked_add(components.statistics.scanned_steps, records,
+                                    "GBWT node-plus-endmarker count overflow"),
+                        2u, "bidirectional GBWT size overflow");
+        if (expected_index_size != static_cast<std::uint64_t>(index.size()))
+        {
+            fail("fused forward scan does not cover the complete GBWT: forward=" +
+                 std::to_string(components.statistics.scanned_steps) +
+                 ", records=" + std::to_string(records) +
+                 ", expected_index_size=" + std::to_string(expected_index_size) +
+                 ", index_size=" + std::to_string(static_cast<std::uint64_t>(index.size())));
+        }
+        if (std::find(forward_path_lengths.begin(), forward_path_lengths.end(), std::uint64_t{0}) !=
+            forward_path_lengths.end())
+        {
+            fail("fused forward scan omitted a physical record");
+        }
+
+        const std::string lengths_sha256 =
+            hash_forward_path_lengths(forward_path_lengths, components.statistics.scanned_steps);
+        auto receipt = std::unique_ptr<ForwardScanTopologyReceipt>(new ForwardScanTopologyReceipt(
+            &graph, &index, projection.receipt(), graph.node_count(), graph.edge_count(), records,
+            components.statistics.scanned_steps, components.checked_transitions,
+            std::move(forward_path_lengths), lengths_sha256, grouping.fingerprint));
+        return PresenceBitPlane(std::make_unique<PresenceBitPlane::Impl>(
+            std::move(components.storage), std::move(components.statistics), std::move(receipt)));
+    }
+
+    PresenceBitPlane
+    build_forward_presence_bit_plane(const GfaPathStepsView &paths,
+                                     const spqr_haplotype_projection::ProjectionView &projection,
+                                     const LogicalGroupingView &grouping, const Options &options)
+    {
+        projection.require_source(spqr_haplotype_projection::ProjectionSource::Gfa);
+        const GfaForwardSource source(paths);
+        BuildComponents components = build_for_source(source, projection, grouping, options);
+        return PresenceBitPlane(std::make_unique<PresenceBitPlane::Impl>(
+            std::move(components.storage), std::move(components.statistics)));
+    }
+
 }
