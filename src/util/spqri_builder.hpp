@@ -56,15 +56,23 @@ namespace spqr_index
     void build_partitioned_spqri(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                  const std::string &output_path, std::uint32_t threads,
                                  std::uint32_t max_component_workers = 0,
-                                 std::string_view profile = "raw", bool macro_tree_cache = false);
+                                 std::string_view profile = "raw", bool macro_tree_cache = false,
+                                 bool build_dir_spqr = false);
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
-                                 std::string_view profile = "raw", bool macro_tree_cache = false);
+                                 std::string_view profile = "raw", bool macro_tree_cache = false,
+                                 bool build_dir_spqr = false);
 
     void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
-                                 std::string_view profile = "raw", bool macro_tree_cache = false);
+                                 std::string_view profile = "raw", bool macro_tree_cache = false,
+                                 bool retain_source_metadata = false, bool build_dir_spqr = false);
+
+    void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,
+                                     std::uint32_t threads, std::uint32_t max_component_workers = 0,
+                                     std::string_view profile = "raw",
+                                     bool macro_tree_cache = false, bool build_dir_spqr = false);
 
     WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                             std::size_t component, std::uint32_t threads);
