@@ -35,6 +35,27 @@ namespace spqr_partition_index
             return static_cast<std::uint64_t>(end - begin);
         }
 
+        // Finds repeated mappings in one part of the index and can be reused for the next part.
+        // insert() checks inside the caller's loop
+        class MappingUniquenessWorkspace
+        {
+          public:
+            MappingUniquenessWorkspace() = default;
+
+            void reset(std::uint64_t count, std::uint64_t global_node_count = 0);
+            bool insert(std::uint64_t value);
+
+          private:
+            static std::uint64_t mix(std::uint64_t value) noexcept;
+            static std::size_t table_capacity(std::size_t count);
+
+            std::vector<std::uint64_t> slots_;
+            std::uint64_t bitmap_node_count_ = 0;
+            std::size_t active_size_ = 0;
+            bool dense_ = false;
+            bool has_empty_slot_value_ = false;
+        };
+
         // Local ids must not repeat in one part of the index. Different parts may share global nodes
         void require_injective_mapping(const std::uint64_t *values, std::uint64_t count,
                                        const char *duplicate_error,
