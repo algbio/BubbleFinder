@@ -2,16 +2,120 @@
 // metrics of each bubble and the two separations, the pairs of nodes whose removal splits a block.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
-#include "util/all_topology_metrics.hpp"
 #include "util/spqr_partition_topology_overlay.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/spqr_topology_types.hpp"
+#include "util/haplobubble.hpp"
+#include "util/spqr_partition_two_sep_factors.hpp"
+
+// Counters for a run of the all command, kept in one small struct.
+namespace haplobubble
+{
+
+    struct PartitionTopologyOverlayCertificate;
+    struct PartitionRawTopologyOverlayCertificate;
+
+    namespace spqr_topology
+    {
+
+        struct SpqrTopologyCertificate;
+
+        // Counters for the `all` analysis. A run either reloads the index or builds it from source, never both
+        struct AllTopologyMetrics
+        {
+            // Counts logical steps, not OS read calls
+            std::uint64_t source_read_count = 0;
+            std::uint64_t source_parse_count = 0;
+
+            std::uint64_t raw_spqr_build_count = 0;
+            std::uint64_t raw_spqr_bind_count = 0;
+            std::uint64_t raw_tree_count = 0;
+            std::uint64_t raw_spqr_postorder_sweep_count = 0;
+            std::uint64_t raw_spqr_preorder_sweep_count = 0;
+
+            std::uint64_t split_spqr_build_count = 0;
+            std::uint64_t split_spqr_bind_count = 0;
+            std::uint64_t split_tree_count = 0;
+            std::uint64_t split_spqr_postorder_sweep_count = 0;
+            std::uint64_t split_spqr_preorder_sweep_count = 0;
+
+            std::uint64_t snarl_replay_count = 0;
+            std::uint64_t superbubble_replay_count = 0;
+            std::uint64_t ultrabubble_replay_count = 0;
+
+            // Count stored records, so a clique counts once and not once per pair
+            std::uint64_t raw_occurrence_count = 0;
+            std::uint64_t reduced_occurrence_count = 0;
+            std::uint64_t overlay_reduction_record_count = 0;
+            std::uint64_t universe_projection_record_count = 0;
+
+            std::uint64_t raw_pair_factor_count = 0;
+            std::uint64_t raw_clique_factor_count = 0;
+            std::uint64_t raw_clique_endpoint_count = 0;
+            std::uint64_t raw_clique_exception_count = 0;
+            std::uint64_t raw_clique_full_exclusion_count = 0;
+            std::uint64_t reduced_pair_factor_count = 0;
+            std::uint64_t reduced_clique_factor_count = 0;
+            std::uint64_t reduced_clique_endpoint_count = 0;
+            std::uint64_t reduced_clique_exception_count = 0;
+            std::uint64_t reduced_clique_full_exclusion_count = 0;
+
+            std::uint64_t matched_universe_pair_factor_count = 0;
+            std::uint64_t outside_universe_pair_factor_count = 0;
+            std::uint64_t preserved_clique_factor_count = 0;
+            std::uint64_t preserved_clique_endpoint_count = 0;
+            std::uint64_t preserved_clique_exception_count = 0;
+            std::uint64_t preserved_clique_full_exclusion_count = 0;
+            std::uint64_t dropped_clique_factor_count = 0;
+            std::uint64_t dropped_clique_endpoint_count = 0;
+            std::uint64_t dropped_clique_exception_count = 0;
+            std::uint64_t dropped_clique_full_exclusion_count = 0;
+            // Despite the name, this counts the pairs that were created, not pairs inside a clique
+            std::uint64_t created_universe_occurrence_count = 0;
+
+            // Peak values, not limits. peak_scratch_bytes is the total for all workers
+            std::uint64_t peak_scratch_bytes = 0;
+            std::uint64_t peak_workers = 0;
+
+            // Merge each worker's counters once it stops. Workers only count events and peaks
+            void merge_worker(const AllTopologyMetrics &worker);
+
+            // Merges one tree walking worker after its thread joins. It may only hold walk counts, factors and peaks
+            void merge_worker_traversals(const AllTopologyMetrics &worker);
+
+            void observe_workspace(std::uint64_t workers, std::uint64_t scratch_bytes) noexcept;
+
+            // Checks the summary of one walk over the SPQR trees, then adds its trees and factors to the totals
+            void record_raw_tree(const SpqrTopologyCertificate &certificate);
+            void record_split_tree(const SpqrTopologyCertificate &certificate);
+
+            // Count factors made outside an SPQR tree (at a cut node, trivial, or a whole block)
+            void record_non_tree_factors(std::uint64_t pair_factors, std::uint64_t clique_factors,
+                                         std::uint64_t clique_endpoints,
+                                         std::uint64_t clique_exceptions);
+
+            // Check the counts after reduction against the totals before it, then store them. Call once
+            void record_overlay_reduction(const PartitionTopologyOverlayCertificate &certificate);
+
+            void
+            record_universe_projection(const PartitionRawTopologyOverlayCertificate &certificate);
+
+            // Fails unless the input was read once, each tree was walked once in each direction,
+            // nothing was run twice and no pairs were created
+            void validate(bool split_requested) const;
+        };
+
+    }
+}
 
 // Scratch memory each worker thread reuses when the all command computes topology classes
 namespace haplobubble::spqr_topology
@@ -330,5 +434,462 @@ namespace haplobubble::spqr_topology
         std::vector<AllTopologyWorkerScratch<State>> workers_;
         bool reduction_started_ = false;
     };
+
+}
+
+// Types and helpers for the 2 separation pairs of an SPQR tree, grouped into factors
+// (one clique row stands for many pairs).
+namespace spqr_rust
+{
+    class SpqrTreeFlatView;
+    struct TwinPoleValidationScratch;
+}
+
+namespace haplobubble
+{
+
+    struct CanonicalTwoSepKey
+    {
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+
+        friend bool operator==(CanonicalTwoSepKey left, CanonicalTwoSepKey right) noexcept
+        {
+            return left.lo == right.lo && left.hi == right.hi;
+        }
+
+        friend bool operator!=(CanonicalTwoSepKey left, CanonicalTwoSepKey right) noexcept
+        {
+            return !(left == right);
+        }
+
+        friend bool operator<(CanonicalTwoSepKey left, CanonicalTwoSepKey right) noexcept
+        {
+            return left.lo < right.lo || (left.lo == right.lo && left.hi < right.hi);
+        }
+    };
+
+    struct GenericSpqrEdge
+    {
+        std::uint32_t source = 0;
+        std::uint32_t target = 0;
+        std::uint32_t real_edge = 0;
+        std::uint32_t virtual_id = 0;
+        std::uint32_t twin_tree_node = 0;
+        std::uint32_t twin_edge_index = 0;
+    };
+
+    using GenericSpqrEdgeAt = GenericSpqrEdge (*)(const void *state, std::uint64_t index);
+
+    struct GenericSpqrTreeView
+    {
+        std::uint64_t tree_nodes = 0;
+        std::uint32_t root = 0;
+        const std::uint32_t *parents = nullptr;
+        const std::uint32_t *skeleton_node_counts = nullptr;
+        const std::uint32_t *skeleton_offsets = nullptr;
+        const std::uint32_t *mapping_offsets = nullptr;
+        const std::uint32_t *mappings = nullptr;
+        std::uint64_t skeleton_edges = 0;
+        std::uint64_t mapping_values = 0;
+        const void *edge_state = nullptr;
+        GenericSpqrEdgeAt edge_at = nullptr;
+        const std::uint8_t *node_types = nullptr;
+    };
+
+    // All pointers are borrowed, so the tree and edge_state must outlive visit()
+    GenericSpqrTreeView borrow_live_generic_spqr_tree(const spqr_rust::SpqrTreeFlatView &tree);
+
+    struct TwoSepNodeProjection
+    {
+        const void *state = nullptr;
+        std::uint64_t block_nodes = 0;
+        std::uint64_t raw_nodes = 0;
+        std::uint64_t (*to_raw_global)(const void *state, std::uint32_t block_local) = nullptr;
+        bool (*invalid_raw)(const void *state, std::uint64_t raw_global) = nullptr;
+    };
+
+    struct CanonicalTwoSepOccurrence
+    {
+        CanonicalTwoSepKey key{};
+        std::uint64_t block = 0;
+        std::uint32_t child_tree_node = 0;
+        std::uint32_t parent_tree_node = 0;
+        std::uint32_t child_edge_index = 0;
+        std::uint32_t parent_edge_index = 0;
+    };
+
+    // All inner separation pairs of one S skeleton, stored as one clique with sorted unique endpoints.
+    // Exceptions are pairs left out completely (mask 0), given as positions in endpoints
+    struct CanonicalTwoSepCliqueView
+    {
+        const std::uint64_t *endpoints = nullptr;
+        std::uint64_t endpoint_count = 0;
+        const spqr_topology::RawTopologyCliqueException *full_exclusions = nullptr;
+        std::uint64_t full_exclusion_count = 0;
+        std::uint64_t block = 0;
+        std::uint32_t tree_node = 0;
+    };
+
+    struct CanonicalTwoSepCliqueFactor
+    {
+        std::vector<std::uint64_t> endpoints;
+        std::vector<spqr_topology::RawTopologyCliqueException> full_exclusions;
+        std::uint64_t block = 0;
+        std::uint32_t tree_node = 0;
+    };
+
+    class CanonicalTwoSepSink
+    {
+      public:
+        virtual ~CanonicalTwoSepSink() = default;
+        virtual void push(const CanonicalTwoSepOccurrence &occurrence) = 0;
+        virtual void push_clique(const CanonicalTwoSepCliqueView &clique);
+    };
+
+    struct TwoSepInternalFactorCertificate
+    {
+        std::uint64_t s_nodes = 0;
+        std::uint64_t p_nodes = 0;
+        std::uint64_t r_nodes = 0;
+        std::uint64_t p_pair_factors = 0;
+        std::uint64_t s_clique_factors = 0;
+        std::uint64_t s_clique_endpoints = 0;
+        std::uint64_t s_clique_exception_count = 0;
+        std::uint64_t s_clique_full_exclusion_count = 0;
+    };
+
+    class TwoSepInternalFactorScratch
+    {
+      public:
+        TwoSepInternalFactorScratch() = default;
+        TwoSepInternalFactorScratch(const TwoSepInternalFactorScratch &) = delete;
+        TwoSepInternalFactorScratch &operator=(const TwoSepInternalFactorScratch &) = delete;
+        TwoSepInternalFactorScratch(TwoSepInternalFactorScratch &&) noexcept = default;
+        TwoSepInternalFactorScratch &operator=(TwoSepInternalFactorScratch &&) noexcept = default;
+
+        std::uint64_t scratch_bytes() const noexcept;
+
+      private:
+        struct ProjectedEndpoint
+        {
+            std::uint64_t raw = 0;
+            std::uint32_t local = 0;
+        };
+
+        std::vector<ProjectedEndpoint> projected_;
+        std::vector<ProjectedEndpoint> projected_scratch_;
+        std::vector<std::uint32_t> local_to_sorted_;
+        std::vector<std::uint64_t> endpoints_;
+        std::vector<spqr_topology::RawTopologyCliqueException> exclusions_;
+        std::vector<spqr_topology::RawTopologyCliqueException> exclusion_scratch_;
+
+        friend TwoSepInternalFactorCertificate
+        emit_internal_two_sep_factor(const GenericSpqrTreeView &, std::uint32_t,
+                                     const TwoSepNodeProjection &, std::uint64_t,
+                                     CanonicalTwoSepSink &, TwoSepInternalFactorScratch &);
+    };
+
+    // S gives one clique factor, P gives one pole pair, R gives nothing. Never expands a clique
+    TwoSepInternalFactorCertificate
+    emit_internal_two_sep_factor(const GenericSpqrTreeView &tree, std::uint32_t tree_node,
+                                 const TwoSepNodeProjection &projection, std::uint64_t block,
+                                 CanonicalTwoSepSink &sink, TwoSepInternalFactorScratch &scratch);
+
+    struct TwoSepBlockCertificate
+    {
+        std::uint64_t block = 0;
+        std::uint64_t tree_nodes = 0;
+        std::uint64_t expected_tree_edges = 0;
+        std::uint64_t real_incidences = 0;
+        std::uint64_t virtual_incidences = 0;
+        std::uint64_t reciprocal_pairs = 0;
+        std::uint64_t emitted_occurrences = 0;
+        std::uint64_t s_nodes = 0;
+        std::uint64_t p_nodes = 0;
+        std::uint64_t r_nodes = 0;
+        std::uint64_t p_pair_factors = 0;
+        std::uint64_t s_clique_factors = 0;
+        std::uint64_t s_clique_endpoints = 0;
+        std::uint64_t s_clique_exception_count = 0;
+        std::uint64_t s_clique_full_exclusion_count = 0;
+    };
+
+    class CanonicalTwoSepFactorView
+    {
+      public:
+        static CanonicalTwoSepFactorView bind(GenericSpqrTreeView tree, std::uint64_t block);
+
+        TwoSepBlockCertificate visit(const TwoSepNodeProjection &projection,
+                                     CanonicalTwoSepSink &sink) const;
+        TwoSepBlockCertificate visit(const TwoSepNodeProjection &projection,
+                                     CanonicalTwoSepSink &sink,
+                                     spqr_rust::TwinPoleValidationScratch &scratch) const;
+        TwoSepBlockCertificate visit(const TwoSepNodeProjection &projection,
+                                     CanonicalTwoSepSink &sink,
+                                     spqr_rust::TwinPoleValidationScratch &twin_scratch,
+                                     TwoSepInternalFactorScratch &internal_scratch) const;
+
+      private:
+        GenericSpqrTreeView tree_{};
+        std::uint64_t block_ = 0;
+    };
+
+    struct RawTwoSepUniverseCertificate
+    {
+        std::uint32_t factorizer_version = 2;
+        std::uint64_t blocks_expected = 0;
+        std::uint64_t blocks_visited = 0;
+        std::uint64_t blocks_trivial = 0;
+        std::uint64_t blocks_factorized = 0;
+        std::uint64_t tree_nodes = 0;
+        std::uint64_t expected_tree_edges = 0;
+        std::uint64_t real_incidences = 0;
+        std::uint64_t virtual_incidences = 0;
+        std::uint64_t raw_occurrences = 0;
+        std::uint64_t raw_p_pair_factor_count = 0;
+        std::uint64_t raw_global_unique = 0;
+        std::uint64_t raw_duplicate_occurrences = 0;
+        std::uint64_t invalid_occurrences = 0;
+        std::uint64_t raw_clique_factor_count = 0;
+        std::uint64_t raw_clique_endpoint_count = 0;
+        std::uint64_t raw_clique_exception_count = 0;
+        std::uint64_t raw_clique_full_exclusion_count = 0;
+        std::uint64_t reduced_clique_factor_count = 0;
+        std::uint64_t reduced_clique_endpoint_count = 0;
+        std::uint64_t reduced_clique_exception_count = 0;
+        std::uint64_t reduced_clique_full_exclusion_count = 0;
+        std::array<std::uint8_t, 32> raw_global_sha256{};
+    };
+
+    class RawTwoSepUniverse
+    {
+      public:
+        using const_iterator = std::vector<CanonicalTwoSepKey>::const_iterator;
+
+        const_iterator begin() const noexcept { return keys_.begin(); }
+        const_iterator end() const noexcept { return keys_.end(); }
+        bool empty() const noexcept { return keys_.empty(); }
+        std::size_t size() const noexcept { return keys_.size(); }
+        const CanonicalTwoSepKey &at(std::size_t index) const { return keys_.at(index); }
+        const std::vector<CanonicalTwoSepCliqueFactor> &cliques() const noexcept
+        {
+            return cliques_;
+        }
+        const RawTwoSepUniverseCertificate &certificate() const noexcept { return certificate_; }
+
+      private:
+        friend class CanonicalTwoSepVectorCollector;
+        std::vector<CanonicalTwoSepKey> keys_;
+        std::vector<CanonicalTwoSepCliqueFactor> cliques_;
+        RawTwoSepUniverseCertificate certificate_{};
+    };
+
+    class CanonicalTwoSepVectorCollector final : public CanonicalTwoSepSink
+    {
+      public:
+        void push(const CanonicalTwoSepOccurrence &occurrence) override;
+        void push_clique(const CanonicalTwoSepCliqueView &clique) override;
+        void absorb(const TwoSepBlockCertificate &certificate);
+        RawTwoSepUniverse finish(std::uint64_t expected_blocks, std::uint64_t raw_nodes);
+
+      private:
+        std::vector<CanonicalTwoSepKey> keys_;
+        std::vector<CanonicalTwoSepCliqueFactor> cliques_;
+        RawTwoSepUniverseCertificate certificate_{};
+        bool sealed_ = false;
+    };
+
+    // Finds the 2 separation pairs, grouped into factors, in a mapped partitioned index.
+
+    struct CanonicalPartitionTwoSepCertificate
+    {
+        std::uint32_t canonicalizer_version = 2;
+        std::uint64_t raw_nodes = 0;
+        std::uint64_t raw_occurrences = 0;
+        std::uint64_t raw_global_unique = 0;
+        std::uint64_t raw_duplicate_occurrences = 0;
+        std::uint64_t referenced_raw_nodes = 0;
+        std::uint64_t canonical_name_count = 0;
+        std::uint64_t aliased_raw_nodes = 0;
+        std::uint64_t canonical_name_pairs = 0;
+        std::uint64_t canonical_raw_universe_pair_count = 0;
+        std::uint64_t name_alias_collapses = 0;
+        std::uint64_t canonical_self_pairs = 0;
+        std::uint64_t raw_universe_clique_factor_count = 0;
+        std::uint64_t raw_universe_clique_endpoint_count = 0;
+        std::uint64_t raw_universe_clique_full_exclusion_count = 0;
+        std::uint64_t canonical_universe_clique_factor_count = 0;
+        std::uint64_t canonical_universe_clique_endpoint_count = 0;
+        std::uint64_t canonical_universe_clique_full_exclusion_count = 0;
+        std::uint64_t canonical_factor_pair_occurrences = 0;
+        std::uint64_t dropped_empty_universe_clique_factor_count = 0;
+        std::array<std::uint8_t, 32> canonical_name_sha256{};
+    };
+
+    struct PartitionRawTopologyOverlayCertificate
+    {
+        std::uint32_t merge_version = 0;
+        std::uint64_t raw_pair_factor_count = 0;
+        std::uint64_t reduced_pair_factor_count = 0;
+        std::uint64_t duplicate_pair_factor_count = 0;
+        std::uint64_t matched_pair_factor_count = 0;
+        std::uint64_t outside_universe_pair_factor_count = 0;
+        std::uint64_t raw_clique_factor_count = 0;
+        std::uint64_t raw_clique_endpoint_count = 0;
+        std::uint64_t raw_clique_exception_count = 0;
+        std::uint64_t raw_clique_full_exclusion_count = 0;
+        std::uint64_t reduced_clique_factor_count = 0;
+        std::uint64_t reduced_clique_endpoint_count = 0;
+        std::uint64_t reduced_clique_exception_count = 0;
+        std::uint64_t reduced_clique_full_exclusion_count = 0;
+        std::uint64_t duplicate_clique_factor_count = 0;
+        std::uint64_t duplicate_clique_endpoint_count = 0;
+        std::uint64_t duplicate_clique_exception_count = 0;
+        std::uint64_t duplicate_clique_full_exclusion_count = 0;
+        std::uint64_t preserved_clique_factor_count = 0;
+        std::uint64_t preserved_clique_endpoint_count = 0;
+        std::uint64_t preserved_clique_exception_count = 0;
+        std::uint64_t preserved_clique_full_exclusion_count = 0;
+        std::uint64_t dropped_clique_full_exclusion_count = 0;
+    };
+
+    struct CanonicalRawOrdinalSpan
+    {
+        const std::uint64_t *data = nullptr;
+        std::uint64_t size = 0;
+
+        std::uint64_t at(std::uint64_t index) const;
+    };
+
+    struct CanonicalPartitionTwoSepFullExclusion
+    {
+        NameId first = 0;
+        NameId second = 0;
+    };
+
+    struct CanonicalPartitionTwoSepClique
+    {
+        std::vector<NameId> endpoints;
+        std::vector<CanonicalPartitionTwoSepFullExclusion> full_exclusions;
+        std::uint64_t factor_id = 0;
+        std::uint64_t source_block = 0;
+        std::uint32_t source_tree_node = 0;
+    };
+
+    struct CanonicalTwoSepVisitCertificate
+    {
+        std::uint32_t visitor_version = 2;
+        std::uint64_t explicit_pair_occurrences = 0;
+        std::uint64_t clique_factor_count = 0;
+        std::uint64_t clique_pair_occurrences = 0;
+        std::uint64_t full_exclusions_skipped = 0;
+        std::uint64_t duplicate_pair_occurrences = 0;
+        std::uint64_t unique_pairs = 0;
+        std::uint64_t peak_heap_entries = 0;
+    };
+
+    class CanonicalTwoSepPairSink
+    {
+      public:
+        virtual ~CanonicalTwoSepPairSink() = default;
+        virtual void push(const CompactIdPair &pair) = 0;
+    };
+
+    class CanonicalPartitionTwoSep
+    {
+      public:
+        const CompactIdCandidates &candidates() const noexcept { return candidates_; }
+        const CanonicalPartitionTwoSepCertificate &certificate() const noexcept
+        {
+            return certificate_;
+        }
+        const PartitionRawTopologyOverlayCertificate &overlay_certificate() const noexcept
+        {
+            return overlay_certificate_;
+        }
+        const std::vector<CanonicalPartitionTopologyClique> &topology_cliques() const noexcept
+        {
+            return topology_overlay_.cliques();
+        }
+        const std::vector<CanonicalPartitionTwoSepClique> &universe_cliques() const noexcept
+        {
+            return universe_cliques_;
+        }
+        const CanonicalPartitionTopologyOverlayCertificate &
+        topology_overlay_certificate() const noexcept
+        {
+            return topology_overlay_.certificate();
+        }
+
+        CanonicalRawOrdinalSpan raw_ordinals(NameId canonical_name) const;
+        CanonicalTwoSepVisitCertificate visit_pairs(CanonicalTwoSepPairSink &sink) const;
+        CanonicalTopologyMaskMatch resolve_topology(NameId first, NameId second) const;
+
+      private:
+        friend class PartitionCanonicalTwoSepCollector;
+
+        CompactIdCandidates candidates_;
+        CanonicalPartitionTwoSepCertificate certificate_{};
+        PartitionRawTopologyOverlayCertificate overlay_certificate_{};
+        // Same order as candidates_.names. A copy in memory, not pointing into the mapped file
+        std::vector<std::uint64_t> raw_name_offsets_;
+        std::vector<std::uint64_t> raw_name_ordinals_;
+        std::vector<CanonicalPartitionTwoSepClique> universe_cliques_;
+        CanonicalPartitionTopologyOverlay topology_overlay_;
+    };
+
+    // Radix sorts the found pairs and joins them in O(n + k).
+    // Cliques (groups where every pair qualifies) are not expanded into pairs
+    class PartitionCanonicalTwoSepCollector final : public CanonicalTwoSepSink
+    {
+      public:
+        PartitionCanonicalTwoSepCollector();
+        ~PartitionCanonicalTwoSepCollector() override;
+        PartitionCanonicalTwoSepCollector(PartitionCanonicalTwoSepCollector &&) noexcept;
+        PartitionCanonicalTwoSepCollector &operator=(PartitionCanonicalTwoSepCollector &&) noexcept;
+        void push(const CanonicalTwoSepOccurrence &occurrence) override;
+        void push_clique(const CanonicalTwoSepCliqueView &clique) override;
+
+        void seal_raw(const TwoSepFactorCertificate &factors);
+
+        PartitionRawTopologyOverlayCertificate
+        merge_raw_overlay(ReducedPartitionTopologyOverlay &&overlay);
+
+        // Marks one node pair. Reloading saved `all` results never calls it
+        bool mark_raw(CanonicalTwoSepKey key, std::uint8_t topology_mask,
+                      std::uint8_t nontrivial_topology_mask);
+
+        CanonicalPartitionTwoSep
+        finish(const spqr_partition_index::MappedGlobalNodeNamesView &names);
+
+      private:
+        struct RawFactor
+        {
+            CanonicalTwoSepKey key{};
+            std::uint8_t topology_mask = TopologyTwoSep;
+            std::uint8_t nontrivial_topology_mask = TopologyTwoSep;
+            bool raw_universe_pair = true;
+        };
+
+        struct RawCliqueIndex;
+        void build_raw_clique_index();
+
+        std::vector<RawFactor> factors_;
+        std::vector<CanonicalTwoSepCliqueFactor> raw_universe_cliques_;
+        std::vector<ReducedRawTopologyClique> raw_overlay_cliques_;
+        std::unique_ptr<RawCliqueIndex> raw_clique_index_;
+        std::uint64_t raw_universe_pair_unique_ = 0;
+        TwoSepFactorCertificate factor_certificate_{};
+        PartitionRawTopologyOverlayCertificate overlay_certificate_{};
+        bool raw_sealed_ = false;
+        bool raw_overlay_merged_ = false;
+        bool finished_ = false;
+    };
+
+    // Collects only separation pairs, for isobubbles and allobubbles. `all` merges the other data itself
+    CanonicalPartitionTwoSep collect_mapped_partitioned_canonical_two_sep(
+        const spqr_partition_index::MappedPartitionViews &mapped,
+        const spqr_partition_index::MappedGlobalNodeNamesView &names, std::uint64_t raw_nodes);
 
 }

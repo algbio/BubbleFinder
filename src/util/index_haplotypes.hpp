@@ -1209,4 +1209,125 @@ namespace spqr_partition_index
         bool is_zero_digest(const Sha256Digest &digest) noexcept;
 
     }
+
+    // Reads, in place, the index section that lists which haplotypes visit each node.
+    // It is used to tell isobubbles from allobubbles.
+
+    class MappedOuterV4Index;
+
+    namespace haplotype_postings
+    {
+
+        enum class Relation : std::uint8_t
+        {
+            unknown = 0,
+            iso = 1,
+            allo = 2,
+        };
+
+        struct Header
+        {
+            Encoding encoding = Encoding::empty_implicit_zero;
+            std::uint32_t flags = 0;
+            std::uint64_t total_bytes = 0;
+            std::uint64_t preamble_size = 0;
+            std::uint64_t header_offset = 0;
+            Counts counts{};
+            std::uint64_t node_profile_ids_offset = 0;
+            std::uint64_t node_profile_ids_bytes = 0;
+            std::uint64_t cardinalities_offset = 0;
+            std::uint64_t cardinalities_bytes = 0;
+            std::uint64_t profile_words_offset = 0;
+            std::uint64_t profile_words_bytes = 0;
+            std::uint32_t grouping_policy = 0;
+            std::uint32_t eligibility_policy = 0;
+            std::uint32_t name_policy = 0;
+            std::uint32_t globhaps_version = 0;
+            std::uint32_t id_width = 0;
+            std::uint32_t cardinality_width = 0;
+            std::uint32_t word_width = 0;
+            Sha256Digest globhaps_fingerprint{};
+            std::uint32_t profile_order_policy = 0;
+            Sha256Digest globname_fingerprint{};
+        };
+
+        struct ProfileWords
+        {
+            const std::uint64_t *data = nullptr;
+            std::uint64_t size = 0;
+
+            bool empty() const noexcept { return size == 0; }
+            std::uint64_t at(std::uint64_t index) const;
+        };
+
+        // One sorted set of haplotype ids, read from the mapped file. Valid only while the file stays mapped
+        // size counts the ids, not the bits
+        struct PostingIdSpan
+        {
+            const std::uint64_t *words = nullptr;
+            std::uint64_t word_count = 0;
+            std::uint64_t path_count = 0;
+            std::uint64_t size = 0;
+
+            bool empty() const noexcept { return size == 0; }
+            std::uint64_t word_at(std::uint64_t index) const;
+            // Returns the id of the index th set bit, in increasing order. Fast code should use word_at()
+            std::uint64_t at(std::uint64_t index) const;
+        };
+
+        // Presence only, and repeated visits are not counted
+        struct ProfilePresenceView
+        {
+            PostingIdSpan present_paths;
+        };
+
+        class View
+        {
+          public:
+            View() = default;
+
+            // data must outlive the view. It may be unaligned (the inner header is aligned)
+            static View bind(const std::uint8_t *data, std::uint64_t size,
+                             std::uint64_t expected_graph_nodes);
+
+            bool valid() const noexcept { return data_ != nullptr; }
+            const Header &header() const noexcept { return header_; }
+            Encoding encoding() const noexcept { return header_.encoding; }
+            const Counts &counts() const noexcept { return header_.counts; }
+
+            bool has_globhaps() const noexcept;
+            bool has_exact_payload_fingerprints() const noexcept;
+            bool has_canonical_name_union() const noexcept;
+            bool topology_validated() const noexcept;
+
+            std::uint32_t profile_id(std::uint64_t graph_node) const;
+            std::uint32_t profile_cardinality_by_id(std::uint32_t profile_id) const;
+            std::uint32_t profile_cardinality(std::uint64_t graph_node) const;
+            ProfileWords profile_words(std::uint32_t profile_id) const;
+            ProfilePresenceView profile_presence(std::uint32_t profile_id) const;
+
+            Relation classify(std::uint64_t left, std::uint64_t right) const;
+
+            // Slow full check for tests. Never call it in the hot path
+            void validate_deep() const;
+
+            void require_receipts(const GlobalNodeNamesReceipt &names,
+                                  const GlobalHaplotypesReceipt *haplotypes) const;
+
+            void require_receipts(const GlobalNodeNamesReceipt &names,
+                                  const GlobalHaplotypesV3Receipt &haplotypes) const;
+
+          private:
+            void require_valid() const;
+
+            const std::uint8_t *data_ = nullptr;
+            Header header_{};
+            const std::uint32_t *node_profile_ids_ = nullptr;
+            const std::uint32_t *cardinalities_ = nullptr;
+            const std::uint64_t *profile_words_ = nullptr;
+        };
+
+        View bind_unique(const MappedOuterV4Index &outer);
+
+    }
 }

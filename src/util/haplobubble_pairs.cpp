@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -24,11 +26,14 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <system_error>
 #include <type_traits>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,6 +46,7 @@
 #include "io/gbz_parser.hpp"
 #include "util/safe_files.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
+#include "util/spqr_partition_strict_reload.hpp"
 
 // Builds and writes the index of bubble candidates and the haplotype paths that visit their ends,
 // as text or binary.
@@ -167,6 +173,20 @@ namespace haplobubble
         void validate_profile(const CompactEndpointProfile &endpoint,
                               std::uint64_t eligible_path_count)
         {
+            if (endpoint.presence_compact)
+            {
+                if (!endpoint.single_paths.empty() || !endpoint.multivisit_paths.empty())
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact presence profile must not materialize postings");
+                }
+                if (endpoint.presence_count > eligible_path_count)
+                {
+                    throw std::runtime_error(
+                        "haplobubble compact presence profile count exceeds path count");
+                }
+                return;
+            }
             const auto validate_list =
                 [&](const std::vector<CompactPathId> &postings, const char *kind)
             {
@@ -715,6 +735,30 @@ namespace haplobubble
         void append_compact_pairs(CompactIndex &result, const Pairs &sources, const SideAt &side_at)
         {
             result.explicit_pairs.reserve(sources.size());
+            std::uint8_t enabled_topologies = TopologySnarl | TopologyTwoSep;
+            if (result.include_superbubbles)
+                enabled_topologies |= TopologySuperbubble;
+            if (result.include_ultrabubbles)
+                enabled_topologies |= TopologyUltrabubble;
+            const auto side_display_less = [&](std::uint64_t left, std::uint64_t right)
+            {
+                const std::string &left_name =
+                    result.endpoints[static_cast<std::size_t>(left >> 1u)].name;
+                const std::string &right_name =
+                    result.endpoints[static_cast<std::size_t>(right >> 1u)].name;
+                if (left_name != right_name)
+                    return left_name < right_name;
+                return (left & 1u) < (right & 1u);
+            };
+            const auto pair_display_less =
+                [&](const CompactPairRecord &left, const CompactPairRecord &right)
+            {
+                if (side_display_less(left.first_side, right.first_side))
+                    return true;
+                if (side_display_less(right.first_side, left.first_side))
+                    return false;
+                return side_display_less(left.second_side, right.second_side);
+            };
             for (std::size_t i = 0u; i < sources.size(); ++i)
             {
                 const auto &source = sources[i];
@@ -725,9 +769,14 @@ namespace haplobubble
                     throw std::runtime_error(
                         "haplobubble compact candidate has an invalid topology");
                 }
-                result.explicit_pairs.push_back(
-                    {pack_side(first.first, first.second), pack_side(second.first, second.second),
-                     source.topology_mask, source.nontrivial_topology_mask});
+                std::uint64_t first_side = pack_side(first.first, first.second);
+                std::uint64_t second_side = pack_side(second.first, second.second);
+                if (side_display_less(second_side, first_side))
+                {
+                    std::swap(first_side, second_side);
+                }
+                result.explicit_pairs.push_back({first_side, second_side, source.topology_mask,
+                                                 source.nontrivial_topology_mask});
             }
             if (result.explicit_pairs.size() > 1u)
             {
@@ -765,6 +814,17 @@ namespace haplobubble
                         endpoint_key(result.explicit_pairs[out - 1u]) == endpoint_key(source))
                     {
                         CompactPairRecord &destination = result.explicit_pairs[out - 1u];
+                        const bool destination_active =
+                            (destination.topology_mask & enabled_topologies) != 0u;
+                        const bool source_active =
+                            (source.topology_mask & enabled_topologies) != 0u;
+                        if ((!destination_active && source_active) ||
+                            (destination_active == source_active &&
+                             pair_display_less(source, destination)))
+                        {
+                            destination.first_side = source.first_side;
+                            destination.second_side = source.second_side;
+                        }
                         destination.topology_mask = static_cast<std::uint8_t>(
                             destination.topology_mask | source.topology_mask);
                         destination.nontrivial_topology_mask = static_cast<std::uint8_t>(
@@ -2079,6 +2139,18 @@ namespace haplobubble
         if (output == nullptr)
             throw std::logic_error("null haplobubble compact output");
         validate_selection(index.selection);
+        if (!index.explicit_pair_strengths.empty())
+        {
+            throw std::runtime_error(
+                "haplobubble explicit pair strengths are TSV-only and cannot be serialized");
+        }
+        if (std::any_of(index.endpoints.begin(), index.endpoints.end(),
+                        [](const CompactEndpointProfile &endpoint)
+                        { return endpoint.presence_compact; }))
+        {
+            throw std::runtime_error(
+                "haplobubble compact presence profiles are TSV-only and cannot be serialized");
+        }
         const std::uint64_t eligible_count = eligible_path_count(index);
         validate_endpoint_table(index.endpoints);
         for (const CompactEndpointProfile &endpoint : index.endpoints)
@@ -2420,7 +2492,8 @@ namespace haplobubble
             case CompactSelection::Allo:
                 return strength == StrengthClass::Allo;
             case CompactSelection::All:
-                return true;
+                return strength == StrengthClass::Iso || strength == StrengthClass::Allo ||
+                       strength == StrengthClass::Unknown;
             }
             return false;
         }
@@ -2441,18 +2514,100 @@ namespace haplobubble
 
     }
 
-    void write_compact_tsv(std::FILE *output, const CompactIndex &index)
+    void write_compact_tsv(std::FILE *output, const CompactIndex &index, CompactSelection selection)
     {
         if (output == nullptr)
             throw std::logic_error("null haplobubble TSV output");
-        std::vector<char> output_buffer(4u * 1024u * 1024u);
+        static thread_local std::vector<char> output_buffer;
+        constexpr std::size_t output_buffer_size = 4u * 1024u * 1024u;
+        if (output_buffer.size() < output_buffer_size)
+        {
+            output_buffer.resize(output_buffer_size);
+        }
         (void)std::setvbuf(output, output_buffer.data(), _IOFBF, output_buffer.size());
-        validate_selection(index.selection);
+        validate_selection(selection);
         if (index.excluded_path_count > index.path_count)
         {
             throw std::runtime_error("haplobubble compact excluded path count is invalid");
         }
-        validate_endpoint_table(index.endpoints);
+        if (!index.explicit_pair_strengths.empty())
+        {
+            if (index.explicit_pair_strengths.size() != index.explicit_pairs.size())
+            {
+                throw std::runtime_error("haplobubble compact pair outcome table has wrong size");
+            }
+            if (!index.snarls.empty())
+            {
+                throw std::runtime_error(
+                    "haplobubble compact pair outcome TSV does not support snarl cliques");
+            }
+            for (const CompactEndpointProfile &endpoint : index.endpoints)
+            {
+                validate_name(endpoint.name, "endpoint");
+            }
+            for (const CompactPairRecord &pair : index.explicit_pairs)
+            {
+                validate_pair_record(pair, index.endpoints.size());
+            }
+            const std::uint8_t enabled = tsv_enabled_topologies(index);
+            tsv_write_literal(output, "left\tright\ttopology_class\thaplotype_class\n");
+            std::string row;
+            row.reserve(128u);
+            for (std::size_t pair_index = 0u; pair_index < index.explicit_pairs.size();
+                 ++pair_index)
+            {
+                const CompactPairRecord &pair = index.explicit_pairs[pair_index];
+                const std::uint8_t topology_source =
+                    index.include_trivial ? pair.topology_mask : pair.nontrivial_topology_mask;
+                const std::uint8_t topology = static_cast<std::uint8_t>(topology_source & enabled);
+                if (topology == 0u)
+                    continue;
+                const StrengthClass strength = index.explicit_pair_strengths[pair_index];
+                if (!tsv_keep_for_selection(selection, strength))
+                    continue;
+                const std::size_t first = static_cast<std::size_t>(pair.first_side >> 1u);
+                const std::size_t second = static_cast<std::size_t>(pair.second_side >> 1u);
+                row.clear();
+                tsv_append_field(row, index.endpoints[first].name);
+                row.push_back((pair.first_side & 1u) != 0u ? '-' : '+');
+                row.push_back('	');
+                tsv_append_field(row, index.endpoints[second].name);
+                row.push_back((pair.second_side & 1u) != 0u ? '-' : '+');
+                row.push_back('	');
+                tsv_append_topology_class(row, topology);
+                row.push_back('	');
+                row += tsv_strength_class_name(strength);
+                row.push_back('\n');
+                tsv_write_all(output, row.data(), row.size());
+            }
+            if (std::fflush(output) != 0 || std::ferror(output))
+            {
+                throw std::runtime_error("failed while finalizing haplobubble TSV output");
+            }
+            return;
+        }
+        const bool any_compact_presence_profile = std::any_of(
+            index.endpoints.begin(), index.endpoints.end(),
+            [](const CompactEndpointProfile &endpoint) { return endpoint.presence_compact; });
+        const bool compact_presence_profiles = std::all_of(
+            index.endpoints.begin(), index.endpoints.end(),
+            [](const CompactEndpointProfile &endpoint) { return endpoint.presence_compact; });
+        if (any_compact_presence_profile && !compact_presence_profiles)
+        {
+            throw std::runtime_error(
+                "haplobubble TSV cannot mix compact and materialized presence profiles");
+        }
+        if (compact_presence_profiles)
+        {
+            for (const CompactEndpointProfile &endpoint : index.endpoints)
+            {
+                validate_name(endpoint.name, "endpoint");
+            }
+        }
+        else
+        {
+            validate_endpoint_table(index.endpoints);
+        }
         const std::uint64_t eligible_count = index.path_count - index.excluded_path_count;
         for (const CompactEndpointProfile &endpoint : index.endpoints)
         {
@@ -2479,10 +2634,55 @@ namespace haplobubble
             validate_pair_record(pair, index.endpoints.size());
         }
 
+        const bool presence_profiles =
+            compact_presence_profiles ||
+            std::all_of(index.endpoints.begin(), index.endpoints.end(),
+                        [](const CompactEndpointProfile &endpoint) {
+                            return !endpoint.presence_compact && endpoint.multivisit_paths.empty();
+                        });
         std::vector<TsvProfileInfo> profiles;
-        const std::vector<std::size_t> profile_ids = tsv_profile_ids(index.endpoints, profiles);
+        std::vector<std::size_t> profile_ids;
+        std::vector<std::size_t> presence_profile_ids;
         std::unordered_map<TsvPairKey, TsvIntersectionCounts, TsvPairKeyHash> cached_intersections;
-        cached_intersections.reserve(index.endpoints.size());
+        if (presence_profiles && !compact_presence_profiles)
+        {
+            presence_profile_ids.assign(index.endpoints.size(), 0u);
+            std::unordered_map<std::uint64_t, std::vector<std::size_t>> representatives_by_hash;
+            representatives_by_hash.reserve(index.endpoints.size() / 2u + 1u);
+            std::size_t next_profile_id = 0u;
+            for (std::size_t endpoint_id = 0u; endpoint_id < index.endpoints.size(); ++endpoint_id)
+            {
+                const auto &paths = index.endpoints[endpoint_id].single_paths;
+                std::uint64_t hash = 1469598103934665603ull;
+                for (const CompactPathId path : paths)
+                {
+                    hash ^= static_cast<std::uint64_t>(path) + 0x9e3779b97f4a7c15ull;
+                    hash *= 1099511628211ull;
+                }
+                hash ^= static_cast<std::uint64_t>(paths.size());
+                auto &representatives = representatives_by_hash[hash];
+                bool found = false;
+                for (const std::size_t representative : representatives)
+                {
+                    if (index.endpoints[representative].single_paths == paths)
+                    {
+                        presence_profile_ids[endpoint_id] = presence_profile_ids[representative];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    representatives.push_back(endpoint_id);
+                    presence_profile_ids[endpoint_id] = next_profile_id++;
+                }
+            }
+        }
+        else if (!presence_profiles)
+        {
+            profile_ids = tsv_profile_ids(index.endpoints, profiles);
+            cached_intersections.reserve(index.endpoints.size());
+        }
 
         struct PairStats
         {
@@ -2498,6 +2698,47 @@ namespace haplobubble
         {
             const CompactEndpointProfile &first_profile = index.endpoints[first];
             const CompactEndpointProfile &second_profile = index.endpoints[second];
+            PairStats stats;
+            if (presence_profiles)
+            {
+                if (compact_presence_profiles)
+                {
+                    stats.h_first = static_cast<std::size_t>(first_profile.presence_count);
+                    stats.h_second = static_cast<std::size_t>(second_profile.presence_count);
+                    if (stats.h_first == 0u || stats.h_second == 0u)
+                    {
+                        stats.strength = StrengthClass::Unknown;
+                    }
+                    else if (first_profile.presence_profile_id ==
+                             second_profile.presence_profile_id)
+                    {
+                        stats.h_shared = stats.h_first;
+                        stats.strength = StrengthClass::Iso;
+                    }
+                    else
+                    {
+                        stats.strength = StrengthClass::Allo;
+                    }
+                    return stats;
+                }
+                stats.h_first = first_profile.single_paths.size();
+                stats.h_second = second_profile.single_paths.size();
+                if (stats.h_first == 0u || stats.h_second == 0u)
+                {
+                    stats.strength = StrengthClass::Unknown;
+                }
+                else if (presence_profile_ids[first] == presence_profile_ids[second])
+                {
+                    stats.h_shared = stats.h_first;
+                    stats.strength = StrengthClass::Iso;
+                }
+                else
+                {
+                    stats.strength = StrengthClass::Allo;
+                }
+                return stats;
+            }
+
             const std::size_t first_profile_id = profile_ids[first];
             const std::size_t second_profile_id = profile_ids[second];
             TsvIntersectionCounts intersections;
@@ -2541,7 +2782,6 @@ namespace haplobubble
             const std::size_t second_haplotype_count = Ub + Mb;
             const std::size_t shared_haplotype_count =
                 intersections.n11 + intersections.n12 + intersections.n21 + intersections.n22;
-            PairStats stats;
             stats.h_first = first_haplotype_count;
             stats.h_second = second_haplotype_count;
             stats.h_shared = shared_haplotype_count;
@@ -2555,7 +2795,7 @@ namespace haplobubble
         const auto count_selected =
             [&](std::size_t iso_count, std::size_t allo_count, std::size_t unknown_count)
         {
-            switch (index.selection)
+            switch (selection)
             {
             case CompactSelection::Iso:
                 return iso_count;
@@ -2597,6 +2837,47 @@ namespace haplobubble
                 append_oriented_side(row, clique.sides[i]);
             }
         };
+
+        if (index.snarls.empty())
+        {
+            const std::uint8_t enabled = tsv_enabled_topologies(index);
+            tsv_write_literal(output, "left\tright\ttopology_class\thaplotype_class\n");
+            std::string pair_row;
+            pair_row.reserve(192u);
+            for (const CompactPairRecord &pair : index.explicit_pairs)
+            {
+                const std::uint8_t topology_source =
+                    index.include_trivial ? pair.topology_mask : pair.nontrivial_topology_mask;
+                const std::uint8_t topology = static_cast<std::uint8_t>(topology_source & enabled);
+                if (topology == 0u)
+                    continue;
+                const std::size_t first = static_cast<std::size_t>(pair.first_side >> 1u);
+                const std::size_t second = static_cast<std::size_t>(pair.second_side >> 1u);
+                if (first >= index.endpoints.size() || second >= index.endpoints.size() ||
+                    first == second)
+                {
+                    throw std::runtime_error("haplobubble compact explicit pair is invalid");
+                }
+                const PairStats stats = classify_pair(first, second);
+                if (!tsv_keep_for_selection(selection, stats.strength))
+                    continue;
+                pair_row.clear();
+                append_oriented_side(pair_row, pair.first_side);
+                pair_row.push_back('\t');
+                append_oriented_side(pair_row, pair.second_side);
+                pair_row.push_back('\t');
+                tsv_append_topology_class(pair_row, topology);
+                pair_row.push_back('\t');
+                pair_row += tsv_strength_class_name(stats.strength);
+                pair_row.push_back('\n');
+                tsv_write_all(output, pair_row.data(), pair_row.size());
+            }
+            if (std::fflush(output) != 0 || std::ferror(output))
+            {
+                throw std::runtime_error("failed while finalizing haplobubble TSV output");
+            }
+            return;
+        }
 
         tsv_write_literal(output,
                           "row_type\ttopology_class\thaplotype_class\tendpoints\tleft\tright\t"
@@ -2668,7 +2949,9 @@ namespace haplobubble
         pair_row.reserve(192u);
         for (const CompactPairRecord &pair : index.explicit_pairs)
         {
-            const std::uint8_t topology = static_cast<std::uint8_t>(pair.topology_mask & enabled);
+            const std::uint8_t topology_source =
+                index.include_trivial ? pair.topology_mask : pair.nontrivial_topology_mask;
+            const std::uint8_t topology = static_cast<std::uint8_t>(topology_source & enabled);
             if (topology == 0u)
                 continue;
             const std::size_t first = static_cast<std::size_t>(pair.first_side >> 1u);
@@ -2679,11 +2962,11 @@ namespace haplobubble
                 throw std::runtime_error("haplobubble compact explicit pair is invalid");
             }
             const PairStats stats = classify_pair(first, second);
-            if (!tsv_keep_for_selection(index.selection, stats.strength))
+            if (!tsv_keep_for_selection(selection, stats.strength))
                 continue;
             pair_row.clear();
             pair_row += "pair\t";
-            tsv_append_topology_class(pair_row, pair.topology_mask);
+            tsv_append_topology_class(pair_row, topology);
             pair_row.push_back('\t');
             pair_row += tsv_strength_class_name(stats.strength);
             pair_row += "\t\t";
@@ -2711,6 +2994,11 @@ namespace haplobubble
         {
             throw std::runtime_error("failed while finalizing haplobubble TSV output");
         }
+    }
+
+    void write_compact_tsv(std::FILE *output, const CompactIndex &index)
+    {
+        write_compact_tsv(output, index, index.selection);
     }
 
     void write_compact_candidates(std::ostream &output, const CompactCandidates &candidates)
@@ -5245,6 +5533,225 @@ namespace bfcore::haplobubble
             }
         }
 
+        std::runtime_error system_error(const std::string &action,
+                                        const std::filesystem::path &path, int error)
+        {
+            return std::runtime_error(action + " '" + path.string() + "': " + std::strerror(error));
+        }
+
+        class FdOutputBuffer final : public std::streambuf
+        {
+          public:
+            explicit FdOutputBuffer(int fd) : fd_(fd)
+            {
+                setp(buffer_.data(), buffer_.data() + buffer_.size());
+            }
+
+            int error_number() const noexcept { return error_number_; }
+
+          protected:
+            int sync() override { return flush_buffer() ? 0 : -1; }
+
+            int_type overflow(int_type character) override
+            {
+                if (!flush_buffer())
+                    return traits_type::eof();
+                if (!traits_type::eq_int_type(character, traits_type::eof()))
+                {
+                    *pptr() = traits_type::to_char_type(character);
+                    pbump(1);
+                }
+                return traits_type::not_eof(character);
+            }
+
+          private:
+            bool flush_buffer()
+            {
+                const char *current = pbase();
+                std::size_t remaining = static_cast<std::size_t>(pptr() - pbase());
+                while (remaining != 0u)
+                {
+                    const ssize_t written = ::write(fd_, current, remaining);
+                    if (written > 0)
+                    {
+                        current += written;
+                        remaining -= static_cast<std::size_t>(written);
+                        continue;
+                    }
+                    if (written < 0 && errno == EINTR)
+                        continue;
+                    error_number_ = written == 0 ? EIO : errno;
+                    return false;
+                }
+                setp(buffer_.data(), buffer_.data() + buffer_.size());
+                return true;
+            }
+
+            int fd_ = -1;
+            int error_number_ = 0;
+            std::array<char, 64u * 1024u> buffer_{};
+        };
+
+        class AtomicNoReplaceOutput final
+        {
+          public:
+            explicit AtomicNoReplaceOutput(const std::filesystem::path &target)
+                : target_(target),
+                  directory_(target.parent_path().empty() ? std::string(".")
+                                                          : target.parent_path().string(),
+                             "canonical pair stream output"),
+                  target_name_(target.filename().string()),
+                  created_(create_temporary(directory_, target_name_)), fd_(created_.fd),
+                  buffer_(fd_), output_(&buffer_)
+            {
+                created_.fd = -1;
+            }
+
+            ~AtomicNoReplaceOutput()
+            {
+                if (fd_ >= 0)
+                    ::close(fd_);
+                if (!created_.name.empty())
+                {
+                    if (::unlinkat(directory_.fd(), created_.name.c_str(), 0) == 0)
+                    {
+                        ::fsync(directory_.fd());
+                    }
+                }
+            }
+
+            AtomicNoReplaceOutput(const AtomicNoReplaceOutput &) = delete;
+            AtomicNoReplaceOutput &operator=(const AtomicNoReplaceOutput &) = delete;
+
+            std::ostream &stream() { return output_; }
+
+            void finish()
+            {
+                if (finished_ || fd_ < 0)
+                {
+                    throw std::logic_error("canonical pair temporary output already finished");
+                }
+                output_.flush();
+                if (!output_)
+                {
+                    const int error = buffer_.error_number() == 0 ? EIO : buffer_.error_number();
+                    throw system_error("cannot write canonical pair temporary output", target_,
+                                       error);
+                }
+                if (::fsync(fd_) != 0)
+                {
+                    throw system_error("cannot fsync canonical pair temporary output", target_,
+                                       errno);
+                }
+                struct stat status
+                {
+                };
+                if (::fstat(fd_, &status) != 0)
+                {
+                    throw system_error("cannot inspect canonical pair temporary output", target_,
+                                       errno);
+                }
+                if (!S_ISREG(status.st_mode) || status.st_nlink != 1)
+                {
+                    throw std::runtime_error("unsafe canonical pair temporary output: " +
+                                             target_.string());
+                }
+                const int closing = fd_;
+                fd_ = -1;
+                if (::close(closing) != 0)
+                {
+                    throw system_error("cannot close canonical pair temporary output", target_,
+                                       errno);
+                }
+                finished_ = true;
+            }
+
+            void publish()
+            {
+                if (!finished_ || committed_)
+                {
+                    throw std::logic_error("canonical pair output is not ready for publication");
+                }
+                if (::linkat(directory_.fd(), created_.name.c_str(), directory_.fd(),
+                             target_name_.c_str(), 0) != 0)
+                {
+                    const int error = errno;
+                    const std::string action =
+                        error == EEXIST ? "refusing to replace existing canonical pair output"
+                                        : "cannot publish canonical pair output";
+                    throw system_error(action, target_, error);
+                }
+                target_linked_ = true;
+                if (::unlinkat(directory_.fd(), created_.name.c_str(), 0) != 0)
+                {
+                    const int error = errno;
+                    rollback_link_noexcept();
+                    throw system_error("cannot remove canonical pair temporary link", target_,
+                                       error);
+                }
+                created_.name.clear();
+                if (::fsync(directory_.fd()) != 0)
+                {
+                    const int error = errno;
+                    rollback_link_noexcept();
+                    throw system_error("cannot fsync canonical pair output directory", target_,
+                                       error);
+                }
+                target_linked_ = false;
+                committed_ = true;
+            }
+
+            void remove_published()
+            {
+                if (!committed_)
+                    return;
+                if (::unlinkat(directory_.fd(), target_name_.c_str(), 0) != 0)
+                {
+                    throw system_error("cannot roll back canonical pair output", target_, errno);
+                }
+                if (::fsync(directory_.fd()) != 0)
+                {
+                    throw system_error("cannot fsync rolled-back canonical pair output directory",
+                                       target_, errno);
+                }
+                committed_ = false;
+            }
+
+          private:
+            static secure_temp::CreatedFile
+            create_temporary(const secure_temp::PrivateDirectory &directory,
+                             const std::string &target_name)
+            {
+                if (target_name.empty() || target_name == "." || target_name == "..")
+                {
+                    throw std::invalid_argument("canonical pair output requires a file name");
+                }
+                return directory.create_temp("." + target_name + ".partial-", "");
+            }
+
+            void rollback_link_noexcept() noexcept
+            {
+                if (!target_linked_)
+                    return;
+                if (::unlinkat(directory_.fd(), target_name_.c_str(), 0) == 0)
+                {
+                    ::fsync(directory_.fd());
+                }
+                target_linked_ = false;
+            }
+
+            std::filesystem::path target_;
+            secure_temp::PrivateDirectory directory_;
+            std::string target_name_;
+            secure_temp::CreatedFile created_;
+            int fd_ = -1;
+            FdOutputBuffer buffer_;
+            std::ostream output_;
+            bool finished_ = false;
+            bool target_linked_ = false;
+            bool committed_ = false;
+        };
+
         struct Accumulator
         {
             std::set<std::string> orientations;
@@ -5273,6 +5780,95 @@ namespace bfcore::haplobubble
                 append_framed(record, orientation);
             }
             return record;
+        }
+
+        std::string semantic_record(const PairDatasetRow &row)
+        {
+            std::string record;
+            append_framed(record, row.first);
+            append_framed(record, row.second);
+            append_framed(record, native_class_name(row.semantics.native_class));
+            append_framed(record, std::to_string(row.semantics.h_first));
+            append_framed(record, std::to_string(row.semantics.h_second));
+            append_framed(record, std::to_string(row.semantics.shared));
+            append_framed(record, std::to_string(row.semantics.first_only));
+            append_framed(record, std::to_string(row.semantics.second_only));
+            append_framed(record, std::to_string(row.semantics.ambiguous));
+            append_framed(record, std::to_string(row.topology_mask));
+            append_framed(record, row.observed_trivial ? "1" : "0");
+            append_framed(record, row.observed_nontrivial ? "1" : "0");
+            if (row.orientation_count == 1u)
+            {
+                append_framed(record, row.orientation);
+            }
+            return record;
+        }
+
+        void add_one(std::uint64_t &value, const char *detail)
+        {
+            if (value == std::numeric_limits<std::uint64_t>::max())
+            {
+                throw std::overflow_error(detail);
+            }
+            ++value;
+        }
+
+        void write_csv_row(std::ostream &output, std::string_view pair_id, std::string_view first,
+                           std::string_view second, const PairSemantics &semantics,
+                           std::uint8_t topology_mask, bool observed_trivial,
+                           bool observed_nontrivial, std::string_view orientations)
+        {
+            output << csv_field(kSchema) << ',' << csv_field(pair_id) << ',' << csv_field(first)
+                   << ',' << csv_field(second) << ','
+                   << csv_field(native_class_name(semantics.native_class)) << ','
+                   << semantics.h_first << ',' << semantics.h_second << ',' << semantics.shared
+                   << ',' << semantics.first_only << ',' << semantics.second_only << ','
+                   << semantics.ambiguous << ',' << static_cast<unsigned int>(topology_mask) << ','
+                   << (observed_trivial ? 1 : 0) << ',' << (observed_nontrivial ? 1 : 0) << ','
+                   << csv_field(orientations) << '\n';
+        }
+
+        void write_summary(std::ostream &output, const CanonicalPairSummary &summary,
+                           std::string_view input_mode)
+        {
+            output << "{\"schema\":" << json_string(kSchema)
+                   << ",\"input_mode\":" << json_string(input_mode)
+                   << ",\"pair_count\":" << summary.pair_count
+                   << ",\"native_counts\":{\"Isobubble\":" << summary.iso_count
+                   << ",\"Allobubble\":" << summary.allo_count
+                   << ",\"Unknown\":" << summary.unknown_count
+                   << "},\"semantic_sha256\":" << json_string(summary.semantic_sha256)
+                   << ",\"completed\":true"
+                   << ",\"durability\":\"rename-without-fsync\""
+                   << ",\"allobubble_mapping\":null"
+                   << ",\"parasnarl_mapping\":null}\n";
+        }
+
+        void validate_stream_row(const PairDatasetRow &row, std::string_view previous_first,
+                                 std::string_view previous_second, bool have_previous)
+        {
+            if (row.first.empty() || row.second.empty() || row.first >= row.second ||
+                row.topology_mask == 0u || row.semantics.shared > row.semantics.h_first ||
+                row.semantics.shared > row.semantics.h_second ||
+                row.semantics.first_only != row.semantics.h_first - row.semantics.shared ||
+                row.semantics.second_only != row.semantics.h_second - row.semantics.shared ||
+                row.semantics.native_class !=
+                    classify_native(row.semantics.h_first, row.semantics.h_second,
+                                    row.semantics.first_only, row.semantics.second_only) ||
+                (!row.observed_trivial && !row.observed_nontrivial))
+            {
+                throw std::invalid_argument("invalid canonical pair stream row");
+            }
+            if (row.orientation_count > 1u ||
+                (row.orientation_count == 0u) != row.orientation.empty())
+            {
+                throw std::invalid_argument("invalid canonical pair stream row");
+            }
+            if (have_previous && (previous_first > row.first ||
+                                  (previous_first == row.first && previous_second >= row.second)))
+            {
+                throw std::invalid_argument("canonical pair stream rows are not strictly ordered");
+            }
         }
 
     }
@@ -5353,6 +5949,9 @@ namespace bfcore::haplobubble
         const auto pairs = canonicalize_pairs(input);
         CanonicalPairSummary summary;
         summary.pair_count = static_cast<std::uint64_t>(pairs.size());
+        summary.endpoint_profile_count = input.endpoints.size();
+        summary.pair_occurrence_count = input.occurrences.size();
+        summary.evidence_semantics = "physical_path_visits";
 
         std::string corpus;
         for (const auto &pair : pairs)
@@ -5402,16 +6001,9 @@ namespace bfcore::haplobubble
                         }
                         orientations << pair.orientations[index];
                     }
-                    output << csv_field(kSchema) << ',' << csv_field(pair.pair_id) << ','
-                           << csv_field(pair.first) << ',' << csv_field(pair.second) << ','
-                           << csv_field(native_class_name(pair.semantics.native_class)) << ','
-                           << pair.semantics.h_first << ',' << pair.semantics.h_second << ','
-                           << pair.semantics.shared << ',' << pair.semantics.first_only << ','
-                           << pair.semantics.second_only << ',' << pair.semantics.ambiguous << ','
-                           << static_cast<unsigned int>(pair.topology_mask) << ','
-                           << (pair.observed_trivial ? 1 : 0) << ','
-                           << (pair.observed_nontrivial ? 1 : 0) << ','
-                           << csv_field(orientations.str()) << '\n';
+                    write_csv_row(output, pair.pair_id, pair.first, pair.second, pair.semantics,
+                                  pair.topology_mask, pair.observed_trivial,
+                                  pair.observed_nontrivial, orientations.str());
                 }
                 output.flush();
                 if (!output)
@@ -5426,17 +6018,7 @@ namespace bfcore::haplobubble
                     throw std::runtime_error("cannot create pair summary: " +
                                              json_temporary.string());
                 }
-                output << "{\"schema\":" << json_string(kSchema)
-                       << ",\"input_mode\":" << json_string(input_mode)
-                       << ",\"pair_count\":" << summary.pair_count
-                       << ",\"native_counts\":{\"Isobubble\":" << summary.iso_count
-                       << ",\"Allobubble\":" << summary.allo_count
-                       << ",\"Unknown\":" << summary.unknown_count
-                       << "},\"semantic_sha256\":" << json_string(summary.semantic_sha256)
-                       << ",\"completed\":true"
-                       << ",\"durability\":\"rename-without-fsync\""
-                       << ",\"allobubble_mapping\":null"
-                       << ",\"parasnarl_mapping\":null}\n";
+                write_summary(output, summary, input_mode);
                 output.flush();
                 if (!output)
                 {
@@ -5457,6 +6039,118 @@ namespace bfcore::haplobubble
                 std::filesystem::remove(pairs_csv, cleanup_error);
             }
             throw;
+        }
+        return summary;
+    }
+
+    CanonicalPairSummary write_canonical_pair_stream(const std::filesystem::path &pairs_csv,
+                                                     const std::filesystem::path &summary_json,
+                                                     std::string_view input_mode,
+                                                     const PairDatasetRowStream &producer)
+    {
+        if (!producer)
+        {
+            throw std::invalid_argument("canonical pair stream requires a producer");
+        }
+        if (pairs_csv == summary_json)
+        {
+            throw std::invalid_argument("pair and summary outputs must be different paths");
+        }
+        AtomicNoReplaceOutput csv_output(pairs_csv);
+        AtomicNoReplaceOutput json_output(summary_json);
+
+        class StreamSink final : public PairDatasetRowSink
+        {
+          public:
+            explicit StreamSink(std::ostream &output) : output_(output) {}
+            void push(const PairDatasetRow &row) override
+            {
+                validate_stream_row(row, previous_first_, previous_second_, have_previous_);
+                const std::string record = semantic_record(row);
+                const std::string pair_id = sha256_hex(record);
+                semantic_.update_framed(record);
+                write_csv_row(output_, pair_id, row.first, row.second, row.semantics,
+                              row.topology_mask, row.observed_trivial, row.observed_nontrivial,
+                              row.orientation);
+                if (!output_)
+                {
+                    throw std::runtime_error("pair stream write failed");
+                }
+                add_one(summary_.pair_count, "pair stream count overflow");
+                switch (row.semantics.native_class)
+                {
+                case NativeClass::Iso:
+                    add_one(summary_.iso_count, "isobubble stream count overflow");
+                    break;
+                case NativeClass::Allo:
+                    add_one(summary_.allo_count, "allobubble stream count overflow");
+                    break;
+                case NativeClass::Unknown:
+                    add_one(summary_.unknown_count, "unknown stream count overflow");
+                    break;
+                }
+                saw_ambiguous_ = saw_ambiguous_ || row.semantics.ambiguous != 0u;
+                previous_first_.assign(row.first.data(), row.first.size());
+                previous_second_.assign(row.second.data(), row.second.size());
+                have_previous_ = true;
+            }
+            CanonicalPairSummary finish(const PairDatasetStreamCertificate &certificate)
+            {
+                if (certificate.stream_version != 1u || certificate.evidence_semantics.empty() ||
+                    certificate.pair_occurrences != summary_.pair_count ||
+                    (summary_.pair_count != 0u && certificate.endpoint_profiles < 2u) ||
+                    (certificate.evidence_semantics == logical_haplotype_presence_semantics &&
+                     saw_ambiguous_))
+                {
+                    throw std::runtime_error("canonical pair stream certificate mismatch");
+                }
+                summary_.endpoint_profile_count = certificate.endpoint_profiles;
+                summary_.pair_occurrence_count = certificate.pair_occurrences;
+                summary_.evidence_semantics = certificate.evidence_semantics;
+                summary_.semantic_sha256 = semantic_.finish_hex();
+                return summary_;
+            }
+
+          private:
+            std::ostream &output_;
+            Sha256 semantic_;
+            CanonicalPairSummary summary_{};
+            std::string previous_first_;
+            std::string previous_second_;
+            bool have_previous_ = false;
+            bool saw_ambiguous_ = false;
+        };
+
+        CanonicalPairSummary summary;
+        try
+        {
+            auto &csv = csv_output.stream();
+            csv << "schema,pair_id,first,second,native_class,h_first,h_second,"
+                   "shared,first_only,second_only,ambiguous,topology_mask,"
+                   "observed_trivial,observed_nontrivial,orientations\n";
+            StreamSink sink(csv);
+            summary = sink.finish(producer(sink));
+            csv_output.finish();
+
+            write_summary(json_output.stream(), summary, input_mode);
+            json_output.finish();
+
+            csv_output.publish();
+            json_output.publish();
+        }
+        catch (...)
+        {
+            const std::exception_ptr original = std::current_exception();
+            try
+            {
+                csv_output.remove_published();
+            }
+            catch (...)
+            {
+                std::throw_with_nested(
+                    std::runtime_error("cannot roll back canonical pair CSV after stream failure"));
+            }
+            std::rethrow_exception(original);
         }
         return summary;
     }
@@ -6315,6 +7009,193 @@ namespace bfcore::haplobubble
                    (second_reverse ? "-" : "+");
         }
 
+        std::uint64_t popcount64(std::uint64_t value) noexcept
+        {
+            std::uint64_t count = 0;
+            while (value != 0u)
+            {
+                value &= value - 1u;
+                ++count;
+            }
+            return count;
+        }
+
+        NativeClass native_class(::haplobubble::StrengthClass strength)
+        {
+            switch (strength)
+            {
+            case ::haplobubble::StrengthClass::Iso:
+                return NativeClass::Iso;
+            case ::haplobubble::StrengthClass::Allo:
+                return NativeClass::Allo;
+            case ::haplobubble::StrengthClass::Unknown:
+                return NativeClass::Unknown;
+            }
+            throw std::logic_error("invalid mapped pair export strength class");
+        }
+
+        void require_mapped_input_identity(const std::filesystem::path &requested,
+                                           const std::filesystem::path &selected)
+        {
+            std::error_code requested_error;
+            std::error_code selected_error;
+            const std::filesystem::path requested_canonical =
+                std::filesystem::canonical(requested, requested_error);
+            const std::filesystem::path selected_canonical =
+                std::filesystem::canonical(selected, selected_error);
+            if (requested_error || selected_error || requested_canonical != selected_canonical)
+            {
+                throw std::invalid_argument(
+                    "mapped pair export request input is not the selected SPQRI path");
+            }
+
+            int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+            flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+            flags |= O_NOFOLLOW;
+#endif
+            const int requested_fd = ::open(requested_canonical.c_str(), flags);
+            if (requested_fd < 0)
+            {
+                throw std::runtime_error("cannot open canonical mapped pair export request input");
+            }
+            const int selected_fd = ::open(selected_canonical.c_str(), flags);
+            if (selected_fd < 0)
+            {
+                ::close(requested_fd);
+                throw std::runtime_error("cannot open canonical selected SPQRI input");
+            }
+            struct stat requested_status
+            {
+            };
+            struct stat selected_status
+            {
+            };
+            const bool requested_ok = ::fstat(requested_fd, &requested_status) == 0;
+            const bool selected_ok = ::fstat(selected_fd, &selected_status) == 0;
+            const int requested_close = ::close(requested_fd);
+            const int selected_close = ::close(selected_fd);
+            if (!requested_ok || !selected_ok || requested_close != 0 || selected_close != 0 ||
+                !S_ISREG(requested_status.st_mode) || !S_ISREG(selected_status.st_mode) ||
+                requested_status.st_dev != selected_status.st_dev ||
+                requested_status.st_ino != selected_status.st_ino ||
+                requested_status.st_size != selected_status.st_size)
+            {
+                throw std::invalid_argument(
+                    "mapped pair export request and selected SPQRI inode identities differ");
+            }
+        }
+
+        class MappedPairExportRowSink final : public ::haplobubble::PartitionAllRowSink
+        {
+          public:
+            MappedPairExportRowSink(const std::vector<std::string> &names,
+                                    const spqr_partition_index::haplotype_postings::View &postings,
+                                    bool include_trivial, PairDatasetRowSink &output)
+                : names_(names), include_trivial_(include_trivial), output_(output)
+            {
+                const std::uint64_t profile_count = postings.counts().profile_count;
+                if (profile_count == 0u ||
+                    profile_count >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) +
+                            1u ||
+                    profile_count >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                {
+                    throw std::runtime_error(
+                        "mapped pair export haplotype postings profile count is invalid");
+                }
+                profiles_.reserve(static_cast<std::size_t>(profile_count));
+                for (std::uint64_t profile = 0u; profile != profile_count; ++profile)
+                {
+                    profiles_.push_back(
+                        postings.profile_presence(static_cast<std::uint32_t>(profile)));
+                }
+            }
+
+            void push(const ::haplobubble::PartitionAllRow &row) override
+            {
+                if (row.first >= row.second || row.second >= names_.size() ||
+                    row.first_profile == ::haplobubble::invalid_partition_profile_id ||
+                    row.second_profile == ::haplobubble::invalid_partition_profile_id ||
+                    row.first_profile >= profiles_.size() ||
+                    row.second_profile >= profiles_.size() || row.topology_mask == 0u ||
+                    (row.nontrivial_topology_mask & ~row.topology_mask) != 0u)
+                {
+                    throw std::runtime_error("invalid mapped pair export classifier row");
+                }
+
+                const std::uint8_t output_mask =
+                    include_trivial_ ? row.topology_mask : row.nontrivial_topology_mask;
+                if (output_mask == 0u)
+                    return;
+
+                const auto &first =
+                    profiles_[static_cast<std::size_t>(row.first_profile)].present_paths;
+                const auto &second =
+                    profiles_[static_cast<std::size_t>(row.second_profile)].present_paths;
+                if (first.word_count != second.word_count || first.path_count != second.path_count)
+                {
+                    throw std::runtime_error("mapped pair export profile bitmap dimensions differ");
+                }
+
+                std::uint64_t shared = 0u;
+                for (std::uint64_t word = 0u; word != first.word_count; ++word)
+                {
+                    shared += popcount64(first.word_at(word) & second.word_at(word));
+                }
+                if (shared > first.size || shared > second.size)
+                {
+                    throw std::runtime_error(
+                        "mapped pair export profile intersection is inconsistent");
+                }
+                const std::uint64_t first_only = first.size - shared;
+                const std::uint64_t second_only = second.size - shared;
+                const NativeClass derived =
+                    classify_native(first.size, second.size, first_only, second_only);
+                if (derived != native_class(row.strength))
+                {
+                    throw std::runtime_error(
+                        "mapped pair export haplotype postings classification parity mismatch");
+                }
+
+                PairSemantics semantics;
+                semantics.native_class = derived;
+                semantics.h_first = first.size;
+                semantics.h_second = second.size;
+                semantics.shared = shared;
+                semantics.first_only = first_only;
+                semantics.second_only = second_only;
+                // Presence is per haplotype. Repeat visits don't count, so ambiguous is always 0
+                semantics.ambiguous = 0u;
+
+                const std::string &first_name = names_[row.first];
+                const std::string &second_name = names_[row.second];
+                const std::string oriented = orientation(first_name, false, second_name, false);
+                output_.push({first_name, second_name, 1u, oriented, semantics, output_mask,
+                              include_trivial_ &&
+                                  (row.topology_mask &
+                                   static_cast<std::uint8_t>(~row.nontrivial_topology_mask)) != 0u,
+                              row.nontrivial_topology_mask != 0u});
+                if (emitted_ == std::numeric_limits<std::uint64_t>::max())
+                {
+                    throw std::overflow_error("mapped pair export row counter overflow");
+                }
+                ++emitted_;
+            }
+
+            std::uint64_t emitted() const noexcept { return emitted_; }
+
+          private:
+            const std::vector<std::string> &names_;
+            bool include_trivial_ = false;
+            PairDatasetRowSink &output_;
+            std::vector<spqr_partition_index::haplotype_postings::ProfilePresenceView> profiles_;
+            std::uint64_t emitted_ = 0u;
+        };
+
         template <class Endpoint, class Resolver>
         std::string endpoint_name(const Endpoint &endpoint, const Resolver &resolve)
         {
@@ -6532,6 +7413,62 @@ namespace bfcore::haplobubble
     {
         return run_if_requested(context,
                                 [&] { return from_compact(evidence, candidates, context); });
+    }
+
+    CanonicalPairSummary
+    run_mapped_partition_pair_export(const Context &context,
+                                     const spqr_partition_index::Reader &reader,
+                                     const std::string &index_path, std::uint32_t workers)
+    {
+        if (!pair_export_requested())
+        {
+            throw std::logic_error("mapped pair export route requires an active request");
+        }
+        const PairExportRequest &request = current_pair_export_request();
+        if (request.input_mode != InputMode::Spqri)
+        {
+            throw std::invalid_argument("mapped pair export route requires --input-mode spqri");
+        }
+        require_mapped_input_identity(request.input, index_path);
+
+        return run_pair_export_stream(
+            request,
+            [&](PairDatasetRowSink &output,
+                BenchmarkSidecar *sidecar) -> PairDatasetStreamCertificate
+            {
+                PairDatasetStreamCertificate stream;
+                stream.stream_version = 1u;
+                stream.evidence_semantics = std::string(logical_haplotype_presence_semantics);
+
+                const ::haplobubble::PartitionStrictMappedCertificate mapped =
+                    ::haplobubble::reload_partition_strict_mapped(
+                        reader, index_path, workers, ::haplobubble::CompactSelection::All,
+                        [&](const ::haplobubble::CanonicalPartitionTwoSep &canonical,
+                            const spqr_partition_index::haplotype_postings::View &postings)
+                        {
+                            MappedPairExportRowSink sink(canonical.candidates().names, postings,
+                                                         context.includeTrivial, output);
+                            const auto classifier = ::haplobubble::classify_partitioned_all_stream(
+                                canonical, postings, ::haplobubble::CompactSelection::All, sink);
+                            stream.endpoint_profiles = canonical.candidates().names.size();
+                            stream.pair_occurrences = sink.emitted();
+                            return classifier;
+                        });
+                if (mapped.selection != ::haplobubble::CompactSelection::All ||
+                    mapped.consumer_calls != 1u ||
+                    mapped.classifier.emitted_pairs != stream.pair_occurrences)
+                {
+                    throw std::runtime_error(
+                        "mapped pair export stream certificate reconciliation failed");
+                }
+                if (sidecar != nullptr)
+                {
+                    sidecar->counter("partition_workers_requested", mapped.requested_workers);
+                    sidecar->counter("partition_workers_effective", mapped.effective_workers);
+                    sidecar->counter("mapped_classifier_pairs", mapped.classifier.input_pairs);
+                }
+                return stream;
+            });
     }
 
     // Writes the haplotype pair export file and handles its options after the command line is parsed.
