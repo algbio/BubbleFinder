@@ -2595,7 +2595,1306 @@ namespace spqr_partition_index::spqr_view
             fail("section layout");
     }
 
-    // Reads an SPQR tree straight from a mapped file without copying it.
+}
+
+// Splits a mapped partitioned index into views, one per part, and checks the section sizes.
+namespace spqr_partition_index::split_view
+{
+    namespace
+    {
+
+        constexpr std::uint64_t kAlignment = 8;
+        constexpr std::size_t kIoChunk = 1u << 20;
+
+        [[noreturn]] void fail(std::string_view detail)
+        {
+            throw std::runtime_error(std::string("invalid DIRSPQR: ") + std::string(detail));
+        }
+
+        bool same_undirected_endpoints(std::uint32_t first_source, std::uint32_t first_target,
+                                       std::uint32_t second_source,
+                                       std::uint32_t second_target) noexcept
+        {
+            return (first_source == second_source && first_target == second_target) ||
+                   (first_source == second_target && first_target == second_source);
+        }
+
+        bool is_little_endian() noexcept
+        {
+            const std::uint16_t one = 1;
+            return *reinterpret_cast<const std::uint8_t *>(&one) == 1;
+        }
+
+        std::uint64_t checked_add(std::uint64_t left, std::uint64_t right, std::string_view what)
+        {
+            if (left > std::numeric_limits<std::uint64_t>::max() - right)
+                fail(what);
+            return left + right;
+        }
+
+        std::uint64_t checked_multiply(std::uint64_t left, std::uint64_t right,
+                                       std::string_view what)
+        {
+            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                fail(what);
+            }
+            return left * right;
+        }
+
+        std::uint64_t as_count(std::size_t value, std::string_view what)
+        {
+            if (value > static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))
+            {
+                fail(what);
+            }
+            return static_cast<std::uint64_t>(value);
+        }
+
+        std::size_t as_size(std::uint64_t value, std::string_view what)
+        {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                fail(what);
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        std::uint64_t align_up(std::uint64_t value, std::string_view what)
+        {
+            const std::uint64_t remainder = value % kAlignment;
+            return remainder == 0 ? value : checked_add(value, kAlignment - remainder, what);
+        }
+
+        bool supported_profile(GraphProfile profile) noexcept
+        {
+            return profile == GraphProfile::oriented_bidirected ||
+                   profile == GraphProfile::oriented_directed;
+        }
+
+        std::uint64_t output_offset(std::ostream &out)
+        {
+            const std::streampos position = out.tellp();
+            if (position == std::streampos(-1))
+                fail("cannot tell output position");
+            const std::streamoff offset = static_cast<std::streamoff>(position);
+            if (offset < 0)
+                fail("negative output position");
+            return static_cast<std::uint64_t>(offset);
+        }
+
+        void seek_output(std::ostream &out, std::uint64_t offset)
+        {
+            if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            {
+                fail("output offset does not fit stream");
+            }
+            out.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!out)
+                fail("cannot seek output");
+        }
+
+        void write_bytes(std::ostream &out, const void *source, std::uint64_t bytes)
+        {
+            const auto *cursor = static_cast<const char *>(source);
+            while (bytes != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(bytes, kIoChunk);
+                out.write(cursor, static_cast<std::streamsize>(chunk));
+                if (!out)
+                    fail("cannot write section");
+                cursor += static_cast<std::size_t>(chunk);
+                bytes -= chunk;
+            }
+        }
+
+        void write_zeroes(std::ostream &out, std::uint64_t bytes)
+        {
+            std::array<char, kAlignment> zeroes{};
+            while (bytes != 0)
+            {
+                const std::uint64_t chunk = std::min<std::uint64_t>(bytes, zeroes.size());
+                write_bytes(out, zeroes.data(), chunk);
+                bytes -= chunk;
+            }
+        }
+
+        std::uint64_t element_size(SplitViewArray array)
+        {
+            switch (array)
+            {
+            case SplitViewArray::vertex_degrees:
+                return sizeof(SplitVertexDegreeRecord);
+            case SplitViewArray::out_offsets:
+                return sizeof(std::uint64_t);
+            case SplitViewArray::arcs:
+                return sizeof(SplitArcRecord);
+            case SplitViewArray::components:
+                return sizeof(SplitComponentRecord);
+            case SplitViewArray::blocks:
+                return sizeof(SplitBlockRecord);
+            case SplitViewArray::block_vertices:
+                return sizeof(SplitBlockVertexRecord);
+            case SplitViewArray::block_arcs:
+                return sizeof(SplitBlockArcRecord);
+            case SplitViewArray::embedded_spqr_view:
+                return sizeof(std::uint8_t);
+            case SplitViewArray::count:
+                break;
+            }
+            fail("unknown array kind");
+        }
+
+        std::size_t element_alignment(SplitViewArray array)
+        {
+            switch (array)
+            {
+            case SplitViewArray::vertex_degrees:
+                return alignof(SplitVertexDegreeRecord);
+            case SplitViewArray::out_offsets:
+                return alignof(std::uint64_t);
+            case SplitViewArray::arcs:
+                return alignof(SplitArcRecord);
+            case SplitViewArray::components:
+                return alignof(SplitComponentRecord);
+            case SplitViewArray::blocks:
+                return alignof(SplitBlockRecord);
+            case SplitViewArray::block_vertices:
+                return alignof(SplitBlockVertexRecord);
+            case SplitViewArray::block_arcs:
+                return alignof(SplitBlockArcRecord);
+            case SplitViewArray::embedded_spqr_view:
+                return alignof(std::uint8_t);
+            case SplitViewArray::count:
+                break;
+            }
+            fail("unknown array alignment");
+        }
+
+        struct RawColumn
+        {
+            SplitViewArray array = SplitViewArray::vertex_degrees;
+            const void *data = nullptr;
+            std::uint64_t count = 0;
+        };
+
+        template <class T> RawColumn raw_column(SplitViewArray array, const std::vector<T> &values)
+        {
+            static_assert(std::is_trivially_copyable<T>::value,
+                          "DIRSPQR columns must be trivially copyable");
+            return {array, values.empty() ? nullptr : values.data(),
+                    as_count(values.size(), "column count")};
+        }
+
+        using GraphColumns = std::array<RawColumn, split_view_array_count - 1u>;
+
+        GraphColumns graph_columns(const SplitGraphData &data)
+        {
+            return {{raw_column(SplitViewArray::vertex_degrees, data.vertex_degrees),
+                     raw_column(SplitViewArray::out_offsets, data.out_offsets),
+                     raw_column(SplitViewArray::arcs, data.arcs),
+                     raw_column(SplitViewArray::components, data.components),
+                     raw_column(SplitViewArray::blocks, data.blocks),
+                     raw_column(SplitViewArray::block_vertices, data.block_vertices),
+                     raw_column(SplitViewArray::block_arcs, data.block_arcs)}};
+        }
+
+        void require_tree_binding(const SplitGraphData &graph, std::uint64_t block_index,
+                                  const spqr_view::SpqrTreeBlockData &tree)
+        {
+            if (block_index >= graph.blocks.size())
+                fail("SPQR block index");
+            const auto &block = graph.blocks[static_cast<std::size_t>(block_index)];
+            if (tree.block != block.spqr_block)
+                fail("SPQR block id binding");
+
+            const std::uint64_t block_vertices = block.vertex_end - block.vertex_begin;
+            const std::uint64_t block_arcs = block.arc_end - block.arc_begin;
+            const bool has_static_tree = !tree.node_types.empty();
+            if (!has_static_tree)
+            {
+                if (block_vertices >= 3u)
+                    fail("missing nontrivial SPQR tree");
+                return;
+            }
+            if (tree.input_edge_count != block_arcs)
+            {
+                fail("SPQR input-edge binding");
+            }
+            if (tree.mapping_offsets.size() != tree.node_types.size() + 1u ||
+                tree.skeleton_offsets.size() != tree.node_types.size() + 1u ||
+                tree.skeleton_node_counts.size() != tree.node_types.size())
+            {
+                fail("SPQR binding columns");
+            }
+            for (std::uint8_t type : tree.node_types)
+            {
+                if (type > 2u)
+                    fail("SPQR node type");
+            }
+            for (std::uint32_t mapped : tree.mappings)
+            {
+                if (mapped >= block_vertices)
+                    fail("SPQR mapping to block vertex");
+            }
+
+            for (std::size_t node = 0; node != tree.node_types.size(); ++node)
+            {
+                const std::uint64_t mapping_begin = tree.mapping_offsets[node];
+                const std::uint64_t mapping_end = tree.mapping_offsets[node + 1u];
+                if (mapping_end < mapping_begin || mapping_end > tree.mappings.size() ||
+                    mapping_end - mapping_begin != tree.skeleton_node_counts[node])
+                {
+                    fail("SPQR mapping range");
+                }
+                const std::uint64_t skeleton_begin = tree.skeleton_offsets[node];
+                const std::uint64_t skeleton_end = tree.skeleton_offsets[node + 1u];
+                if (skeleton_end < skeleton_begin || skeleton_end > tree.skeleton_edges.size())
+                {
+                    fail("SPQR skeleton range");
+                }
+                for (std::uint64_t edge_index = skeleton_begin; edge_index != skeleton_end;
+                     ++edge_index)
+                {
+                    const auto &edge = tree.skeleton_edges[static_cast<std::size_t>(edge_index)];
+                    if (edge.real_edge == spqr_view::invalid_id)
+                        continue;
+                    if (edge.real_edge >= block_arcs ||
+                        edge.source >= mapping_end - mapping_begin ||
+                        edge.target >= mapping_end - mapping_begin)
+                    {
+                        fail("SPQR real-edge binding");
+                    }
+                    const auto &directed =
+                        graph
+                            .block_arcs[static_cast<std::size_t>(block.arc_begin + edge.real_edge)];
+                    const std::uint32_t source =
+                        tree.mappings[static_cast<std::size_t>(mapping_begin + edge.source)];
+                    const std::uint32_t target =
+                        tree.mappings[static_cast<std::size_t>(mapping_begin + edge.target)];
+                    if (!same_undirected_endpoints(source, target, directed.source,
+                                                   directed.target))
+                    {
+                        fail("SPQR real-edge incidence");
+                    }
+                }
+            }
+        }
+
+        void validate_header_contract(const SplitViewHeaderDisk &header)
+        {
+            if (header.magic != magic || header.version != format_version ||
+                header.header_bytes != sizeof(SplitViewHeaderDisk))
+            {
+                fail("unsupported header");
+            }
+            if (header.semantic_version != semantic_version)
+            {
+                fail("unsupported semantic version");
+            }
+            if (!supported_profile(header.graph_profile))
+            {
+                fail("unsupported graph profile");
+            }
+            if ((header.capabilities & ~known_capabilities) != 0)
+            {
+                fail("unknown capabilities");
+            }
+        }
+
+        void validate_ref(const SplitViewArrayRefDisk &ref, SplitViewArray array,
+                          std::uint64_t total_bytes)
+        {
+            const std::uint64_t stride = element_size(array);
+            const std::size_t alignment = element_alignment(array);
+            if (ref.offset > total_bytes || ref.offset % kAlignment != 0 ||
+                ref.offset % alignment != 0 || ref.count > (total_bytes - ref.offset) / stride)
+            {
+                fail("array bounds/alignment");
+            }
+        }
+
+        void validate_physical_layout(const SplitViewHeaderDisk &header)
+        {
+            std::uint64_t cursor = align_up(sizeof(SplitViewHeaderDisk), "header layout");
+            for (std::size_t i = 0; i != split_view_array_count; ++i)
+            {
+                const auto array = static_cast<SplitViewArray>(i);
+                const auto &ref = header.arrays[i];
+                validate_ref(ref, array, header.total_bytes);
+                cursor = align_up(cursor, "array layout");
+                if (ref.offset != cursor)
+                    fail("non-canonical array placement");
+                cursor = checked_add(
+                    ref.offset, checked_multiply(ref.count, element_size(array), "array byte size"),
+                    "array end");
+            }
+            if (cursor != header.total_bytes)
+                fail("section trailing bytes");
+        }
+
+        template <class T>
+        T load_pod(const std::uint8_t *bytes, std::uint64_t size, std::uint64_t offset,
+                   std::string_view what)
+        {
+            if (offset > size || sizeof(T) > size - offset)
+                fail(what);
+            T value{};
+            std::memcpy(&value, bytes + static_cast<std::size_t>(offset), sizeof(value));
+            return value;
+        }
+
+        void validate_mapped_payload(const SplitView &view)
+        {
+            const auto &header = view.header();
+            const auto degrees = view.vertex_degrees();
+            const auto offsets = view.out_offsets();
+            const auto graph_arcs = view.arcs();
+            const auto components = view.components();
+            const auto blocks = view.blocks();
+            const auto block_vertices = view.block_vertices();
+            const auto block_arcs = view.block_arcs();
+
+            std::vector<std::uint32_t> incoming(
+                as_size(header.split_vertex_count, "split vertex count"), 0u);
+            std::vector<std::uint32_t> arc_sources(as_size(header.arc_count, "arc count"),
+                                                   invalid_id);
+            for (std::uint64_t source = 0; source != header.split_vertex_count; ++source)
+            {
+                const std::uint64_t begin = offsets.at(source);
+                const std::uint64_t end = offsets.at(source + 1u);
+                if (begin > end || end > header.arc_count ||
+                    end - begin != degrees.at(source).global_out)
+                {
+                    fail("out CSR/degrees");
+                }
+                std::uint32_t previous = 0;
+                bool has_previous = false;
+                for (std::uint64_t arc_id = begin; arc_id != end; ++arc_id)
+                {
+                    const auto &arc = graph_arcs.at(arc_id);
+                    if (arc.target >= header.split_vertex_count ||
+                        arc.raw_edge >= header.raw_edge_count ||
+                        (arc.flags & ~allowed_arc_flags) != 0 ||
+                        arc.reserved != std::array<std::uint8_t, 3>{})
+                    {
+                        fail("arc record");
+                    }
+                    if (header.graph_profile == GraphProfile::oriented_directed &&
+                        (arc.flags & reverse_complement_arc_flag) != 0)
+                    {
+                        fail("directed profile reverse arc");
+                    }
+                    if (has_previous && previous >= arc.target)
+                    {
+                        fail("duplicate/unsorted directed arc");
+                    }
+                    previous = arc.target;
+                    has_previous = true;
+                    if (incoming[arc.target] == invalid_id)
+                        fail("incoming degree overflow");
+                    ++incoming[arc.target];
+                    arc_sources[static_cast<std::size_t>(arc_id)] =
+                        static_cast<std::uint32_t>(source);
+                }
+            }
+            for (std::uint64_t vertex = 0; vertex != header.split_vertex_count; ++vertex)
+            {
+                if (incoming[static_cast<std::size_t>(vertex)] != degrees.at(vertex).global_in)
+                {
+                    fail("global incoming degree");
+                }
+            }
+
+            std::uint64_t previous_vertex = 0;
+            std::uint64_t previous_arc = 0;
+            std::uint64_t previous_block = 0;
+            for (std::uint64_t component_id = 0; component_id != components.size; ++component_id)
+            {
+                const auto &component = components.at(component_id);
+                if (component.vertex_begin != previous_vertex ||
+                    component.arc_begin != previous_arc ||
+                    component.block_begin != previous_block ||
+                    component.vertex_begin > component.vertex_end ||
+                    component.vertex_end > header.split_vertex_count ||
+                    component.arc_begin > component.arc_end ||
+                    component.arc_end > header.arc_count ||
+                    component.block_begin > component.block_end ||
+                    component.block_end > header.block_count ||
+                    (component.vertex_begin & 1u) != 0 || (component.vertex_end & 1u) != 0 ||
+                    component.arc_begin != offsets.at(component.vertex_begin) ||
+                    component.arc_end != offsets.at(component.vertex_end))
+                {
+                    fail("component ranges");
+                }
+                for (std::uint64_t arc_id = component.arc_begin; arc_id != component.arc_end;
+                     ++arc_id)
+                {
+                    const auto target = graph_arcs.at(arc_id).target;
+                    if (target < component.vertex_begin || target >= component.vertex_end)
+                    {
+                        fail("cross-component arc");
+                    }
+                }
+                previous_vertex = component.vertex_end;
+                previous_arc = component.arc_end;
+                previous_block = component.block_end;
+            }
+            if (previous_vertex != header.split_vertex_count || previous_arc != header.arc_count ||
+                previous_block != header.block_count)
+            {
+                fail("component coverage");
+            }
+
+            std::vector<std::uint8_t> seen_arcs(as_size(header.arc_count, "arc count"), 0u);
+            std::uint64_t previous_block_vertex = 0;
+            std::uint64_t previous_block_arc = 0;
+            for (std::uint64_t block_id = 0; block_id != blocks.size; ++block_id)
+            {
+                const auto &block = blocks.at(block_id);
+                if (block.component >= components.size || block.spqr_block != block_id ||
+                    block.vertex_begin != previous_block_vertex ||
+                    block.arc_begin != previous_block_arc ||
+                    block.vertex_begin >= block.vertex_end ||
+                    block.vertex_end > block_vertices.size || block.arc_begin >= block.arc_end ||
+                    block.arc_end > block_arcs.size)
+                {
+                    fail("block ranges");
+                }
+                const auto &component = components.at(block.component);
+                if (block_id < component.block_begin || block_id >= component.block_end)
+                {
+                    fail("block component binding");
+                }
+
+                const std::uint64_t vertex_count = block.vertex_end - block.vertex_begin;
+                std::vector<std::uint32_t> local_in(as_size(vertex_count, "block vertices"), 0u);
+                std::vector<std::uint32_t> local_out(as_size(vertex_count, "block vertices"), 0u);
+                std::vector<std::uint32_t> unique_vertices;
+                unique_vertices.reserve(as_size(vertex_count, "block vertices"));
+                for (std::uint64_t local = 0; local != vertex_count; ++local)
+                {
+                    const auto &vertex = block_vertices.at(block.vertex_begin + local);
+                    if (vertex.split_vertex < component.vertex_begin ||
+                        vertex.split_vertex >= component.vertex_end)
+                    {
+                        fail("block vertex component");
+                    }
+                    unique_vertices.push_back(vertex.split_vertex);
+                }
+                std::sort(unique_vertices.begin(), unique_vertices.end());
+                if (std::adjacent_find(unique_vertices.begin(), unique_vertices.end()) !=
+                    unique_vertices.end())
+                {
+                    fail("duplicate block vertex");
+                }
+                for (std::uint64_t input = block.arc_begin; input != block.arc_end; ++input)
+                {
+                    const auto &arc = block_arcs.at(input);
+                    if (arc.source >= vertex_count || arc.target >= vertex_count ||
+                        arc.arc >= header.arc_count || seen_arcs[arc.arc] != 0)
+                    {
+                        fail("block arc");
+                    }
+                    seen_arcs[arc.arc] = 1;
+                    const auto split_source =
+                        block_vertices.at(block.vertex_begin + arc.source).split_vertex;
+                    const auto split_target =
+                        block_vertices.at(block.vertex_begin + arc.target).split_vertex;
+                    if (arc_sources[arc.arc] != split_source ||
+                        graph_arcs.at(arc.arc).target != split_target)
+                    {
+                        fail("block arc endpoint binding");
+                    }
+                    if (local_out[arc.source] == invalid_id || local_in[arc.target] == invalid_id)
+                    {
+                        fail("block degree overflow");
+                    }
+                    ++local_out[arc.source];
+                    ++local_in[arc.target];
+                }
+                for (std::uint64_t local = 0; local != vertex_count; ++local)
+                {
+                    const auto &vertex = block_vertices.at(block.vertex_begin + local);
+                    if (vertex.local_in != local_in[static_cast<std::size_t>(local)] ||
+                        vertex.local_out != local_out[static_cast<std::size_t>(local)] ||
+                        (vertex.local_in == 0 && vertex.local_out == 0))
+                    {
+                        fail("block local degrees");
+                    }
+                }
+
+                const auto tree = view.spqr_view().find_block(block.spqr_block);
+                if (!tree.valid())
+                    fail("missing embedded SPQR block");
+                if (tree.empty())
+                {
+                    if (vertex_count >= 3u)
+                        fail("missing nontrivial embedded SPQR tree");
+                }
+                else
+                {
+                    if (tree.input_edge_count() != block.arc_end - block.arc_begin)
+                    {
+                        fail("embedded SPQR input-edge binding");
+                    }
+                    const auto types = tree.node_types();
+                    const auto skeleton_counts = tree.skeleton_node_counts();
+                    const auto skeleton_offsets = tree.skeleton_offsets();
+                    const auto skeleton_edges = tree.skeleton_edges();
+                    const auto mapping_offsets = tree.mapping_offsets();
+                    const auto mappings = tree.mappings();
+                    for (std::uint64_t node = 0; node != types.size; ++node)
+                    {
+                        if (types.at(node) > 2u)
+                            fail("embedded SPQR node type");
+                        const std::uint64_t mapping_begin = mapping_offsets.at(node);
+                        const std::uint64_t mapping_end = mapping_offsets.at(node + 1u);
+                        if (mapping_end - mapping_begin != skeleton_counts.at(node))
+                        {
+                            fail("embedded SPQR mapping width");
+                        }
+                        for (std::uint64_t mapping = mapping_begin; mapping != mapping_end;
+                             ++mapping)
+                        {
+                            if (mappings.at(mapping) >= vertex_count)
+                            {
+                                fail("embedded SPQR mapping");
+                            }
+                        }
+                        const std::uint64_t skeleton_begin = skeleton_offsets.at(node);
+                        const std::uint64_t skeleton_end = skeleton_offsets.at(node + 1u);
+                        for (std::uint64_t edge_id = skeleton_begin; edge_id != skeleton_end;
+                             ++edge_id)
+                        {
+                            const auto &edge = skeleton_edges.at(edge_id);
+                            if (edge.real_edge == spqr_view::invalid_id)
+                                continue;
+                            const auto &directed = block_arcs.at(block.arc_begin + edge.real_edge);
+                            const std::uint32_t source = mappings.at(mapping_begin + edge.source);
+                            const std::uint32_t target = mappings.at(mapping_begin + edge.target);
+                            if (!same_undirected_endpoints(source, target, directed.source,
+                                                           directed.target))
+                            {
+                                fail("embedded SPQR real-edge incidence");
+                            }
+                        }
+                    }
+                }
+
+                previous_block_vertex = block.vertex_end;
+                previous_block_arc = block.arc_end;
+            }
+            if (previous_block_vertex != block_vertices.size ||
+                previous_block_arc != block_arcs.size || block_arcs.size != header.arc_count)
+            {
+                fail("block coverage");
+            }
+            for (std::uint8_t seen : seen_arcs)
+            {
+                if (seen != 1u)
+                    fail("arc block ownership");
+            }
+        }
+
+    }
+
+    void validate_split_graph_data(const SplitGraphData &data)
+    {
+        if (!is_little_endian())
+            fail("requires a little-endian host");
+        if (data.shard_index == invalid_u64)
+            fail("missing shard binding");
+        if (!supported_profile(data.graph_profile))
+            fail("graph profile");
+        if (data.raw_node_count > invalid_id / 2u)
+            fail("raw node count");
+        if (data.raw_edge_count > invalid_id)
+            fail("raw edge count");
+
+        const std::uint64_t split_vertices =
+            checked_multiply(data.raw_node_count, 2u, "split vertex count");
+        const std::uint64_t arcs = as_count(data.arcs.size(), "arc count");
+        if (split_vertices > invalid_id || arcs > invalid_id)
+            fail("u32 id width");
+        if (data.vertex_degrees.size() != split_vertices ||
+            data.out_offsets.size() != split_vertices + 1u || data.out_offsets.empty() ||
+            data.out_offsets.front() != 0 || data.out_offsets.back() != arcs)
+        {
+            fail("graph column widths");
+        }
+
+        std::vector<std::uint32_t> incoming(as_size(split_vertices, "split vertices"), 0u);
+        std::vector<std::uint32_t> arc_sources(as_size(arcs, "arcs"), invalid_id);
+        for (std::uint64_t source = 0; source != split_vertices; ++source)
+        {
+            const std::uint64_t begin = data.out_offsets[static_cast<std::size_t>(source)];
+            const std::uint64_t end = data.out_offsets[static_cast<std::size_t>(source + 1u)];
+            if (begin > end || end > arcs ||
+                end - begin != data.vertex_degrees[static_cast<std::size_t>(source)].global_out)
+            {
+                fail("out CSR/degrees");
+            }
+            std::uint32_t previous = 0;
+            bool has_previous = false;
+            for (std::uint64_t arc_id = begin; arc_id != end; ++arc_id)
+            {
+                const auto &arc = data.arcs[static_cast<std::size_t>(arc_id)];
+                if (arc.target >= split_vertices || arc.raw_edge >= data.raw_edge_count ||
+                    (arc.flags & ~allowed_arc_flags) != 0 ||
+                    arc.reserved != std::array<std::uint8_t, 3>{})
+                {
+                    fail("arc record");
+                }
+                if (data.graph_profile == GraphProfile::oriented_directed &&
+                    (arc.flags & reverse_complement_arc_flag) != 0)
+                {
+                    fail("directed profile reverse arc");
+                }
+                if (has_previous && previous >= arc.target)
+                {
+                    fail("duplicate/unsorted directed arc");
+                }
+                previous = arc.target;
+                has_previous = true;
+                if (incoming[arc.target] == invalid_id)
+                    fail("incoming degree overflow");
+                ++incoming[arc.target];
+                arc_sources[static_cast<std::size_t>(arc_id)] = static_cast<std::uint32_t>(source);
+            }
+        }
+        for (std::uint64_t vertex = 0; vertex != split_vertices; ++vertex)
+        {
+            if (incoming[static_cast<std::size_t>(vertex)] !=
+                data.vertex_degrees[static_cast<std::size_t>(vertex)].global_in)
+            {
+                fail("global incoming degree");
+            }
+        }
+
+        const std::uint64_t block_count = as_count(data.blocks.size(), "block count");
+        std::uint64_t previous_vertex = 0;
+        std::uint64_t previous_arc = 0;
+        std::uint64_t previous_block = 0;
+        for (const auto &component : data.components)
+        {
+            if (component.vertex_begin != previous_vertex || component.arc_begin != previous_arc ||
+                component.block_begin != previous_block ||
+                component.vertex_begin > component.vertex_end ||
+                component.vertex_end > split_vertices || component.arc_begin > component.arc_end ||
+                component.arc_end > arcs || component.block_begin > component.block_end ||
+                component.block_end > block_count || (component.vertex_begin & 1u) != 0 ||
+                (component.vertex_end & 1u) != 0 ||
+                component.arc_begin !=
+                    data.out_offsets[static_cast<std::size_t>(component.vertex_begin)] ||
+                component.arc_end !=
+                    data.out_offsets[static_cast<std::size_t>(component.vertex_end)])
+            {
+                fail("component ranges");
+            }
+            for (std::uint64_t arc_id = component.arc_begin; arc_id != component.arc_end; ++arc_id)
+            {
+                const auto target = data.arcs[static_cast<std::size_t>(arc_id)].target;
+                if (target < component.vertex_begin || target >= component.vertex_end)
+                {
+                    fail("cross-component arc");
+                }
+            }
+            previous_vertex = component.vertex_end;
+            previous_arc = component.arc_end;
+            previous_block = component.block_end;
+        }
+        if (previous_vertex != split_vertices || previous_arc != arcs ||
+            previous_block != block_count)
+        {
+            fail("component coverage");
+        }
+
+        if (data.block_arcs.size() != arcs)
+            fail("block arc coverage width");
+        std::vector<std::uint8_t> seen_arcs(as_size(arcs, "arcs"), 0u);
+        std::uint64_t previous_block_vertex = 0;
+        std::uint64_t previous_block_arc = 0;
+        for (std::uint64_t block_id = 0; block_id != block_count; ++block_id)
+        {
+            const auto &block = data.blocks[static_cast<std::size_t>(block_id)];
+            if (block.component >= data.components.size() || block.spqr_block != block_id ||
+                block.vertex_begin != previous_block_vertex ||
+                block.arc_begin != previous_block_arc || block.vertex_begin >= block.vertex_end ||
+                block.vertex_end > data.block_vertices.size() || block.arc_begin >= block.arc_end ||
+                block.arc_end > data.block_arcs.size())
+            {
+                fail("block ranges");
+            }
+            const auto &component = data.components[block.component];
+            if (block_id < component.block_begin || block_id >= component.block_end)
+            {
+                fail("block component binding");
+            }
+            const std::uint64_t vertex_count = block.vertex_end - block.vertex_begin;
+            std::vector<std::uint32_t> local_in(as_size(vertex_count, "block vertices"), 0u);
+            std::vector<std::uint32_t> local_out(as_size(vertex_count, "block vertices"), 0u);
+            std::vector<std::uint32_t> unique_vertices;
+            unique_vertices.reserve(as_size(vertex_count, "block vertices"));
+            for (std::uint64_t local = 0; local != vertex_count; ++local)
+            {
+                const auto &vertex =
+                    data.block_vertices[static_cast<std::size_t>(block.vertex_begin + local)];
+                if (vertex.split_vertex < component.vertex_begin ||
+                    vertex.split_vertex >= component.vertex_end)
+                {
+                    fail("block vertex component");
+                }
+                unique_vertices.push_back(vertex.split_vertex);
+            }
+            std::sort(unique_vertices.begin(), unique_vertices.end());
+            if (std::adjacent_find(unique_vertices.begin(), unique_vertices.end()) !=
+                unique_vertices.end())
+            {
+                fail("duplicate block vertex");
+            }
+            for (std::uint64_t input = block.arc_begin; input != block.arc_end; ++input)
+            {
+                const auto &arc = data.block_arcs[static_cast<std::size_t>(input)];
+                if (arc.source >= vertex_count || arc.target >= vertex_count || arc.arc >= arcs ||
+                    seen_arcs[arc.arc] != 0)
+                {
+                    fail("block arc");
+                }
+                seen_arcs[arc.arc] = 1;
+                const auto split_source =
+                    data.block_vertices[static_cast<std::size_t>(block.vertex_begin + arc.source)]
+                        .split_vertex;
+                const auto split_target =
+                    data.block_vertices[static_cast<std::size_t>(block.vertex_begin + arc.target)]
+                        .split_vertex;
+                if (arc_sources[arc.arc] != split_source ||
+                    data.arcs[arc.arc].target != split_target)
+                {
+                    fail("block arc endpoint binding");
+                }
+                if (local_out[arc.source] == invalid_id || local_in[arc.target] == invalid_id)
+                {
+                    fail("block degree overflow");
+                }
+                ++local_out[arc.source];
+                ++local_in[arc.target];
+            }
+            for (std::uint64_t local = 0; local != vertex_count; ++local)
+            {
+                const auto &vertex =
+                    data.block_vertices[static_cast<std::size_t>(block.vertex_begin + local)];
+                if (vertex.local_in != local_in[static_cast<std::size_t>(local)] ||
+                    vertex.local_out != local_out[static_cast<std::size_t>(local)] ||
+                    (vertex.local_in == 0 && vertex.local_out == 0))
+                {
+                    fail("block local degrees");
+                }
+            }
+            previous_block_vertex = block.vertex_end;
+            previous_block_arc = block.arc_end;
+        }
+        if (previous_block_vertex != data.block_vertices.size() ||
+            previous_block_arc != data.block_arcs.size())
+        {
+            fail("block coverage");
+        }
+        for (std::uint8_t seen : seen_arcs)
+        {
+            if (seen != 1u)
+                fail("arc block ownership");
+        }
+    }
+
+    void validate_split_view_data(const SplitViewData &data)
+    {
+        validate_split_graph_data(data.graph);
+        if (data.spqr_blocks.size() != data.graph.blocks.size())
+        {
+            fail("SPQR block count");
+        }
+        spqr_view::SpqrViewData embedded;
+        embedded.shard_index = data.graph.shard_index;
+        embedded.shard_offset = data.graph.shard_offset;
+        embedded.shard_size = data.graph.shard_size;
+        embedded.tree_blocks = data.spqr_blocks;
+        spqr_view::validate_spqr_view_data(embedded);
+        for (std::uint64_t block = 0; block != data.spqr_blocks.size(); ++block)
+        {
+            require_tree_binding(data.graph, block,
+                                 data.spqr_blocks[static_cast<std::size_t>(block)]);
+        }
+    }
+
+    SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph)
+        : out_(&out), graph_(&graph)
+    {
+        validate_split_graph_data(graph);
+
+        const std::uint64_t section_begin = output_offset(out);
+        header_file_offset_ =
+            align_up(checked_add(section_begin, sizeof(SplitViewPreambleDisk), "header begin"),
+                     "header alignment");
+        const std::uint64_t header_offset = header_file_offset_ - section_begin;
+        if (header_offset > std::numeric_limits<std::uint32_t>::max())
+        {
+            fail("header offset");
+        }
+
+        SplitViewPreambleDisk preamble{};
+        preamble.magic = magic;
+        preamble.version = format_version;
+        preamble.header_offset = static_cast<std::uint32_t>(header_offset);
+
+        header_.magic = magic;
+        header_.version = format_version;
+        header_.header_bytes = sizeof(SplitViewHeaderDisk);
+        header_.shard_index = graph.shard_index;
+        header_.shard_offset = graph.shard_offset;
+        header_.shard_size = graph.shard_size;
+        header_.capabilities = all_superbubbles_capabilities;
+        header_.semantic_version = semantic_version;
+        header_.graph_profile = graph.graph_profile;
+        header_.raw_node_count = graph.raw_node_count;
+        header_.raw_edge_count = graph.raw_edge_count;
+        header_.split_vertex_count = graph.vertex_degrees.size();
+        header_.arc_count = graph.arcs.size();
+        header_.component_count = graph.components.size();
+        header_.block_count = graph.blocks.size();
+
+        const auto columns = graph_columns(graph);
+        std::uint64_t cursor = align_up(sizeof(SplitViewHeaderDisk), "header layout");
+        for (const auto &column : columns)
+        {
+            cursor = align_up(cursor, "column alignment");
+            header_.arrays[static_cast<std::size_t>(column.array)] = {cursor, column.count};
+            cursor = checked_add(
+                cursor, checked_multiply(column.count, element_size(column.array), "column bytes"),
+                "column end");
+        }
+        cursor = align_up(cursor, "embedded SPQRVIEW alignment");
+        header_.arrays[static_cast<std::size_t>(SplitViewArray::embedded_spqr_view)] = {cursor, 0};
+        spqr_payload_file_offset_ =
+            checked_add(header_file_offset_, cursor, "embedded SPQRVIEW offset");
+
+        write_bytes(out, &preamble, sizeof(preamble));
+        write_zeroes(out, header_offset - sizeof(preamble));
+        write_bytes(out, &header_, sizeof(header_));
+        std::uint64_t written = sizeof(SplitViewHeaderDisk);
+        for (const auto &column : columns)
+        {
+            const auto &ref = header_.arrays[static_cast<std::size_t>(column.array)];
+            if (ref.offset < written)
+                fail("column order");
+            write_zeroes(out, ref.offset - written);
+            const std::uint64_t bytes =
+                checked_multiply(column.count, element_size(column.array), "column write bytes");
+            if (bytes != 0)
+                write_bytes(out, column.data, bytes);
+            written = ref.offset + bytes;
+        }
+        if (cursor < written)
+            fail("embedded SPQRVIEW order");
+        write_zeroes(out, cursor - written);
+        if (output_offset(out) != spqr_payload_file_offset_)
+        {
+            fail("embedded SPQRVIEW placement");
+        }
+
+        spqr_writer_ = std::make_unique<spqr_view::SpqrViewStreamWriter>(
+            out, graph.shard_index, graph.shard_offset, graph.shard_size, graph.blocks.size());
+    }
+
+    SplitViewStreamWriter::~SplitViewStreamWriter() = default;
+
+    void SplitViewStreamWriter::append(const spqr_view::SpqrTreeBlockData &tree)
+    {
+        if (finished_)
+            fail("append after finish");
+        if (appended_blocks_ >= graph_->blocks.size())
+            fail("too many SPQR blocks");
+        require_tree_binding(*graph_, appended_blocks_, tree);
+        spqr_writer_->append(tree);
+        ++appended_blocks_;
+    }
+
+    void SplitViewStreamWriter::finish()
+    {
+        if (finished_)
+            fail("stream already finished");
+        if (appended_blocks_ != graph_->blocks.size())
+            fail("SPQR block count");
+        spqr_writer_->finish();
+        const std::uint64_t end = output_offset(*out_);
+        if (end < spqr_payload_file_offset_)
+            fail("embedded SPQRVIEW size");
+        auto &embedded =
+            header_.arrays[static_cast<std::size_t>(SplitViewArray::embedded_spqr_view)];
+        embedded.count = end - spqr_payload_file_offset_;
+        header_.total_bytes = end - header_file_offset_;
+        seek_output(*out_, header_file_offset_);
+        write_bytes(*out_, &header_, sizeof(header_));
+        seek_output(*out_, end);
+        finished_ = true;
+    }
+
+    std::uint64_t SplitViewStreamWriter::spqr_header_file_offset() const
+    {
+        if (spqr_writer_ == nullptr)
+            fail("SPQR writer is not bound");
+        return spqr_writer_->header_file_offset();
+    }
+
+    SplitViewHeaderDisk SplitViewStreamWriter::bound_header(std::uint64_t shard_offset,
+                                                            std::uint64_t shard_size) const
+    {
+        if (!finished_)
+            fail("bind unfinished stream");
+        SplitViewHeaderDisk bound = header_;
+        bound.shard_offset = shard_offset;
+        bound.shard_size = shard_size;
+        return bound;
+    }
+
+    spqr_view::SpqrViewHeaderDisk
+    SplitViewStreamWriter::bound_spqr_header(std::uint64_t shard_offset,
+                                             std::uint64_t shard_size) const
+    {
+        if (!finished_)
+            fail("bind unfinished stream");
+        return spqr_writer_->bound_header(shard_offset, shard_size);
+    }
+
+    void write_split_view(std::ostream &out, const SplitViewData &data)
+    {
+        validate_split_view_data(data);
+        SplitViewStreamWriter stream(out, data.graph);
+        for (const auto &tree : data.spqr_blocks)
+            stream.append(tree);
+        stream.finish();
+    }
+
+    SplitView SplitView::bind_shallow(const void *section_bytes, std::uint64_t section_size)
+    {
+        return bind_impl(section_bytes, section_size, false);
+    }
+
+    SplitView SplitView::bind_full_validate(const void *section_bytes, std::uint64_t section_size)
+    {
+        return bind_impl(section_bytes, section_size, true);
+    }
+
+    SplitView SplitView::bind_for_all_superbubbles(const void *section_bytes,
+                                                   std::uint64_t section_size,
+                                                   GraphProfile expected_profile,
+                                                   bool full_validate)
+    {
+        SplitView result = bind_impl(section_bytes, section_size, full_validate);
+        result.require_all_superbubbles(expected_profile);
+        return result;
+    }
+
+    SplitView SplitView::bind_impl(const void *section_bytes, std::uint64_t section_size,
+                                   bool full_validate)
+    {
+        if (!is_little_endian())
+            fail("requires a little-endian host");
+        if (section_bytes == nullptr)
+            fail("missing mapped bytes");
+        if (section_size < sizeof(SplitViewPreambleDisk))
+            fail("truncated preamble");
+        const auto *base = static_cast<const std::uint8_t *>(section_bytes);
+        const auto preamble =
+            load_pod<SplitViewPreambleDisk>(base, section_size, 0, "truncated preamble");
+        if (preamble.magic != magic || preamble.version != format_version)
+        {
+            fail("unsupported preamble");
+        }
+        if (preamble.header_offset < sizeof(SplitViewPreambleDisk) ||
+            preamble.header_offset > section_size ||
+            sizeof(SplitViewHeaderDisk) > section_size - preamble.header_offset)
+        {
+            fail("truncated header");
+        }
+        const auto *header_bytes = base + preamble.header_offset;
+        if (reinterpret_cast<std::uintptr_t>(header_bytes) % alignof(SplitViewHeaderDisk) != 0)
+        {
+            fail("unaligned header");
+        }
+        const auto *header = reinterpret_cast<const SplitViewHeaderDisk *>(header_bytes);
+        validate_header_contract(*header);
+        if (header->total_bytes < sizeof(SplitViewHeaderDisk) ||
+            header->total_bytes != section_size - preamble.header_offset)
+        {
+            fail("total size");
+        }
+        validate_physical_layout(*header);
+
+        const std::uint64_t expected_split =
+            checked_multiply(header->raw_node_count, 2u, "split vertex count");
+        if (expected_split != header->split_vertex_count ||
+            header->split_vertex_count > invalid_id || header->raw_edge_count > invalid_id ||
+            header->arc_count > invalid_id ||
+            header->arrays[static_cast<std::size_t>(SplitViewArray::vertex_degrees)].count !=
+                header->split_vertex_count ||
+            header->arrays[static_cast<std::size_t>(SplitViewArray::out_offsets)].count !=
+                header->split_vertex_count + 1u ||
+            header->arrays[static_cast<std::size_t>(SplitViewArray::arcs)].count !=
+                header->arc_count ||
+            header->arrays[static_cast<std::size_t>(SplitViewArray::components)].count !=
+                header->component_count ||
+            header->arrays[static_cast<std::size_t>(SplitViewArray::blocks)].count !=
+                header->block_count ||
+            header->arrays[static_cast<std::size_t>(SplitViewArray::block_arcs)].count !=
+                header->arc_count)
+        {
+            fail("header/column counts");
+        }
+        const auto &embedded_ref =
+            header->arrays[static_cast<std::size_t>(SplitViewArray::embedded_spqr_view)];
+        if (embedded_ref.count < sizeof(spqr_view::SpqrViewPreambleDisk))
+        {
+            fail("missing embedded SPQRVIEW");
+        }
+        spqr_view::SpqrView embedded =
+            full_validate ? spqr_view::SpqrView::bind_full_validate(
+                                header_bytes + embedded_ref.offset, embedded_ref.count)
+                          : spqr_view::SpqrView::bind_shallow(header_bytes + embedded_ref.offset,
+                                                              embedded_ref.count);
+        const auto &embedded_header = embedded.header();
+        if (embedded_header.version != spqr_view::current_format_version ||
+            embedded_header.shard_index != header->shard_index ||
+            embedded_header.shard_offset != header->shard_offset ||
+            embedded_header.shard_size != header->shard_size ||
+            embedded_header.tree_block_count != header->block_count ||
+            embedded_header.flags != spqr_view::has_static_tree_flag)
+        {
+            fail("embedded SPQRVIEW binding/version");
+        }
+
+        const auto *block_records = reinterpret_cast<const SplitBlockRecord *>(
+            header_bytes + header->arrays[static_cast<std::size_t>(SplitViewArray::blocks)].offset);
+        for (std::uint64_t block = 0; block != header->block_count; ++block)
+        {
+            const auto &record = block_records[static_cast<std::size_t>(block)];
+            const auto tree = embedded.block(block);
+            if (record.spqr_block != block || tree.block() != record.spqr_block)
+            {
+                fail("embedded SPQRVIEW catalogue binding");
+            }
+        }
+
+        SplitView result;
+        result.header_bytes_ = header_bytes;
+        result.header_ = header;
+        result.spqr_ = embedded;
+        if (full_validate)
+            validate_mapped_payload(result);
+        return result;
+    }
+
+    const SplitViewHeaderDisk &SplitView::header() const
+    {
+        if (header_ == nullptr)
+            fail("view is not bound");
+        return *header_;
+    }
+
+    MappedColumn<SplitVertexDegreeRecord> SplitView::vertex_degrees() const
+    {
+        return column<SplitVertexDegreeRecord>(SplitViewArray::vertex_degrees);
+    }
+
+    MappedColumn<std::uint64_t> SplitView::out_offsets() const
+    {
+        return column<std::uint64_t>(SplitViewArray::out_offsets);
+    }
+
+    MappedColumn<SplitArcRecord> SplitView::arcs() const
+    {
+        return column<SplitArcRecord>(SplitViewArray::arcs);
+    }
+
+    MappedColumn<SplitComponentRecord> SplitView::components() const
+    {
+        return column<SplitComponentRecord>(SplitViewArray::components);
+    }
+
+    MappedColumn<SplitBlockRecord> SplitView::blocks() const
+    {
+        return column<SplitBlockRecord>(SplitViewArray::blocks);
+    }
+
+    MappedColumn<SplitBlockVertexRecord> SplitView::block_vertices() const
+    {
+        return column<SplitBlockVertexRecord>(SplitViewArray::block_vertices);
+    }
+
+    MappedColumn<SplitBlockArcRecord> SplitView::block_arcs() const
+    {
+        return column<SplitBlockArcRecord>(SplitViewArray::block_arcs);
+    }
+
+    RawProjection SplitView::projection(std::uint32_t split_vertex) const
+    {
+        if (split_vertex >= header().split_vertex_count)
+        {
+            throw std::out_of_range("DIRSPQR split projection");
+        }
+        return project_split_vertex(split_vertex);
+    }
+
+    MappedColumn<SplitArcRecord> SplitView::outgoing(std::uint32_t split_vertex) const
+    {
+        if (split_vertex >= header().split_vertex_count)
+        {
+            throw std::out_of_range("DIRSPQR outgoing vertex");
+        }
+        const auto offsets = out_offsets();
+        return arcs().subspan(offsets.at(split_vertex), offsets.at(split_vertex + 1u));
+    }
+
+    std::uint32_t SplitView::arc_source(std::uint32_t arc) const
+    {
+        if (arc >= header().arc_count)
+            throw std::out_of_range("DIRSPQR arc source");
+        const auto offsets = out_offsets();
+        const auto *found = std::upper_bound(offsets.data, offsets.data + offsets.size,
+                                             static_cast<std::uint64_t>(arc));
+        if (found == offsets.data || found == offsets.data + offsets.size)
+        {
+            fail("arc source lookup");
+        }
+        return static_cast<std::uint32_t>((found - offsets.data) - 1);
+    }
+
+    SplitBlockView SplitView::block(std::uint64_t index) const
+    {
+        blocks().at(index);
+        return {this, index};
+    }
+
+    const spqr_view::SpqrView &SplitView::spqr_view() const
+    {
+        if (!valid() || !spqr_.valid())
+            fail("embedded SPQRVIEW is not bound");
+        return spqr_;
+    }
+
+    void SplitView::require_all_superbubbles(GraphProfile expected_profile) const
+    {
+        const auto &checked = header();
+        if (!supported_profile(expected_profile) || checked.graph_profile != expected_profile)
+        {
+            fail("all route graph profile mismatch");
+        }
+        if ((checked.capabilities & all_superbubbles_capabilities) != all_superbubbles_capabilities)
+        {
+            fail("missing all-superbubbles capability");
+        }
+        if (spqr_view().header().version != spqr_view::current_format_version)
+        {
+            fail("all route requires embedded SPQRVIEW v2");
+        }
+    }
+
+    const SplitBlockRecord &SplitBlockView::record() const
+    {
+        if (owner_ == nullptr)
+            fail("block view is not bound");
+        return owner_->blocks().at(index_);
+    }
+
+    MappedColumn<SplitBlockVertexRecord> SplitBlockView::vertices() const
+    {
+        const auto &checked = record();
+        return owner_->block_vertices().subspan(checked.vertex_begin, checked.vertex_end);
+    }
+
+    MappedColumn<SplitBlockArcRecord> SplitBlockView::arcs() const
+    {
+        const auto &checked = record();
+        return owner_->block_arcs().subspan(checked.arc_begin, checked.arc_end);
+    }
+
+    spqr_view::SpqrBlockView SplitBlockView::spqr_block() const
+    {
+        const auto &checked = record();
+        const auto result = owner_->spqr_view().find_block(checked.spqr_block);
+        if (!result.valid())
+            fail("embedded SPQR block is missing");
+        return result;
+    }
+
+    const MappedOuterV4Index::MappedSection *find_dir_spqr_section(const MappedOuterV4Index &index,
+                                                                   std::uint64_t shard_index)
+    {
+        return index.find_section_for_shard(
+            dir_spqr_section_type, shard_index,
+            [](const MappedOuterV4Index::MappedSection &section,
+               MappedOuterV4Index::ByteSpan payload, std::uint64_t &section_shard)
+            {
+                (void)section;
+                const SplitView view = SplitView::bind_shallow(payload.data, payload.size);
+                section_shard = view.header().shard_index;
+                return true;
+            });
+    }
+
+    SplitView bind_dir_spqr_for_shard(const MappedOuterV4Index &index, std::uint64_t shard_index,
+                                      GraphProfile expected_profile, bool full_validate)
+    {
+        const auto &shard = index.shard(shard_index);
+        const MappedOuterV4Index::MappedSection *section =
+            find_dir_spqr_section(index, shard_index);
+        if (section == nullptr)
+            fail("missing DIRSPQR section for shard");
+        const auto payload = index.section_payload(*section);
+        SplitView view = SplitView::bind_for_all_superbubbles(payload.data, payload.size,
+                                                              expected_profile, full_validate);
+        const auto &header = view.header();
+        const auto &descriptor = shard.descriptor;
+        if (header.shard_index != shard_index || header.shard_offset != descriptor.offset ||
+            header.shard_size != descriptor.size ||
+            header.raw_node_count != descriptor.counts.nodes ||
+            header.raw_edge_count != descriptor.counts.edges)
+        {
+            fail("outer shard binding/count mismatch");
+        }
+        return view;
+    }
+
+    SplitView bind_dir_spqr_for_shard(const MappedOuterV4Index &index, std::uint64_t shard_index,
+                                      const topology_view::MappedTopologyView &topology,
+                                      GraphProfile expected_profile, bool full_validate)
+    {
+        if (!topology.valid())
+            fail("TOPOLOGY binding is missing");
+        SplitView view =
+            bind_dir_spqr_for_shard(index, shard_index, expected_profile, full_validate);
+        const auto &shard = index.shard(shard_index).descriptor;
+        const auto &topology_shard = topology.shard();
+        const auto &topology_header = topology.header();
+        const auto &header = view.header();
+        if (topology_header.shard_index != shard_index ||
+            topology_header.shard_offset != shard.offset ||
+            topology_header.shard_size != shard.size || topology_shard.offset != shard.offset ||
+            topology_shard.size != shard.size ||
+            topology_shard.counts.nodes != shard.counts.nodes ||
+            topology_shard.counts.edges != shard.counts.edges ||
+            header.raw_node_count != topology_header.node_count ||
+            header.raw_edge_count != topology_header.edge_count)
+        {
+            fail("TOPOLOGY shard projection/count mismatch");
+        }
+        return view;
+    }
+
+}
+
+// Reads an SPQR tree straight from a mapped file without copying it.
+namespace spqr_partition_index::spqr_view
+{
     namespace
     {
 
