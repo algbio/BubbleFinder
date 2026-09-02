@@ -314,4 +314,258 @@ namespace haplobubble::spqr_topology
                           const SpqrTraversalPlan &plan, SnarlWorkspace &workspace,
                           RawTopologySink &sink);
 
+    // SPQR ultrabubble kernel (arXiv 2604.08071, Sections 6.2 and 6.3)
+
+    // topology_node ids are local to one part of the index, and the other node ids are global
+    // Sign 0 means plus, 1 means minus
+    struct SignedRawUltrabubbleEvent
+    {
+        std::uint32_t first_topology_node = 0;
+        std::uint32_t second_topology_node = 0;
+        std::uint64_t first_raw_ordinal = 0;
+        std::uint64_t second_raw_ordinal = 0;
+        std::uint8_t first_sign = 0;
+        std::uint8_t second_sign = 0;
+        std::uint8_t topology_mask = 0;
+        std::uint8_t nontrivial_topology_mask = 0;
+    };
+
+    class SignedRawUltrabubbleSink
+    {
+      public:
+        virtual ~SignedRawUltrabubbleSink() = default;
+        virtual void push(const SignedRawUltrabubbleEvent &event) = 0;
+    };
+
+    class UltrabubblePolicy;
+
+    // Reusable state for one worker. It does not depend on the runner's State, so
+    // the Snarl and Ultrabubble policies can share one traversal.
+    class UltrabubbleBlockWorkspace final
+    {
+      public:
+        UltrabubbleBlockWorkspace();
+        ~UltrabubbleBlockWorkspace();
+
+        UltrabubbleBlockWorkspace(const UltrabubbleBlockWorkspace &) = delete;
+        UltrabubbleBlockWorkspace &operator=(const UltrabubbleBlockWorkspace &) = delete;
+        UltrabubbleBlockWorkspace(UltrabubbleBlockWorkspace &&) noexcept;
+        UltrabubbleBlockWorkspace &operator=(UltrabubbleBlockWorkspace &&) noexcept;
+
+        // Clears the contents but keeps the memory when it can
+        void clear() noexcept;
+        std::uint64_t scratch_bytes() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend class UltrabubblePolicy;
+        friend SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
+            const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            const SpqrTraversalPlan &, UltrabubbleBlockWorkspace &, RawTopologySink &,
+            SignedRawUltrabubbleSink *);
+        friend SpqrTopologyCertificate run_non_tree_ultrabubble_kernel(
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            UltrabubbleBlockWorkspace &, RawTopologySink &, SignedRawUltrabubbleSink *);
+    };
+
+    class UltrabubblePolicy final
+    {
+      public:
+        using BorrowedSpqrTree = spqr_partition_index::spqr_view::BorrowedSpqrTree;
+        using MappedTopologyView = spqr_partition_index::topology_view::MappedTopologyView;
+        using TopologyBlockRecord = spqr_partition_index::topology_view::TopologyBlockRecord;
+
+        UltrabubblePolicy(const MappedTopologyView &topology, const TopologyBlockRecord &block,
+                          UltrabubbleBlockWorkspace &workspace,
+                          SignedRawUltrabubbleSink *signed_sink = nullptr) noexcept;
+
+        // Called once before the traversal, and it sets up block signs and degrees and emits nothing
+        void prepare_block(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan);
+
+        // Called directly by RawCombinedPolicy
+        void postorder(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                       std::uint32_t node, RawTopologySink &sink);
+        void begin_reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                          std::uint32_t root, RawTopologySink &sink);
+        void reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                    std::uint32_t parent, std::uint32_t child, RawTopologySink &sink);
+        void finish(RawTopologySink &sink);
+
+        // Hooks called by the tree walker. All ultrabubble state lives in UltrabubbleBlockWorkspace
+        template <class RunnerState>
+        void postorder(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                       std::uint32_t node, SpqrRerootWorkspace<RunnerState> &,
+                       RawTopologySink &sink)
+        {
+            postorder(tree, plan, node, sink);
+        }
+
+        template <class RunnerState>
+        void begin_reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                          std::uint32_t root, SpqrRerootWorkspace<RunnerState> &,
+                          RawTopologySink &sink)
+        {
+            begin_reroot(tree, plan, root, sink);
+        }
+
+        template <class RunnerState>
+        void reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                    std::uint32_t parent, std::uint32_t child, SpqrRerootWorkspace<RunnerState> &,
+                    RawTopologySink &sink)
+        {
+            reroot(tree, plan, parent, child, sink);
+        }
+
+      private:
+        const MappedTopologyView *topology_ = nullptr;
+        TopologyBlockRecord block_{};
+        UltrabubbleBlockWorkspace *workspace_ = nullptr;
+        SignedRawUltrabubbleSink *signed_sink_ = nullptr;
+        const BorrowedSpqrTree *tree_ = nullptr;
+        const SpqrTraversalPlan *plan_ = nullptr;
+        bool prepared_ = false;
+        bool pre_spqr_emitted_ = false;
+        bool traversal_complete_ = false;
+        bool finished_ = false;
+    };
+
+    SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
+        const spqr_partition_index::topology_view::MappedTopologyView &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        const SpqrTraversalPlan &plan, UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
+        SignedRawUltrabubbleSink *signed_sink = nullptr);
+
+    // Block with no SPQR tree (Algorithm 4). Emit trivial and whole block candidates once
+    SpqrTopologyCertificate run_non_tree_ultrabubble_kernel(
+        const spqr_partition_index::topology_view::MappedTopologyView &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
+        SignedRawUltrabubbleSink *signed_sink = nullptr);
+
+    // Finds strong superbubbles on the saved doubled graph
+
+    inline constexpr std::uint32_t superbubble_kernel_certificate_version = 2u;
+    inline constexpr std::uint32_t superbubble_performance_certificate_version = 2u;
+
+    enum class DirectedRawSuperbubbleOrigin : std::uint8_t
+    {
+        mini = 0,
+        spqr = 1,
+        whole_block = 2
+    };
+
+    // A directed bubble, saved before its entry, exit and orientation are dropped
+    // Plain ids are local to a part, global ids cover the whole graph, reverse marks the split side
+    struct DirectedRawSuperbubbleEvent
+    {
+        std::uint64_t source_raw_ordinal = 0;
+        std::uint64_t target_raw_ordinal = 0;
+        std::uint64_t source_global_raw_ordinal = 0;
+        std::uint64_t target_global_raw_ordinal = 0;
+        bool source_reverse = false;
+        bool target_reverse = false;
+        bool nontrivial = false;
+        DirectedRawSuperbubbleOrigin origin = DirectedRawSuperbubbleOrigin::mini;
+    };
+
+    class DirectedRawSuperbubbleSink
+    {
+      public:
+        virtual ~DirectedRawSuperbubbleSink() = default;
+        virtual void push(const DirectedRawSuperbubbleEvent &event) = 0;
+    };
+
+    // Work counters (records seen or kept). No timing, no progress output
+    struct SuperbubblePerformanceCertificate
+    {
+        std::uint32_t certificate_version = superbubble_performance_certificate_version;
+        std::uint32_t reserved = 0;
+        std::uint64_t component_csr_vertex_visits = 0;
+        std::uint64_t component_csr_arc_visits = 0;
+        std::uint64_t source_table_build_count = 0;
+        std::uint64_t source_table_replay_count = 0;
+        std::uint64_t validated_blocks = 0;
+        std::uint64_t block_vertex_validation_visits = 0;
+        std::uint64_t block_arc_validation_visits = 0;
+        std::uint64_t contracted_csr_materialization_count = 0;
+        std::uint64_t contracted_csr_reuse_count = 0;
+        std::uint64_t feedback_cyclic_skeleton_count = 0;
+        std::uint64_t feedback_csr_materialization_count = 0;
+        std::uint64_t feedback_csr_reuse_count = 0;
+        std::uint64_t peak_component_source_records = 0;
+        std::uint64_t retained_component_source_records = 0;
+    };
+
+    // Counters for one directed SPQR component
+    struct SuperbubbleKernelCertificate
+    {
+        std::uint32_t certificate_version = superbubble_kernel_certificate_version;
+        std::uint32_t reserved = 0;
+        std::uint64_t component_id = 0;
+        SpqrTopologyCertificate traversal{};
+        std::uint64_t blocks = 0;
+        std::uint64_t postorder_sweeps = 0;
+        std::uint64_t preorder_sweeps = 0;
+        std::uint64_t mini_candidates = 0;
+        std::uint64_t mini_pairs = 0;
+        std::uint64_t spqr_candidates = 0;
+        std::uint64_t spqr_pairs = 0;
+        std::uint64_t whole_block_candidates = 0;
+        std::uint64_t whole_block_pairs = 0;
+        std::uint64_t rejected_entry_exit = 0;
+        std::uint64_t self_collapsed = 0;
+        SuperbubblePerformanceCertificate performance{};
+    };
+
+    // One per worker, reused across components. It does not keep the graph data or the output
+    class SuperbubbleWorkspace
+    {
+      public:
+        SuperbubbleWorkspace();
+        ~SuperbubbleWorkspace();
+
+        SuperbubbleWorkspace(const SuperbubbleWorkspace &) = delete;
+        SuperbubbleWorkspace &operator=(const SuperbubbleWorkspace &) = delete;
+        SuperbubbleWorkspace(SuperbubbleWorkspace &&) noexcept;
+        SuperbubbleWorkspace &operator=(SuperbubbleWorkspace &&) noexcept;
+
+        void reserve_split_vertices(std::size_t count);
+        std::size_t scratch_bytes() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend SuperbubbleKernelCertificate run_split_superbubble_component(
+            const spqr_partition_index::split_view::SplitView &,
+            const spqr_partition_index::split_view::SplitComponentRecord &,
+            const spqr_partition_index::topology_view::MappedTopologyView &, std::uint64_t,
+            SuperbubbleWorkspace &, RawTopologySink &, DirectedRawSuperbubbleSink *);
+        friend SuperbubbleKernelCertificate run_owned_split_superbubble_component(
+            const spqr_partition_index::split_view::ValidatedSplitViewData &,
+            const spqr_partition_index::topology_view::MappedTopologyView &, std::uint64_t,
+            SuperbubbleWorkspace &, DirectedRawSuperbubbleSink &);
+    };
+
+    // First the small arcs, then each block in order with its SPQR passes, then the whole block check
+    SuperbubbleKernelCertificate run_split_superbubble_component(
+        const spqr_partition_index::split_view::SplitView &split,
+        const spqr_partition_index::split_view::SplitComponentRecord &component,
+        const spqr_partition_index::topology_view::MappedTopologyView &raw_projection,
+        std::uint64_t component_id, SuperbubbleWorkspace &workspace, RawTopologySink &sink,
+        DirectedRawSuperbubbleSink *directed_sink = nullptr);
+
+    // Same search for a component the caller already holds in memory. Only directed events are used
+    SuperbubbleKernelCertificate run_owned_split_superbubble_component(
+        const spqr_partition_index::split_view::ValidatedSplitViewData &split,
+        const spqr_partition_index::topology_view::MappedTopologyView &raw_projection,
+        std::uint64_t component_id, SuperbubbleWorkspace &workspace,
+        DirectedRawSuperbubbleSink &directed_sink);
+
 }
