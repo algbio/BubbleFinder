@@ -377,7 +377,8 @@ static void usage(const char *prog, int exitCode)
         { "spqr-tree",
           "Compute and output the SPQR tree of the input graph" },
         { "spqri-create",
-          "Build an explicit BFSQRI v34 index with source identity, live progress, and external durable publication" },
+          "Build a partitioned outer-v4 index with source identity and durable publication; "
+          "DIRSPQR is included by default and adds construction time and file size" },
         { "spqri-load-benchmark",
           "Measure only native IndexedSpqrTree::load_binary and certify the loaded index outside the timed window" },
         { "ready-state-benchmark",
@@ -405,6 +406,9 @@ static void usage(const char *prog, int exitCode)
         { "--source-sha256", "<sha256>", "Expected source identity for spqri-create" },
         { "--spqri-macro-cache", "<on|off>",
           "Write the optional .spqri macro-tree/core-SPQR cache section (default: off)" },
+        { "--no-directed-spqr-view", nullptr,
+          "Omit the persistent DIRSPQR view to reduce creation cost/size; "
+          "the resulting index fails closed for the all command" },
 
         { "--gfa", nullptr,          "Force GFA input (bidirected)" },
         { "--gfa-directed", nullptr, "Force GFA input interpreted as directed graph" },
@@ -439,7 +443,7 @@ static void usage(const char *prog, int exitCode)
         { "--spqr-haplotypes", nullptr,
           "Include/load GBZ haplotype path metadata and steps in .spqri when available" },
         { "--force-partitioned-spqri", nullptr,
-          "Opt in to component-partitioned .spqri construction for a GFA" },
+          "Opt in to component-partitioned .spqri construction for a GFA or native GBZ" },
         { "--partitioned-spqri-workers", "<count>",
           "Maximum components built concurrently in forced partitioned mode (default: min(8, threads))" },
 
@@ -954,6 +958,11 @@ void readArgs(int argc, char **argv)
             }
             C.includeTrivial = true;
         }
+        else if (s == "--include-superbubbles" ||
+                 s == "--include-ultrabubbles")
+        {
+            // Accepted but ignored. The all command always computes every bubble type
+        }
         else if (s == "--compact-output-chains")
         {
             C.compactOutputChains = true;
@@ -1026,6 +1035,10 @@ void readArgs(int argc, char **argv)
                 std::cerr << "Error: --spqri-macro-cache expects on or off, got '" << v << "'.\n";
                 std::exit(1);
             }
+        }
+        else if (s == "--no-directed-spqr-view")
+        {
+            C.buildDirectedSpqrView = false;
         }
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
         else if (s == "--backend")
@@ -8316,8 +8329,10 @@ namespace solver
                     if (twinIt == firstVirtualSkeletonEdgeById.end()) {
                         firstVirtualSkeletonEdgeById.emplace(veIdx, globalSkelEdge);
                     } else {
-                        se.twin_edge_idx = twinIt->second;
-                        flat.skeletonEdges[twinIt->second].twin_edge_idx = globalSkelEdge;
+                        se.twin_edge_idx =
+                            twinIt->second - flat.skeletonOffsets[otherLocal];
+                        flat.skeletonEdges[twinIt->second].twin_edge_idx =
+                            globalSkelEdge - flat.skeletonOffsets[localT];
                     }
                     flat.skeletonEdges.push_back(se);
                 }
@@ -10373,6 +10388,7 @@ namespace solver
             thread_local std::vector<uint64_t> *tls_fast_snarl_pair_buffer = nullptr;
             thread_local std::vector<std::vector<uint32_t>> *tls_fast_snarl_clique_buffer = nullptr;
             thread_local std::vector<uint64_t> *tls_fast_two_sep_pair_buffer = nullptr;
+            thread_local std::size_t tls_fast_two_sep_next_compact = 0;
             static std::mutex g_snarls_mtx;
             inline bool is_fast_snarl_endpoint_packable(uint64_t idx)
             {
@@ -10419,10 +10435,13 @@ namespace solver
                 return true;
             }
 
+            inline void commitFastTwoSepPairKey(uint64_t key);
+
             inline bool tryCommitFastSnarlPairs(const std::vector<std::string> &s)
             {
                 auto &C = ctx();
-                if (!C.fastSnarlPairsEnabled) return false;
+                const bool strictTwoSepUniverse = strictTwoSepOnlyOutputActive();
+                if (!strictTwoSepUniverse && !C.fastSnarlPairsEnabled) return false;
                 if (s.size() < 2) return true;
 
                 thread_local std::vector<std::pair<uint32_t, uint8_t>> endpoints;
@@ -10535,6 +10554,10 @@ namespace solver
 
             inline void commitFastSnarlPairKey(uint64_t key)
             {
+                if (strictTwoSepOnlyOutputActive() &&
+                    !strictOffSnarlTopologyPassActive()) {
+                    return;
+                }
                 auto &C = ctx();
                 addSnarlsFound(1);
                 if (tls_fast_snarl_pair_buffer) {
@@ -10545,6 +10568,59 @@ namespace solver
                 C.fastSnarlPairs.push_back(key);
             }
 
+            inline void sortUniqueFastTwoSepPairs(std::vector<uint64_t>& pairs)
+            {
+                if (pairs.size() < 2u) return;
+                std::sort(pairs.begin(), pairs.end());
+                pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+            }
+
+            inline std::size_t nextFastTwoSepCompactThreshold(std::size_t size)
+            {
+                const std::size_t growth = std::max(kFastTwoSepLocalCompactMin, size / 2u);
+                if (size > std::numeric_limits<std::size_t>::max() - growth) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                return size + growth;
+            }
+
+            inline void maybeCompactThreadLocalFastTwoSepPairs(std::vector<uint64_t>& local)
+            {
+                if (tls_fast_two_sep_next_compact == 0u) {
+                    tls_fast_two_sep_next_compact = kFastTwoSepLocalCompactMin;
+                }
+                if (local.size() < tls_fast_two_sep_next_compact) return;
+                sortUniqueFastTwoSepPairs(local);
+                tls_fast_two_sep_next_compact =
+                    nextFastTwoSepCompactThreshold(local.size());
+            }
+
+            inline void mergeSortedUniqueFastTwoSepPairs(std::vector<uint64_t>& dst,
+                                                         std::vector<uint64_t>& src)
+            {
+                if (src.empty()) return;
+                if (dst.empty()) {
+                    dst.swap(src);
+                    return;
+                }
+                if (dst.back() < src.front()) {
+                    dst.insert(dst.end(), src.begin(), src.end());
+                    src.clear();
+                    return;
+                }
+                if (src.back() < dst.front()) {
+                    dst.insert(dst.begin(), src.begin(), src.end());
+                    src.clear();
+                    return;
+                }
+                const std::size_t dst_size = dst.size();
+                dst.reserve(dst.size() + src.size());
+                dst.insert(dst.end(), src.begin(), src.end());
+                std::inplace_merge(dst.begin(), dst.begin() + dst_size, dst.end());
+                dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+                src.clear();
+            }
+
             inline void commitFastTwoSepPairKey(uint64_t key)
             {
                 auto &C = ctx();
@@ -10552,11 +10628,57 @@ namespace solver
                     return;
                 if (tls_fast_two_sep_pair_buffer) {
                     tls_fast_two_sep_pair_buffer->push_back(key);
+                    maybeCompactThreadLocalFastTwoSepPairs(
+                        *tls_fast_two_sep_pair_buffer);
                     return;
                 }
                 std::lock_guard<std::mutex> lk(g_snarls_mtx);
                 C.fastTwoSepPairs.push_back(key);
                 C.fastTwoSepPairsSortedUnique = false;
+            }
+
+            inline void reserveFastTwoSepPairsBulk(std::size_t extra)
+            {
+                if (extra == 0u) return;
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled) return;
+                if (tls_fast_two_sep_pair_buffer) {
+                    tls_fast_two_sep_pair_buffer->reserve(
+                        tls_fast_two_sep_pair_buffer->size() + extra);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairs.reserve(C.fastTwoSepPairs.size() + extra);
+            }
+
+            inline void commitFastTwoSepPairKeyBulk(uint64_t key)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled) return;
+                if (tls_fast_two_sep_pair_buffer) {
+                    tls_fast_two_sep_pair_buffer->push_back(key);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairs.push_back(key);
+                C.fastTwoSepPairsSortedUnique = false;
+            }
+
+            inline bool addFastTwoSepPairOriginalNodesBulk(spqr_compat::node a,
+                                                           spqr_compat::node b)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b)
+                    return false;
+                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
+                    return false;
+                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
+                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
+                    return false;
+                commitFastTwoSepPairKeyBulk(pack_fast_snarl_pair_key(
+                    static_cast<uint32_t>(a.idx), 0u,
+                    static_cast<uint32_t>(b.idx), 0u));
+                return true;
             }
 
             inline void addFastTwoSepPairOriginalNodes(spqr_compat::node a,
@@ -10601,6 +10723,7 @@ namespace solver
                 if (!C.fastTwoSepPairsEnabled ||
                     C.strictBubbleMode == Context::StrictBubbleMode::None ||
                     C.inputFormat != Context::InputFormat::SpqrIndex ||
+                    C.spCompressMode == Context::SpCompressMode::Off ||
                     !C.spqrIndexInputLoaded || !C.spqrIndex) {
                     return 0u;
                 }
@@ -10642,7 +10765,8 @@ namespace solver
                                                     const std::vector<SnarlEndpoint> &endpoints)
             {
                 auto &C = ctx();
-                if (!C.fastSnarlPairsEnabled)
+                const bool strictTwoSepUniverse = strictTwoSepOnlyOutputActive();
+                if (!strictTwoSepUniverse && !C.fastSnarlPairsEnabled)
                     return false;
                 if (endpoints.size() < 2)
                     return true;
@@ -10652,6 +10776,10 @@ namespace solver
                         return false;
                     if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(ep.node.idx)))
                         return false;
+                }
+
+                if (strictTwoSepUniverse && !strictOffSnarlTopologyPassActive()) {
+                    return true;
                 }
 
                 countSnarlTag(tag);
@@ -10688,6 +10816,7 @@ namespace solver
             {
                 if (tryCommitFastSnarlEndpoints(tag, endpoints))
                     return;
+                if (strictTwoSepOnlyOutputActive()) return;
 
                 std::vector<std::string> s;
                 s.reserve(endpoints.size());
@@ -10713,15 +10842,20 @@ namespace solver
                                                 spqr_compat::node b,
                                                 EdgePartType bSign)
             {
+                if (strictTwoSepOnlyOutputActive() &&
+                    !strictOffSnarlTopologyPassActive()) {
+                    return;
+                }
                 auto &C = ctx();
                 if (C.fastSnarlPairsEnabled &&
                     a && b && aSign != EdgePartType::NONE && bSign != EdgePartType::NONE &&
                     is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) &&
                     is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx))) {
-                    countSnarlTag(tag);
-                    commitFastSnarlPairKey(pack_fast_snarl_pair_key(
+                    const uint64_t key = pack_fast_snarl_pair_key(
                         static_cast<uint32_t>(a.idx), endpoint_sign_bit(aSign),
-                        static_cast<uint32_t>(b.idx), endpoint_sign_bit(bSign)));
+                        static_cast<uint32_t>(b.idx), endpoint_sign_bit(bSign));
+                    countSnarlTag(tag);
+                    commitFastSnarlPairKey(key);
                     return;
                 }
 
@@ -10783,15 +10917,19 @@ namespace solver
             inline void flushThreadLocalFastTwoSepPairs(std::vector<uint64_t> &local)
             {
                 if (local.empty()) return;
+                sortUniqueFastTwoSepPairs(local);
                 auto &C = ctx();
                 std::lock_guard<std::mutex> lk(g_snarls_mtx);
-                C.fastTwoSepPairsSortedUnique = false;
                 if (C.fastTwoSepPairs.empty()) {
                     C.fastTwoSepPairs.swap(local);
+                    C.fastTwoSepPairsSortedUnique = true;
                 } else {
-                    C.fastTwoSepPairs.insert(C.fastTwoSepPairs.end(),
-                                             local.begin(), local.end());
-                    local.clear();
+                    if (!C.fastTwoSepPairsSortedUnique) {
+                        sortUniqueFastTwoSepPairs(C.fastTwoSepPairs);
+                        C.fastTwoSepPairsSortedUnique = true;
+                    }
+                    mergeSortedUniqueFastTwoSepPairs(C.fastTwoSepPairs, local);
+                    C.fastTwoSepPairsSortedUnique = true;
                 }
             }
 
@@ -11364,14 +11502,14 @@ namespace solver
 
         inline void addSnarlTagged(const char *tag, std::vector<std::string> s)
         {
-            countSnarlTag(tag);
-
             canonicalize_pair(s);
 
             if (tryCommitFastSnarlPairs(s)) {
                 return;
             }
+            if (strictTwoSepOnlyOutputActive()) return;
 
+            countSnarlTag(tag);
             addSnarl(std::move(s));
         }
 
@@ -11455,18 +11593,6 @@ namespace solver
             const SpqrTree *coreSpqrTree{nullptr};
             const uint32_t *coreNodeInv{nullptr};
             uint32_t coreNodeInvLen{0};
-            bool directMacroTreeView{false};
-            uint32_t directCoreLen{0};
-            uint32_t directCoreRoot{0};
-            const uint8_t *directCoreTypes{nullptr};
-            const uint32_t *directCoreParents{nullptr};
-            const uint32_t *directCoreChildrenOffsets{nullptr};
-            const uint32_t *directCoreChildren{nullptr};
-            const uint32_t *directCoreSkelOffsets{nullptr};
-            const SkeletonEdge *directCoreSkelEdges{nullptr};
-            const uint32_t *directCoreMapOffsets{nullptr};
-            const uint32_t *directCoreMapping{nullptr};
-            const uint32_t *directCoreSkeletonNumNodes{nullptr};
             spqr_compat::NodeArray<spqr_compat::node> blkToSkel;
 
             std::unordered_map<spqr_compat::edge, spqr_compat::edge> skel2tree;
@@ -12948,13 +13074,44 @@ namespace solver
                                                    const EdgeDPState& state)
             {
                 if (!state.s || !state.t || state.s == state.t) return false;
+                const spqr_compat::node sOrig = blockNodeToOrig(blk, state.s);
+                const spqr_compat::node tOrig = blockNodeToOrig(blk, state.t);
+                if (strictTwoSepOnlyOutputActive()) {
+                    // Plain endpoints only, because signed variants get merged later and would just add work
+                    return addFastTwoSepPairOriginalNodesBulk(sOrig, tOrig);
+                }
                 const EdgePartType sSign = sign_from_counts(
                     state.localPlusS, state.localMinusS);
                 const EdgePartType tSign = sign_from_counts(
                     state.localPlusT, state.localMinusT);
-                return addFastTwoSepPairOriginalEndpoints(
-                    blockNodeToOrig(blk, state.s), sSign,
-                    blockNodeToOrig(blk, state.t), tSign);
+                if (sSign == EdgePartType::NONE || tSign == EdgePartType::NONE) {
+                    return addFastTwoSepPairOriginalNodesBulk(sOrig, tOrig);
+                }
+                return addFastTwoSepPairOriginalEndpoints(sOrig, sSign, tOrig, tSign);
+            }
+
+            inline std::uint64_t addFastTwoSepFromMacroPolesStrict(
+                const SpCompressTreeView& m_view,
+                BlockData& blk)
+            {
+                if (!strictTwoSepOnlyOutputActive() ||
+                    m_view.macros_ptr == nullptr || m_view.macros_len == 0u) {
+                    return 0u;
+                }
+
+                // Each compressed series parallel part gives only its two poles s and t,
+                // so its children are not scanned
+                reserveFastTwoSepPairsBulk(m_view.macros_len);
+                std::uint64_t added = 0u;
+                for (std::uint32_t macro_id = 0u;
+                     macro_id < m_view.macros_len; ++macro_id) {
+                    const SpCompressNode& macro = m_view.macros_ptr[macro_id];
+                    EdgeDPState poles;
+                    poles.s = spqr_compat::node{macro.left};
+                    poles.t = spqr_compat::node{macro.right};
+                    if (addFastTwoSepPairFromState(blk, poles)) ++added;
+                }
+                return added;
             }
 
             inline EdgePartType state_sign_at_block_node(
@@ -13047,7 +13204,9 @@ namespace solver
                 std::vector<uint32_t> post_order;
             };
 
-            inline bool build_T_core_context(BlockData& blk, TCoreContext& ctx_out)
+            inline bool build_T_core_context(BlockData& blk,
+                                             TCoreContext& ctx_out,
+                                             bool build_post_order = true)
             {
                 if (blk.coreSpqrTree) {
                     ctx_out.T = blk.coreSpqrTree;
@@ -13091,6 +13250,10 @@ namespace solver
                     ctx_out.core_node_inv = nullptr;
                 }
                 if (!ctx_out.core_node_inv || inv_len == 0) return false;
+                if (!build_post_order) {
+                    ctx_out.post_order.clear();
+                    return true;
+                }
 
                 // Iterative postorder use a stack with entered flag
                 ctx_out.post_order.clear();
@@ -13162,7 +13325,7 @@ namespace solver
                         ++added;
                     }
                 }
-                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u) {
+                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr && added != 0u) {
                     std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
                               << added << " route=tcore\n";
                 }
@@ -13224,7 +13387,7 @@ namespace solver
                     }
                 }
 
-                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u) {
+                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr && added != 0u) {
                     std::cerr << "[HAPLOBUBBLE_DETAIL] macro_tree_side_two_sep_pairs added="
                               << added << " route=direct_dp\n";
                 }
@@ -16352,9 +16515,11 @@ namespace solver
                         return;
 
                     const SpCompressTreeView &m_view = blk.macroTreeView;
-                    const bool with_macro_down = ctx().fastTwoSepPairsEnabled;
-                    const bool with_gcc_cuts = true;
-                    const bool with_macro_series_s = true;
+                    if (m_view.macros_len == 0)
+                        return;
+                    }
+                    const bool with_gcc_cuts = !strict_two_sep_only_route;
+                    const bool with_macro_series_s = !strict_two_sep_only_route;
                     const bool count_only = false;
                     const bool debugMacroPhases =
                         std::getenv("BF_DEBUG_MACRO_PHASES") != nullptr;
@@ -16378,16 +16543,24 @@ namespace solver
                                   << "\n";
                     };
                     std::vector<EdgeDPState> states;
-                    {
-                        MARK_SCOPE_MEM("sn/direct/macro_dp_states");
-                        states = compute_all_macro_dp_states(m_view, blk);
-                    }
-                    if (ctx().fastTwoSepPairsEnabled) {
-                        for (const EdgeDPState& st : states) {
-                            addFastTwoSepPairFromState(blk, st);
+                    if (strict_two_sep_only_route) {
+                        if (collectFastTwoSepFromMacroDp) {
+                            MARK_SCOPE_MEM("sn/direct/macro_pole_two_sep");
+                            (void)addFastTwoSepFromMacroPolesStrict(m_view, blk);
                         }
+                        logMacroPhase("macro_pole_two_sep");
+                    } else {
+                        {
+                            MARK_SCOPE_MEM("sn/direct/macro_dp_states");
+                            states = compute_all_macro_dp_states(m_view, blk);
+                        }
+                        if (collectFastTwoSepFromMacroDp) {
+                            for (const EdgeDPState& st : states) {
+                                addFastTwoSepPairFromState(blk, st);
+                            }
+                        }
+                        logMacroPhase("macro_dp_states");
                     }
-                    logMacroPhase("macro_dp_states");
                     std::unique_ptr<MacroSeriesGccCutsCache> macro_gcc_cuts_storage;
                     MacroSeriesGccCutsCache *macro_gcc_cuts = nullptr;
                     if (with_gcc_cuts)
@@ -16413,9 +16586,18 @@ namespace solver
                     bool have_t_core_context = false;
                     {
                         MARK_SCOPE_MEM("sn/direct/build_t_core_context");
-                        have_t_core_context = build_T_core_context(blk, tctx);
+                        have_t_core_context = build_T_core_context(
+                            blk, tctx, !strict_two_sep_only_route);
                     }
                     logMacroPhase("build_t_core_context");
+                    if (strict_two_sep_only_route) {
+                        if (have_t_core_context) {
+                            MARK_SCOPE_MEM("sn/direct/t_core_virtual_edge_two_sep");
+                            (void)addFastTwoSepFromTCoreVirtualEdges(tctx, blk);
+                            logMacroPhase("t_core_virtual_edge_two_sep");
+                        }
+                        return;
+                    }
                     if (have_t_core_context)
                     {
                         std::vector<EdgeDPState> up_states;
@@ -16427,7 +16609,7 @@ namespace solver
                             up_states = compute_T_core_up_states(states, m_view, blk, tctx);
                             down_states =
                                 compute_T_core_down_states(up_states, states, m_view, blk, tctx);
-                            if (ctx().fastTwoSepPairsEnabled) {
+                            if (collectFastTwoSepFromMacroDp) {
                                 for (uint32_t child = 0; child < tctx.T_len &&
                                                         child < down_states.size(); ++child) {
                                     if (child == tctx.T_root) continue;
@@ -16441,26 +16623,28 @@ namespace solver
                                     addFastTwoSepPairFromState(blk, st);
                                 }
                             }
-                            absorbed_by_tcore =
-                                compute_macro_absorption_by_tcore(m_view, tctx);
-                            series_inlined_by_tcore_s =
-                                compute_series_inlined_in_tcore_s(m_view, tctx);
-                            if (std::getenv("BF_EXPERIMENTAL_DISABLE_TCORE_S_SERIES_INLINE_FILTER") != nullptr) {
-                                std::fill(series_inlined_by_tcore_s.begin(),
-                                          series_inlined_by_tcore_s.end(), 0u);
+                            if (!strict_two_sep_only_route) {
+                                absorbed_by_tcore =
+                                    compute_macro_absorption_by_tcore(m_view, tctx);
+                                series_inlined_by_tcore_s =
+                                    compute_series_inlined_in_tcore_s(m_view, tctx);
+                                if (std::getenv("BF_EXPERIMENTAL_DISABLE_TCORE_S_SERIES_INLINE_FILTER") != nullptr) {
+                                    std::fill(series_inlined_by_tcore_s.begin(),
+                                              series_inlined_by_tcore_s.end(), 0u);
+                                }
                             }
                         }
                         logMacroPhase("t_core_up_down_absorb");
 
                         std::vector<GccCutLast3> tcore_s_gcc_cuts;
-                        {
+                        if (!strict_two_sep_only_route) {
                             MARK_SCOPE_MEM("sn/direct/emit_t_core_s");
                             emit_T_core_s_snarls(
                                 states, up_states, down_states,
                                 tctx, m_view, blk, cc,
                                 tcore_s_gcc_cuts, count_only);
+                            logMacroPhase("emit_t_core_s");
                         }
-                        logMacroPhase("emit_t_core_s");
 
                         std::vector<uint8_t> macro_s_target_filter;
                         if (with_macro_series_s)
@@ -16484,7 +16668,7 @@ namespace solver
 	                                MARK_SCOPE_MEM("sn/direct/root_macro_context");
 	                                root_macro_context = compute_root_macro_tcore_contexts(
 	                                    states, m_view, blk, tctx, up_states, down_states,
-	                                    &tcore_s_gcc_cuts);
+	                                    strict_two_sep_only_route ? nullptr : &tcore_s_gcc_cuts);
 	                            }
 	                            logMacroPhase("root_macro_context");
 	                            if (with_macro_series_s)
@@ -16498,6 +16682,16 @@ namespace solver
 	                                logMacroPhase("extend_root_parallel_series_contexts");
 	                            }
 	                            have_root_macro_context = true;
+                                if (collectFastTwoSepFromMacroDp)
+                                {
+                                    MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
+                                    (void)addFastTwoSepFromMacroTreeSides(
+                                        states, m_view, blk, &root_macro_context);
+                                    logMacroPhase("macro_tree_side_two_sep");
+                                }
+                                if (strict_two_sep_only_route) {
+                                    return;
+                                }
 	                        }
 
 	                        if (with_macro_series_s)
@@ -16524,17 +16718,23 @@ namespace solver
 	                        {
 	                            auto macro_down = compute_macro_down_states(
 	                                states, m_view, blk, &tctx, &up_states, &down_states);
-                            if (ctx().fastTwoSepPairsEnabled) {
+                                logMacroPhase("macro_down_states");
+                            if (collectFastTwoSepFromMacroDp) {
                                 MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
                                 (void)addFastTwoSepFromMacroTreeSides(
                                     states, m_view, blk, &macro_down);
+                                logMacroPhase("macro_tree_side_two_sep");
                             }
+                            {
+                                MARK_SCOPE_MEM("sn/direct/emit_parallel_macro_p");
 	                            emit_all_parallel_macro_snarls(
 	                                states, m_view, blk, cc, psnarls_out, absorbed_by_tcore,
 	                                macro_gcc_cuts, &macro_down.states,
 	                                &macro_down.has_state,
 	                                nullptr, nullptr,
                                 direct_emit_p_pairs ? "P:macro" : nullptr);
+                            }
+                            logMacroPhase("emit_parallel_macro_p");
 	                        }
 	                        else
 	                        {
@@ -16586,10 +16786,12 @@ namespace solver
                         if (with_macro_down)
                         {
                             auto macro_down = compute_macro_down_states(states, m_view, blk);
-                            if (ctx().fastTwoSepPairsEnabled) {
+                            logMacroPhase("macro_down_states");
+                            if (collectFastTwoSepFromMacroDp) {
                                 MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
                                 (void)addFastTwoSepFromMacroTreeSides(
                                     states, m_view, blk, &macro_down);
+                                logMacroPhase("macro_tree_side_two_sep");
                             }
 
                             if (with_macro_series_s) {
@@ -16611,6 +16813,10 @@ namespace solver
                         }
                         else
                         {
+                            if (strict_two_sep_only_route) {
+                                // Only the separator ends are needed, and they were added above from the poles
+                                return;
+                            }
                             if (with_macro_series_s) {
                                 auto macro_down_targeted =
                                     compute_macro_down_states(
@@ -17005,6 +17211,16 @@ namespace solver
                 if ((!blk.Gblk && !blk.flatEdges) || blockNodeCount(blk) < 3)
                     return;
 
+                const bool strictOffTwinPoleFastPath =
+                    blk.fastTwoSepTwinPolesAuthoritative &&
+                    strictOffTwinPoleFastPathActive();
+                if (strictOffTwinPoleFastPath &&
+                    !strictTopologyClassRequiresSnarl()) {
+                    // Without the topology column, the pole pairs already written are enough,
+                    // so skip the SPQR tree walk
+                    return;
+                }
+
                 const auto &T = blk.spqr->tree();
 
                 BF_INSTR(
@@ -17033,7 +17249,6 @@ namespace solver
 
                 BF_INSTR(auto __sub_t0 = std::chrono::high_resolution_clock::now();)
                 spqr_compat::EdgeArray<EdgeDP> edge_dp(T);
-                spqr_compat::NodeArray<NodeDPState> node_dp(T);
                 BF_INSTR(
                 auto __sub_t1 = std::chrono::high_resolution_clock::now();
                 uint64_t __dt_alloc = std::chrono::duration_cast<std::chrono::nanoseconds>(__sub_t1 - __sub_t0).count();
@@ -17126,18 +17341,11 @@ namespace solver
                 {
                     processNode(v, edge_dp, cc, blk);
                 }
-                if (ctx().fastTwoSepPairsEnabled) {
+                if (ctx().fastTwoSepPairsEnabled &&
+                    !strictOffTwinPoleFastPath) {
                     for (spqr_compat::edge e : edgeOrder) {
-                        if (edge_dp[e].down.s && edge_dp[e].down.t) {
-                            addFastTwoSepPairOriginalNodes(
-                                blockNodeToOrig(blk, edge_dp[e].down.s),
-                                blockNodeToOrig(blk, edge_dp[e].down.t));
-                        }
-                        if (edge_dp[e].up.s && edge_dp[e].up.t) {
-                            addFastTwoSepPairOriginalNodes(
-                                blockNodeToOrig(blk, edge_dp[e].up.s),
-                                blockNodeToOrig(blk, edge_dp[e].up.t));
-                        }
+                        addFastTwoSepPairFromState(blk, edge_dp[e].down);
+                        addFastTwoSepPairFromState(blk, edge_dp[e].up);
                     }
                 }
                 BF_INSTR(
@@ -17151,6 +17359,7 @@ namespace solver
 
                 {
                 BF_INSTR(auto __sp_t0 = std::chrono::high_resolution_clock::now();)
+                spqr_compat::NodeArray<NodeDPState> node_dp(T);
                 solveNodes(node_dp, edge_dp, blk, cc, plan);
                 BF_INSTR(
                 auto __sp_t1 = std::chrono::high_resolution_clock::now();
@@ -18333,8 +18542,10 @@ namespace solver
                     if (twinIt == firstVirtualSkeletonEdgeById.end()) {
                         firstVirtualSkeletonEdgeById.emplace(veIdx, globalSkelEdge);
                     } else {
-                        se.twin_edge_idx = twinIt->second;
-                        flat.skeletonEdges[twinIt->second].twin_edge_idx = globalSkelEdge;
+                        se.twin_edge_idx =
+                            twinIt->second - flat.skeletonOffsets[otherLocal];
+                        flat.skeletonEdges[twinIt->second].twin_edge_idx =
+                            globalSkelEdge - flat.skeletonOffsets[localT];
                     }
                     flat.skeletonEdges.push_back(se);
                 }
@@ -19634,8 +19845,6 @@ namespace solver
                 blk.macroTreeView = sp_compress_get_tree(raw_handle);
                 blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
                 blk.coreNodeInv = sp_compress_core_node_inv(raw_handle, &blk.coreNodeInvLen);
-                // the 2 separation pairs are already found during the solve step, and extracting them
-                // again here would redo too much work
 
                 // Only blocks made only of series and parallel parts use the direct DP. Others rebuild the SPQR tree
                 const bool fullySpReducible =
@@ -19767,79 +19976,32 @@ namespace solver
             return true;
         }
 
-        void addFastTwoSepFromBlockVirtualEdges(BlockData &blk)
+        std::uint64_t addFastTwoSepFromBlockVirtualEdges(BlockData &blk)
         {
             if (!ctx().fastTwoSepPairsEnabled || !blk.spqr)
-                return;
+                return 0u;
 
-            const auto &T = blk.spqr->tree();
             const auto &view = blk.spqr->flatView();
-            std::uint64_t added = 0;
+            std::uint64_t added = 0u;
+            const std::uint32_t enumerated =
+                view.forEachTreeEdgeTwinPoles([&](const auto &pair) {
+                    const spqr_compat::node uBlk{pair.first_pole};
+                    const spqr_compat::node vBlk{pair.second_pole};
+                    if (!uBlk || !vBlk)
+                        return;
+                    addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
+                                                   blockNodeToOrig(blk, vBlk));
+                    ++added;
+                });
 
-            if (view.numNodes != 0 &&
-                view.skeletonOffsets != nullptr &&
-                view.skeletonEdges != nullptr &&
-                view.skeletonNumNodes != nullptr &&
-                view.nodeMappingOffsets != nullptr &&
-                view.nodeMapping != nullptr)
-            {
-                for (std::uint32_t tn = 0; tn < view.numNodes; ++tn)
-                {
-                    const std::uint32_t begin = view.skeletonOffsets[tn];
-                    const std::uint32_t end = view.skeletonOffsets[tn + 1u];
-                    const std::uint32_t mapOff = view.nodeMappingOffsets[tn];
-                    const std::uint32_t localNodes = view.skeletonNumNodes[tn];
-                    for (std::uint32_t i = begin; i < end; ++i)
-                    {
-                        const auto &se = view.skeletonEdges[i];
-                        if (se.real_edge != std::numeric_limits<std::uint32_t>::max())
-                            continue;
-                        if (se.twin_tree_node >= view.numNodes || tn >= se.twin_tree_node)
-                            continue;
-                        if (se.src >= localNodes || se.dst >= localNodes)
-                            continue;
-                        const spqr_compat::node uBlk{view.nodeMapping[mapOff + se.src]};
-                        const spqr_compat::node vBlk{view.nodeMapping[mapOff + se.dst]};
-                        if (!uBlk || !vBlk)
-                            continue;
-                        addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
-                                                       blockNodeToOrig(blk, vBlk));
-                        ++added;
-                    }
-                }
-                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u)
-                {
-                    std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
-                              << added << " route=flat\n";
-                }
-                return;
-            }
-
-            for (spqr_compat::edge te : T.edges)
-            {
-                spqr_compat::node owner = T.source(te);
-                spqr_compat::edge e = blk.spqr->skeletonEdgeSrc(te);
-                if (!e)
-                {
-                    owner = T.target(te);
-                    e = blk.spqr->skeletonEdgeTgt(te);
-                }
-                if (!owner || !e)
-                    continue;
-                const spqr_compat::Skeleton skel = blk.spqr->skeleton(owner);
-                spqr_compat::node uBlk = skel.original(skel.source(e));
-                spqr_compat::node vBlk = skel.original(skel.target(e));
-                if (!uBlk || !vBlk)
-                    continue;
-                addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
-                                               blockNodeToOrig(blk, vBlk));
-                ++added;
-            }
-            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr && added != 0u)
+            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr &&
+                enumerated != 0u)
             {
                 std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
-                          << added << " route=tree\n";
+                          << added << " tree_edges=" << enumerated
+                          << " route=flat-twin-local\n";
             }
+            return enumerated;
         }
 
         void finishStaticBlockSpqrForDP(BlockData &blk)
@@ -19849,7 +20011,23 @@ namespace solver
             const auto &T = blk.spqr->tree();
             const auto &view = blk.spqr->flatView();
 
-            addFastTwoSepFromBlockVirtualEdges(blk);
+            blk.fastTwoSepTwinPolesAuthoritative = false;
+            const auto &C = ctx();
+            const bool strictRawTreeSideUniverse =
+                C.fastTwoSepPairsEnabled &&
+                C.strictBubbleMode != Context::StrictBubbleMode::None &&
+                C.spCompressMode == Context::SpCompressMode::Off;
+            if (strictOffTwinPoleFastPathActive()) {
+                const std::uint64_t enumerated =
+                    addFastTwoSepFromBlockVirtualEdges(blk);
+                if (enumerated != static_cast<std::uint64_t>(T.numberOfEdges())) {
+                    throw std::runtime_error(
+                        "live SPQR twin-pole enumeration disagrees with tree edge count");
+                }
+                blk.fastTwoSepTwinPolesAuthoritative = true;
+            } else if (!strictRawTreeSideUniverse) {
+                (void)addFastTwoSepFromBlockVirtualEdges(blk);
+            }
 
             blk.skel2tree.clear();
             blk.skel2tree.reserve(2 * T.numberOfEdges());
@@ -20504,13 +20682,13 @@ namespace solver
                             if (mapped == kUnseen)
                             {
                                 const spqr_compat::node vB = createBlockNode(
-                                    spqr_compat::node{static_cast<int>(nodeId)});
+                                    spqr_compat::node{nodeId});
                                 if (static_cast<uint64_t>(vB.idx) >= kUnseen)
                                     throw std::runtime_error(
                                         "dense MacroDirect block node id overflow");
                                 mapped = static_cast<uint32_t>(vB.idx);
                             }
-                            return spqr_compat::node{static_cast<int>(mapped)};
+                            return spqr_compat::node{mapped};
                         };
 
                         for (size_t i = 0; i < hEdgeCount; ++i)
@@ -21873,6 +22051,7 @@ namespace solver
             std::atomic<size_t> *nextIndex = targs->nextIndex;
             std::vector<std::unique_ptr<CcData>> *components = targs->components;
             ComponentWork *work = targs->work;
+            const bool leanAllTwoSep = allLeanTwoSepActive();
 
             size_t chunkSize = 1;
             size_t processed = 0;
@@ -21941,6 +22120,12 @@ namespace solver
 
                         auto prepareCutAdj = [&](auto &&forEachMappedEdge) {
                             CcData &cc = *(*components)[cid];
+                            if (leanAllTwoSep) {
+                                cc.cutAdjOffsets.clear();
+                                cc.cutAdj.clear();
+                                cutAdjWrite.clear();
+                                return;
+                            }
                             const uint32_t localNodeCount = cc.Gcc->numberOfNodes();
                             cc.cutAdjOffsets.assign(static_cast<size_t>(localNodeCount) + 1u, 0u);
 
@@ -21994,6 +22179,9 @@ namespace solver
                             }
                             auto eC = (*components)[cid]->Gcc->newEdge(uC, vC);
                             (*components)[cid]->edgeToOrig[eC] = e;
+                            if (leanAllTwoSep) {
+                                return;
+                            }
 
                             auto [srcType, dstType] = edgePartTypes(ctx(), e);
                             if (!(*components)[cid]->cutAdjOffsets.empty())
@@ -22069,7 +22257,123 @@ namespace solver
                                 orig_to_cc[vG] = vC;
                             });
 
-                            addMappedEdges([&](node v) { return orig_to_cc[v]; });
+                            addMappedEdges([&](node v) {
+                                node mapped = orig_to_cc[v];
+                                if (mapped == nullptr) {
+                                    throw std::runtime_error(
+                                        "component edge references a node outside its component");
+                                }
+                                return mapped;
+                            });
+                        }
+                        else if (ctx().strictBubbleMode != Context::StrictBubbleMode::None ||
+                                 ctx().spCompressMode == Context::SpCompressMode::MacroDirect)
+                        {
+                            // No hash table. This is on the hot path and bad node ids could slow it down.
+                            // Join edge ends to the sorted node table with four radix passes instead.
+                            struct LocalNodeMapEntry
+                            {
+                                uint32_t key;
+                                uint32_t local;
+                            };
+                            struct EndpointRef
+                            {
+                                uint32_t key;
+                                std::size_t edgeIndex;
+                                bool target;
+                            };
+                            struct MappedEdge
+                            {
+                                edge original;
+                                node uC;
+                                node vC;
+                            };
+
+                            auto radixSortByKey = [](auto &values, auto keyOf) {
+                                using Value = typename std::decay_t<decltype(values)>::value_type;
+                                if (values.size() < 2)
+                                    return;
+                                std::vector<Value> scratch(values.size());
+                                std::array<std::size_t, 256> counts{};
+                                std::array<std::size_t, 256> offsets{};
+                                for (unsigned shift = 0; shift != 32; shift += 8)
+                                {
+                                    counts.fill(0);
+                                    for (const auto &value : values)
+                                        ++counts[(keyOf(value) >> shift) & 0xffu];
+
+                                    std::size_t next = 0;
+                                    for (std::size_t digit = 0; digit != counts.size(); ++digit)
+                                    {
+                                        offsets[digit] = next;
+                                        next += counts[digit];
+                                    }
+                                    for (const auto &value : values)
+                                        scratch[offsets[(keyOf(value) >> shift) & 0xffu]++] = value;
+                                    values.swap(scratch);
+                                }
+                            };
+
+                            std::vector<LocalNodeMapEntry> nodeMap;
+                            nodeMap.reserve(work->nodeCount(cid));
+                            work->forEachNode(cid, [&](node vG) {
+                                node vC = (*components)[cid]->Gcc->newNode();
+                                (*components)[cid]->nodeToOrig[vC] = vG;
+                                nodeMap.push_back({vG.idx, vC.idx});
+                            });
+                            radixSortByKey(nodeMap, [](const LocalNodeMapEntry &entry) {
+                                return entry.key;
+                            });
+
+                            const std::size_t edgeCount = work->edgeCount(cid);
+                            if (edgeCount > std::numeric_limits<std::size_t>::max() / 2u)
+                                throw std::length_error("component edge endpoint table is too large");
+
+                            std::vector<edge> originalEdges;
+                            originalEdges.reserve(edgeCount);
+                            work->forEachEdge(cid, [&](edge e) { originalEdges.push_back(e); });
+
+                            std::vector<MappedEdge> mappedEdges;
+                            mappedEdges.reserve(originalEdges.size());
+                            for (edge e : originalEdges)
+                                mappedEdges.push_back({e, node{nullptr}, node{nullptr}});
+
+                            std::vector<EndpointRef> endpoints;
+                            endpoints.reserve(originalEdges.size() * 2u);
+                            for (std::size_t i = 0; i < originalEdges.size(); ++i)
+                            {
+                                const edge e = originalEdges[i];
+                                endpoints.push_back({graphEdgeSource(e).idx, i, false});
+                                endpoints.push_back({graphEdgeTarget(e).idx, i, true});
+                            }
+                            radixSortByKey(endpoints, [](const EndpointRef &ref) {
+                                return ref.key;
+                            });
+
+                            std::size_t nodePos = 0;
+                            for (const EndpointRef &ref : endpoints)
+                            {
+                                while (nodePos < nodeMap.size() &&
+                                       nodeMap[nodePos].key < ref.key)
+                                    ++nodePos;
+                                if (nodePos == nodeMap.size() ||
+                                    nodeMap[nodePos].key != ref.key)
+                                    throw std::runtime_error(
+                                        "component edge endpoint is missing from its node table");
+
+                                const node local{nodeMap[nodePos].local};
+                                if (ref.target)
+                                    mappedEdges[ref.edgeIndex].vC = local;
+                                else
+                                    mappedEdges[ref.edgeIndex].uC = local;
+                            }
+
+                            prepareCutAdj([&](auto &&visit) {
+                                for (const MappedEdge &mapped : mappedEdges)
+                                    visit(mapped.uC, mapped.vC);
+                            });
+                            for (const MappedEdge &mapped : mappedEdges)
+                                addCcEdge(mapped.original, mapped.uC, mapped.vC);
                         }
                         else
                         {
@@ -22674,9 +22978,17 @@ namespace solver
             C.fastTwoSepPairs.clear();
             C.fastTwoSepPairsSortedUnique = true;
             C.fastSnarlCliques.clear();
-            (void)seedFastTwoSepPairsFromSpqriVirtualEdges();
+            if (C.fastTwoSepPairsEnabled &&
+                C.inputFormat == Context::InputFormat::SpqrIndex) {
+                const std::uint64_t seeded_spqri_two_sep =
+                    seedFastTwoSepPairsFromSpqriVirtualEdges();
+                if (seeded_spqri_two_sep != 0u) {
+                    C.fastTwoSepPairsSortedUnique = false;
+                }
+            }
             const bool streamBlockBuildSolve =
                 C.threads <= 1 ||
+                strictTwoSepOnlyOutputActive() ||
                 C.spCompressMode == Context::SpCompressMode::MacroDirect ||
                 (standardDirectSnarlOutput &&
                  C.spCompressMode == Context::SpCompressMode::On);
@@ -23109,6 +23421,7 @@ namespace solver
                               << " fast_pairs=" << C.fastSnarlPairsEnabled
                               << "\n";
                 };
+                if (!allLeanTwoSepActive())
                 {
                     MARK_SCOPE_MEM("sn/phase/tips_cuts");
 
@@ -23169,17 +23482,23 @@ namespace solver
                             pthread_join(threads[tid], nullptr);
                         }
                     }
+                    logLogicPhase("tips_cuts");
                 }
-                logLogicPhase("tips_cuts");
+                else
+                {
+                    logLogicPhase("tips_cuts_skipped_strict_2sep");
+                }
 
                 auto releaseBlockComponent = [&](BlockPrep &prep) {
-                    if (C.threads <= 1) return;
+                    const bool strict_two_sep_only = strictTwoSepOnlyOutputActive();
+                    if (!strict_two_sep_only && C.threads <= 1) return;
                     if (prep.ccIndex < ccBlocksRemaining.size() &&
                         ccBlocksRemaining[prep.ccIndex].fetch_sub(1, std::memory_order_acq_rel) == 1)
                     {
                         auto &component = components[prep.ccIndex];
                         if (component && component->Gcc &&
-                            component->Gcc->numberOfNodes() <= 10000000)
+                            (strict_two_sep_only ||
+                             component->Gcc->numberOfNodes() <= 10000000))
                         {
                             component.reset();
                         }
@@ -23242,6 +23561,16 @@ namespace solver
                                 localFastSnarlPairs.swap(C.fastSnarlPairs);
                                 localFastSnarlCliques.swap(C.fastSnarlCliques);
                                 localFastTwoSepPairs.swap(C.fastTwoSepPairs);
+                                C.fastTwoSepPairsSortedUnique = true;
+                            }
+                            if (C.fastTwoSepPairsEnabled) {
+                                if (localFastTwoSepPairs.capacity() <
+                                    kFastTwoSepInitialReserve) {
+                                    localFastTwoSepPairs.reserve(
+                                        kFastTwoSepInitialReserve);
+                                }
+                                tls_fast_two_sep_next_compact =
+                                    kFastTwoSepLocalCompactMin;
                             }
                             tls_snarl_buffer = &localSnarls;
                             tls_fast_snarl_pair_buffer =
@@ -23405,6 +23734,7 @@ namespace solver
                             flushThreadLocalFastSnarlPairs(localFastSnarlPairs);
                             flushThreadLocalFastSnarlCliques(localFastSnarlCliques);
                             flushThreadLocalFastTwoSepPairs(localFastTwoSepPairs);
+                            tls_fast_two_sep_next_compact = 0;
                             flushThreadLocalSnarls(localSnarls);
                         };
 
@@ -23473,6 +23803,11 @@ namespace solver
                         std::vector<uint64_t> localFastSnarlPairs;
                         std::vector<std::vector<uint32_t>> localFastSnarlCliques;
                         std::vector<uint64_t> localFastTwoSepPairs;
+                        if (C.fastTwoSepPairsEnabled) {
+                            localFastTwoSepPairs.reserve(kFastTwoSepInitialReserve);
+                            tls_fast_two_sep_next_compact =
+                                kFastTwoSepLocalCompactMin;
+                        }
                         tls_snarl_buffer = &localSnarls;
                         tls_fast_snarl_pair_buffer =
                             C.fastSnarlPairsEnabled ? &localFastSnarlPairs : nullptr;
@@ -23591,6 +23926,7 @@ namespace solver
                         flushThreadLocalFastSnarlPairs(localFastSnarlPairs);
                         flushThreadLocalFastSnarlCliques(localFastSnarlCliques);
                         flushThreadLocalFastTwoSepPairs(localFastTwoSepPairs);
+                        tls_fast_two_sep_next_compact = 0;
                         flushThreadLocalSnarls(localSnarls);
                     }
                     }
@@ -32590,7 +32926,7 @@ static void runWideGraphInput(gfa_wide::Graph& graph)
         }
         spqr_index::build_partitioned_spqri(
             graph, C.outputPath, C.threads, 0, C.spqrTreeView,
-            C.spqriMacroTreeCache);
+            C.spqriMacroTreeCache, C.buildDirectedSpqrView);
         return;
     }
     if (!C.spqrIndexPath.empty()) {
@@ -32617,11 +32953,12 @@ static bool runWideGfaInput(int argc, char **argv)
             "optional cache for a GFA; pass the .spqri directly with -g");
     }
     if (!C.forcePartitionedSpqri) return false;
-    if (!is_gfa || C.compression != Context::Compression::None ||
-        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz")) {
+    if (!is_gfa || C.compression != Context::Compression::None) {
         throw std::runtime_error(
             "invalid forced partitioned .spqri configuration");
     }
+    const bool is_gbz =
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz");
 
     const std::uint32_t max_component_workers =
         C.partitionedSpqriWorkers == 0
@@ -32631,10 +32968,22 @@ static bool runWideGfaInput(int argc, char **argv)
     std::cerr << "[spqri] forced component-partitioned construction for "
               << C.graphPath << "; max concurrent components "
               << max_component_workers << '\n';
+    const bool persistent_index =
+        C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY;
+    const bool build_dir_spqr =
+        persistent_index ? C.buildDirectedSpqrView :
+        C.strictBubbleMode == Context::StrictBubbleMode::All;
     const auto build_partitioned = [&](const std::string& output_path) {
-        spqr_index::build_partitioned_spqri(
-            C.graphPath, output_path, C.threads, max_component_workers,
-            C.spqrTreeView, C.spqriMacroTreeCache);
+        if (is_gbz) {
+            spqr_index::build_partitioned_gbz_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr);
+        } else {
+            spqr_index::build_partitioned_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
+                build_dir_spqr);
+        }
     };
 
     if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
@@ -32642,14 +32991,14 @@ static bool runWideGfaInput(int argc, char **argv)
             !spqr_index::detail::ends_with_case_insensitive(
                 C.outputPath, ".spqri")) {
             throw std::runtime_error(
-                "a GFA with wide ids needs partitioned .spqri output");
+                "forced partitioned construction needs .spqri output");
         }
         build_partitioned(C.outputPath);
         return true;
     }
     if (!C.spqrIndexPath.empty()) {
         throw std::runtime_error(
-            "--spqr-index cannot be combined with a wide GFA input");
+            "--spqr-index cannot be combined with forced partitioned construction");
     }
 
     std::string path = secure_temp::path_pattern(
@@ -32838,61 +33187,6 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
-
-            const bool allowedSpqrIndexInPlace =
-                ctx().bubbleType == Context::BubbleType::SPQR_INDEX &&
-                ctx().compression == Context::Compression::None &&
-                sameInputFile(ctx().graphPath, ctx().outputPath);
-            const auto rejectAlias = [](const std::string& leftLabel,
-                                        const std::string& left,
-                                        const std::string& rightLabel,
-                                        const std::string& right) {
-                if (left.empty() || right.empty() || !sameInputFile(left, right)) {
-                    return false;
-                }
-                std::cerr << "Error: " << leftLabel << " '" << left
-                          << "' aliases " << rightLabel << " '" << right
-                          << "'.\n";
-                return true;
-            };
-
-            if (!allowedSpqrIndexInPlace &&
-                rejectAlias("output file", ctx().outputPath,
-                            "input graph file", ctx().graphPath))
-            {
-                return 1;
-            }
-            if (!ctx().spqrIndexPath.empty() &&
-                rejectAlias("output file", ctx().outputPath,
-                            "optional SPQR index", ctx().spqrIndexPath))
-            {
-                return 1;
-            }
-            if (ctx().clsdTrees &&
-                (rejectAlias("CLSD trees file", ctx().clsdTreesPath,
-                             "input graph file", ctx().graphPath) ||
-                 (!ctx().spqrIndexPath.empty() &&
-                  rejectAlias("CLSD trees file", ctx().clsdTreesPath,
-                              "optional SPQR index", ctx().spqrIndexPath)) ||
-                 rejectAlias("CLSD trees file", ctx().clsdTreesPath,
-                             "output file", ctx().outputPath)))
-            {
-                return 1;
-            }
-            if (!g_report_json_path.empty() &&
-                (rejectAlias("report JSON file", g_report_json_path,
-                             "input graph file", ctx().graphPath) ||
-                 (!ctx().spqrIndexPath.empty() &&
-                  rejectAlias("report JSON file", g_report_json_path,
-                              "optional SPQR index", ctx().spqrIndexPath)) ||
-                 rejectAlias("report JSON file", g_report_json_path,
-                             "output file", ctx().outputPath) ||
-                 (ctx().clsdTrees &&
-                  rejectAlias("report JSON file", g_report_json_path,
-                              "CLSD trees file", ctx().clsdTreesPath))))
-            {
-                return 1;
-            }
         }
 
         if (!ctx().spqrIndexPath.empty() &&
@@ -32977,12 +33271,6 @@ int main(int argc, char **argv)
     if (ctx().inputFormat == Context::InputFormat::SpqrIndex &&
         spqr_partition_index::is_partitioned(ctx().graphPath))
     {
-        if (ctx().strictBubbleMode != Context::StrictBubbleMode::None) {
-            throw std::runtime_error(
-                "isobubbles, allobubbles and all require a direct compact SPQR input; "
-                "partitioned .spqri execution is not part of their worst-case linear "
-                "contract");
-        }
         {
             MARK_SCOPE_MEM("partitioned/orchestration");
             runPartitionedSpqrInput(argc, argv, ctx().graphPath);

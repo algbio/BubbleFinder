@@ -77,6 +77,11 @@ namespace spqr_partition_index
 }
 
 // Reads a mapped SPQR tree section in place. Keep the bytes alive while it is used
+namespace spqr_partition_index::split_view
+{
+    class SplitViewStreamWriter;
+}
+
 namespace spqr_partition_index::spqr_view
 {
 
@@ -362,6 +367,12 @@ namespace spqr_partition_index::spqr_view
         SpqrViewHeaderDisk bound_header(std::uint64_t shard_offset, std::uint64_t shard_size) const;
 
       private:
+        friend class split_view::SplitViewStreamWriter;
+
+        // only the split writer calls this, with already checked data
+        void append_validated(const SpqrTreeBlockData &tree);
+        void append_impl(const SpqrTreeBlockData &tree);
+
         std::ostream *out_ = nullptr;
         SpqrViewHeaderDisk header_{};
         std::uint64_t header_file_offset_ = 0;
@@ -374,6 +385,8 @@ namespace spqr_partition_index::spqr_view
     };
 
     void validate_spqr_view_data(const SpqrViewData &data);
+    void validate_spqr_tree_blocks(std::uint64_t shard_index,
+                                   const std::vector<SpqrTreeBlockData> &tree_blocks);
     void write_spqr_view(std::ostream &out, const SpqrViewData &data);
 
     template <class T> struct MappedColumn
@@ -1974,6 +1987,15 @@ namespace spqr_partition_index
             bool empty() const noexcept { return size == 0; }
         };
 
+        struct LiveTopologyLogicalBinding
+        {
+            std::uint64_t shard_index = std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t global_node_count = 0;
+            std::uint64_t global_node_begin = 0;
+            ShardCounts counts{};
+            MappedColumn<std::uint64_t> local_to_global{};
+        };
+
         class MappedTopologyView
         {
           public:
@@ -1985,15 +2007,21 @@ namespace spqr_partition_index
                                            const SectionDescriptor &section,
                                            const ShardDescriptor &shard,
                                            std::uint64_t expected_shard_index);
+            // Reads the caller's arrays, so the data and its id map must stay alive.
+            // Runs a slow full check, so call it once per index part before the workers start, then share it
+            static MappedTopologyView bind_owned_once(const TopologyViewData &data,
+                                                      const LiveTopologyLogicalBinding &binding);
             static std::optional<MappedTopologyView> try_bind(const void *mapped_file,
                                                               std::uint64_t mapped_file_size,
                                                               const Reader &reader,
                                                               std::uint64_t shard_index);
 
             bool valid() const noexcept { return header_ != nullptr || use_header_storage_; }
+            bool physical_binding() const noexcept { return !live_logical_binding_; }
             const TopologyViewHeaderDisk &header() const;
             const SectionDescriptor &section() const;
             const ShardDescriptor &shard() const;
+            const ShardCounts &counts() const noexcept { return shard_.counts; }
 
             bool identity_mapping() const noexcept { return identity_mapping_; }
             std::uint64_t global_node(std::uint64_t local_node) const;
@@ -2013,12 +2041,24 @@ namespace spqr_partition_index
             MappedColumn<TopologyCutIncidenceRecord> cut_incidences() const;
 
           private:
+            struct OwnedColumnRef
+            {
+                const void *data = nullptr;
+                std::uint64_t size = 0;
+            };
+
             template <class T> MappedColumn<T> column(TopologyViewArray array) const
             {
                 if (!valid())
                     throw std::runtime_error("TOPOLOGY is not bound");
+                const std::size_t index = static_cast<std::size_t>(array);
+                if (use_owned_columns_)
+                {
+                    const auto &owned = owned_columns_[index];
+                    return {static_cast<const T *>(owned.data), owned.size};
+                }
                 const auto &hdr = header();
-                const auto &ref = hdr.arrays[static_cast<std::size_t>(array)];
+                const auto &ref = hdr.arrays[index];
                 const std::uint8_t *const first = header_bytes_ + ref.offset;
                 return {reinterpret_cast<const T *>(first), ref.count};
             }
@@ -2029,11 +2069,17 @@ namespace spqr_partition_index
             ShardDescriptor shard_{};
             const std::uint8_t *header_bytes_ = nullptr;
             const std::uint8_t *mapping_bytes_ = nullptr;
+            const std::uint64_t *mapping_words_ = nullptr;
             const TopologyViewHeaderDisk *header_ = nullptr;
             TopologyViewHeaderDisk header_storage_{};
+            std::array<OwnedColumnRef, topology_view_array_count> owned_columns_{};
             bool use_header_storage_ = false;
+            bool use_owned_columns_ = false;
             std::uint64_t mapping_count_ = 0;
+            std::uint64_t global_node_count_ = 0;
+            std::uint64_t global_node_begin_ = 0;
             bool identity_mapping_ = false;
+            bool live_logical_binding_ = false;
         };
 
     }
@@ -2110,8 +2156,11 @@ namespace spqr_partition_index::spqr_view
         BorrowedSpqrTree() = default;
 
         static BorrowedSpqrTree bind(const SpqrBlockView &block);
+        // Reads the caller's columns without copying. The block data must outlive it
+        static BorrowedSpqrTree bind_owned(const SpqrTreeBlockData &block);
 
         bool valid() const noexcept;
+        // Only trees read from a mapped file have a block_view(). Trees built in memory leave it invalid
         const SpqrBlockView &block_view() const noexcept { return block_; }
         std::uint32_t block() const noexcept;
         std::uint32_t root() const noexcept { return root_; }
@@ -2126,6 +2175,8 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t dp_parent(std::uint32_t tree_node) const;
 
         BorrowedSpqrSpan<std::uint32_t> children(std::uint32_t tree_node) const;
+        BorrowedSpqrSpan<std::uint32_t> node_parents() const noexcept { return node_parents_; }
+        BorrowedSpqrSpan<std::uint32_t> child_offsets() const noexcept { return child_offsets_; }
         BorrowedSpqrSkeleton skeleton(std::uint32_t tree_node) const;
 
         // invalid TreeArc if the two nodes are not adjacent
@@ -2141,8 +2192,10 @@ namespace spqr_partition_index::spqr_view
         void require_tree_node(std::uint32_t tree_node) const;
         BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> skeleton_edges_for(std::uint32_t tree_node) const;
         BorrowedSpqrSpan<std::uint32_t> mapping_for(std::uint32_t tree_node) const;
+        void validate_binding();
 
         SpqrBlockView block_{};
+        std::uint32_t block_id_ = invalid_id;
         std::uint32_t root_ = invalid_id;
         std::uint32_t tree_node_count_ = 0;
         std::uint64_t input_edge_count_ = 0;
@@ -2855,8 +2908,26 @@ namespace spqr_partition_index::split_view
         std::vector<spqr_view::SpqrTreeBlockData> spqr_blocks;
     };
 
+    // Marks data that passed the full check. Don't move or change it while this lives
+    class ValidatedSplitViewData
+    {
+      public:
+        ValidatedSplitViewData(const ValidatedSplitViewData &) = default;
+        ValidatedSplitViewData &operator=(const ValidatedSplitViewData &) = default;
+
+        const SplitViewData &data() const noexcept { return *data_; }
+
+      private:
+        explicit ValidatedSplitViewData(const SplitViewData &data) noexcept : data_(&data) {}
+
+        friend ValidatedSplitViewData validate_split_view_data_once(const SplitViewData &data);
+
+        const SplitViewData *data_ = nullptr;
+    };
+
     void validate_split_graph_data(const SplitGraphData &data);
     void validate_split_view_data(const SplitViewData &data);
+    ValidatedSplitViewData validate_split_view_data_once(const SplitViewData &data);
 
     // Writes the graph columns, then streams the SPQR data. graph must outlive this,
     // and the stream must be seekable since finish() goes back to patch the header
@@ -2864,12 +2935,14 @@ namespace spqr_partition_index::split_view
     {
       public:
         SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph);
+        SplitViewStreamWriter(std::ostream &out, const ValidatedSplitViewData &validated);
         ~SplitViewStreamWriter();
 
         SplitViewStreamWriter(const SplitViewStreamWriter &) = delete;
         SplitViewStreamWriter &operator=(const SplitViewStreamWriter &) = delete;
 
         void append(const spqr_view::SpqrTreeBlockData &tree);
+        void append_validated(const ValidatedSplitViewData &validated);
         void finish();
 
         std::uint64_t header_file_offset() const noexcept { return header_file_offset_; }
@@ -2880,6 +2953,9 @@ namespace spqr_partition_index::split_view
                                                         std::uint64_t shard_size) const;
 
       private:
+        SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph,
+                              bool graph_is_validated);
+
         std::ostream *out_ = nullptr;
         const SplitGraphData *graph_ = nullptr;
         SplitViewHeaderDisk header_{};
@@ -2891,6 +2967,7 @@ namespace spqr_partition_index::split_view
     };
 
     void write_split_view(std::ostream &out, const SplitViewData &data);
+    void write_split_view_validated(std::ostream &out, const ValidatedSplitViewData &validated);
 
     template <class T> struct MappedColumn
     {
@@ -2933,6 +3010,7 @@ namespace spqr_partition_index::split_view
         MappedColumn<SplitBlockVertexRecord> vertices() const;
         MappedColumn<SplitBlockArcRecord> arcs() const;
         spqr_view::SpqrBlockView spqr_block() const;
+        const spqr_view::SpqrTreeBlockData *owned_spqr_block() const noexcept;
 
       private:
         friend class SplitView;
@@ -2952,6 +3030,9 @@ namespace spqr_partition_index::split_view
       public:
         SplitView() = default;
 
+        // Reads one component kept by the caller, without copying. The data must stay alive
+        static SplitView bind_owned(const SplitViewData &data);
+        static SplitView bind_owned(const ValidatedSplitViewData &validated);
         static SplitView bind_shallow(const void *section_bytes, std::uint64_t section_size);
         static SplitView bind_full_validate(const void *section_bytes, std::uint64_t section_size);
         static SplitView bind_for_all_superbubbles(const void *section_bytes,
@@ -2959,7 +3040,7 @@ namespace spqr_partition_index::split_view
                                                    GraphProfile expected_profile,
                                                    bool full_validate = false);
 
-        bool valid() const noexcept { return header_ != nullptr; }
+        bool valid() const noexcept { return owned_ != nullptr || header_ != nullptr; }
         const SplitViewHeaderDisk &header() const;
 
         MappedColumn<SplitVertexDegreeRecord> vertex_degrees() const;
@@ -2987,6 +3068,37 @@ namespace spqr_partition_index::split_view
 
         template <class T> MappedColumn<T> column(SplitViewArray array) const
         {
+            if (owned_ != nullptr)
+            {
+#define BF_OWNED_SPLIT_COLUMN(field)                                                               \
+    return                                                                                         \
+    {                                                                                              \
+        reinterpret_cast<const T *>(owned_->graph.field.data()),                                   \
+            static_cast<std::uint64_t>(owned_->graph.field.size())                                 \
+    }
+                switch (array)
+                {
+                case SplitViewArray::vertex_degrees:
+                    BF_OWNED_SPLIT_COLUMN(vertex_degrees);
+                case SplitViewArray::out_offsets:
+                    BF_OWNED_SPLIT_COLUMN(out_offsets);
+                case SplitViewArray::arcs:
+                    BF_OWNED_SPLIT_COLUMN(arcs);
+                case SplitViewArray::components:
+                    BF_OWNED_SPLIT_COLUMN(components);
+                case SplitViewArray::blocks:
+                    BF_OWNED_SPLIT_COLUMN(blocks);
+                case SplitViewArray::block_vertices:
+                    BF_OWNED_SPLIT_COLUMN(block_vertices);
+                case SplitViewArray::block_arcs:
+                    BF_OWNED_SPLIT_COLUMN(block_arcs);
+                case SplitViewArray::embedded_spqr_view:
+                case SplitViewArray::count:
+                    break;
+                }
+#undef BF_OWNED_SPLIT_COLUMN
+                throw std::runtime_error("invalid DIRSPQR: owned column");
+            }
             const auto &checked = header();
             const auto &ref = checked.arrays[static_cast<std::size_t>(array)];
             if (ref.count == 0)
@@ -2996,6 +3108,8 @@ namespace spqr_partition_index::split_view
 
         const std::uint8_t *header_bytes_ = nullptr;
         const SplitViewHeaderDisk *header_ = nullptr;
+        const SplitViewData *owned_ = nullptr;
+        SplitViewHeaderDisk header_storage_{};
         spqr_view::SpqrView spqr_{};
     };
 

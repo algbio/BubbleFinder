@@ -52,122 +52,6 @@ namespace spqr_partition_index
             return std::runtime_error(std::string(what) + ": " + path);
         }
 
-        class MappingUniqueness
-        {
-          public:
-            MappingUniqueness(std::uint64_t count, std::uint64_t global_node_count,
-                              const char *duplicate_error)
-                : duplicate_error_(duplicate_error)
-            {
-                const std::size_t count_size = static_cast<std::size_t>(count);
-                if (static_cast<std::uint64_t>(count_size) != count)
-                {
-                    throw std::runtime_error("local-to-global mapping is too large");
-                }
-                const std::size_t capacity = table_capacity(count_size);
-
-                // use a bitmap (one bit per node) when it is not bigger than the hash table
-                if (global_node_count != 0)
-                {
-                    const std::uint64_t word_count_u64 =
-                        global_node_count / 64u + (global_node_count % 64u != 0);
-                    const std::size_t word_count = static_cast<std::size_t>(word_count_u64);
-                    if (static_cast<std::uint64_t>(word_count) == word_count_u64 &&
-                        word_count <= capacity && word_count <= bitmap_.max_size())
-                    {
-                        bitmap_.assign(word_count, 0);
-                        bitmap_node_count_ = global_node_count;
-                        return;
-                    }
-                }
-                if (capacity > table_.max_size())
-                {
-                    throw std::runtime_error("local-to-global mapping is too large");
-                }
-                table_.assign(capacity, empty_slot);
-            }
-
-            void add(std::uint64_t value)
-            {
-                if (!bitmap_.empty())
-                {
-                    if (value >= bitmap_node_count_)
-                    {
-                        throw std::runtime_error(
-                            "local-to-global mapping is outside global node range");
-                    }
-                    const std::size_t word = static_cast<std::size_t>(value >> 6u);
-                    const std::uint64_t bit = std::uint64_t{1} << (value & 63u);
-                    if ((bitmap_[word] & bit) != 0)
-                        throw std::runtime_error(duplicate_error_);
-                    bitmap_[word] |= bit;
-                    return;
-                }
-
-                if (value == empty_slot)
-                {
-                    if (has_empty_slot_value_)
-                        throw std::runtime_error(duplicate_error_);
-                    has_empty_slot_value_ = true;
-                    return;
-                }
-
-                const std::size_t mask = table_.size() - 1;
-                std::size_t slot = static_cast<std::size_t>(mix(value)) & mask;
-                for (;;)
-                {
-                    std::uint64_t &current = table_[slot];
-                    if (current == empty_slot)
-                    {
-                        current = value;
-                        return;
-                    }
-                    if (current == value)
-                        throw std::runtime_error(duplicate_error_);
-                    slot = (slot + 1) & mask;
-                }
-            }
-
-          private:
-            static constexpr std::uint64_t empty_slot = std::numeric_limits<std::uint64_t>::max();
-
-            static std::uint64_t mix(std::uint64_t value) noexcept
-            {
-                value += 0x9e3779b97f4a7c15ull;
-                value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ull;
-                value = (value ^ (value >> 27u)) * 0x94d049bb133111ebull;
-                return value ^ (value >> 31u);
-            }
-
-            static std::size_t table_capacity(std::size_t count)
-            {
-                if (count == 0)
-                    return 0;
-                const std::size_t maximum = std::numeric_limits<std::size_t>::max();
-                if (count > maximum - count / 2 - 1)
-                {
-                    throw std::runtime_error("local-to-global mapping is too large");
-                }
-                const std::size_t required = count + count / 2 + 1;
-                std::size_t capacity = 8;
-                while (capacity < required)
-                {
-                    if (capacity > maximum / 2)
-                    {
-                        throw std::runtime_error("local-to-global mapping is too large");
-                    }
-                    capacity *= 2;
-                }
-                return capacity;
-            }
-
-            const char *duplicate_error_;
-            std::vector<std::uint64_t> bitmap_;
-            std::vector<std::uint64_t> table_;
-            std::uint64_t bitmap_node_count_ = 0;
-            bool has_empty_slot_value_ = false;
-        };
-
         std::string temporary_path(const std::string &path)
         {
             std::string pattern = path + ".tmp.XXXXXX";
@@ -609,8 +493,8 @@ namespace spqr_partition_index
                   checked_add(descriptor.offset, shard_header_size, path,
                               "partition index mapping offset overflow"),
                   path);
-            MappingUniqueness values(mapping_count, global_counts.nodes,
-                                     "duplicate local-to-global mapping");
+            detail::MappingUniquenessWorkspace values;
+            values.reset(mapping_count, global_counts.nodes);
             for (std::uint64_t i = 0; i != mapping_count; ++i)
             {
                 const std::uint64_t global_node =
@@ -619,7 +503,10 @@ namespace spqr_partition_index
                 {
                     throw error(path, "local-to-global mapping is outside global node range");
                 }
-                values.add(global_node);
+                if (!values.insert(global_node))
+                {
+                    throw std::runtime_error("duplicate local-to-global mapping");
+                }
             }
         }
 
@@ -947,6 +834,117 @@ namespace spqr_partition_index
 
     }
 
+    std::uint64_t detail::MappingUniquenessWorkspace::mix(std::uint64_t value) noexcept
+    {
+        value += 0x9e3779b97f4a7c15ull;
+        value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ull;
+        value = (value ^ (value >> 27u)) * 0x94d049bb133111ebull;
+        return value ^ (value >> 31u);
+    }
+
+    std::size_t detail::MappingUniquenessWorkspace::table_capacity(std::size_t count)
+    {
+        if (count == 0)
+            return 0;
+        const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+        if (count > maximum - count / 2 - 1)
+        {
+            throw std::runtime_error("local-to-global mapping is too large");
+        }
+        const std::size_t required = count + count / 2 + 1;
+        std::size_t capacity = 8;
+        while (capacity < required)
+        {
+            if (capacity > maximum / 2)
+            {
+                throw std::runtime_error("local-to-global mapping is too large");
+            }
+            capacity *= 2;
+        }
+        return capacity;
+    }
+
+    void detail::MappingUniquenessWorkspace::reset(std::uint64_t count,
+                                                   std::uint64_t global_node_count)
+    {
+        const std::size_t count_size = static_cast<std::size_t>(count);
+        if (static_cast<std::uint64_t>(count_size) != count)
+        {
+            throw std::runtime_error("local-to-global mapping is too large");
+        }
+        const std::size_t capacity = table_capacity(count_size);
+
+        dense_ = false;
+        active_size_ = 0;
+        bitmap_node_count_ = 0;
+        has_empty_slot_value_ = false;
+        if (global_node_count != 0)
+        {
+            const std::uint64_t word_count_u64 =
+                global_node_count / 64u + (global_node_count % 64u != 0);
+            const std::size_t word_count = static_cast<std::size_t>(word_count_u64);
+            if (static_cast<std::uint64_t>(word_count) == word_count_u64 &&
+                word_count <= capacity && word_count <= slots_.max_size())
+            {
+                slots_.assign(word_count, 0);
+                bitmap_node_count_ = global_node_count;
+                active_size_ = word_count;
+                dense_ = true;
+                return;
+            }
+        }
+        if (capacity > slots_.max_size())
+        {
+            throw std::runtime_error("local-to-global mapping is too large");
+        }
+        slots_.assign(capacity, std::numeric_limits<std::uint64_t>::max());
+        active_size_ = capacity;
+    }
+
+    bool detail::MappingUniquenessWorkspace::insert(std::uint64_t value)
+    {
+        if (dense_)
+        {
+            if (value >= bitmap_node_count_)
+            {
+                throw std::runtime_error("local-to-global mapping is outside global node range");
+            }
+            const std::size_t word = static_cast<std::size_t>(value >> 6u);
+            const std::uint64_t bit = std::uint64_t{1} << (value & 63u);
+            if ((slots_[word] & bit) != 0)
+                return false;
+            slots_[word] |= bit;
+            return true;
+        }
+
+        const auto empty_slot = std::numeric_limits<std::uint64_t>::max();
+        if (value == empty_slot)
+        {
+            if (has_empty_slot_value_)
+                return false;
+            has_empty_slot_value_ = true;
+            return true;
+        }
+        if (active_size_ == 0)
+        {
+            throw std::logic_error("mapping uniqueness workspace has zero capacity");
+        }
+        const std::size_t mask = active_size_ - 1;
+        std::size_t slot = static_cast<std::size_t>(mix(value)) & mask;
+        for (;;)
+        {
+            std::uint64_t &current = slots_[slot];
+            if (current == empty_slot)
+            {
+                current = value;
+                return true;
+            }
+            if (current == value)
+                return false;
+            slot = (slot + 1) & mask;
+        }
+    }
+
     void detail::require_injective_mapping(const std::uint64_t *values, std::uint64_t count,
                                            const char *duplicate_error,
                                            std::uint64_t global_node_count)
@@ -955,10 +953,14 @@ namespace spqr_partition_index
         {
             throw std::runtime_error(duplicate_error);
         }
-        MappingUniqueness seen(count, global_node_count, duplicate_error);
+        MappingUniquenessWorkspace seen;
+        seen.reset(count, global_node_count);
         for (std::uint64_t i = 0; i != count; ++i)
         {
-            seen.add(values[static_cast<std::size_t>(i)]);
+            if (!seen.insert(values[static_cast<std::size_t>(i)]))
+            {
+                throw std::runtime_error(duplicate_error);
+            }
         }
     }
 

@@ -11,6 +11,7 @@
 
 #include "io/partitioned_input.hpp"
 #include "util/spqr_partition_index.hpp"
+#include "util/spqr_bubbles.hpp"
 #include "util/spqr64_index_reader.hpp"
 
 // Builds partitioned SPQR index files from GFA or GBZ graphs.
@@ -18,6 +19,24 @@ struct SpqrGraphFFI64;
 
 namespace spqr_index
 {
+
+    class DirSpqrSuperbubbleCertificateSink
+    {
+      public:
+        virtual ~DirSpqrSuperbubbleCertificateSink() = default;
+        virtual void
+        push(std::uint64_t shard_index,
+             const haplobubble::spqr_topology::SuperbubbleKernelCertificate &certificate) = 0;
+    };
+
+    // for each worker, and when set, every field is required except directed_sink
+    struct DirSpqrSuperbubbleHook
+    {
+        haplobubble::spqr_topology::SuperbubbleWorkspace *workspace = nullptr;
+        haplobubble::spqr_topology::RawTopologySink *raw_sink = nullptr;
+        haplobubble::spqr_topology::DirectedRawSuperbubbleSink *directed_sink = nullptr;
+        DirSpqrSuperbubbleCertificateSink *certificate_sink = nullptr;
+    };
 
     void apply_wide_spqr_profile(gfa_wide::Graph &graph, std::string_view profile,
                                  std::uint32_t threads);
@@ -57,22 +76,26 @@ namespace spqr_index
                                  const std::string &output_path, std::uint32_t threads,
                                  std::uint32_t max_component_workers = 0,
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
-                                 bool build_dir_spqr = false);
+                                 bool build_dir_spqr = false,
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr);
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
-                                 bool build_dir_spqr = false);
+                                 bool build_dir_spqr = false,
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr);
 
     void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
-                                 bool retain_source_metadata = false, bool build_dir_spqr = false);
+                                 bool retain_source_metadata = false, bool build_dir_spqr = false,
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr);
 
     void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,
                                      std::uint32_t threads, std::uint32_t max_component_workers = 0,
                                      std::string_view profile = "raw",
-                                     bool macro_tree_cache = false, bool build_dir_spqr = false);
+                                     bool macro_tree_cache = false, bool build_dir_spqr = false,
+                                     const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr);
 
     WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                             std::size_t component, std::uint32_t threads);
