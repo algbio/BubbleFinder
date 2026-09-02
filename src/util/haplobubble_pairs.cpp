@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -7509,6 +7510,355 @@ namespace bfcore::haplobubble
             return path.extension() == ".spqri";
         }
 
+        [[noreturn]] void system_fail(const char *operation, const std::filesystem::path &path,
+                                      int error)
+        {
+            throw std::runtime_error(std::string(operation) + " '" + path.string() +
+                                     "': " + std::strerror(error));
+        }
+
+        class ScopedFd final
+        {
+          public:
+            explicit ScopedFd(int fd = -1) noexcept : fd_(fd) {}
+            ~ScopedFd()
+            {
+                if (fd_ >= 0)
+                    ::close(fd_);
+            }
+            ScopedFd(const ScopedFd &) = delete;
+            ScopedFd &operator=(const ScopedFd &) = delete;
+            ScopedFd(ScopedFd &&other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+            ScopedFd &operator=(ScopedFd &&other) noexcept
+            {
+                if (this == &other)
+                    return *this;
+                if (fd_ >= 0)
+                    ::close(fd_);
+                fd_ = other.fd_;
+                other.fd_ = -1;
+                return *this;
+            }
+            int get() const noexcept { return fd_; }
+
+          private:
+            int fd_ = -1;
+        };
+
+        int open_directory_anchored(const std::filesystem::path &path)
+        {
+            const std::string direct = path.empty() ? "." : path.string();
+            struct stat named
+            {
+            };
+            if (::lstat(direct.c_str(), &named) != 0)
+            {
+                system_fail("cannot inspect pair export output directory", direct, errno);
+            }
+            if (!S_ISDIR(named.st_mode) || S_ISLNK(named.st_mode))
+            {
+                throw std::runtime_error("pair export output parent is not a direct directory: " +
+                                         direct);
+            }
+            int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+            flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+            flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+            flags |= O_NOFOLLOW;
+#endif
+            const int fd = ::open(direct.c_str(), flags);
+            if (fd < 0)
+            {
+                system_fail("cannot open pair export output directory", direct, errno);
+            }
+            struct stat opened
+            {
+            };
+            if (::fstat(fd, &opened) != 0)
+            {
+                const int error = errno;
+                ::close(fd);
+                system_fail("cannot inspect opened pair export output directory", direct, error);
+            }
+            if (!S_ISDIR(opened.st_mode) || opened.st_dev != named.st_dev ||
+                opened.st_ino != named.st_ino)
+            {
+                ::close(fd);
+                throw std::runtime_error(
+                    "pair export output directory changed while being opened: " + direct);
+            }
+            return fd;
+        }
+
+        std::string unique_stage_name(std::string_view tag, std::uint64_t attempt)
+        {
+            static std::atomic<std::uint64_t> sequence{0u};
+            const std::uint64_t tick = static_cast<std::uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::uint64_t ticket = sequence.fetch_add(1u, std::memory_order_relaxed);
+            std::ostringstream name;
+            name << ".bf-haplobubble-d1-" << tag << '-' << std::hex
+                 << static_cast<std::uint64_t>(::getpid()) << '-' << tick << '-' << ticket << '-'
+                 << attempt;
+            return name.str();
+        }
+
+        bool write_all(int fd, std::string_view bytes)
+        {
+            std::size_t offset = 0u;
+            while (offset != bytes.size())
+            {
+                const ssize_t written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+                if (written > 0)
+                {
+                    offset += static_cast<std::size_t>(written);
+                    continue;
+                }
+                if (written < 0 && errno == EINTR)
+                    continue;
+                return false;
+            }
+            return true;
+        }
+
+        class StagedTarget final
+        {
+          public:
+            StagedTarget(const std::filesystem::path &target, std::string_view tag)
+                : target_(target),
+                  parent_path_(target.parent_path().empty() ? std::filesystem::path(".")
+                                                            : target.parent_path()),
+                  target_name_(target.filename().string()),
+                  parent_fd_(open_directory_anchored(parent_path_))
+            {
+                if (target_name_.empty() || target_name_ == "." || target_name_ == ".." ||
+                    target_name_.find('/') != std::string::npos)
+                {
+                    throw std::invalid_argument("pair export output requires a file name");
+                }
+                for (std::uint64_t attempt = 0u; attempt != 256u; ++attempt)
+                {
+                    const std::string candidate = unique_stage_name(tag, attempt);
+                    if (::mkdirat(parent_fd_.get(), candidate.c_str(), 0700) == 0)
+                    {
+                        stage_name_ = candidate;
+                        break;
+                    }
+                    if (errno != EEXIST)
+                    {
+                        system_fail("cannot create private pair export staging directory",
+                                    parent_path_ / candidate, errno);
+                    }
+                }
+                if (stage_name_.empty())
+                {
+                    throw std::runtime_error(
+                        "cannot allocate private pair export staging directory");
+                }
+                int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+                flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+                flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+                flags |= O_NOFOLLOW;
+#endif
+                const int opened = ::openat(parent_fd_.get(), stage_name_.c_str(), flags);
+                if (opened < 0)
+                {
+                    const int error = errno;
+                    ::unlinkat(parent_fd_.get(), stage_name_.c_str(), AT_REMOVEDIR);
+                    system_fail("cannot open private pair export staging directory",
+                                parent_path_ / stage_name_, error);
+                }
+                stage_fd_ = ScopedFd(opened);
+                struct stat status
+                {
+                };
+                if (::fstat(stage_fd_.get(), &status) != 0 || !S_ISDIR(status.st_mode) ||
+                    status.st_uid != ::geteuid() || (status.st_mode & (S_IRWXG | S_IRWXO)) != 0u)
+                {
+                    stage_fd_ = ScopedFd();
+                    ::unlinkat(parent_fd_.get(), stage_name_.c_str(), AT_REMOVEDIR);
+                    throw std::runtime_error(
+                        "private pair export staging directory failed its ownership/mode gate");
+                }
+                stage_path_ = parent_path_ / stage_name_;
+            }
+
+            ~StagedTarget()
+            {
+                if (stage_fd_.get() >= 0)
+                {
+                    ::unlinkat(stage_fd_.get(), payload_name(), 0);
+                    stage_fd_ = ScopedFd();
+                }
+                if (parent_fd_.get() >= 0 && !stage_name_.empty())
+                {
+                    ::unlinkat(parent_fd_.get(), stage_name_.c_str(), AT_REMOVEDIR);
+                }
+            }
+            StagedTarget(const StagedTarget &) = delete;
+            StagedTarget &operator=(const StagedTarget &) = delete;
+
+            std::filesystem::path payload_path() const { return stage_path_ / payload_name(); }
+
+            void write_payload(std::string_view contents)
+            {
+                int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+                flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+                flags |= O_NOFOLLOW;
+#endif
+                ScopedFd output(::openat(stage_fd_.get(), payload_name(), flags, 0600));
+                if (output.get() < 0)
+                {
+                    system_fail("cannot create staged pair export receipt", payload_path(), errno);
+                }
+                if (!write_all(output.get(), contents))
+                {
+                    system_fail("cannot write staged pair export receipt", payload_path(), EIO);
+                }
+                if (::fsync(output.get()) != 0)
+                {
+                    system_fail("cannot fsync staged pair export receipt", payload_path(), errno);
+                }
+            }
+
+            std::string sync_and_hash() const
+            {
+                int flags = O_RDWR;
+#ifdef O_CLOEXEC
+                flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+                flags |= O_NOFOLLOW;
+#endif
+                ScopedFd input(::openat(stage_fd_.get(), payload_name(), flags));
+                if (input.get() < 0)
+                {
+                    system_fail("cannot open staged pair export output", payload_path(), errno);
+                }
+                struct stat before
+                {
+                };
+                if (::fstat(input.get(), &before) != 0 || !S_ISREG(before.st_mode) ||
+                    before.st_nlink != 1 || before.st_size < 0)
+                {
+                    throw std::runtime_error(
+                        "staged pair export output failed its regular-file/link gate: " +
+                        payload_path().string());
+                }
+                if (::fsync(input.get()) != 0)
+                {
+                    system_fail("cannot fsync staged pair export output", payload_path(), errno);
+                }
+                Sha256 digest;
+                std::uint64_t bytes = 0u;
+                char buffer[65536];
+                for (;;)
+                {
+                    const ssize_t count = ::read(input.get(), buffer, sizeof(buffer));
+                    if (count > 0)
+                    {
+                        const auto amount = static_cast<std::uint64_t>(count);
+                        if (amount > std::numeric_limits<std::uint64_t>::max() - bytes)
+                        {
+                            throw std::overflow_error("pair export output byte count overflow");
+                        }
+                        bytes += amount;
+                        digest.update(std::string_view(buffer, static_cast<std::size_t>(count)));
+                        continue;
+                    }
+                    if (count == 0)
+                        break;
+                    if (errno == EINTR)
+                        continue;
+                    system_fail("cannot hash staged pair export output", payload_path(), errno);
+                }
+                struct stat after
+                {
+                };
+                if (::fstat(input.get(), &after) != 0 || before.st_dev != after.st_dev ||
+                    before.st_ino != after.st_ino || before.st_size != after.st_size ||
+                    bytes != static_cast<std::uint64_t>(before.st_size))
+                {
+                    throw std::runtime_error(
+                        "staged pair export output changed while being hashed: " +
+                        payload_path().string());
+                }
+                return digest.finish_hex();
+            }
+
+            void publish()
+            {
+                if (target_linked_)
+                {
+                    throw std::logic_error("pair export staged output was published twice");
+                }
+                if (::linkat(stage_fd_.get(), payload_name(), parent_fd_.get(),
+                             target_name_.c_str(), 0) != 0)
+                {
+                    system_fail("cannot publish pair export output without clobbering", target_,
+                                errno);
+                }
+                target_linked_ = true;
+                if (::fsync(parent_fd_.get()) != 0)
+                {
+                    system_fail("cannot fsync published pair export output directory", target_,
+                                errno);
+                }
+                if (::unlinkat(stage_fd_.get(), payload_name(), 0) == 0)
+                {
+                    (void)::fsync(stage_fd_.get());
+                }
+            }
+
+            bool rollback_noexcept() noexcept
+            {
+                if (!target_linked_)
+                    return true;
+                const bool removed = ::unlinkat(parent_fd_.get(), target_name_.c_str(), 0) == 0;
+                const bool synced = ::fsync(parent_fd_.get()) == 0;
+                if (removed && synced)
+                    target_linked_ = false;
+                return removed && synced;
+            }
+
+          private:
+            static const char *payload_name() noexcept { return "payload"; }
+            std::filesystem::path target_;
+            std::filesystem::path parent_path_;
+            std::string target_name_;
+            ScopedFd parent_fd_;
+            ScopedFd stage_fd_;
+            std::string stage_name_;
+            std::filesystem::path stage_path_;
+            bool target_linked_ = false;
+        };
+
+        std::string commit_receipt(std::string_view sidecar_sha, std::string_view csv_sha,
+                                   std::string_view json_sha)
+        {
+            std::ostringstream out;
+            out << "{\"schema\":\"bubblefinder-haplobubble-pairs-commit/1.0.0\""
+                << ",\"status\":\"complete\""
+                << ",\"benchmark_sidecar_sha256\":\"" << sidecar_sha << "\""
+                << ",\"pairs_csv_sha256\":\"" << csv_sha << "\""
+                << ",\"summary_json_sha256\":\"" << json_sha << "\""
+                << ",\"evidence_semantics\":\"" << logical_haplotype_presence_semantics
+                << "\",\"completed\":true}\n";
+            return out.str();
+        }
+
     }
 
     std::string_view input_mode_name(InputMode mode) noexcept
@@ -7573,6 +7923,102 @@ namespace bfcore::haplobubble
         sidecar.unavailable("durability",
                             "outputs are flushed and atomically renamed but not fsync'd");
         sidecar.finish();
+        return summary;
+    }
+
+    std::filesystem::path pair_export_commit_marker_path(const PairExportRequest &request)
+    {
+        return std::filesystem::path(request.benchmark_sidecar.string() + ".commit.json");
+    }
+
+    CanonicalPairSummary run_pair_export_stream(const PairExportRequest &request,
+                                                const DatasetStreamProducer &producer)
+    {
+        if (!producer)
+        {
+            throw std::invalid_argument("mapped pair-export requires an explicit stream producer");
+        }
+        if (request.input_mode != InputMode::Spqri || request.input.empty() ||
+            request.pairs_csv.empty() || request.summary_json.empty() ||
+            request.benchmark_sidecar.empty())
+        {
+            throw std::invalid_argument(
+                "mapped pair-export requires SPQRI input and all output paths");
+        }
+        const std::filesystem::path marker = pair_export_commit_marker_path(request);
+        if (request.pairs_csv == request.summary_json ||
+            request.pairs_csv == request.benchmark_sidecar ||
+            request.summary_json == request.benchmark_sidecar || marker == request.pairs_csv ||
+            marker == request.summary_json || marker == request.benchmark_sidecar)
+        {
+            throw std::invalid_argument("mapped pair-export output and commit paths must differ");
+        }
+
+        StagedTarget sidecar_stage(request.benchmark_sidecar, "sidecar");
+        StagedTarget csv_stage(request.pairs_csv, "pairs");
+        StagedTarget json_stage(request.summary_json, "summary");
+        StagedTarget marker_stage(marker, "commit");
+
+        CanonicalPairSummary summary;
+        try
+        {
+            {
+                BenchmarkSidecar sidecar(
+                    sidecar_stage.payload_path(),
+                    BenchmarkRun{request.run_id, "pair-export",
+                                 std::string(input_mode_name(request.input_mode))});
+                auto stream_phase = sidecar.begin_phase("mapped_pair_stream");
+                summary = write_canonical_pair_stream(
+                    csv_stage.payload_path(), json_stage.payload_path(),
+                    input_mode_name(request.input_mode),
+                    [&](PairDatasetRowSink &sink) { return producer(sink, &sidecar); });
+                stream_phase.finish();
+                sidecar.counter("canonical_endpoint_profiles", summary.endpoint_profile_count);
+                sidecar.counter("pair_occurrences", summary.pair_occurrence_count);
+                sidecar.counter("canonical_pairs", summary.pair_count);
+                sidecar.counter("native_isobubbles", summary.iso_count);
+                sidecar.counter("native_allobubbles", summary.allo_count);
+                sidecar.counter("native_unknown", summary.unknown_count);
+                sidecar.unavailable(
+                    "allobubble_mapping",
+                    "no correspondence is defined by the native haplobubble implementation");
+                sidecar.unavailable(
+                    "parasnarl_mapping",
+                    "no correspondence is defined by the native haplobubble implementation");
+                sidecar.finish();
+            }
+
+            if (summary.evidence_semantics != logical_haplotype_presence_semantics)
+            {
+                throw std::runtime_error(
+                    "mapped pair export evidence-semantics certificate mismatch");
+            }
+            const std::string sidecar_sha = sidecar_stage.sync_and_hash();
+            const std::string csv_sha = csv_stage.sync_and_hash();
+            const std::string json_sha = json_stage.sync_and_hash();
+            marker_stage.write_payload(commit_receipt(sidecar_sha, csv_sha, json_sha));
+            (void)marker_stage.sync_and_hash();
+
+            // The marker file is published last and marks the export as done.
+            // Files found without it are leftovers and are never used
+            sidecar_stage.publish();
+            csv_stage.publish();
+            json_stage.publish();
+            marker_stage.publish();
+        }
+        catch (...)
+        {
+            const bool marker_removed = marker_stage.rollback_noexcept();
+            const bool json_removed = json_stage.rollback_noexcept();
+            const bool csv_removed = csv_stage.rollback_noexcept();
+            const bool sidecar_removed = sidecar_stage.rollback_noexcept();
+            if (!marker_removed || !json_removed || !csv_removed || !sidecar_removed)
+            {
+                throw std::runtime_error(
+                    "mapped pair export rollback incomplete; absent commit marker is required");
+            }
+            throw;
+        }
         return summary;
     }
 
@@ -7690,10 +8136,12 @@ namespace bfcore::haplobubble
         if (active_request->input_mode == InputMode::GraphOff)
         {
             context.spCompressMode = Context::SpCompressMode::Off;
+            context.forcePartitionedSpqri = false;
         }
         else if (active_request->input_mode == InputMode::GraphOn)
         {
             context.spCompressMode = Context::SpCompressMode::On;
+            context.forcePartitionedSpqri = false;
         }
     }
 

@@ -11,6 +11,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <streambuf>
+#include <string>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
@@ -2851,6 +2852,683 @@ namespace spqr_partition_index
         {
             return std::all_of(digest.begin(), digest.end(),
                                [](std::uint8_t value) { return value == 0; });
+        }
+
+        // Reads the lists of haplotypes that visit each node from a mapped file and checks them.
+        namespace
+        {
+
+            constexpr std::uint64_t pre_off_version = 8;
+            constexpr std::uint64_t pre_off_size = 12;
+            constexpr std::uint64_t pre_off_header_offset = 16;
+            constexpr std::uint64_t pre_off_total_bytes = 24;
+
+            constexpr std::uint64_t off_version = 8;
+            constexpr std::uint64_t off_header_bytes = 12;
+            constexpr std::uint64_t off_encoding = 16;
+            constexpr std::uint64_t off_flags = 20;
+            constexpr std::uint64_t off_total_bytes = 24;
+            constexpr std::uint64_t off_graph_nodes = 32;
+            constexpr std::uint64_t off_physical_records = 40;
+            constexpr std::uint64_t off_source_steps = 48;
+            constexpr std::uint64_t off_logical_groups = 56;
+            constexpr std::uint64_t off_eligible_groups = 64;
+            constexpr std::uint64_t off_excluded_groups = 72;
+            constexpr std::uint64_t off_words_per_profile = 80;
+            constexpr std::uint64_t off_profile_count = 88;
+            constexpr std::uint64_t off_canonical_names = 96;
+            constexpr std::uint64_t off_aliased_ordinals = 104;
+            constexpr std::uint64_t off_node_ids_offset = 112;
+            constexpr std::uint64_t off_node_ids_bytes = 120;
+            constexpr std::uint64_t off_cardinalities_offset = 128;
+            constexpr std::uint64_t off_cardinalities_bytes = 136;
+            constexpr std::uint64_t off_profile_words_offset = 144;
+            constexpr std::uint64_t off_profile_words_bytes = 152;
+            constexpr std::uint64_t off_grouping_policy = 160;
+            constexpr std::uint64_t off_eligibility_policy = 164;
+            constexpr std::uint64_t off_name_policy = 168;
+            constexpr std::uint64_t off_globhaps_version = 172;
+            constexpr std::uint64_t off_id_width = 176;
+            constexpr std::uint64_t off_cardinality_width = 180;
+            constexpr std::uint64_t off_word_width = 184;
+            constexpr std::uint64_t off_profile_order_policy = 188;
+            constexpr std::uint64_t off_globhaps_fingerprint = 192;
+            constexpr std::uint64_t off_globname_fingerprint = 224;
+
+            [[noreturn]] void view_fail(const char *what)
+            {
+                throw std::runtime_error(std::string("invalid haplotype postings: ") + what);
+            }
+
+            void require_span(std::uint64_t whole, std::uint64_t offset, std::uint64_t bytes,
+                              const char *what)
+            {
+                if (offset > whole || bytes > whole - offset)
+                    view_fail(what);
+            }
+
+            void require_zero_bytes(const std::uint8_t *data, std::uint64_t size,
+                                    std::uint64_t offset, std::uint64_t bytes, const char *what)
+            {
+                require_span(size, offset, bytes, what);
+                for (std::uint64_t index = 0; index != bytes; ++index)
+                {
+                    if (data[static_cast<std::size_t>(offset + index)] != 0)
+                    {
+                        view_fail(what);
+                    }
+                }
+            }
+
+            std::uint32_t read_u32(const std::uint8_t *data, std::uint64_t size,
+                                   std::uint64_t offset, const char *what)
+            {
+                require_span(size, offset, 4, what);
+                const std::uint8_t *p = data + static_cast<std::size_t>(offset);
+                return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8u) |
+                       (static_cast<std::uint32_t>(p[2]) << 16u) |
+                       (static_cast<std::uint32_t>(p[3]) << 24u);
+            }
+
+            std::uint64_t read_u64(const std::uint8_t *data, std::uint64_t size,
+                                   std::uint64_t offset, const char *what)
+            {
+                require_span(size, offset, 8, what);
+                const std::uint8_t *p = data + static_cast<std::size_t>(offset);
+                std::uint64_t value = 0;
+                for (unsigned byte = 0; byte != 8; ++byte)
+                {
+                    value |= static_cast<std::uint64_t>(p[byte]) << (byte * 8u);
+                }
+                return value;
+            }
+
+            std::uint32_t load_u32(const std::uint32_t *values, std::uint64_t index) noexcept
+            {
+                std::uint32_t value = 0;
+                std::memcpy(&value, values + static_cast<std::size_t>(index), sizeof(value));
+                return value;
+            }
+
+            std::uint64_t profile_hash(const std::uint64_t *words, std::uint64_t count) noexcept
+            {
+                std::uint64_t hash = 1469598103934665603ull;
+                for (std::uint64_t word = 0; word != count; ++word)
+                {
+                    std::uint64_t value = words[static_cast<std::size_t>(word)];
+                    for (unsigned byte = 0; byte != 8; ++byte)
+                    {
+                        hash ^= static_cast<std::uint8_t>(value);
+                        hash *= 1099511628211ull;
+                        value >>= 8u;
+                    }
+                }
+                return hash;
+            }
+
+            unsigned trailing_zeroes64(std::uint64_t value) noexcept
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                return static_cast<unsigned>(__builtin_ctzll(value));
+#else
+                unsigned count = 0;
+                while ((value & 1u) == 0u)
+                {
+                    value >>= 1u;
+                    ++count;
+                }
+                return count;
+#endif
+            }
+
+        }
+
+        std::uint64_t ProfileWords::at(std::uint64_t index) const
+        {
+            if (data == nullptr || index >= size)
+            {
+                throw std::out_of_range("haplotype postings profile word index");
+            }
+            return data[static_cast<std::size_t>(index)];
+        }
+
+        std::uint64_t PostingIdSpan::word_at(std::uint64_t index) const
+        {
+            if (words == nullptr || index >= word_count)
+            {
+                throw std::out_of_range("haplotype postings presence word index");
+            }
+            return words[static_cast<std::size_t>(index)];
+        }
+
+        std::uint64_t PostingIdSpan::at(std::uint64_t index) const
+        {
+            if (index >= size)
+            {
+                throw std::out_of_range("haplotype postings presence ordinal index");
+            }
+            std::uint64_t remaining = index;
+            for (std::uint64_t word_index = 0u; word_index != word_count; ++word_index)
+            {
+                std::uint64_t word = word_at(word_index);
+                const std::uint64_t count = popcount64(word);
+                if (remaining >= count)
+                {
+                    remaining -= count;
+                    continue;
+                }
+                while (remaining != 0u)
+                {
+                    word &= word - 1u;
+                    --remaining;
+                }
+                const std::uint64_t ordinal = word_index * 64u + trailing_zeroes64(word);
+                if (ordinal >= path_count)
+                    view_fail("presence ordinal high bit");
+                return ordinal;
+            }
+            view_fail("presence cardinality");
+        }
+
+        View View::bind(const std::uint8_t *data, std::uint64_t size,
+                        std::uint64_t expected_graph_nodes)
+        {
+            if (!little_endian())
+                view_fail("little-endian host required");
+            if (data == nullptr ||
+                size < static_cast<std::uint64_t>(preamble_bytes) + disk_header_bytes)
+            {
+                view_fail("truncated preamble/header");
+            }
+            if (std::memcmp(data, magic.data(), magic.size()) != 0 ||
+                read_u32(data, size, pre_off_version, "preamble version") != format_version ||
+                read_u32(data, size, pre_off_size, "preamble size") != preamble_bytes)
+            {
+                view_fail("unsupported preamble");
+            }
+            const std::uint8_t *const payload_data = data;
+            const std::uint64_t payload_size = size;
+            const std::uint64_t header_offset =
+                read_u64(data, size, pre_off_header_offset, "header offset");
+            if (read_u64(data, size, pre_off_total_bytes, "preamble total bytes") != payload_size ||
+                header_offset < preamble_bytes ||
+                header_offset >= preamble_bytes + section_alignment ||
+                header_offset > payload_size - disk_header_bytes)
+            {
+                view_fail("preamble layout");
+            }
+            require_zero_bytes(payload_data, payload_size, preamble_bytes,
+                               header_offset - preamble_bytes, "nonzero preamble padding");
+            data = payload_data + static_cast<std::size_t>(header_offset);
+            size = disk_header_bytes;
+            if (reinterpret_cast<std::uintptr_t>(data) % section_alignment != 0)
+            {
+                view_fail("internal header is not 64-byte aligned");
+            }
+            if (std::memcmp(data, magic.data(), magic.size()) != 0 ||
+                read_u32(data, size, off_version, "version") != format_version ||
+                read_u32(data, size, off_header_bytes, "header size") != disk_header_bytes)
+            {
+                view_fail("unsupported header");
+            }
+
+            View view;
+            view.data_ = payload_data;
+            Header &header = view.header_;
+            header.preamble_size = preamble_bytes;
+            header.header_offset = header_offset;
+            const std::uint32_t encoding = read_u32(data, size, off_encoding, "encoding");
+            if (encoding > static_cast<std::uint32_t>(Encoding::profile_dict64))
+            {
+                view_fail("encoding");
+            }
+            header.encoding = static_cast<Encoding>(encoding);
+            header.flags = read_u32(data, size, off_flags, "flags");
+            if ((header.flags & ~known_flags) != 0 ||
+                (header.flags & exact_payload_fingerprints_flag) == 0 ||
+                (header.flags & canonical_name_union_flag) == 0 ||
+                (header.flags & topology_validated_flag) == 0)
+            {
+                view_fail("flags");
+            }
+            header.total_bytes = read_u64(data, size, off_total_bytes, "total bytes");
+            if (header.total_bytes != payload_size)
+                view_fail("total bytes");
+
+            Counts &counts = header.counts;
+            counts.graph_nodes = read_u64(data, size, off_graph_nodes, "node count");
+            counts.physical_records =
+                read_u64(data, size, off_physical_records, "physical record count");
+            counts.source_steps = read_u64(data, size, off_source_steps, "source step count");
+            counts.logical_groups = read_u64(data, size, off_logical_groups, "logical group count");
+            counts.eligible_groups =
+                read_u64(data, size, off_eligible_groups, "eligible group count");
+            counts.excluded_groups =
+                read_u64(data, size, off_excluded_groups, "excluded group count");
+            counts.words_per_profile =
+                read_u64(data, size, off_words_per_profile, "profile word count");
+            counts.profile_count = read_u64(data, size, off_profile_count, "profile count");
+            counts.canonical_names =
+                read_u64(data, size, off_canonical_names, "canonical name count");
+            counts.aliased_ordinals =
+                read_u64(data, size, off_aliased_ordinals, "aliased ordinal count");
+
+            if (counts.graph_nodes != expected_graph_nodes ||
+                counts.eligible_groups > counts.logical_groups ||
+                counts.logical_groups > counts.physical_records ||
+                counts.excluded_groups != counts.logical_groups - counts.eligible_groups ||
+                counts.eligible_groups >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()))
+            {
+                view_fail("counts");
+            }
+
+            const bool has_globhaps = (header.flags & has_globhaps_flag) != 0;
+            if (has_globhaps)
+            {
+                if (counts.physical_records == 0 || counts.logical_groups == 0 ||
+                    counts.source_steps < counts.physical_records)
+                {
+                    view_fail("GLOBHAPS counts");
+                }
+            }
+            else if (counts.physical_records != 0 || counts.source_steps != 0 ||
+                     counts.logical_groups != 0 || counts.eligible_groups != 0 ||
+                     counts.excluded_groups != 0)
+            {
+                view_fail("missing GLOBHAPS binding");
+            }
+
+            header.node_profile_ids_offset =
+                read_u64(data, size, off_node_ids_offset, "node ID offset");
+            header.node_profile_ids_bytes =
+                read_u64(data, size, off_node_ids_bytes, "node ID bytes");
+            header.cardinalities_offset =
+                read_u64(data, size, off_cardinalities_offset, "cardinality offset");
+            header.cardinalities_bytes =
+                read_u64(data, size, off_cardinalities_bytes, "cardinality bytes");
+            header.profile_words_offset =
+                read_u64(data, size, off_profile_words_offset, "profile offset");
+            header.profile_words_bytes =
+                read_u64(data, size, off_profile_words_bytes, "profile bytes");
+
+            header.grouping_policy = read_u32(data, size, off_grouping_policy, "grouping policy");
+            header.eligibility_policy =
+                read_u32(data, size, off_eligibility_policy, "eligibility policy");
+            header.name_policy = read_u32(data, size, off_name_policy, "name policy");
+            header.globhaps_version =
+                read_u32(data, size, off_globhaps_version, "GLOBHAPS version");
+            header.id_width = read_u32(data, size, off_id_width, "ID width");
+            header.cardinality_width =
+                read_u32(data, size, off_cardinality_width, "cardinality width");
+            header.word_width = read_u32(data, size, off_word_width, "word width");
+            header.profile_order_policy =
+                read_u32(data, size, off_profile_order_policy, "profile order policy");
+            const bool absent_policies =
+                !has_globhaps && header.globhaps_version == 0u &&
+                header.grouping_policy == grouping_sample_haplotype_first_v1 &&
+                header.eligibility_policy == eligibility_fragment_and_v1;
+            const bool inline_v2_policies =
+                has_globhaps && header.globhaps_version == explicit_globhaps_v2_version &&
+                header.grouping_policy == grouping_sample_haplotype_first_v1 &&
+                header.eligibility_policy == eligibility_fragment_and_v1;
+            const bool embedded_v3_policies =
+                has_globhaps && header.globhaps_version == embedded_globhaps_v3_version &&
+                (header.grouping_policy == grouping_gbwt_sample_phase_first_v1 ||
+                 header.grouping_policy == grouping_gbwt_physical_singletons_v1) &&
+                header.eligibility_policy == eligibility_gbwt_all_explicit_v1;
+            if ((!absent_policies && !inline_v2_policies && !embedded_v3_policies) ||
+                header.name_policy != name_exact_globname_union_v1 || header.id_width != 4 ||
+                header.cardinality_width != 4 || header.word_width != 8 ||
+                header.profile_order_policy != profile_order_hash_bitmap_lex_v1)
+            {
+                view_fail("policies");
+            }
+            std::memcpy(header.globhaps_fingerprint.data(), data + off_globhaps_fingerprint,
+                        header.globhaps_fingerprint.size());
+            std::memcpy(header.globname_fingerprint.data(), data + off_globname_fingerprint,
+                        header.globname_fingerprint.size());
+            if (!has_globhaps && !is_zero_digest(header.globhaps_fingerprint))
+            {
+                view_fail("absent GLOBHAPS fingerprint");
+            }
+
+            if (header.encoding == Encoding::profile_dict64 &&
+                (!has_globhaps || is_zero_digest(header.globhaps_fingerprint) ||
+                 is_zero_digest(header.globname_fingerprint)))
+            {
+                view_fail("PROFILE_DICT64 sibling fingerprints");
+            }
+
+            if (header.encoding == Encoding::empty_implicit_zero)
+            {
+                if (counts.eligible_groups != 0 || counts.words_per_profile != 0 ||
+                    counts.profile_count != 1 || counts.canonical_names != 0 ||
+                    counts.aliased_ordinals != 0 || header.node_profile_ids_offset != 0 ||
+                    header.node_profile_ids_bytes != 0 || header.cardinalities_offset != 0 ||
+                    header.cardinalities_bytes != 0 || header.profile_words_offset != 0 ||
+                    header.profile_words_bytes != 0 ||
+                    payload_size != header_offset + disk_header_bytes)
+                {
+                    view_fail("EMPTY_IMPLICIT_ZERO layout");
+                }
+                return view;
+            }
+
+            if (counts.eligible_groups == 0 || counts.graph_nodes == 0 ||
+                counts.words_per_profile !=
+                    counts.eligible_groups / 64u + (counts.eligible_groups % 64u != 0u) ||
+                counts.profile_count == 0 ||
+                counts.profile_count >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1u ||
+                counts.canonical_names == 0 || counts.canonical_names > counts.graph_nodes ||
+                counts.profile_count >
+                    checked_add(counts.canonical_names, 1u, "profile count bound") ||
+                counts.aliased_ordinals != counts.graph_nodes - counts.canonical_names)
+            {
+                view_fail("PROFILE_DICT64 counts");
+            }
+
+            const std::uint64_t expected_ids_bytes =
+                checked_mul(counts.graph_nodes, 4, "node ID size overflow");
+            const std::uint64_t expected_cardinality_bytes =
+                checked_mul(counts.profile_count, 4, "cardinality size overflow");
+            const std::uint64_t expected_profile_bytes =
+                checked_mul(checked_mul(counts.profile_count, counts.words_per_profile,
+                                        "profile size overflow"),
+                            8, "profile size overflow");
+            const std::uint64_t expected_ids_offset =
+                checked_add(header_offset, disk_header_bytes, "node ID offset overflow");
+            const std::uint64_t cardinality_from_header =
+                align64(checked_add(disk_header_bytes, expected_ids_bytes, "node ID end overflow"));
+            const std::uint64_t expected_cardinality_offset =
+                checked_add(header_offset, cardinality_from_header, "cardinality offset overflow");
+            const std::uint64_t profile_from_header = align64(checked_add(
+                cardinality_from_header, expected_cardinality_bytes, "cardinality end overflow"));
+            const std::uint64_t expected_profile_offset =
+                checked_add(header_offset, profile_from_header, "profile offset overflow");
+            const std::uint64_t expected_total = checked_add(
+                expected_profile_offset, expected_profile_bytes, "profile end overflow");
+            if (header.node_profile_ids_offset != expected_ids_offset ||
+                header.node_profile_ids_bytes != expected_ids_bytes ||
+                header.cardinalities_offset != expected_cardinality_offset ||
+                header.cardinalities_bytes != expected_cardinality_bytes ||
+                header.profile_words_offset != expected_profile_offset ||
+                header.profile_words_bytes != expected_profile_bytes ||
+                expected_total != payload_size)
+            {
+                view_fail("PROFILE_DICT64 layout");
+            }
+
+            require_span(payload_size, header.node_profile_ids_offset,
+                         header.node_profile_ids_bytes, "node ID span");
+            require_span(payload_size, header.cardinalities_offset, header.cardinalities_bytes,
+                         "cardinality span");
+            require_span(payload_size, header.profile_words_offset, header.profile_words_bytes,
+                         "profile span");
+            require_zero_bytes(payload_data, payload_size, expected_ids_offset + expected_ids_bytes,
+                               expected_cardinality_offset - expected_ids_offset -
+                                   expected_ids_bytes,
+                               "nonzero node ID padding");
+            require_zero_bytes(payload_data, payload_size,
+                               expected_cardinality_offset + expected_cardinality_bytes,
+                               expected_profile_offset - expected_cardinality_offset -
+                                   expected_cardinality_bytes,
+                               "nonzero cardinality padding");
+            const std::uint8_t *ids = payload_data + header.node_profile_ids_offset;
+            const std::uint8_t *cardinalities = payload_data + header.cardinalities_offset;
+            const std::uint8_t *words = payload_data + header.profile_words_offset;
+            if (reinterpret_cast<std::uintptr_t>(ids) % section_alignment != 0 ||
+                reinterpret_cast<std::uintptr_t>(cardinalities) % section_alignment != 0 ||
+                reinterpret_cast<std::uintptr_t>(words) % section_alignment != 0)
+            {
+                view_fail("array alignment");
+            }
+            view.node_profile_ids_ = reinterpret_cast<const std::uint32_t *>(ids);
+            view.cardinalities_ = reinterpret_cast<const std::uint32_t *>(cardinalities);
+            view.profile_words_ = reinterpret_cast<const std::uint64_t *>(words);
+            if (view.profile_cardinality_by_id(0) != 0)
+            {
+                view_fail("profile zero cardinality");
+            }
+            return view;
+        }
+
+        bool View::has_globhaps() const noexcept
+        {
+            return (header_.flags & has_globhaps_flag) != 0;
+        }
+
+        bool View::has_exact_payload_fingerprints() const noexcept
+        {
+            return (header_.flags & exact_payload_fingerprints_flag) != 0;
+        }
+
+        bool View::has_canonical_name_union() const noexcept
+        {
+            return (header_.flags & canonical_name_union_flag) != 0;
+        }
+
+        bool View::topology_validated() const noexcept
+        {
+            return (header_.flags & topology_validated_flag) != 0;
+        }
+
+        void View::require_valid() const
+        {
+            if (!valid())
+                throw std::logic_error("haplotype postings view is not bound");
+        }
+
+        std::uint32_t View::profile_id(std::uint64_t graph_node) const
+        {
+            require_valid();
+            if (graph_node >= header_.counts.graph_nodes)
+            {
+                throw std::out_of_range("haplotype postings graph node");
+            }
+            if (header_.encoding == Encoding::empty_implicit_zero)
+                return 0;
+            const std::uint32_t id = load_u32(node_profile_ids_, graph_node);
+            if (static_cast<std::uint64_t>(id) >= header_.counts.profile_count)
+            {
+                view_fail("node profile ID");
+            }
+            return id;
+        }
+
+        std::uint32_t View::profile_cardinality_by_id(std::uint32_t profile_id) const
+        {
+            require_valid();
+            if (static_cast<std::uint64_t>(profile_id) >= header_.counts.profile_count)
+            {
+                throw std::out_of_range("haplotype postings profile ID");
+            }
+            if (header_.encoding == Encoding::empty_implicit_zero)
+                return 0;
+            return load_u32(cardinalities_, profile_id);
+        }
+
+        std::uint32_t View::profile_cardinality(std::uint64_t graph_node) const
+        {
+            return profile_cardinality_by_id(profile_id(graph_node));
+        }
+
+        ProfileWords View::profile_words(std::uint32_t profile_id) const
+        {
+            require_valid();
+            if (static_cast<std::uint64_t>(profile_id) >= header_.counts.profile_count)
+            {
+                throw std::out_of_range("haplotype postings profile ID");
+            }
+            if (header_.encoding == Encoding::empty_implicit_zero)
+                return {};
+            const std::uint64_t first =
+                static_cast<std::uint64_t>(profile_id) * header_.counts.words_per_profile;
+            return {profile_words_ + static_cast<std::size_t>(first),
+                    header_.counts.words_per_profile};
+        }
+
+        ProfilePresenceView View::profile_presence(std::uint32_t profile_id) const
+        {
+            require_valid();
+            if (static_cast<std::uint64_t>(profile_id) >= header_.counts.profile_count)
+            {
+                throw std::out_of_range("haplotype postings profile ID");
+            }
+            const std::uint64_t path_count = header_.counts.eligible_groups;
+            if (header_.encoding == Encoding::empty_implicit_zero)
+            {
+                return {{nullptr, 0u, path_count, 0u}};
+            }
+
+            const ProfileWords profile = profile_words(profile_id);
+            std::uint64_t observed = 0u;
+            for (std::uint64_t word = 0u; word != profile.size; ++word)
+            {
+                observed += popcount64(profile.at(word));
+            }
+            const unsigned valid_last_bits = static_cast<unsigned>(path_count & 63u);
+            if (profile.size != header_.counts.words_per_profile ||
+                (valid_last_bits != 0u && profile.size != 0u &&
+                 (profile.at(profile.size - 1u) >> valid_last_bits) != 0u) ||
+                observed != profile_cardinality_by_id(profile_id) ||
+                (profile_id == 0u && observed != 0u) || (profile_id != 0u && observed == 0u))
+            {
+                view_fail("profile presence validation");
+            }
+            return {{profile.data, profile.size, path_count, observed}};
+        }
+
+        Relation View::classify(std::uint64_t left, std::uint64_t right) const
+        {
+            const std::uint32_t left_id = profile_id(left);
+            const std::uint32_t right_id = profile_id(right);
+            if (left_id == 0 || right_id == 0)
+                return Relation::unknown;
+            return left_id == right_id ? Relation::iso : Relation::allo;
+        }
+
+        void View::validate_deep() const
+        {
+            require_valid();
+            if (header_.encoding == Encoding::empty_implicit_zero)
+                return;
+
+            const std::uint64_t profile_count = header_.counts.profile_count;
+            if (profile_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                view_fail("profile count does not fit preflight");
+            }
+            std::vector<std::uint8_t> referenced(static_cast<std::size_t>(profile_count), 0);
+            referenced[0] = 1;
+            for (std::uint64_t node = 0; node != header_.counts.graph_nodes; ++node)
+            {
+                const std::uint32_t id = profile_id(node);
+                referenced[static_cast<std::size_t>(id)] = 1;
+            }
+
+            bool have_previous = false;
+            std::uint64_t previous_hash = 0;
+            std::uint32_t previous_id = 0;
+            const unsigned valid_last_bits =
+                static_cast<unsigned>(header_.counts.eligible_groups & 63u);
+            const std::uint64_t high_mask =
+                valid_last_bits == 0 ? 0 : ~((std::uint64_t{1} << valid_last_bits) - 1u);
+
+            for (std::uint64_t id64 = 0; id64 != profile_count; ++id64)
+            {
+                const std::uint32_t id = static_cast<std::uint32_t>(id64);
+                const ProfileWords words = profile_words(id);
+                std::uint64_t cardinality = 0;
+                for (std::uint64_t word = 0; word != words.size; ++word)
+                {
+                    const std::uint64_t value = words.data[static_cast<std::size_t>(word)];
+                    if (word + 1 == words.size && (value & high_mask) != 0)
+                    {
+                        view_fail("profile high bits");
+                    }
+                    cardinality += popcount64(value);
+                }
+                if (cardinality != profile_cardinality_by_id(id) || (id == 0 && cardinality != 0) ||
+                    (id != 0 && cardinality == 0) ||
+                    (id != 0 && referenced[static_cast<std::size_t>(id)] == 0))
+                {
+                    view_fail("profile cardinality or reachability");
+                }
+                if (id != 0)
+                {
+                    const std::uint64_t hash = profile_hash(words.data, words.size);
+                    if (have_previous)
+                    {
+                        const ProfileWords previous = profile_words(previous_id);
+                        const bool lex_less = std::lexicographical_compare(
+                            previous.data, previous.data + static_cast<std::size_t>(previous.size),
+                            words.data, words.data + static_cast<std::size_t>(words.size));
+                        if (hash < previous_hash || (hash == previous_hash && !lex_less))
+                        {
+                            view_fail("noncanonical profile dictionary order");
+                        }
+                    }
+                    have_previous = true;
+                    previous_hash = hash;
+                    previous_id = id;
+                }
+            }
+        }
+
+        void View::require_receipts(const GlobalNodeNamesReceipt &names,
+                                    const GlobalHaplotypesReceipt *haplotypes) const
+        {
+            require_valid();
+            if (names.graph_nodes() != header_.counts.graph_nodes ||
+                names.digest() != header_.globname_fingerprint ||
+                (haplotypes != nullptr) != has_globhaps())
+            {
+                view_fail("sibling payload receipt mismatch");
+            }
+            if (haplotypes != nullptr &&
+                (header_.globhaps_version != explicit_globhaps_v2_version ||
+                 haplotypes->graph_nodes() != header_.counts.graph_nodes ||
+                 haplotypes->physical_records() != header_.counts.physical_records ||
+                 haplotypes->source_steps() != header_.counts.source_steps ||
+                 haplotypes->eligibility_provenance() !=
+                     logical_haplotypes::EligibilityProvenance::ExplicitSource ||
+                 haplotypes->digest() != header_.globhaps_fingerprint))
+            {
+                view_fail("GLOBHAPS payload receipt mismatch");
+            }
+        }
+
+        void View::require_receipts(const GlobalNodeNamesReceipt &names,
+                                    const GlobalHaplotypesV3Receipt &haplotypes) const
+        {
+            require_valid();
+            const EligibilityCounts &sibling = haplotypes.counts();
+            if (!has_globhaps() || header_.globhaps_version != embedded_globhaps_v3_version ||
+                names.graph_nodes() != header_.counts.graph_nodes ||
+                names.digest() != header_.globname_fingerprint ||
+                haplotypes.graph_nodes() != header_.counts.graph_nodes ||
+                sibling.physical_records != header_.counts.physical_records ||
+                sibling.source_steps != header_.counts.source_steps ||
+                sibling.logical_groups != header_.counts.logical_groups ||
+                sibling.eligible_groups != header_.counts.eligible_groups ||
+                sibling.excluded_groups != header_.counts.excluded_groups ||
+                haplotypes.digest() != header_.globhaps_fingerprint)
+            {
+                view_fail("GLOBHAPS v3 payload receipt mismatch");
+            }
+        }
+
+        View bind_unique(const MappedOuterV4Index &outer)
+        {
+            const auto *section = outer.find_unique_section(haplotype_postings_section_type);
+            if (section == nullptr)
+            {
+                throw std::runtime_error("partitioned index has no haplotype postings section");
+            }
+            const auto payload = outer.section_payload(*section);
+            return View::bind(payload.data, payload.size, outer.global_counts().nodes);
         }
 
     }
