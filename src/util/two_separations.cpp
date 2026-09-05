@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -16,21 +17,293 @@
 #include <vector>
 
 #include "util/all_topology.hpp"
+#include "spqr_rust_wrapper.hpp"
+#include "util/spqr_partition_views.hpp"
 #include "util/haplobubble.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/safe_files.hpp"
-#include "spqr_rust_wrapper.hpp"
 
-// Collects the 2 separation pairs of a partitioned index and sorts them by node name.
+// Finds the 2 separation pairs, grouped into factors, in a partitioned SPQR index.
 namespace haplobubble
 {
+    namespace
+    {
+
+        using spqr_partition_index::MappedPartitionViews;
+        namespace spqrv = spqr_partition_index::spqr_view;
+        namespace topov = spqr_partition_index::topology_view;
+
+        [[noreturn]] void fail(const char *detail)
+        {
+            throw std::runtime_error(
+                std::string("invalid mapped partitioned generic SPQR two-separation view: ") +
+                detail);
+        }
+
+        [[noreturn]] void require_generic_columns()
+        {
+            throw std::runtime_error(
+                "strict 2sep requires generic SPQR tree columns; recreate index");
+        }
+
+        void add(std::uint64_t &total, std::uint64_t value, const char *detail)
+        {
+            if (value > std::numeric_limits<std::uint64_t>::max() - total)
+            {
+                throw std::overflow_error(detail);
+            }
+            total += value;
+        }
+
+        std::uint32_t checked_u32(std::uint64_t value, const char *detail)
+        {
+            if (value > std::numeric_limits<std::uint32_t>::max())
+                fail(detail);
+            return static_cast<std::uint32_t>(value);
+        }
+
+        std::uint64_t block_node_count(const topov::TopologyBlockRecord &block)
+        {
+            if (block.node_end < block.node_begin)
+                fail("topology block node range");
+            return block.node_end - block.node_begin;
+        }
+
+        template <class Column>
+        void validate_prefix(const Column &offsets, std::uint64_t payload, const char *detail)
+        {
+            if (offsets.size == 0 || offsets.data == nullptr || offsets.at(0) != 0 ||
+                offsets.at(offsets.size - 1u) != payload)
+            {
+                require_generic_columns();
+            }
+            for (std::uint64_t i = 1; i != offsets.size; ++i)
+            {
+                if (offsets.at(i - 1u) > offsets.at(i) || offsets.at(i) > payload)
+                {
+                    fail(detail);
+                }
+            }
+        }
+
+        GenericSpqrEdge mapped_edge_at(const void *state, std::uint64_t index)
+        {
+            const auto *const edges = static_cast<const spqrv::SpqrSkeletonEdgeRecord *>(state);
+            const auto &edge = edges[index];
+            return {edge.source,     edge.target,         edge.real_edge,
+                    edge.virtual_id, edge.twin_tree_node, edge.twin_edge_index};
+        }
+
+        std::uint64_t outer_to_raw(const void *state, std::uint32_t block_local)
+        {
+            const auto &storage = *static_cast<const OuterProjectionStorage *>(state);
+            const std::uint64_t local_nodes = block_node_count(storage.block);
+            if (block_local >= local_nodes)
+                fail("SPQR mapping is outside topology block");
+            if (storage.block_nodes == nullptr ||
+                storage.block.node_begin > std::numeric_limits<std::uint64_t>::max() - block_local)
+            {
+                fail("topology block-node storage");
+            }
+            const std::uint64_t block_node_index = storage.block.node_begin + block_local;
+            if (block_node_index >= storage.block_node_values)
+            {
+                fail("topology block-node storage");
+            }
+            const std::uint32_t shard_local =
+                storage.block_nodes[static_cast<std::size_t>(block_node_index)];
+            if (shard_local >= storage.topology_nodes || storage.nodes == nullptr)
+            {
+                fail("topology block node is outside shard");
+            }
+            if ((storage.nodes[shard_local].flags & topov::node_trash_flag) != 0)
+            {
+                throw std::runtime_error("strict 2sep projected topology pole is trash");
+            }
+            const std::uint64_t raw_global = storage.topology->global_node(shard_local);
+            if (raw_global >= storage.raw_nodes)
+            {
+                fail("topology mapping is outside raw graph");
+            }
+            return raw_global;
+        }
+
+        bool outer_invalid_raw(const void *, std::uint64_t)
+        {
+            // Every node here is a real graph node. Trash nodes were already checked by their local id
+            return false;
+        }
+
+    }
+
+    GenericSpqrTreeView borrow_mapped_generic_spqr_tree(const spqrv::SpqrBlockView &block)
+    {
+        if (!block.valid() || block.empty() || block.tree_node_count() == 0)
+        {
+            require_generic_columns();
+        }
+
+        const std::uint64_t tree_nodes = block.tree_node_count();
+        if (tree_nodes >= spqrv::invalid_id)
+        {
+            fail("generic SPQR tree exceeds u32 node ids");
+        }
+        (void)checked_u32(block.input_edge_count(), "generic SPQR input edge count exceeds u32");
+        const auto node_types = block.node_types();
+        const auto parents = block.node_parents();
+        const auto skeleton_node_counts = block.skeleton_node_counts();
+        const auto child_offsets = block.child_offsets();
+        const auto children = block.children();
+        const auto skeleton_offsets = block.skeleton_offsets();
+        const auto edges = block.skeleton_edges();
+        const auto mapping_offsets = block.mapping_offsets();
+        const auto mappings = block.mappings();
+        const auto edge_owners = block.edge_to_tree_node();
+
+        if (node_types.size != tree_nodes || parents.size != tree_nodes ||
+            skeleton_node_counts.size != tree_nodes || child_offsets.size != tree_nodes + 1u ||
+            skeleton_offsets.size != tree_nodes + 1u || mapping_offsets.size != tree_nodes + 1u ||
+            edge_owners.size != block.input_edge_count() || block.root() >= tree_nodes ||
+            node_types.data == nullptr || parents.data == nullptr ||
+            skeleton_node_counts.data == nullptr || child_offsets.data == nullptr ||
+            skeleton_offsets.data == nullptr || mapping_offsets.data == nullptr ||
+            (children.size != 0 && children.data == nullptr) ||
+            (edges.size != 0 && edges.data == nullptr) ||
+            (mappings.size != 0 && mappings.data == nullptr) ||
+            (edge_owners.size != 0 && edge_owners.data == nullptr))
+        {
+            require_generic_columns();
+        }
+        (void)checked_u32(edges.size, "generic SPQR edge count exceeds u32");
+        (void)checked_u32(mappings.size, "generic SPQR mapping count exceeds u32");
+
+        validate_prefix(child_offsets, children.size, "generic SPQR child prefix");
+        validate_prefix(skeleton_offsets, edges.size, "generic SPQR skeleton prefix");
+        validate_prefix(mapping_offsets, mappings.size, "generic SPQR mapping prefix");
+
+        for (std::uint64_t owner = 0; owner != edge_owners.size; ++owner)
+        {
+            const std::uint32_t tree_node = edge_owners.at(owner);
+            if (tree_node != spqrv::invalid_id && tree_node >= tree_nodes)
+            {
+                fail("generic SPQR real-edge owner");
+            }
+        }
+        for (std::uint64_t tree_node = 0; tree_node != tree_nodes; ++tree_node)
+        {
+            const std::uint64_t begin = skeleton_offsets.at(tree_node);
+            const std::uint64_t end = skeleton_offsets.at(tree_node + 1u);
+            for (std::uint64_t edge_index = begin; edge_index != end; ++edge_index)
+            {
+                const auto &edge = edges.at(edge_index);
+                if (edge.real_edge == spqrv::invalid_id)
+                    continue;
+                if (edge.real_edge >= edge_owners.size ||
+                    edge_owners.at(edge.real_edge) != tree_node)
+                {
+                    fail("generic SPQR real-edge owner binding");
+                }
+            }
+        }
+
+        GenericSpqrTreeView result;
+        result.tree_nodes = tree_nodes;
+        result.root = block.root();
+        result.parents = parents.data;
+        result.node_types = node_types.data;
+        result.skeleton_node_counts = skeleton_node_counts.data;
+        result.skeleton_offsets = skeleton_offsets.data;
+        result.mapping_offsets = mapping_offsets.data;
+        result.mappings = mappings.data;
+        result.skeleton_edges = edges.size;
+        result.mapping_values = mappings.size;
+        result.edge_state = edges.data;
+        result.edge_at = mapped_edge_at;
+        return result;
+    }
+
+    GenericSpqrTreeView borrow_generic_spqr_tree(const spqrv::BorrowedSpqrTree &tree)
+    {
+        if (!tree.valid() || tree.tree_node_count() == 0u ||
+            tree.tree_node_count() >= spqrv::invalid_id)
+        {
+            require_generic_columns();
+        }
+        (void)checked_u32(tree.input_edge_count(), "generic SPQR input edge count exceeds u32");
+
+        const std::uint64_t tree_nodes = tree.tree_node_count();
+        if (tree.node_types_.size() != tree_nodes || tree.node_parents_.size() != tree_nodes ||
+            tree.skeleton_node_counts_.size() != tree_nodes ||
+            tree.child_offsets_.size() != tree_nodes + 1u ||
+            tree.skeleton_offsets_.size() != tree_nodes + 1u ||
+            tree.mapping_offsets_.size() != tree_nodes + 1u ||
+            tree.edge_to_tree_node_.size() != tree.input_edge_count() || tree.root() >= tree_nodes)
+        {
+            require_generic_columns();
+        }
+        (void)checked_u32(tree.skeleton_edges_.size(), "generic SPQR edge count exceeds u32");
+        (void)checked_u32(tree.mappings_.size(), "generic SPQR mapping count exceeds u32");
+
+        GenericSpqrTreeView result;
+        result.tree_nodes = tree_nodes;
+        result.root = tree.root();
+        result.parents = tree.node_parents_.data();
+        result.node_types = tree.node_types_.data();
+        result.skeleton_node_counts = tree.skeleton_node_counts_.data();
+        result.skeleton_offsets = tree.skeleton_offsets_.data();
+        result.mapping_offsets = tree.mapping_offsets_.data();
+        result.mappings = tree.mappings_.data();
+        result.skeleton_edges = tree.skeleton_edges_.size();
+        result.mapping_values = tree.mappings_.size();
+        result.edge_state = tree.skeleton_edges_.data();
+        result.edge_at = mapped_edge_at;
+        return result;
+    }
+
+    TwoSepNodeProjection make_outer_raw_projection(const topov::MappedTopologyView &topology,
+                                                   const topov::TopologyBlockRecord &block,
+                                                   std::uint64_t raw_nodes,
+                                                   OuterProjectionStorage &storage)
+    {
+        if (!topology.valid())
+            fail("TOPOLOGY projection owner is not bound");
+        const auto block_nodes = topology.block_nodes();
+        const auto nodes = topology.nodes();
+        const std::uint64_t local_nodes = block_node_count(block);
+        if (block.node_end > block_nodes.size ||
+            local_nodes > std::numeric_limits<std::uint32_t>::max() ||
+            nodes.size != topology.header().node_count ||
+            (local_nodes != 0 && block_nodes.data == nullptr) ||
+            (nodes.size != 0 && nodes.data == nullptr))
+        {
+            fail("TOPOLOGY projection columns");
+        }
+
+        storage.topology = &topology;
+        storage.block = block;
+        storage.block_nodes = block_nodes.data;
+        storage.block_node_values = block_nodes.size;
+        storage.nodes = nodes.data;
+        storage.topology_nodes = nodes.size;
+        storage.raw_nodes = raw_nodes;
+
+        TwoSepNodeProjection projection;
+        projection.state = &storage;
+        projection.block_nodes = local_nodes;
+        projection.raw_nodes = raw_nodes;
+        projection.to_raw_global = outer_to_raw;
+        projection.invalid_raw = outer_invalid_raw;
+        return projection;
+    }
+
+    // Collects the 2 separation pairs of a partitioned index and sorts them by node name.
     namespace
     {
 
         constexpr std::uint8_t allowed_topology_mask = static_cast<std::uint8_t>(
             TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep);
 
-        [[noreturn]] void fail(const char *detail)
+        [[noreturn]] void canonical_fail(const char *detail)
         {
             throw std::runtime_error(
                 std::string("invalid partitioned canonical two-separation view: ") + detail);
@@ -50,7 +323,7 @@ namespace haplobubble
             if (topology == 0 || (topology & ~allowed_topology_mask) != 0 ||
                 (nontrivial & ~topology) != 0)
             {
-                fail("topology overlay mask");
+                canonical_fail("topology overlay mask");
             }
         }
 
@@ -59,7 +332,7 @@ namespace haplobubble
             validate_overlay_mask(topology, nontrivial);
             if ((topology & TopologyTwoSep) == 0 || (nontrivial & TopologyTwoSep) == 0)
             {
-                fail("raw factor lost its two-separation topology");
+                canonical_fail("raw factor lost its two-separation topology");
             }
         }
 
@@ -251,7 +524,7 @@ namespace haplobubble
         }
         if (occurrence.key.lo >= occurrence.key.hi)
         {
-            fail("raw key is not canonical");
+            canonical_fail("raw key is not canonical");
         }
         factors_.push_back({occurrence.key, TopologyTwoSep, TopologyTwoSep});
     }
@@ -266,7 +539,7 @@ namespace haplobubble
             clique.full_exclusion_count > clique.endpoint_count ||
             (clique.full_exclusion_count != 0u && clique.full_exclusions == nullptr))
         {
-            fail("raw universe clique shape");
+            canonical_fail("raw universe clique shape");
         }
         CanonicalTwoSepCliqueFactor owned;
         owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
@@ -281,7 +554,7 @@ namespace haplobubble
         {
             if (i != 0u && owned.endpoints[i - 1u] >= owned.endpoints[i])
             {
-                fail("raw universe clique endpoint order");
+                canonical_fail("raw universe clique endpoint order");
             }
         }
         for (std::size_t i = 0; i != owned.full_exclusions.size(); ++i)
@@ -297,7 +570,7 @@ namespace haplobubble
                   (owned.full_exclusions[i - 1u].first_index == exception.first_index &&
                    owned.full_exclusions[i - 1u].second_index >= exception.second_index))))
             {
-                fail("raw universe clique full exclusion");
+                canonical_fail("raw universe clique full exclusion");
             }
         }
         raw_universe_cliques_.push_back(std::move(owned));
@@ -411,7 +684,7 @@ namespace haplobubble
                 reduced.raw_clique_full_exclusion_count -
                     reduced.duplicate_clique_full_exclusion_count)
         {
-            fail("reduced raw overlay certificate");
+            canonical_fail("reduced raw overlay certificate");
         }
 
         std::uint64_t clique_endpoints = 0;
@@ -431,7 +704,7 @@ namespace haplobubble
             validate_overlay_mask(clique.topology_mask, clique.nontrivial_topology_mask);
             if (clique.endpoints.back() >= factor_certificate_.raw_nodes)
             {
-                fail("raw topology clique endpoint");
+                canonical_fail("raw topology clique endpoint");
             }
             if (clique.endpoints.size() >
                     std::numeric_limits<std::uint64_t>::max() - clique_endpoints ||
@@ -458,7 +731,7 @@ namespace haplobubble
             clique_exceptions != reduced.reduced_clique_exception_count ||
             clique_full_exclusions != reduced.reduced_clique_full_exclusion_count)
         {
-            fail("reduced raw clique certificate");
+            canonical_fail("reduced raw clique certificate");
         }
 
         PartitionRawTopologyOverlayCertificate certificate;
@@ -502,12 +775,12 @@ namespace haplobubble
             validate_overlay_mask(pair.topology_mask, pair.nontrivial_topology_mask);
             if (pair.hi >= factor_certificate_.raw_nodes)
             {
-                fail("raw topology pair endpoint");
+                canonical_fail("raw topology pair endpoint");
             }
             const CanonicalTwoSepKey key{pair.lo, pair.hi};
             if (have_previous && !(previous_key < key))
             {
-                fail("reduced raw topology pair order");
+                canonical_fail("reduced raw topology pair order");
             }
             while (factor_index != factors_.size() && factors_[factor_index].key < key)
             {
@@ -567,22 +840,6 @@ namespace haplobubble
         {
             throw std::runtime_error(std::string("invalid generic SPQR two-separation view: ") +
                                      detail);
-        }
-
-        std::uint32_t checked_u32(std::uint64_t value, const char *detail)
-        {
-            if (value > std::numeric_limits<std::uint32_t>::max())
-                factor_fail(detail);
-            return static_cast<std::uint32_t>(value);
-        }
-
-        void add(std::uint64_t &total, std::uint64_t value, const char *detail)
-        {
-            if (value > std::numeric_limits<std::uint64_t>::max() - total)
-            {
-                throw std::overflow_error(detail);
-            }
-            total += value;
         }
 
         GenericSpqrEdge live_edge_at(const void *state, std::uint64_t index)

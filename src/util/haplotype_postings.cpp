@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <ostream>
 #include <stdexcept>
 #include <streambuf>
@@ -16,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -24,6 +27,7 @@
 #include "util/safe_files.hpp"
 #include "util/spqr_partition_embedded_gbwt.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/top_view.hpp"
 
 // Builds and stores the haplotype postings, the lists that say which haplotypes visit each node.
 namespace spqr_partition_index
@@ -537,6 +541,19 @@ namespace spqr_partition_index
             };
             static_assert(sizeof(NameSlot) == 16, "unexpected name hash slot");
 
+            Sha256Digest decode_sha256(const std::string &hex);
+
+            struct CanonicalNamespaceColumns
+            {
+                std::uint64_t graph_nodes = 0;
+                std::uint64_t canonical_names = 0;
+                std::uint64_t aliased_ordinals = 0;
+                Sha256Digest alias_certificate{};
+                std::vector<std::uint32_t> canonical_rank_by_raw;
+                std::vector<std::uint64_t> alias_offsets;
+                std::vector<std::uint64_t> alias_raws;
+            };
+
             class AliasLayout
             {
               public:
@@ -571,6 +588,32 @@ namespace spqr_partition_index
                     aliased_ordinals_ = aliased_ordinals;
                 }
 
+                void set_namespace_columns(CanonicalNamespaceColumns columns)
+                {
+                    if (namespace_columns_ != nullptr)
+                    {
+                        fail("canonical namespace columns were sealed twice");
+                    }
+                    namespace_columns_ =
+                        std::make_unique<CanonicalNamespaceColumns>(std::move(columns));
+                }
+
+                bool has_namespace_columns() const noexcept
+                {
+                    return namespace_columns_ != nullptr;
+                }
+
+                CanonicalNamespaceColumns take_namespace_columns()
+                {
+                    if (namespace_columns_ == nullptr)
+                    {
+                        fail("canonical namespace was not captured or was already taken");
+                    }
+                    CanonicalNamespaceColumns result = std::move(*namespace_columns_);
+                    namespace_columns_.reset();
+                    return result;
+                }
+
               private:
                 bool identity_ = true;
                 std::uint64_t canonical_names_ = 0;
@@ -578,10 +621,210 @@ namespace spqr_partition_index
                 ScratchFile representative_file_;
                 ScratchMapping representative_mapping_;
                 const std::uint64_t *representatives_ = nullptr;
+                std::unique_ptr<CanonicalNamespaceColumns> namespace_columns_;
             };
 
+            std::string_view rendered_graph_name(const gfa_wide::Graph &graph, std::uint64_t raw,
+                                                 std::array<char, 20> &numeric_storage)
+            {
+                if (!graph.node_has_numeric_name(raw))
+                    return graph.node_name(raw);
+                const auto converted = std::to_chars(
+                    numeric_storage.data(), numeric_storage.data() + numeric_storage.size(),
+                    graph.numeric_node_name(raw));
+                if (converted.ec != std::errc{})
+                    fail("numeric canonical name rendering");
+                return {numeric_storage.data(),
+                        static_cast<std::size_t>(converted.ptr - numeric_storage.data())};
+            }
+
+            bool rendered_graph_name_less(const gfa_wide::Graph &graph, std::uint64_t left,
+                                          std::uint64_t right)
+            {
+                std::array<char, 20> left_storage{};
+                std::array<char, 20> right_storage{};
+                return rendered_graph_name(graph, left, left_storage) <
+                       rendered_graph_name(graph, right, right_storage);
+            }
+
+            bool rendered_graph_name_equal(const gfa_wide::Graph &graph, std::uint64_t left,
+                                           std::uint64_t right)
+            {
+                std::array<char, 20> left_storage{};
+                std::array<char, 20> right_storage{};
+                return rendered_graph_name(graph, left, left_storage) ==
+                       rendered_graph_name(graph, right, right_storage);
+            }
+
+            CanonicalNamespaceColumns seal_canonical_namespace_columns(const gfa_wide::Graph &graph,
+                                                                       const AliasLayout &aliases)
+            {
+                const std::uint64_t nodes = graph.node_count();
+                const std::uint64_t canonical_names = aliases.canonical_names();
+                if (nodes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+                    canonical_names >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()))
+                {
+                    fail("canonical namespace width");
+                }
+
+                CanonicalNamespaceColumns result;
+                result.graph_nodes = nodes;
+                result.canonical_names = canonical_names;
+                result.aliased_ordinals = aliases.aliased_ordinals();
+                std::vector<std::uint64_t> representatives;
+                representatives.reserve(static_cast<std::size_t>(canonical_names));
+                for (std::uint64_t raw = 0; raw != nodes; ++raw)
+                {
+                    const std::uint64_t representative = aliases.representative(raw);
+                    if (representative >= nodes || representative > raw ||
+                        aliases.representative(representative) != representative)
+                    {
+                        fail("canonical namespace representative");
+                    }
+                    if (representative == raw)
+                        representatives.push_back(raw);
+                }
+                if (representatives.size() != static_cast<std::size_t>(canonical_names))
+                {
+                    fail("canonical namespace representative count");
+                }
+
+                std::sort(representatives.begin(), representatives.end(),
+                          [&](std::uint64_t left, std::uint64_t right)
+                          {
+                              if (rendered_graph_name_less(graph, left, right))
+                                  return true;
+                              if (rendered_graph_name_less(graph, right, left))
+                                  return false;
+                              return left < right;
+                          });
+                for (std::size_t rank = 1; rank != representatives.size(); ++rank)
+                {
+                    if (rendered_graph_name_equal(graph, representatives[rank - 1u],
+                                                  representatives[rank]))
+                    {
+                        fail("canonical namespace retained duplicate names");
+                    }
+                }
+
+                result.canonical_rank_by_raw.assign(static_cast<std::size_t>(nodes),
+                                                    std::numeric_limits<std::uint32_t>::max());
+                for (std::size_t rank = 0; rank != representatives.size(); ++rank)
+                {
+                    result.canonical_rank_by_raw[static_cast<std::size_t>(representatives[rank])] =
+                        static_cast<std::uint32_t>(rank);
+                }
+                for (std::uint64_t raw = 0; raw != nodes; ++raw)
+                {
+                    const std::uint64_t representative = aliases.representative(raw);
+                    const std::uint32_t rank =
+                        result.canonical_rank_by_raw[static_cast<std::size_t>(representative)];
+                    if (rank == std::numeric_limits<std::uint32_t>::max() ||
+                        rank >= canonical_names)
+                    {
+                        fail("canonical namespace rank binding");
+                    }
+                    result.canonical_rank_by_raw[static_cast<std::size_t>(raw)] = rank;
+                }
+
+                result.alias_offsets.assign(static_cast<std::size_t>(canonical_names) + 1u, 0u);
+                for (const std::uint32_t rank : result.canonical_rank_by_raw)
+                {
+                    ++result.alias_offsets[static_cast<std::size_t>(rank) + 1u];
+                }
+                std::partial_sum(result.alias_offsets.begin(), result.alias_offsets.end(),
+                                 result.alias_offsets.begin());
+                if (result.alias_offsets.back() != nodes)
+                {
+                    fail("canonical namespace alias prefix");
+                }
+                result.alias_raws.resize(static_cast<std::size_t>(nodes));
+                // Reuse the representatives array as a write position per name group, to save 8 bytes per group
+                for (std::size_t rank = 0; rank != representatives.size(); ++rank)
+                {
+                    representatives[rank] = result.alias_offsets[rank];
+                }
+                for (std::uint64_t raw = 0; raw != nodes; ++raw)
+                {
+                    const std::uint32_t rank =
+                        result.canonical_rank_by_raw[static_cast<std::size_t>(raw)];
+                    result.alias_raws[static_cast<std::size_t>(
+                        representatives[static_cast<std::size_t>(rank)]++)] = raw;
+                }
+                for (std::uint64_t rank = 0; rank != canonical_names; ++rank)
+                {
+                    const std::uint64_t begin =
+                        result.alias_offsets[static_cast<std::size_t>(rank)];
+                    const std::uint64_t end =
+                        result.alias_offsets[static_cast<std::size_t>(rank + 1u)];
+                    if (begin >= end || end > result.alias_raws.size())
+                    {
+                        fail("canonical namespace empty alias class");
+                    }
+                    if (representatives[static_cast<std::size_t>(rank)] != end)
+                    {
+                        fail("canonical namespace alias cursor");
+                    }
+                    const std::uint64_t representative =
+                        result.alias_raws[static_cast<std::size_t>(begin)];
+                    if (aliases.representative(representative) != representative ||
+                        result.canonical_rank_by_raw[static_cast<std::size_t>(representative)] !=
+                            rank)
+                    {
+                        fail("canonical namespace representative order");
+                    }
+                    for (std::uint64_t index = begin + 1u; index != end; ++index)
+                    {
+                        if (result.alias_raws[static_cast<std::size_t>(index - 1u)] >=
+                            result.alias_raws[static_cast<std::size_t>(index)])
+                        {
+                            fail("canonical namespace alias order");
+                        }
+                    }
+                }
+
+                bfcore::Sha256 certificate;
+                certificate.update_framed("bubblefinder.happosts.canonical_name_namespace.v1");
+                certificate.update_u64_be(nodes);
+                certificate.update_u64_be(canonical_names);
+                certificate.update_u64_be(result.aliased_ordinals);
+                const auto update_values = [&](const auto &values)
+                {
+                    using Value = typename std::decay_t<decltype(values)>::value_type;
+                    using Unsigned = std::make_unsigned_t<Value>;
+                    std::array<char, 8192> encoded{};
+                    std::size_t used = 0u;
+                    for (const Value input : values)
+                    {
+                        const Unsigned value = static_cast<Unsigned>(input);
+                        for (std::size_t byte = 0; byte != sizeof(Value); ++byte)
+                        {
+                            const unsigned shift =
+                                static_cast<unsigned>((sizeof(Value) - byte - 1u) * 8u);
+                            encoded[used++] = static_cast<char>(value >> shift);
+                            if (used == encoded.size())
+                            {
+                                certificate.update(std::string_view(encoded.data(), used));
+                                used = 0u;
+                            }
+                        }
+                    }
+                    if (used != 0u)
+                    {
+                        certificate.update(std::string_view(encoded.data(), used));
+                    }
+                };
+                update_values(result.canonical_rank_by_raw);
+                update_values(result.alias_offsets);
+                update_values(result.alias_raws);
+                result.alias_certificate = decode_sha256(certificate.finish_hex());
+                return result;
+            }
+
             AliasLayout build_alias_layout(const gfa_wide::Graph &graph,
-                                           const secure_temp::PrivateDirectory &directory)
+                                           const secure_temp::PrivateDirectory *directory,
+                                           bool capture_canonical_name_namespace)
             {
                 const std::uint64_t nodes = graph.node_count();
                 const std::uint64_t named = graph.named_node_count();
@@ -592,18 +835,28 @@ namespace spqr_partition_index
                 if (nodes == 0 || (graph.has_numeric_node_names() && named == nodes))
                 {
                     result.set_identity(nodes);
+                    if (capture_canonical_name_namespace)
+                    {
+                        result.set_namespace_columns(
+                            seal_canonical_namespace_columns(graph, result));
+                    }
                     return result;
                 }
 
+                if (directory == nullptr)
+                    fail("canonical namespace needs scratch");
+
                 const std::uint64_t representative_bytes =
                     checked_mul(nodes, sizeof(std::uint64_t), "alias representative size overflow");
-                ScratchFile representative_file(directory, "name-representatives",
+                ScratchFile representative_file(*directory, "name-representatives",
                                                 representative_bytes);
                 ScratchMapping representative_mapping = representative_file.map(MADV_SEQUENTIAL);
                 auto *representatives = static_cast<std::uint64_t *>(representative_mapping.data());
 
                 std::uint64_t canonical_names = 0;
                 std::uint64_t aliases = 0;
+                std::uint64_t stored_trash_representative =
+                    std::numeric_limits<std::uint64_t>::max();
                 if (graph.has_numeric_node_names())
                 {
                     if (named != 0)
@@ -625,7 +878,7 @@ namespace spqr_partition_index
                     const std::uint64_t capacity = hash_capacity(named);
                     const std::uint64_t table_bytes =
                         checked_mul(capacity, sizeof(NameSlot), "name hash size overflow");
-                    ScratchFile table_file(directory, "name-hash", table_bytes);
+                    ScratchFile table_file(*directory, "name-hash", table_bytes);
                     ScratchMapping table_mapping = table_file.map(MADV_RANDOM);
                     auto *table = static_cast<NameSlot *>(table_mapping.data());
                     const std::uint64_t mask = capacity == 0 ? 0 : capacity - 1u;
@@ -644,6 +897,10 @@ namespace spqr_partition_index
                                 current.representative_plus_one = node + 1u;
                                 representatives[static_cast<std::size_t>(node)] = node;
                                 ++canonical_names;
+                                if (name == "_trash")
+                                {
+                                    stored_trash_representative = node;
+                                }
                                 break;
                             }
                             const std::uint64_t representative =
@@ -661,9 +918,20 @@ namespace spqr_partition_index
 
                 if (named < nodes)
                 {
-                    const std::uint64_t representative = named;
-                    representatives[static_cast<std::size_t>(representative)] = representative;
-                    ++canonical_names;
+                    const bool already_named_trash =
+                        capture_canonical_name_namespace &&
+                        stored_trash_representative != std::numeric_limits<std::uint64_t>::max();
+                    const std::uint64_t representative =
+                        already_named_trash ? stored_trash_representative : named;
+                    representatives[static_cast<std::size_t>(named)] = representative;
+                    if (already_named_trash)
+                    {
+                        ++aliases;
+                    }
+                    else
+                    {
+                        ++canonical_names;
+                    }
                     for (std::uint64_t node = named + 1u; node != nodes; ++node)
                     {
                         representatives[static_cast<std::size_t>(node)] = representative;
@@ -674,14 +942,20 @@ namespace spqr_partition_index
                 if (aliases == 0)
                 {
                     result.set_identity(nodes);
-                    return result;
                 }
-                if (canonical_names != nodes - aliases)
+                else if (canonical_names != nodes - aliases)
                 {
                     fail("canonical-name accounting");
                 }
-                result.set_mapping(std::move(representative_file),
-                                   std::move(representative_mapping), canonical_names, aliases);
+                else
+                {
+                    result.set_mapping(std::move(representative_file),
+                                       std::move(representative_mapping), canonical_names, aliases);
+                }
+                if (capture_canonical_name_namespace)
+                {
+                    result.set_namespace_columns(seal_canonical_namespace_columns(graph, result));
+                }
                 return result;
             }
 
@@ -1171,6 +1445,77 @@ namespace spqr_partition_index
         {
         }
 
+        struct CanonicalNameNamespaceAuthority::Impl
+        {
+            const gfa_wide::Graph *source_identity = nullptr;
+            CanonicalNamespaceColumns columns;
+            Sha256Digest globnam_digest{};
+            Sha256Digest projection_digest{};
+            bool globnam_bound = false;
+            bool projection_bound = false;
+        };
+
+        CanonicalNameNamespaceAuthority::CanonicalNameNamespaceAuthority() = default;
+        CanonicalNameNamespaceAuthority::~CanonicalNameNamespaceAuthority() = default;
+        CanonicalNameNamespaceAuthority::CanonicalNameNamespaceAuthority(
+            CanonicalNameNamespaceAuthority &&) noexcept = default;
+        CanonicalNameNamespaceAuthority &CanonicalNameNamespaceAuthority::operator=(
+            CanonicalNameNamespaceAuthority &&) noexcept = default;
+
+        CanonicalNameNamespaceAuthority::CanonicalNameNamespaceAuthority(std::unique_ptr<Impl> impl)
+            : impl_(std::move(impl))
+        {
+        }
+
+        bool CanonicalNameNamespaceAuthority::valid() const noexcept
+        {
+            return impl_ != nullptr && impl_->source_identity != nullptr && impl_->globnam_bound &&
+                   !is_zero_digest(impl_->globnam_digest) &&
+                   !is_zero_digest(impl_->columns.alias_certificate) &&
+                   impl_->columns.graph_nodes == impl_->columns.canonical_rank_by_raw.size() &&
+                   impl_->columns.alias_raws.size() == impl_->columns.graph_nodes &&
+                   impl_->columns.alias_offsets.size() == impl_->columns.canonical_names + 1u;
+        }
+
+        bool CanonicalNameNamespaceAuthority::has_projection_binding() const noexcept
+        {
+            return impl_ != nullptr && impl_->projection_bound;
+        }
+
+        std::uint64_t CanonicalNameNamespaceAuthority::graph_nodes() const noexcept
+        {
+            return impl_ == nullptr ? 0u : impl_->columns.graph_nodes;
+        }
+
+        std::uint64_t CanonicalNameNamespaceAuthority::canonical_names() const noexcept
+        {
+            return impl_ == nullptr ? 0u : impl_->columns.canonical_names;
+        }
+
+        std::uint64_t CanonicalNameNamespaceAuthority::aliased_ordinals() const noexcept
+        {
+            return impl_ == nullptr ? 0u : impl_->columns.aliased_ordinals;
+        }
+
+        const Sha256Digest &CanonicalNameNamespaceAuthority::globnam_digest() const noexcept
+        {
+            static const Sha256Digest zero{};
+            return impl_ == nullptr ? zero : impl_->globnam_digest;
+        }
+
+        const Sha256Digest &CanonicalNameNamespaceAuthority::projection_digest() const noexcept
+        {
+            static const Sha256Digest zero{};
+            return impl_ == nullptr ? zero : impl_->projection_digest;
+        }
+
+        const Sha256Digest &
+        CanonicalNameNamespaceAuthority::alias_certificate_digest() const noexcept
+        {
+            static const Sha256Digest zero{};
+            return impl_ == nullptr ? zero : impl_->columns.alias_certificate;
+        }
+
         void GlobalNodeNamesReceipt::require_source(const gfa_wide::Graph &graph) const
         {
             if (source_identity_ != &graph || graph_nodes_ != graph.node_count())
@@ -1296,6 +1641,44 @@ namespace spqr_partition_index
             return impl_ == nullptr ? zero : impl_->projection_digest;
         }
 
+        CanonicalNameNamespaceAuthority
+        ScientificNameLayout::take_canonical_name_namespace_authority(
+            const GlobalNodeNamesReceipt &names,
+            const spqr_haplotype_projection::ProjectionView &projection) &&
+        {
+            if (impl_ == nullptr || impl_->source_identity == nullptr ||
+                !impl_->aliases.has_namespace_columns())
+            {
+                fail("scientific-name namespace was not captured or was already taken");
+            }
+            names.require_source(*impl_->source_identity);
+            projection.require_global_source(*impl_->source_identity);
+            if (names.digest() != impl_->globnam_digest ||
+                projection.fingerprint() != impl_->projection_digest ||
+                projection.receipt().globnam_sha256 != names.digest() ||
+                projection.global_ordinal_count() != impl_->graph_nodes ||
+                is_zero_digest(names.digest()) || is_zero_digest(projection.fingerprint()))
+            {
+                fail("scientific-name namespace receipt binding");
+            }
+            CanonicalNamespaceColumns columns = impl_->aliases.take_namespace_columns();
+            if (columns.graph_nodes != impl_->graph_nodes ||
+                columns.canonical_names != impl_->aliases.canonical_names() ||
+                columns.aliased_ordinals != impl_->aliases.aliased_ordinals())
+            {
+                fail("scientific-name namespace count binding");
+            }
+            impl_->aliases.set_identity(0u);
+            auto authority = std::make_unique<CanonicalNameNamespaceAuthority::Impl>();
+            authority->source_identity = impl_->source_identity;
+            authority->columns = std::move(columns);
+            authority->globnam_digest = names.digest();
+            authority->projection_digest = projection.fingerprint();
+            authority->globnam_bound = true;
+            authority->projection_bound = true;
+            return CanonicalNameNamespaceAuthority(std::move(authority));
+        }
+
         ScientificNameLayout
         make_scientific_name_layout(const gfa_wide::Graph &graph,
                                     const GlobalNodeNamesReceipt &names,
@@ -1324,7 +1707,8 @@ namespace spqr_partition_index
                                                               named_nodes == graph.node_count());
             if (identity)
             {
-                impl->aliases.set_identity(graph.node_count());
+                impl->aliases =
+                    build_alias_layout(graph, nullptr, options.capture_canonical_name_namespace);
                 return ScientificNameLayout(std::move(impl));
             }
             if (options.scratch_directory.empty())
@@ -1345,7 +1729,8 @@ namespace spqr_partition_index
                                       "alias scratch admission overflow"),
                           graph.has_numeric_node_names() ? 1u : 2u, options.scratch_reserve_bytes,
                           "scientific-name grouping");
-            impl->aliases = build_alias_layout(graph, directory);
+            impl->aliases =
+                build_alias_layout(graph, &directory, options.capture_canonical_name_namespace);
             return ScientificNameLayout(std::move(impl));
         }
 
@@ -1733,6 +2118,7 @@ namespace spqr_partition_index
             std::uint32_t eligibility_policy = eligibility_fragment_and_v1;
             const gfa_wide::Graph *source_identity = nullptr;
             std::unique_ptr<TopologyReceipt> topology;
+            std::unique_ptr<CanonicalNamespaceColumns> canonical_namespace;
             ScratchFile node_ids;
             ScratchFile cardinalities;
             ScratchFile profiles;
@@ -1767,6 +2153,38 @@ namespace spqr_partition_index
                 throw std::logic_error("haplotype postings topology receipt is unavailable");
             }
             return *impl_->topology;
+        }
+
+        CanonicalNameNamespaceAuthority
+        Prepared::take_canonical_name_namespace_authority(const GlobalNodeNamesReceipt &names) &&
+        {
+            if (impl_ == nullptr || impl_->source_identity == nullptr ||
+                impl_->canonical_namespace == nullptr)
+            {
+                fail("moved-from or repeated prepared namespace take");
+            }
+            names.require_source(*impl_->source_identity);
+            if (names.graph_nodes() != impl_->counts.graph_nodes || is_zero_digest(names.digest()))
+            {
+                fail("prepared namespace receipt binding");
+            }
+            CanonicalNamespaceColumns columns = std::move(*impl_->canonical_namespace);
+            impl_->canonical_namespace.reset();
+            const bool empty_profiles = impl_->encoding == Encoding::empty_implicit_zero;
+            if (columns.graph_nodes != impl_->counts.graph_nodes ||
+                (empty_profiles &&
+                 (impl_->counts.canonical_names != 0u || impl_->counts.aliased_ordinals != 0u)) ||
+                (!empty_profiles && (columns.canonical_names != impl_->counts.canonical_names ||
+                                     columns.aliased_ordinals != impl_->counts.aliased_ordinals)))
+            {
+                fail("prepared namespace count binding");
+            }
+            auto authority = std::make_unique<CanonicalNameNamespaceAuthority::Impl>();
+            authority->source_identity = impl_->source_identity;
+            authority->columns = std::move(columns);
+            authority->globnam_digest = names.digest();
+            authority->globnam_bound = true;
+            return CanonicalNameNamespaceAuthority(std::move(authority));
         }
 
         Prepared prepare(const gfa_wide::Graph &graph,
@@ -1826,12 +2244,12 @@ namespace spqr_partition_index
                 graph.node_count() == 0 ||
                 (graph.has_numeric_node_names() && named_nodes == graph.node_count());
             const std::uint64_t alias_representative_bytes =
-                alias_identity_fast ? 0
+                alias_identity_fast ? 0u
                                     : checked_mul(graph.node_count(), sizeof(std::uint64_t),
                                                   "alias representative size overflow");
             const std::uint64_t alias_table_bytes =
                 alias_identity_fast || graph.has_numeric_node_names()
-                    ? 0
+                    ? 0u
                     : checked_mul(hash_capacity(named_nodes), sizeof(NameSlot),
                                   "name hash size overflow");
             admit_scratch(*directory,
@@ -1839,10 +2257,15 @@ namespace spqr_partition_index
                                       "alias scratch admission overflow"),
                           alias_identity_fast ? 0u : (graph.has_numeric_node_names() ? 1u : 2u),
                           options.scratch_reserve_bytes, "canonical-name grouping");
-
-            AliasLayout aliases = build_alias_layout(graph, *directory);
+            AliasLayout aliases = build_alias_layout(graph, directory.get(),
+                                                     options.capture_canonical_name_namespace);
             impl->counts.canonical_names = aliases.canonical_names();
             impl->counts.aliased_ordinals = aliases.aliased_ordinals();
+            if (options.capture_canonical_name_namespace)
+            {
+                impl->canonical_namespace =
+                    std::make_unique<CanonicalNamespaceColumns>(aliases.take_namespace_columns());
+            }
 
             const std::uint64_t intern_node_id_bytes = checked_mul(
                 impl->counts.graph_nodes, sizeof(std::uint32_t), "node ID size overflow");
@@ -2504,6 +2927,45 @@ namespace spqr_partition_index
             return Prepared(std::move(impl));
         }
 
+        CanonicalNameNamespaceAuthority
+        make_canonical_name_namespace_authority(const gfa_wide::Graph &graph,
+                                                const BuildOptions &options)
+        {
+            const std::uint64_t named_nodes = graph.named_node_count();
+            const bool identity = graph.node_count() == 0u || (graph.has_numeric_node_names() &&
+                                                               named_nodes == graph.node_count());
+            std::unique_ptr<secure_temp::PrivateDirectory> directory;
+            if (!identity)
+            {
+                if (options.scratch_directory.empty())
+                {
+                    fail("standalone canonical namespace needs scratch");
+                }
+                directory = std::make_unique<secure_temp::PrivateDirectory>(
+                    options.scratch_directory, "BUBBLEFINDER_HAPPOSTS_SCRATCH_DIR");
+                const std::uint64_t representative_bytes =
+                    checked_mul(graph.node_count(), sizeof(std::uint64_t),
+                                "standalone alias representative size overflow");
+                const std::uint64_t table_bytes =
+                    graph.has_numeric_node_names()
+                        ? 0u
+                        : checked_mul(hash_capacity(named_nodes), sizeof(NameSlot),
+                                      "standalone name hash size overflow");
+                admit_scratch(*directory,
+                              checked_sum({representative_bytes, table_bytes},
+                                          "standalone alias scratch admission overflow"),
+                              graph.has_numeric_node_names() ? 1u : 2u,
+                              options.scratch_reserve_bytes, "standalone canonical-name grouping");
+            }
+            AliasLayout aliases = build_alias_layout(graph, directory.get(), true);
+            CanonicalNamespaceColumns columns = aliases.take_namespace_columns();
+            aliases.set_identity(0u);
+            auto impl = std::make_unique<CanonicalNameNamespaceAuthority::Impl>();
+            impl->source_identity = &graph;
+            impl->columns = std::move(columns);
+            return CanonicalNameNamespaceAuthority(std::move(impl));
+        }
+
         struct Prepared::SiblingBinding
         {
             Sha256Digest digest_{};
@@ -2772,6 +3234,30 @@ namespace spqr_partition_index
             return write_global_node_names_with_receipt(destination, graph);
         }
 
+        GlobalNodeNamesReceipt
+        write_global_node_names_with_receipt(std::ostream &destination,
+                                             const gfa_wide::Graph &graph,
+                                             CanonicalNameNamespaceAuthority &authority)
+        {
+            if (authority.impl_ == nullptr || authority.impl_->source_identity != &graph ||
+                authority.impl_->globnam_bound ||
+                authority.impl_->columns.graph_nodes != graph.node_count() ||
+                is_zero_digest(authority.impl_->columns.alias_certificate))
+            {
+                fail("standalone GLOBNAM namespace authority binding");
+            }
+            GlobalNodeNamesReceipt receipt =
+                write_global_node_names_with_receipt(destination, graph);
+            if (receipt.graph_nodes() != authority.impl_->columns.graph_nodes ||
+                is_zero_digest(receipt.digest()))
+            {
+                fail("standalone GLOBNAM namespace receipt");
+            }
+            authority.impl_->globnam_digest = receipt.digest();
+            authority.impl_->globnam_bound = true;
+            return receipt;
+        }
+
         GlobalHaplotypesReceipt write_global_haplotypes_v2_with_receipt(
             std::ostream &destination, const gfa_wide::Graph &graph, const Prepared &prepared)
         {
@@ -2854,7 +3340,37 @@ namespace spqr_partition_index
                                [](std::uint8_t value) { return value == 0; });
         }
 
-        // Reads the lists of haplotypes that visit each node from a mapped file and checks them.
+    }
+}
+
+namespace spqr_partition_index::top_view::writer
+{
+
+    CanonicalNameNamespaceStorage::CanonicalNameNamespaceStorage(
+        haplotype_postings::CanonicalNameNamespaceAuthority &&authority)
+    {
+        if (!authority.valid() || authority.impl_ == nullptr)
+        {
+            throw std::runtime_error("cannot build TOPVIEW: invalid canonical namespace authority");
+        }
+        auto &source = *authority.impl_;
+        global_node_count_ = source.columns.graph_nodes;
+        canonical_name_count_ = source.columns.canonical_names;
+        node_namespace_fingerprint_ = source.globnam_digest;
+        canonical_rank_by_global_raw_ = std::move(source.columns.canonical_rank_by_raw);
+        alias_offsets_ = std::move(source.columns.alias_offsets);
+        alias_raws_ = std::move(source.columns.alias_raws);
+        authority.impl_.reset();
+        validate_full();
+    }
+
+}
+
+// Reads the lists of haplotypes that visit each node from a mapped file and checks them.
+namespace spqr_partition_index
+{
+    namespace haplotype_postings
+    {
         namespace
         {
 

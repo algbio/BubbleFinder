@@ -755,6 +755,11 @@ namespace spqr_partition_index::logical_haplotypes
 namespace spqr_partition_index
 {
 
+    namespace top_view::writer
+    {
+        class CanonicalNameNamespaceStorage;
+    }
+
     namespace embedded_gbwt
     {
         class Receipt;
@@ -812,6 +817,7 @@ namespace spqr_partition_index
 
         class Prepared;
         class ScientificNameLayout;
+        class CanonicalNameNamespaceAuthority;
         class ExplicitEligibilityAuthority;
         class LogicalProfilePlaneSource;
         struct BuildOptions;
@@ -842,6 +848,45 @@ namespace spqr_partition_index
             friend GlobalNodeNamesReceipt
             write_global_node_names_with_receipt(std::ostream &, const gfa_wide::Graph &,
                                                  const Prepared &);
+            friend GlobalNodeNamesReceipt
+            write_global_node_names_with_receipt(std::ostream &, const gfa_wide::Graph &,
+                                                 CanonicalNameNamespaceAuthority &);
+        };
+
+        // Holds the global name groups. Built once, never sorted again, and can only be moved
+        class CanonicalNameNamespaceAuthority
+        {
+          public:
+            CanonicalNameNamespaceAuthority();
+            ~CanonicalNameNamespaceAuthority();
+            CanonicalNameNamespaceAuthority(const CanonicalNameNamespaceAuthority &) = delete;
+            CanonicalNameNamespaceAuthority &
+            operator=(const CanonicalNameNamespaceAuthority &) = delete;
+            CanonicalNameNamespaceAuthority(CanonicalNameNamespaceAuthority &&) noexcept;
+            CanonicalNameNamespaceAuthority &operator=(CanonicalNameNamespaceAuthority &&) noexcept;
+
+            bool valid() const noexcept;
+            bool has_projection_binding() const noexcept;
+            std::uint64_t graph_nodes() const noexcept;
+            std::uint64_t canonical_names() const noexcept;
+            std::uint64_t aliased_ordinals() const noexcept;
+            const Sha256Digest &globnam_digest() const noexcept;
+            const Sha256Digest &projection_digest() const noexcept;
+            const Sha256Digest &alias_certificate_digest() const noexcept;
+
+          private:
+            struct Impl;
+            explicit CanonicalNameNamespaceAuthority(std::unique_ptr<Impl> impl);
+            std::unique_ptr<Impl> impl_;
+
+            friend class Prepared;
+            friend class ScientificNameLayout;
+            friend CanonicalNameNamespaceAuthority
+            make_canonical_name_namespace_authority(const gfa_wide::Graph &, const BuildOptions &);
+            friend GlobalNodeNamesReceipt
+            write_global_node_names_with_receipt(std::ostream &, const gfa_wide::Graph &,
+                                                 CanonicalNameNamespaceAuthority &);
+            friend class spqr_partition_index::top_view::writer::CanonicalNameNamespaceStorage;
         };
 
         class GlobalHaplotypesReceipt
@@ -956,6 +1001,9 @@ namespace spqr_partition_index
 
             // Free disk space that must remain after each step that uses temporary files
             std::uint64_t scratch_reserve_bytes = std::uint64_t{4} * 1024u * 1024u * 1024u;
+
+            // Off by default, because it adds name columns of size O(N). Only the result tables need it
+            bool capture_canonical_name_namespace = false;
         };
 
         enum class EvidenceKind : std::uint32_t
@@ -1028,6 +1076,9 @@ namespace spqr_partition_index
             std::uint64_t aliased_ordinals() const noexcept;
             const Sha256Digest &globnam_digest() const noexcept;
             const Sha256Digest &projection_digest() const noexcept;
+            CanonicalNameNamespaceAuthority take_canonical_name_namespace_authority(
+                const GlobalNodeNamesReceipt &names,
+                const spqr_haplotype_projection::ProjectionView &projection) &&;
 
           private:
             struct Impl;
@@ -1146,6 +1197,8 @@ namespace spqr_partition_index
             const Counts &counts() const noexcept;
             bool topology_validated() const noexcept;
             const TopologyReceipt &topology_receipt() const;
+            CanonicalNameNamespaceAuthority
+            take_canonical_name_namespace_authority(const GlobalNodeNamesReceipt &names) &&;
 
             void write(std::ostream &out, const GlobalNodeNamesReceipt &names,
                        const GlobalHaplotypesReceipt *haplotypes) const;
@@ -1188,6 +1241,11 @@ namespace spqr_partition_index
                                              const TopologyReceipt &topology,
                                              const BuildOptions &options);
 
+        // For runs with no haplotype data. Call the name writer below before using this
+        CanonicalNameNamespaceAuthority
+        make_canonical_name_namespace_authority(const gfa_wide::Graph &graph,
+                                                const BuildOptions &options);
+
         // Writing names needs no haplotype data, so this overload breaks the build cycle
         GlobalNodeNamesReceipt write_global_node_names_with_receipt(std::ostream &destination,
                                                                     const gfa_wide::Graph &graph);
@@ -1195,6 +1253,11 @@ namespace spqr_partition_index
         GlobalNodeNamesReceipt write_global_node_names_with_receipt(std::ostream &destination,
                                                                     const gfa_wide::Graph &graph,
                                                                     const Prepared &prepared);
+
+        GlobalNodeNamesReceipt
+        write_global_node_names_with_receipt(std::ostream &destination,
+                                             const gfa_wide::Graph &graph,
+                                             CanonicalNameNamespaceAuthority &authority);
 
         GlobalHaplotypesReceipt write_global_haplotypes_v2_with_receipt(
             std::ostream &destination, const gfa_wide::Graph &graph, const Prepared &prepared);

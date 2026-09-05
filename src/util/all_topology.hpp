@@ -15,7 +15,7 @@
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_topology_types.hpp"
 #include "util/haplobubble.hpp"
-#include "util/spqr_partition_two_sep_factors.hpp"
+#include "util/spqr_bubbles.hpp"
 
 // Counters for a run of the all command, kept in one small struct.
 namespace haplobubble
@@ -700,7 +700,261 @@ namespace haplobubble
         bool sealed_ = false;
     };
 
-    // Finds the 2 separation pairs, grouped into factors, in a mapped partitioned index.
+    // Finds the 2 separation pairs, grouped into factors, in a saved partitioned index
+    // without copying the tree.
+
+    // Nothing is copied, so the mapped data must stay alive until visit() returns
+    struct OuterProjectionStorage
+    {
+        const spqr_partition_index::topology_view::MappedTopologyView *topology = nullptr;
+        spqr_partition_index::topology_view::TopologyBlockRecord block{};
+        const std::uint32_t *block_nodes = nullptr;
+        std::uint64_t block_node_values = 0;
+        const spqr_partition_index::topology_view::TopologyNodeRecord *nodes = nullptr;
+        std::uint64_t topology_nodes = 0;
+        std::uint64_t raw_nodes = 0;
+    };
+
+    // Reads from the mapped file without copying. Keep it mapped until visit() ends
+    GenericSpqrTreeView
+    borrow_mapped_generic_spqr_tree(const spqr_partition_index::spqr_view::SpqrBlockView &block);
+
+    // Borrows the already checked tree columns, and nothing is copied
+    GenericSpqrTreeView
+    borrow_generic_spqr_tree(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree);
+
+    TwoSepNodeProjection make_outer_raw_projection(
+        const spqr_partition_index::topology_view::MappedTopologyView &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        std::uint64_t raw_nodes, OuterProjectionStorage &storage);
+
+    // Counts tree edge pairs, P pole pairs and S cliques separately
+    // emitted_occurrences counts only tree edge pairs, so add the P pairs for the total
+    struct TwoSepFactorCertificate
+    {
+        std::uint32_t adapter_version = 2;
+        std::uint64_t raw_nodes = 0;
+        std::uint64_t shards_expected = 0;
+        std::uint64_t shards_visited = 0;
+        std::uint64_t blocks_expected = 0;
+        std::uint64_t blocks_visited = 0;
+        std::uint64_t blocks_trivial = 0;
+        std::uint64_t blocks_factorized = 0;
+        std::uint64_t tree_nodes = 0;
+        std::uint64_t expected_tree_edges = 0;
+        std::uint64_t real_incidences = 0;
+        std::uint64_t virtual_incidences = 0;
+        std::uint64_t reciprocal_pairs = 0;
+        std::uint64_t emitted_occurrences = 0;
+        std::uint64_t s_nodes = 0;
+        std::uint64_t p_nodes = 0;
+        std::uint64_t r_nodes = 0;
+        std::uint64_t p_pair_factors = 0;
+        std::uint64_t s_clique_factors = 0;
+        std::uint64_t s_clique_endpoints = 0;
+        std::uint64_t s_clique_exception_count = 0;
+        std::uint64_t s_clique_full_exclusion_count = 0;
+    };
+
+    // Visits every shard and block (needs the full index). Checks run before output
+    TwoSepFactorCertificate
+    collect_mapped_partitioned_two_sep(const spqr_partition_index::MappedPartitionViews &mapped,
+                                       std::uint64_t raw_nodes, CanonicalTwoSepSink &sink);
+
+}
+
+// Finds every bubble type on an .spqri index split into parts, in one pass
+namespace haplobubble::spqr_topology
+{
+
+    inline constexpr std::uint32_t all_topology_orchestrator_version = 3u;
+
+    inline constexpr std::uint8_t mapped_topology_supported_mask = static_cast<std::uint8_t>(
+        TopologySnarl | TopologyTwoSep | TopologySuperbubble | TopologyUltrabubble);
+
+    // Fields named *_global_raw_ordinal and the ultrabubble endpoints use ids of the whole graph.
+    // Other ids are local to the index part given by shard_index. The inner event lives only during the call
+    struct MappedSignedUltrabubbleEvent
+    {
+        std::uint64_t shard_index = 0u;
+        SignedRawUltrabubbleEvent event{};
+    };
+
+    class MappedSignedUltrabubbleSink
+    {
+      public:
+        virtual ~MappedSignedUltrabubbleSink() = default;
+        virtual void push(const MappedSignedUltrabubbleEvent &event) = 0;
+    };
+
+    struct MappedDirectedRawSuperbubbleEvent
+    {
+        std::uint64_t shard_index = 0u;
+        DirectedRawSuperbubbleEvent event{};
+    };
+
+    class MappedDirectedRawSuperbubbleSink
+    {
+      public:
+        virtual ~MappedDirectedRawSuperbubbleSink() = default;
+        virtual void push(const MappedDirectedRawSuperbubbleEvent &event) = 0;
+    };
+
+    // Each output needs its algorithm bit set. Ultrabubbles also need snarls, and separation pairs need two_sep_sink
+    struct MappedTopologyRequest
+    {
+        std::uint8_t requested_topology_mask = 0u;
+        CanonicalTwoSepSink *two_sep_sink = nullptr;
+        MappedSignedUltrabubbleSink *ultrabubble_sink = nullptr;
+        MappedDirectedRawSuperbubbleSink *superbubble_sink = nullptr;
+    };
+
+    struct AllTopologyCertificate
+    {
+        std::uint32_t orchestrator_version = all_topology_orchestrator_version;
+        std::uint32_t workers = 0;
+        std::uint64_t shards = 0;
+        std::uint64_t raw_components = 0;
+        std::uint64_t raw_blocks = 0;
+        std::uint64_t split_components = 0;
+        std::uint8_t requested_topology_mask = 0u;
+        std::uint8_t reserved[3]{};
+        std::uint64_t signed_ultrabubble_events = 0u;
+        std::uint64_t directed_superbubble_events = 0u;
+        std::uint64_t split_blocks = 0;
+        TwoSepFactorCertificate two_sep_factors{};
+        SpqrTopologyCertificate raw_tree_totals{};
+        SpqrTopologyCertificate split_tree_totals{};
+        SpqrTopologyCertificate non_tree_totals{};
+        AllTopologyMetrics metrics{};
+    };
+
+    struct AllTopologyResult;
+
+    // holds only scratch and no copied data, so use one per worker and never share it
+    inline constexpr std::uint32_t owned_raw_topology_runner_version = 1u;
+
+    struct OwnedRawComponentCertificate
+    {
+        std::uint32_t runner_version = owned_raw_topology_runner_version;
+        std::uint32_t reserved = 0u;
+        std::uint64_t global_component = 0u;
+        SpqrTopologyCertificate cut{};
+    };
+
+    struct OwnedRawBlockCertificate
+    {
+        std::uint32_t runner_version = owned_raw_topology_runner_version;
+        std::uint8_t tree_backed = 0u;
+        std::uint8_t reserved[3]{};
+        std::uint64_t global_block = 0u;
+        TwoSepBlockCertificate two_sep{};
+        SpqrTopologyCertificate traversal{};
+        SpqrTopologyCertificate non_tree{};
+        std::uint64_t accepted_ultrabubble_events = 0u;
+    };
+
+    class OwnedRawTopologyWorkspace
+    {
+      public:
+        OwnedRawTopologyWorkspace();
+        ~OwnedRawTopologyWorkspace();
+
+        OwnedRawTopologyWorkspace(const OwnedRawTopologyWorkspace &) = delete;
+        OwnedRawTopologyWorkspace &operator=(const OwnedRawTopologyWorkspace &) = delete;
+        OwnedRawTopologyWorkspace(OwnedRawTopologyWorkspace &&) noexcept;
+        OwnedRawTopologyWorkspace &operator=(OwnedRawTopologyWorkspace &&) noexcept;
+
+        std::uint64_t scratch_bytes() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend OwnedRawComponentCertificate emit_owned_cut_snarl_component(
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyComponentRecord &, std::uint64_t,
+            OwnedRawTopologyWorkspace &, RawTopologySink &);
+        friend OwnedRawBlockCertificate run_owned_combined_raw_block(
+            const spqr_partition_index::spqr_view::BorrowedSpqrTree *,
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &, std::uint64_t,
+            std::uint64_t, OwnedRawTopologyWorkspace &, CanonicalTwoSepSink &, RawTopologySink &,
+            SignedRawUltrabubbleSink *);
+    };
+
+    // Writes the cut snarls once per component, since they don't depend
+    // on how the SPQR tree is rooted
+    OwnedRawComponentCertificate emit_owned_cut_snarl_component(
+        const spqr_partition_index::topology_view::MappedTopologyView &topology,
+        const spqr_partition_index::topology_view::TopologyComponentRecord &component,
+        std::uint64_t global_component, OwnedRawTopologyWorkspace &workspace,
+        RawTopologySink &output);
+
+    // Finds separation pairs, snarls and ultrabubbles of one block in one postorder and one preorder pass
+    // tree may be null only for trivial blocks. The inputs must stay alive during the call
+    OwnedRawBlockCertificate run_owned_combined_raw_block(
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree *tree,
+        const spqr_partition_index::topology_view::MappedTopologyView &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        std::uint64_t raw_node_count, std::uint64_t global_block,
+        OwnedRawTopologyWorkspace &workspace, CanonicalTwoSepSink &two_sep_output,
+        RawTopologySink &topology_output, SignedRawUltrabubbleSink *ultrabubble_output = nullptr);
+
+    // one scratch and factor buffer per worker, reuse only after the last call returns
+    class AllTopologyWorkspace
+    {
+      public:
+        explicit AllTopologyWorkspace(std::uint32_t workers);
+        ~AllTopologyWorkspace();
+
+        AllTopologyWorkspace(const AllTopologyWorkspace &) = delete;
+        AllTopologyWorkspace &operator=(const AllTopologyWorkspace &) = delete;
+        AllTopologyWorkspace(AllTopologyWorkspace &&) noexcept;
+        AllTopologyWorkspace &operator=(AllTopologyWorkspace &&) noexcept;
+
+        std::uint32_t worker_count() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend struct AllTopologyResult;
+        friend AllTopologyResult
+        collect_mapped_all_topologies(const spqr_partition_index::MappedPartitionViews &,
+                                      CanonicalTwoSepSink &, AllTopologyWorkspace &);
+        friend AllTopologyResult
+        collect_mapped_topologies(const spqr_partition_index::MappedPartitionViews &,
+                                  const MappedTopologyRequest &, AllTopologyWorkspace &);
+    };
+
+    // Topology data merged from all workers. The caller moves it into the final merge
+    struct AllTopologyResult
+    {
+        AllTopologyCertificate certificate{};
+        ReducedPartitionTopologyOverlay topology_overlay{};
+    };
+
+    // Fails if a full or nontrivial mask is set only by ultrabubbles. Must run before the merge
+    void validate_all_topology_overlay(const ReducedPartitionTopologyOverlay &overlay);
+
+    // Each index part is opened once and each tree walked once for all chosen algorithms.
+    // Output follows part order, only after all checks pass. Cliques are not expanded
+    AllTopologyResult
+    collect_mapped_topologies(const spqr_partition_index::MappedPartitionViews &mapped,
+                              const MappedTopologyRequest &request,
+                              AllTopologyWorkspace &workspace);
+
+    AllTopologyResult
+    collect_mapped_all_topologies(const spqr_partition_index::MappedPartitionViews &mapped,
+                                  CanonicalTwoSepSink &universe_sink,
+                                  AllTopologyWorkspace &workspace);
+
+}
+
+// Finds the 2 separation pairs, grouped into factors, in a mapped partitioned index.
+namespace haplobubble
+{
 
     struct CanonicalPartitionTwoSepCertificate
     {
