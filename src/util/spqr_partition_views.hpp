@@ -2082,10 +2082,29 @@ namespace spqr_partition_index
             bool live_logical_binding_ = false;
         };
 
+        // Writes already checked arrays as they are. The topology data must still point at them
+        void write_topology_view_owned_validated(std::ostream &out, const TopologyViewData &data,
+                                                 const MappedTopologyView &validated,
+                                                 std::uint64_t shard_index,
+                                                 std::uint64_t shard_offset,
+                                                 std::uint64_t shard_size);
+
     }
 }
 
 // Read only access to one SPQR tree block in the mapped file, without copying
+namespace spqr_partition_index::spqr_view
+{
+    class BorrowedSpqrTree;
+}
+
+namespace haplobubble
+{
+    struct GenericSpqrTreeView;
+    GenericSpqrTreeView
+    borrow_generic_spqr_tree(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree);
+}
+
 namespace spqr_partition_index::spqr_view
 {
 
@@ -2188,6 +2207,8 @@ namespace spqr_partition_index::spqr_view
 
       private:
         friend class BorrowedSpqrSkeleton;
+        friend haplobubble::GenericSpqrTreeView
+        haplobubble::borrow_generic_spqr_tree(const BorrowedSpqrTree &tree);
 
         void require_tree_node(std::uint32_t tree_node) const;
         BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> skeleton_edges_for(std::uint32_t tree_node) const;

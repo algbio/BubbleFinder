@@ -29,11 +29,10 @@ namespace spqr_index
              const haplobubble::spqr_topology::SuperbubbleKernelCertificate &certificate) = 0;
     };
 
-    // for each worker, and when set, every field is required except directed_sink
+    // State for one index part, used by one thread. A set hook needs all three pointers
     struct DirSpqrSuperbubbleHook
     {
         haplobubble::spqr_topology::SuperbubbleWorkspace *workspace = nullptr;
-        haplobubble::spqr_topology::RawTopologySink *raw_sink = nullptr;
         haplobubble::spqr_topology::DirectedRawSuperbubbleSink *directed_sink = nullptr;
         DirSpqrSuperbubbleCertificateSink *certificate_sink = nullptr;
     };

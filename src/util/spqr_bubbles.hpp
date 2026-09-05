@@ -316,7 +316,31 @@ namespace haplobubble::spqr_topology
                           const SpqrTraversalPlan &plan, SnarlWorkspace &workspace,
                           RawTopologySink &sink);
 
-    // SPQR ultrabubble kernel (arXiv 2604.08071, Sections 6.2 and 6.3)
+}
+
+// SPQR ultrabubble kernel (arXiv 2604.08071, Sections 6.2 and 6.3)
+namespace haplobubble
+{
+
+    struct PartitionUltrabubbleHandleOrientation
+    {
+        bool first_reverse = false;
+        bool second_reverse = false;
+    };
+
+    // The kernel gives vertex sides, not handles. Going first->second, the first
+    // side maps to the first handle. The second side maps to the flipped handle.
+    constexpr PartitionUltrabubbleHandleOrientation
+    partition_ultrabubble_sides_to_handle_orientation(std::uint8_t first_side,
+                                                      std::uint8_t second_side) noexcept
+    {
+        return {first_side != 0u, second_side == 0u};
+    }
+
+}
+
+namespace haplobubble::spqr_topology
+{
 
     // topology_node ids are local to one part of the index, and the other node ids are global
     // Sign 0 means plus, 1 means minus

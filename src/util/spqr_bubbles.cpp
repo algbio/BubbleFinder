@@ -6254,4 +6254,218 @@ namespace haplobubble::spqr_topology
         return result;
     }
 
+    // Builds the walk order of an SPQR tree read in place from the index, and checks it fits the tree.
+    namespace
+    {
+
+        using spqr_partition_index::spqr_view::BorrowedSpqrTree;
+        [[noreturn]] void reroot_fail(const char *detail)
+        {
+            throw std::runtime_error(std::string("invalid SPQR traversal plan: ") + detail);
+        }
+
+        struct TraversalFrame
+        {
+            std::uint32_t node = spqr_partition_index::spqr_view::invalid_id;
+            std::uint32_t next_child = 0;
+        };
+
+    }
+
+    bool SpqrTraversalPlan::valid() const noexcept
+    {
+        const std::size_t node_count = parents_.size();
+        return block_ != spqr_partition_index::spqr_view::invalid_id && node_count != 0 &&
+               node_count <= std::numeric_limits<std::uint32_t>::max() && root_ < node_count &&
+               parent_binding_address_ != 0 && child_offsets_binding_address_ != 0 &&
+               child_offsets_.size() == node_count + 1u && children_.size() + 1u == node_count &&
+               preorder_.size() == node_count && postorder_.size() == node_count &&
+               parents_[root_] == spqr_partition_index::spqr_view::invalid_id &&
+               child_offsets_.front() == 0u && child_offsets_.back() == children_.size() &&
+               preorder_.front() == root_ && postorder_.back() == root_;
+    }
+
+    std::uint32_t SpqrTraversalPlan::parent(std::uint32_t tree_node) const
+    {
+        if (!valid() || tree_node >= parents_.size())
+        {
+            reroot_fail("parent node index");
+        }
+        return parents_[tree_node];
+    }
+
+    SpqrTraversalPlan::NodeSpan SpqrTraversalPlan::children(std::uint32_t tree_node) const
+    {
+        if (!valid() || tree_node >= parents_.size())
+        {
+            reroot_fail("child node index");
+        }
+        const std::uint32_t begin = child_offsets_[tree_node];
+        const std::uint32_t end = child_offsets_[static_cast<std::size_t>(tree_node) + 1u];
+        if (begin > end || end > children_.size())
+        {
+            reroot_fail("child range");
+        }
+        const std::uint32_t *data = children_.empty() ? nullptr : children_.data() + begin;
+        return {data, static_cast<std::uint64_t>(end - begin)};
+    }
+
+    SpqrTraversalPlan::NodeSpan SpqrTraversalPlan::preorder() const noexcept
+    {
+        return {preorder_.empty() ? nullptr : preorder_.data(),
+                static_cast<std::uint64_t>(preorder_.size())};
+    }
+
+    SpqrTraversalPlan::NodeSpan SpqrTraversalPlan::postorder() const noexcept
+    {
+        return {postorder_.empty() ? nullptr : postorder_.data(),
+                static_cast<std::uint64_t>(postorder_.size())};
+    }
+
+    bool SpqrTraversalPlan::bound_to(const BorrowedSpqrTree &tree) const
+    {
+        if (!valid() || !tree.valid() || block_ != tree.block() || root_ != tree.root() ||
+            tree_node_count() != tree.tree_node_count())
+        {
+            return false;
+        }
+
+        const auto parents = tree.node_parents();
+        const auto child_offsets = tree.child_offsets();
+        return parents.size() == parents_.size() && child_offsets.size() == child_offsets_.size() &&
+               reinterpret_cast<std::uintptr_t>(parents.data()) == parent_binding_address_ &&
+               reinterpret_cast<std::uintptr_t>(child_offsets.data()) ==
+                   child_offsets_binding_address_;
+    }
+
+    SpqrTraversalPlan build_spqr_traversal_plan(const BorrowedSpqrTree &tree)
+    {
+        if (!tree.valid())
+            reroot_fail("requires a bound non-empty tree");
+
+        const std::uint32_t node_count = tree.tree_node_count();
+        const std::uint32_t root = tree.root();
+        if (node_count == 0 || root == spqr_partition_index::spqr_view::invalid_id ||
+            root >= node_count || tree.block() == spqr_partition_index::spqr_view::invalid_id)
+        {
+            reroot_fail("tree identity");
+        }
+
+        SpqrTraversalPlan plan;
+        plan.block_ = tree.block();
+        plan.root_ = root;
+        plan.parents_.resize(node_count);
+        plan.child_offsets_.resize(static_cast<std::size_t>(node_count) + 1u);
+        plan.children_.reserve(static_cast<std::size_t>(node_count) - 1u);
+
+        const auto source_parents = tree.node_parents();
+        const auto source_child_offsets = tree.child_offsets();
+        if (source_parents.size() != node_count ||
+            source_child_offsets.size() != static_cast<std::uint64_t>(node_count) + 1u ||
+            source_parents.data() == nullptr || source_child_offsets.data() == nullptr)
+        {
+            reroot_fail("source scheduling columns");
+        }
+        plan.parent_binding_address_ = reinterpret_cast<std::uintptr_t>(source_parents.data());
+        plan.child_offsets_binding_address_ =
+            reinterpret_cast<std::uintptr_t>(source_child_offsets.data());
+
+        for (std::uint32_t node = 0; node < node_count; ++node)
+        {
+            const std::uint32_t parent = tree.raw_parent(node);
+            if (node == root)
+            {
+                if (parent != spqr_partition_index::spqr_view::invalid_id)
+                    reroot_fail("root parent");
+            }
+            else if (parent == spqr_partition_index::spqr_view::invalid_id ||
+                     parent >= node_count || parent == node)
+            {
+                reroot_fail("non-root parent");
+            }
+            plan.parents_[node] = parent;
+
+            if (plan.children_.size() > std::numeric_limits<std::uint32_t>::max())
+            {
+                reroot_fail("child offset overflow");
+            }
+            plan.child_offsets_[node] = static_cast<std::uint32_t>(plan.children_.size());
+
+            const auto children = tree.children(node);
+            const std::uint64_t room =
+                static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) -
+                plan.children_.size();
+            if (children.size() > room)
+                reroot_fail("child count overflow");
+            for (const std::uint32_t child : children)
+            {
+                if (child == spqr_partition_index::spqr_view::invalid_id || child >= node_count ||
+                    child == node)
+                {
+                    reroot_fail("child node");
+                }
+                plan.children_.push_back(child);
+            }
+        }
+        plan.child_offsets_[node_count] = static_cast<std::uint32_t>(plan.children_.size());
+
+        const std::size_t expected_arcs = static_cast<std::size_t>(node_count) - 1u;
+        if (plan.children_.size() != expected_arcs)
+        {
+            reroot_fail("tree arc count");
+        }
+
+        plan.preorder_.reserve(node_count);
+        plan.postorder_.reserve(node_count);
+        std::vector<std::uint8_t> state(node_count, 0u);
+        std::vector<TraversalFrame> stack;
+        stack.reserve(node_count);
+
+        state[root] = 1u;
+        plan.preorder_.push_back(root);
+        stack.push_back({root, plan.child_offsets_[root]});
+
+        while (!stack.empty())
+        {
+            TraversalFrame &frame = stack.back();
+            const std::uint32_t child_end =
+                plan.child_offsets_[static_cast<std::size_t>(frame.node) + 1u];
+            if (frame.next_child != child_end)
+            {
+                const std::uint32_t child = plan.children_[frame.next_child++];
+                if (plan.parents_[child] != frame.node)
+                {
+                    reroot_fail("parent-child mismatch");
+                }
+                if (state[child] != 0u)
+                {
+                    reroot_fail("cycle or duplicate child");
+                }
+                state[child] = 1u;
+                plan.preorder_.push_back(child);
+                stack.push_back({child, plan.child_offsets_[child]});
+                continue;
+            }
+
+            state[frame.node] = 2u;
+            plan.postorder_.push_back(frame.node);
+            stack.pop_back();
+        }
+
+        if (plan.preorder_.size() != node_count || plan.postorder_.size() != node_count)
+        {
+            reroot_fail("disconnected tree");
+        }
+        if (!plan.valid())
+            reroot_fail("internal construction");
+        return plan;
+    }
+
+    void require_spqr_traversal_plan_binding(const BorrowedSpqrTree &tree,
+                                             const SpqrTraversalPlan &plan)
+    {
+        if (!plan.bound_to(tree))
+            reroot_fail("tree binding");
+    }
+
 }

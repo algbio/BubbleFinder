@@ -1601,6 +1601,52 @@ namespace spqr_partition_index::topology_view
         return view;
     }
 
+    void write_topology_view_owned_validated(std::ostream &out, const TopologyViewData &data,
+                                             const MappedTopologyView &validated,
+                                             std::uint64_t shard_index, std::uint64_t shard_offset,
+                                             std::uint64_t shard_size)
+    {
+        if (!validated.valid() || validated.physical_binding() ||
+            shard_index == std::numeric_limits<std::uint64_t>::max() ||
+            data.shard_index != std::numeric_limits<std::uint64_t>::max() ||
+            data.shard_offset != 0u || data.shard_size != 0u ||
+            validated.header().shard_index != shard_index || validated.header().flags != data.flags)
+        {
+            fail("owned validated writer binding");
+        }
+        const auto require_owner = [](const auto &column, const auto &owner)
+        {
+            const auto *const owner_data = owner.empty() ? nullptr : owner.data();
+            if (column.data != owner_data ||
+                column.size != static_cast<std::uint64_t>(owner.size()))
+            {
+                fail("owned validated writer column identity");
+            }
+        };
+        require_owner(validated.components(), data.components);
+        require_owner(validated.nodes(), data.nodes);
+        require_owner(validated.edges(), data.edges);
+        require_owner(validated.csr_offsets(), data.csr_offsets);
+        require_owner(validated.csr_arcs(), data.csr_arcs);
+        require_owner(validated.blocks(), data.blocks);
+        require_owner(validated.block_nodes(), data.block_nodes);
+        require_owner(validated.block_node_degree_codes(), data.block_node_degree_codes);
+        require_owner(validated.block_input_edge_ids(), data.block_input_edge_ids);
+        require_owner(validated.block_input_orientations(), data.block_input_orientations);
+        require_owner(validated.block_input_endpoints(), data.block_input_endpoints);
+        require_owner(validated.cuts(), data.cuts);
+        require_owner(validated.cut_incidences(), data.cut_incidences);
+        if (validated.counts().nodes != data.nodes.size() ||
+            validated.counts().edges != data.edges.size() ||
+            validated.counts().components != data.components.size() ||
+            validated.counts().blocks != data.blocks.size())
+        {
+            fail("owned validated writer logical counts");
+        }
+        write_topology_view_columns(out, shard_index, shard_offset, shard_size, data.flags,
+                                    columns(data));
+    }
+
     std::optional<MappedTopologyView> MappedTopologyView::try_bind(const void *mapped_file,
                                                                    std::uint64_t mapped_file_size,
                                                                    const Reader &reader,
