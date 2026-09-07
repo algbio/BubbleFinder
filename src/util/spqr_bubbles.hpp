@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "util/spqr_partition_views.hpp"
@@ -34,6 +35,20 @@ namespace haplobubble::spqr_topology
         std::uint32_t node_count = 0;
         const BidirectedEdge *edges = nullptr;
         std::uint64_t edge_count = 0;
+        // Optional getter for edge i, so edges read from an mmap file need no copy
+        const void *edge_context = nullptr;
+        BidirectedEdge (*indexed_edge)(const void *, std::uint64_t) = nullptr;
+
+        BidirectedEdge edge_at(std::uint64_t index) const
+        {
+            if (index >= edge_count)
+                throw std::out_of_range("bidirected edge index");
+            if (edges != nullptr)
+                return edges[index];
+            if (indexed_edge != nullptr && edge_context != nullptr)
+                return indexed_edge(edge_context, index);
+            throw std::invalid_argument("bidirected edge column is not bound");
+        }
     };
 
     // switchable is false if no vertex flips can direct every edge,
@@ -478,7 +493,7 @@ namespace haplobubble::spqr_topology
     // Finds strong superbubbles on the saved doubled graph
 
     inline constexpr std::uint32_t superbubble_kernel_certificate_version = 2u;
-    inline constexpr std::uint32_t superbubble_performance_certificate_version = 2u;
+    inline constexpr std::uint32_t superbubble_performance_certificate_version = 3u;
 
     enum class DirectedRawSuperbubbleOrigin : std::uint8_t
     {
@@ -527,6 +542,8 @@ namespace haplobubble::spqr_topology
         std::uint64_t feedback_csr_reuse_count = 0;
         std::uint64_t peak_component_source_records = 0;
         std::uint64_t retained_component_source_records = 0;
+        std::uint64_t sparse_candidate_records = 0;
+        std::uint64_t peak_sparse_candidate_records = 0;
     };
 
     // Counters for one directed SPQR component
@@ -578,6 +595,35 @@ namespace haplobubble::spqr_topology
             const spqr_partition_index::split_view::ValidatedSplitViewData &,
             const spqr_partition_index::topology_view::MappedTopologyView &, std::uint64_t,
             SuperbubbleWorkspace &, DirectedRawSuperbubbleSink &);
+        friend class OwnedSplitSuperbubbleComponentStream;
+    };
+
+    // Builds and streams the blocks of one component. Each block comes once, in order,
+    // and its data can be freed after consume_block returns
+    class OwnedSplitSuperbubbleComponentStream
+    {
+      public:
+        OwnedSplitSuperbubbleComponentStream(
+            const spqr_partition_index::split_view::SplitGraphData &graph,
+            const spqr_partition_index::topology_view::MappedTopologyView &raw_projection,
+            std::uint64_t component_id, SuperbubbleWorkspace &workspace,
+            DirectedRawSuperbubbleSink &directed_sink);
+        ~OwnedSplitSuperbubbleComponentStream();
+
+        OwnedSplitSuperbubbleComponentStream(const OwnedSplitSuperbubbleComponentStream &) = delete;
+        OwnedSplitSuperbubbleComponentStream &
+        operator=(const OwnedSplitSuperbubbleComponentStream &) = delete;
+        OwnedSplitSuperbubbleComponentStream(OwnedSplitSuperbubbleComponentStream &&) = delete;
+        OwnedSplitSuperbubbleComponentStream &
+        operator=(OwnedSplitSuperbubbleComponentStream &&) = delete;
+
+        void consume_block(std::uint64_t block_index,
+                           const spqr_partition_index::spqr_view::CompactSpqrTree *tree);
+        SuperbubbleKernelCertificate finish();
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
     };
 
     // First the small arcs, then each block in order with its SPQR passes, then the whole block check

@@ -1181,6 +1181,10 @@ namespace spqr_partition_index
     void Writer::add_section(const SectionType &type,
                              const std::function<void(std::ostream &)> &write_payload)
     {
+        const SectionType topview = {'T', 'O', 'P', 'V', 'I', 'E', 'W', 0};
+        const SectionType ubview = {'U', 'B', 'V', 'I', 'E', 'W', 0, 0};
+        if (type == topview || type == ubview)
+            throw error(path_, "persisted bubble result sections are forbidden");
         if (finished_)
             throw error(path_, "cannot add a section after finishing partition index");
         SectionDescriptor descriptor;

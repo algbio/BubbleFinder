@@ -329,6 +329,91 @@ bool hasBlockShardContext()
     return !g_block_shard_context_path.empty();
 }
 
+bool* g_mapped_block_shard_direct_prep_used = nullptr;
+bool* g_required_mapped_persisted_spqr_direct_prep_used = nullptr;
+
+bool hasMappedBlockShardContext()
+{
+    return g_mapped_block_shard_direct_prep_used != nullptr;
+}
+
+bool requiresMappedPersistedSpqr()
+{
+    return g_required_mapped_persisted_spqr_direct_prep_used != nullptr;
+}
+
+void markMappedBlockShardDirectPrepUsed()
+{
+    if (g_mapped_block_shard_direct_prep_used != nullptr) {
+        *g_mapped_block_shard_direct_prep_used = true;
+    }
+    if (g_required_mapped_persisted_spqr_direct_prep_used != nullptr) {
+        *g_required_mapped_persisted_spqr_direct_prep_used = true;
+    }
+}
+
+class ScopedMappedPersistedSpqrRequirement
+{
+public:
+    ScopedMappedPersistedSpqrRequirement()
+        : previous_(g_required_mapped_persisted_spqr_direct_prep_used)
+    {
+        g_required_mapped_persisted_spqr_direct_prep_used = &direct_prep_used_;
+    }
+
+    ScopedMappedPersistedSpqrRequirement(
+        const ScopedMappedPersistedSpqrRequirement&) = delete;
+    ScopedMappedPersistedSpqrRequirement& operator=(
+        const ScopedMappedPersistedSpqrRequirement&) = delete;
+
+    ~ScopedMappedPersistedSpqrRequirement()
+    {
+        g_required_mapped_persisted_spqr_direct_prep_used = previous_;
+    }
+
+    bool directPrepUsed() const noexcept { return direct_prep_used_; }
+
+private:
+    bool direct_prep_used_ = false;
+    bool* previous_ = nullptr;
+};
+
+class ScopedInMemoryBlockShardContext
+{
+public:
+    explicit ScopedInMemoryBlockShardContext(
+        std::vector<BlockShardNodeContext>&& nodes)
+        : previous_direct_prep_used_(g_mapped_block_shard_direct_prep_used)
+    {
+        previous_nodes_.swap(g_block_shard_context);
+        previous_path_.swap(g_block_shard_context_path);
+        g_block_shard_context = std::move(nodes);
+        g_block_shard_context_path = "<mapped-partition-shard>";
+        g_mapped_block_shard_direct_prep_used = &direct_prep_used_;
+    }
+
+    ScopedInMemoryBlockShardContext(const ScopedInMemoryBlockShardContext&) = delete;
+    ScopedInMemoryBlockShardContext& operator=(
+        const ScopedInMemoryBlockShardContext&) = delete;
+
+    ~ScopedInMemoryBlockShardContext()
+    {
+        g_mapped_block_shard_direct_prep_used = previous_direct_prep_used_;
+        g_block_shard_context.clear();
+        g_block_shard_context_path.clear();
+        previous_nodes_.swap(g_block_shard_context);
+        previous_path_.swap(g_block_shard_context_path);
+    }
+
+    bool directPrepUsed() const noexcept { return direct_prep_used_; }
+
+private:
+    std::vector<BlockShardNodeContext> previous_nodes_;
+    std::string previous_path_;
+    bool direct_prep_used_ = false;
+    bool* previous_direct_prep_used_ = nullptr;
+};
+
 }
 
 #ifndef BUBBLEFINDER_VERSION
@@ -21258,8 +21343,13 @@ namespace solver
             const ComponentWork &work)
         {
             auto &C = ctx();
+            const bool mappedDirectReload =
+                requiresMappedPersistedSpqr() &&
+                activeMappedDirectBlockTopology() != nullptr;
+            const bool mappedBlockRecomposition =
+                hasMappedBlockShardContext() && mappedDirectReload;
             if (!work.directIndexed || !work.records || !work.directIndex ||
-                hasBlockShardContext())
+                (hasBlockShardContext() && !mappedBlockRecomposition))
                 return false;
             const auto &index = *work.directIndex;
             if (!directIndexedSnarlPreparationContractVerified(index))
@@ -21290,7 +21380,7 @@ namespace solver
                 !C.spqrIndexInputLoaded ||
                 C.bubbleType != Context::BubbleType::SNARL ||
                 C.strictBubbleMode != Context::StrictBubbleMode::None ||
-                C.includeTrivial ||
+                (C.includeTrivial && !mappedDirectReload) ||
                 C.clsdTrees ||
                 C.haplobubbleCandidateSink ||
                 bfcore::native_metrics::active())
@@ -21993,6 +22083,10 @@ namespace solver
 
             components.swap(builtComponents);
             blockPreps.swap(preps);
+            if (hasMappedBlockShardContext() ||
+                requiresMappedPersistedSpqr()) {
+                markMappedBlockShardDirectPrepUsed();
+            }
             for (const auto &prep : blockPreps)
             {
                 if (prep.ccIndex < ccBlocksRemaining.size())
@@ -22995,6 +23089,7 @@ namespace solver
 
             Graph &G = C.G;
             if (hasBlockShardContext() &&
+                !hasMappedBlockShardContext() &&
                 g_block_shard_context.size() > G.numberOfNodes()) {
                 throw std::runtime_error("block shard context does not match its graph");
             }
@@ -23141,6 +23236,11 @@ namespace solver
                         blockPreps,
                         ccBlocksRemaining);
 
+                if (!directIndexedBlocksPrepared &&
+                    requiresMappedPersistedSpqr()) {
+                    throw std::runtime_error(
+                        "mixed mapped shard refused direct block preparation");
+                }
                 if (!directIndexedBlocksPrepared)
                 {
                     size_t numThreads = std::thread::hardware_concurrency();
@@ -28659,6 +28759,140 @@ struct ShardEdge
 std::uint8_t sourceType(std::uint8_t pair);
 std::uint8_t targetType(std::uint8_t pair);
 
+class MappedPayloadStreamBuffer final : public std::streambuf
+{
+public:
+    explicit MappedPayloadStreamBuffer(
+        spqr_partition_index::MappedOuterV4Index::ByteSpan bytes)
+    {
+        if (bytes.size > static_cast<std::uint64_t>(
+                std::numeric_limits<std::streamoff>::max())) {
+            throw std::runtime_error("mapped wide SPQR payload is too large");
+        }
+        char* begin = const_cast<char*>(
+            reinterpret_cast<const char*>(bytes.data));
+        setg(begin, begin, begin + static_cast<std::streamoff>(bytes.size));
+    }
+
+protected:
+    pos_type seekoff(off_type offset,
+                     std::ios_base::seekdir direction,
+                     std::ios_base::openmode mode) override
+    {
+        if ((mode & std::ios_base::in) == 0) return pos_type(off_type(-1));
+        const off_type size = egptr() - eback();
+        off_type base = 0;
+        if (direction == std::ios_base::beg) base = 0;
+        else if (direction == std::ios_base::cur) base = gptr() - eback();
+        else if (direction == std::ios_base::end) base = size;
+        else return pos_type(off_type(-1));
+        if ((offset > 0 && base > size - offset) ||
+            (offset < 0 && (offset == std::numeric_limits<off_type>::min() ||
+                            base < -offset))) {
+            return pos_type(off_type(-1));
+        }
+        const off_type position = base + offset;
+        if (position < 0 || position > size) return pos_type(off_type(-1));
+        setg(eback(), eback() + position, egptr());
+        return pos_type(position);
+    }
+
+    pos_type seekpos(pos_type position,
+                     std::ios_base::openmode mode) override
+    {
+        if ((mode & std::ios_base::in) == 0) return pos_type(off_type(-1));
+        const off_type offset = static_cast<off_type>(position);
+        if (offset < 0 || offset > egptr() - eback()) {
+            return pos_type(off_type(-1));
+        }
+        setg(eback(), eback() + offset, egptr());
+        return position;
+    }
+};
+
+spqr_partition_index::WideSpqrPayload readMappedWideSpqrPayload(
+    spqr_partition_index::MappedOuterV4Index::ByteSpan bytes)
+{
+    if (bytes.empty()) {
+        throw std::runtime_error("mapped wide SPQR shard has an empty payload");
+    }
+    MappedPayloadStreamBuffer buffer(bytes);
+    std::istream input(&buffer);
+    auto payload = spqr_partition_index::WideSpqrPayload::read(input);
+    if (input.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("mapped wide SPQR shard has trailing data");
+    }
+    return payload;
+}
+
+struct MappedLoadedShard
+{
+    std::optional<spqr_partition_index::MappedPartitionViews::ShardViews> narrow;
+    std::optional<spqr_partition_index::WideSpqrPayload> wide;
+    spqr_partition_index::MappedOuterV4Index::U64Span wide_mapping;
+    std::uint64_t source_node_count = 0;
+
+    bool isWide() const noexcept { return wide.has_value(); }
+};
+
+std::size_t shardSourceNodeCount(const MappedLoadedShard& shard)
+{
+    if (shard.source_node_count > std::numeric_limits<std::size_t>::max()) {
+        throw std::runtime_error("mapped partitioned shard has too many source nodes");
+    }
+    return static_cast<std::size_t>(shard.source_node_count);
+}
+
+std::uint64_t shardGlobalNode(const MappedLoadedShard& shard, std::size_t node)
+{
+    if (node >= shardSourceNodeCount(shard)) {
+        throw std::runtime_error("mapped partitioned shard has an invalid graph node");
+    }
+    if (shard.narrow) return shard.narrow->topology.global_node(node);
+    if (!shard.wide) {
+        throw std::runtime_error("mapped partitioned shard has no representation");
+    }
+    return shard.wide_mapping.empty()
+        ? static_cast<std::uint64_t>(node)
+        : shard.wide_mapping.at(node);
+}
+
+std::uint64_t shardStructuralNodeCount(const MappedLoadedShard& shard)
+{
+    if (shard.narrow) return shard.narrow->topology.header().node_count;
+    if (shard.wide) return shard.wide->node_count;
+    throw std::runtime_error("mapped partitioned shard has no representation");
+}
+
+std::uint64_t shardEdgeCount(const MappedLoadedShard& shard)
+{
+    if (shard.narrow) return shard.narrow->topology.edges().size;
+    if (shard.wide) return shard.wide->sources.size();
+    throw std::runtime_error("mapped partitioned shard has no representation");
+}
+
+ShardEdge shardEdge(const MappedLoadedShard& shard, std::size_t edge)
+{
+    if (shard.narrow) {
+        const auto edges = shard.narrow->topology.edges();
+        if (edge >= edges.size) {
+            throw std::runtime_error("mapped partitioned shard has an invalid edge");
+        }
+        const auto& value = edges.at(edge);
+        const std::uint8_t orientation = value.orientation;
+        return {value.source, value.target,
+                static_cast<std::uint8_t>((orientation & 1u) == 0 ? 1u : 2u),
+                static_cast<std::uint8_t>((orientation & 2u) == 0 ? 2u : 1u)};
+    }
+    if (!shard.wide || edge >= shard.wide->sources.size()) {
+        throw std::runtime_error("mapped partitioned shard has an invalid edge");
+    }
+    const std::uint8_t orientation = shard.wide->orientations[edge];
+    return {shard.wide->sources[edge], shard.wide->targets[edge],
+            static_cast<std::uint8_t>((orientation & 1u) == 0 ? 1u : 2u),
+            static_cast<std::uint8_t>((orientation & 2u) == 0 ? 2u : 1u)};
+}
+
 std::uint64_t shardStructuralNodeCount(const LoadedShard& shard)
 {
     return std::visit(
@@ -29134,6 +29368,17 @@ std::string nodeName(
     return spqr_generated_name::is_trash_name(name, global) ? "_trash" : name;
 }
 
+std::string nodeName(
+    const MappedLoadedShard& shard,
+    std::size_t ordinal,
+    const std::optional<spqr_partition_index::GlobalNodeNames>& global_names,
+    const gfa_wide::Graph* graph_names = nullptr)
+{
+    const std::uint64_t global = shardGlobalNode(shard, ordinal);
+    const std::string name = globalNodeName(global_names, graph_names, global);
+    return spqr_generated_name::is_trash_name(name, global) ? "_trash" : name;
+}
+
 struct CutState
 {
     std::uint8_t degree_mask = 0;
@@ -29184,6 +29429,7 @@ struct PreparedBlockSolve
 {
     std::vector<std::uint8_t> block_shards;
     std::vector<std::string> context_paths;
+    std::vector<std::vector<BlockShardNodeContext>> block_contexts;
     std::vector<std::optional<spqr_partition_index::WideSnarlContext>> wide_contexts;
     std::unordered_map<std::string, std::uint64_t> node_by_name;
     std::vector<PreparedSnarl> cut_snarls;
@@ -29241,6 +29487,7 @@ PreparedBlockSolve prepareBlockSolve(
     PreparedBlockSolve prepared;
     prepared.block_shards.assign(shard_counts.size(), 0);
     prepared.context_paths.resize(shard_counts.size());
+    prepared.block_contexts.resize(shard_counts.size());
     prepared.wide_contexts.resize(shard_counts.size());
     prepared.global_names = std::move(global_names);
     prepared.graph_names = graph_names;
@@ -29307,7 +29554,7 @@ PreparedBlockSolve prepareBlockSolve(
     for (auto& block : blocks) {
         const auto& counts = shard_counts[block.shard];
         auto&& loaded = load_shard(block.shard);
-        const LoadedShard& shard = loaded;
+        const auto& shard = loaded;
         if (counts.blocks != 1) {
             throw std::runtime_error(
                 "block-cut recomposition needs one BC block in each block shard");
@@ -29400,7 +29647,7 @@ PreparedBlockSolve prepareBlockSolve(
 
     for (auto& block : blocks) {
         auto&& loaded = load_shard(block.shard);
-        const LoadedShard& shard = loaded;
+        const auto& shard = loaded;
         const std::size_t source_node_count = shardSourceNodeCount(shard);
         const std::uint64_t structural_node_count = shardStructuralNodeCount(shard);
         if (structural_node_count > std::numeric_limits<std::size_t>::max()) {
@@ -29492,10 +29739,15 @@ PreparedBlockSolve prepareBlockSolve(
             prepared.wide_contexts[static_cast<std::size_t>(block.shard)] =
                 std::move(wide_context);
         } else {
-            const std::string context_path =
-                directory + "/context_" + std::to_string(block.shard);
-            writeBlockShardContext(context_path, context);
-            prepared.context_paths[static_cast<std::size_t>(block.shard)] = context_path;
+            const std::size_t shard = static_cast<std::size_t>(block.shard);
+            if (directory.empty()) {
+                prepared.block_contexts[shard] = std::move(context);
+            } else {
+                const std::string context_path =
+                    directory + "/context_" + std::to_string(block.shard);
+                writeBlockShardContext(context_path, context);
+                prepared.context_paths[shard] = context_path;
+            }
         }
 
         std::unordered_map<std::size_t, std::size_t> port_by_root;
@@ -29889,7 +30141,7 @@ findUniqueBlockNeighbors(
     for (std::size_t shard_number = 0; shard_number < shard_count; ++shard_number) {
         if (prepared.block_shards[shard_number] == 0) continue;
         auto&& loaded = load_shard(shard_number);
-        const LoadedShard& shard = loaded;
+        const auto& shard = loaded;
         const std::uint64_t structural_node_count = shardStructuralNodeCount(shard);
         if (structural_node_count > std::numeric_limits<std::size_t>::max()) {
             throw std::runtime_error("partitioned shard has too many structural nodes");
@@ -30149,9 +30401,10 @@ static void appendGlobalEndpoint(const spqr_partition_index::GlobalNodeNames& na
     out.push_back(endpoint.sign == 0u ? '+' : '-');
 }
 
+template<class Shard>
 std::vector<OutputSnarl> solveWidePayload(
     const spqr_partition_index::WideSpqrPayload& payload,
-    const LoadedShard& shard,
+    const Shard& shard,
     const PreparedBlockSolve& prepared,
     const spqr_partition_index::WideSnarlContext& context);
 
@@ -31457,7 +31710,7 @@ static void initializeNodesOnlyIndexedSnarlContext(
     shard_context.inputFormat = Context::InputFormat::SpqrIndex;
     shard_context.spCompressMode = parent.spCompressMode;
     shard_context.strictBubbleMode = Context::StrictBubbleMode::None;
-    shard_context.includeTrivial = false;
+    shard_context.includeTrivial = parent.includeTrivial;
     shard_context.compactOutputChains = false;
     shard_context.clsdTrees = false;
     shard_context.haplobubbleCandidateSink = false;
@@ -31959,9 +32212,10 @@ std::vector<OutputSnarl> readWideShardOutput(
     return records;
 }
 
+template<class Shard>
 std::vector<OutputSnarl> solveWidePayload(
     const spqr_partition_index::WideSpqrPayload& payload,
-    const LoadedShard& shard,
+    const Shard& shard,
     const PreparedBlockSolve& prepared,
     const spqr_partition_index::WideSnarlContext& context)
 {
@@ -32333,6 +32587,10 @@ bool tryRunMappedPartitionedSpqrViewSnarls(
     std::cout << "Snarls found: " << total << std::endl;
     return true;
 }
+
+void writeSnarls(std::ostream& output,
+                 const std::set<std::vector<std::string>>& snarls,
+                 bool compact);
 
 void writeSnarls(std::ostream& output,
                  const std::set<std::vector<std::string>>& snarls,
@@ -32926,7 +33184,8 @@ static void runWideGraphInput(gfa_wide::Graph& graph)
         }
         spqr_index::build_partitioned_spqri(
             graph, C.outputPath, C.threads, 0, C.spqrTreeView,
-            C.spqriMacroTreeCache, C.buildDirectedSpqrView);
+            C.spqriMacroTreeCache, C.buildDirectedSpqrView, nullptr,
+            C.buildDirectedSpqrView);
         return;
     }
     if (!C.spqrIndexPath.empty()) {
@@ -32970,19 +33229,26 @@ static bool runWideGfaInput(int argc, char **argv)
               << max_component_workers << '\n';
     const bool persistent_index =
         C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY;
+    const bool build_top_view = persistent_index
+        ? C.buildDirectedSpqrView
+        : C.strictBubbleMode != Context::StrictBubbleMode::None;
     const bool build_dir_spqr =
-        persistent_index ? C.buildDirectedSpqrView :
-        C.strictBubbleMode == Context::StrictBubbleMode::All;
+        persistent_index ? C.buildDirectedSpqrView : build_top_view;
     const auto build_partitioned = [&](const std::string& output_path) {
         if (is_gbz) {
             spqr_index::build_partitioned_gbz_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
-                C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr);
+                C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
+                nullptr, build_top_view);
+        } else if (!persistent_index) {
+            spqr_index::build_transient_top_view_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes);
         } else {
             spqr_index::build_partitioned_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
                 C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
-                build_dir_spqr);
+                build_dir_spqr, nullptr, build_top_view);
         }
     };
 
