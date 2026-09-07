@@ -2,6 +2,7 @@
 // Queries can read the parts they need without copying the whole index.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -89,13 +90,20 @@ namespace spqr_partition_index::spqr_view
 
     inline constexpr std::array<char, 8> magic = {'B', 'F', 'S', 'P', 'Q', 'R', 'V', 'W'};
     inline constexpr std::uint32_t legacy_format_version = 1;
-    inline constexpr std::uint32_t current_format_version = 2;
+    inline constexpr std::uint32_t snapshot_format_version = 2;
+    inline constexpr std::uint32_t external_catalog_format_version = 3;
+    inline constexpr std::uint32_t packed_format_version = 4;
+    inline constexpr std::uint32_t navigation_format_version = 5;
+    inline constexpr std::uint32_t membership_format_version = 6;
+    inline constexpr std::uint32_t implicit_sp_format_version = 7;
+    inline constexpr std::uint32_t microtree_format_version = 8;
+    inline constexpr std::uint32_t current_format_version = microtree_format_version;
 
     struct SpqrViewFormatVersion
     {
         friend constexpr bool operator==(std::uint32_t lhs, SpqrViewFormatVersion) noexcept
         {
-            return lhs == legacy_format_version || lhs == current_format_version;
+            return lhs >= legacy_format_version && lhs <= current_format_version;
         }
 
         friend constexpr bool operator!=(std::uint32_t lhs, SpqrViewFormatVersion rhs) noexcept
@@ -120,6 +128,19 @@ namespace spqr_partition_index::spqr_view
     inline constexpr std::uint64_t invalid_u64 = std::numeric_limits<std::uint64_t>::max();
 
     inline constexpr std::uint64_t has_static_tree_flag = 1ull << 0;
+    inline constexpr std::uint32_t external_input_endpoints_flag = 1u << 0;
+    inline constexpr std::uint32_t external_input_edge_ids_flag = 1u << 1;
+    inline constexpr std::uint32_t packed_sp_reduction_u31_flag = 1u << 2;
+    inline constexpr std::uint32_t packed_core_spqr_edges_u31_flag = 1u << 3;
+    inline constexpr std::uint32_t packed_sp_reduction_node_kind_bit_flag = 1u << 4;
+    inline constexpr std::uint32_t packed_core_spqr_edges_u22_26_flag = 1u << 5;
+    inline constexpr std::uint32_t packed_static_edges_u31_flag = 1u << 6;
+    inline constexpr std::uint32_t implicit_sp_csr_flag = 1u << 7;
+    inline constexpr std::uint32_t supported_block_flags =
+        external_input_endpoints_flag | external_input_edge_ids_flag |
+        packed_sp_reduction_u31_flag | packed_core_spqr_edges_u31_flag |
+        packed_sp_reduction_node_kind_bit_flag | packed_core_spqr_edges_u22_26_flag |
+        packed_static_edges_u31_flag | implicit_sp_csr_flag;
 
     // Offsets start at the header for the block list, or at the block's own data for its arrays
     struct SpqrViewArrayRefDisk
@@ -173,6 +194,17 @@ namespace spqr_partition_index::spqr_view
         sp_reduction_core_tree_mapping_offsets,
         sp_reduction_core_tree_mappings,
         sp_reduction_core_tree_skeleton_node_counts,
+        traversal_preorder,
+        traversal_postorder,
+        parent_edge,
+        parent_twin_edge,
+        // For each block vertex, the sorted ids of the S nodes that hold it
+        s_membership_offsets,
+        s_membership_nodes,
+        microtree_slots,
+        microtree_roots,
+        microtree_preorder,
+        microtree_postorder,
         count
     };
 
@@ -180,6 +212,12 @@ namespace spqr_partition_index::spqr_view
         static_cast<std::size_t>(SpqrBlockArray::edge_to_tree_node) + 1u;
     inline constexpr std::size_t spqr_block_array_count =
         static_cast<std::size_t>(SpqrBlockArray::count);
+    inline constexpr std::size_t spqr_block_array_v6_count =
+        static_cast<std::size_t>(SpqrBlockArray::microtree_slots);
+    inline constexpr std::size_t spqr_block_array_v5_count =
+        static_cast<std::size_t>(SpqrBlockArray::s_membership_offsets);
+    inline constexpr std::size_t spqr_block_array_v2_count =
+        static_cast<std::size_t>(SpqrBlockArray::traversal_preorder);
 
     struct alignas(8) SpqrViewHeaderDisk
     {
@@ -221,8 +259,38 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t reserved = 0;
         std::uint64_t tree_node_count = 0;
         std::uint64_t input_edge_count = 0;
+        std::array<SpqrViewArrayRefDisk, spqr_block_array_v2_count> arrays{};
+    };
+
+    // Format version 5 adds DFS orders and parent edge indices
+    struct alignas(8) SpqrTreeBlockBlobHeaderV5Disk
+    {
+        std::uint32_t root = invalid_id;
+        std::uint32_t reserved = 0;
+        std::uint64_t tree_node_count = 0;
+        std::uint64_t input_edge_count = 0;
+        std::array<SpqrViewArrayRefDisk, spqr_block_array_v5_count> arrays{};
+    };
+
+    struct alignas(8) SpqrTreeBlockBlobHeaderV6Disk
+    {
+        std::uint32_t root = invalid_id;
+        std::uint32_t reserved = 0;
+        std::uint64_t tree_node_count = 0;
+        std::uint64_t input_edge_count = 0;
+        std::array<SpqrViewArrayRefDisk, spqr_block_array_v6_count> arrays{};
+    };
+    struct alignas(8) SpqrTreeBlockBlobHeaderV8Disk
+    {
+        std::uint32_t root = invalid_id;
+        std::uint32_t reserved = 0;
+        std::uint64_t tree_node_count = 0;
+        std::uint64_t input_edge_count = 0;
         std::array<SpqrViewArrayRefDisk, spqr_block_array_count> arrays{};
     };
+    static_assert(sizeof(SpqrTreeBlockBlobHeaderV8Disk) == 680u);
+    static_assert(sizeof(SpqrTreeBlockBlobHeaderV5Disk) == 584u);
+    static_assert(sizeof(SpqrTreeBlockBlobHeaderV6Disk) == 616u);
 
     // virtual_id is only a label. An edge is virtual when it has no real edge
     // The twin edge index is local to the twin node's skeleton
@@ -235,6 +303,74 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t twin_tree_node = invalid_id;
         std::uint32_t twin_edge_index = invalid_id;
     };
+
+    // The packed id is a real edge id (bit 31 clear) or a twin tree node id (bit 31 set).
+    // Ids must fit in 31 bits. Real edges leave the virtual id and aux unset
+    struct PackedSpqrSkeletonEdgeRecord
+    {
+        std::uint32_t source = invalid_id;
+        std::uint32_t target = invalid_id;
+        std::uint32_t payload = invalid_id;
+        std::uint32_t virtual_id = invalid_id;
+        std::uint32_t aux = invalid_id;
+    };
+
+    inline SpqrSkeletonEdgeRecord
+    decode_packed_skeleton_edge(const PackedSpqrSkeletonEdgeRecord &value) noexcept
+    {
+        const std::uint32_t virtual_mask = 0u - (value.payload >> 31u);
+        return {value.source,
+                value.target,
+                value.payload | virtual_mask,
+                value.virtual_id,
+                (value.payload & 0x7fffffffu) | ~virtual_mask,
+                value.aux};
+    }
+
+    // source, target and twin edge take 22 bits each, virtual_id 26, payload 32
+    // All ones in a field shorter than 32 bits means invalid_id. The top 4 bits are zero
+    struct PackedSpqrSkeletonEdge16Record
+    {
+        std::uint64_t low = 0;
+        std::uint64_t high = 0;
+
+        static constexpr std::uint32_t mask22 = (1u << 22) - 1u;
+        static constexpr std::uint32_t mask26 = (1u << 26) - 1u;
+
+        static PackedSpqrSkeletonEdge16Record encode(std::uint32_t source, std::uint32_t target,
+                                                     std::uint32_t payload,
+                                                     std::uint32_t virtual_id,
+                                                     std::uint32_t aux) noexcept
+        {
+            const std::uint32_t v = virtual_id == invalid_id ? mask26 : virtual_id;
+            const std::uint32_t a = aux == invalid_id ? mask22 : aux;
+            return {static_cast<std::uint64_t>(source) |
+                        (static_cast<std::uint64_t>(target) << 22u) |
+                        (static_cast<std::uint64_t>(a & 0xfffffu) << 44u),
+                    static_cast<std::uint64_t>(a >> 20u) | (static_cast<std::uint64_t>(v) << 2u) |
+                        (static_cast<std::uint64_t>(payload) << 28u)};
+        }
+        std::uint32_t source() const noexcept { return static_cast<std::uint32_t>(low) & mask22; }
+        std::uint32_t target() const noexcept
+        {
+            return static_cast<std::uint32_t>(low >> 22u) & mask22;
+        }
+        std::uint32_t payload() const noexcept { return static_cast<std::uint32_t>(high >> 28u); }
+        std::uint32_t virtual_id() const noexcept
+        {
+            const std::uint32_t value = static_cast<std::uint32_t>(high >> 2u) & mask26;
+            return value == mask26 ? invalid_id : value;
+        }
+        std::uint32_t aux() const noexcept
+        {
+            const std::uint32_t value = (static_cast<std::uint32_t>(low >> 44u) & 0xfffffu) |
+                                        ((static_cast<std::uint32_t>(high) & 0x3u) << 20u);
+            return value == mask22 ? invalid_id : value;
+        }
+        bool reserved_zero() const noexcept { return (high >> 60u) == 0u; }
+    };
+    static_assert(sizeof(PackedSpqrSkeletonEdge16Record) == 16,
+                  "packed residual-core edge must remain 16 bytes");
 
     struct SpReductionNodeRecord
     {
@@ -251,6 +387,35 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t source = invalid_id;
         std::uint32_t target = invalid_id;
         std::uint64_t child = invalid_u64;
+    };
+
+    // Child references keep a tag in bit 31. Blocks too big for 31 bit ids use a wider record
+    struct PackedSpReductionNodeRecord
+    {
+        std::uint8_t kind = 0;
+        std::array<std::uint8_t, 3> reserved{};
+        std::uint32_t left = invalid_id;
+        std::uint32_t right = invalid_id;
+        std::uint32_t children_offset = 0;
+        std::uint32_t children_count = 0;
+    };
+
+    // Top bit of kind_left is set for parallel and clear for series. The low 31 bits are the left pole
+    struct PackedSpReductionNode16Record
+    {
+        std::uint32_t kind_left = invalid_id;
+        std::uint32_t right = invalid_id;
+        std::uint32_t children_offset = 0;
+        std::uint32_t children_count = 0;
+    };
+    static_assert(sizeof(PackedSpReductionNode16Record) == 16,
+                  "packed SP-reduction node must remain 16 bytes");
+
+    struct PackedSpReductionCoreEdgeRecord
+    {
+        std::uint32_t source = invalid_id;
+        std::uint32_t target = invalid_id;
+        std::uint32_t child = invalid_id;
     };
 
     struct SpReductionStatsRecord
@@ -286,20 +451,122 @@ namespace spqr_partition_index::spqr_view
                   "SPQRVIEW v2 block-blob headers must be stable");
     static_assert(sizeof(SpqrSkeletonEdgeRecord) == 24,
                   "SPQRVIEW skeleton-edge records must be stable");
+    static_assert(sizeof(PackedSpqrSkeletonEdgeRecord) == 20,
+                  "SPQRVIEW packed skeleton-edge records must be stable");
     static_assert(sizeof(SpReductionNodeRecord) == 32,
                   "SPQRVIEW compression-node records must be stable");
     static_assert(sizeof(SpReductionCoreEdgeRecord) == 16,
                   "SPQRVIEW compression-core-edge records must be stable");
+    static_assert(sizeof(PackedSpReductionNodeRecord) == 20,
+                  "SPQRVIEW packed compression-node records must be stable");
+    static_assert(sizeof(PackedSpReductionCoreEdgeRecord) == 12,
+                  "SPQRVIEW packed compression-core-edge records must be stable");
     static_assert(sizeof(SpReductionStatsRecord) == 44,
                   "SPQRVIEW compression-stats records must be stable");
     static_assert(sizeof(SpReductionCoreTreeHeaderRecord) == 8,
                   "SPQRVIEW compression-core-tree header must be stable");
+
+    template <class T> struct MappedColumn
+    {
+        const T *data = nullptr;
+        std::uint64_t size = 0;
+
+        const T &at(std::uint64_t index) const
+        {
+            if (index >= size)
+                throw std::out_of_range("SPQRVIEW column index");
+            return data[static_cast<std::size_t>(index)];
+        }
+
+        bool empty() const noexcept { return size == 0; }
+    };
+
+    // Full check for writers and readers. Opening a mapped block only does quick checks
+    inline void validate_spqr_microtrees(
+        std::uint32_t root, MappedColumn<std::uint8_t> types, MappedColumn<std::uint32_t> parents,
+        MappedColumn<std::uint32_t> child_offsets, MappedColumn<std::uint32_t> children,
+        MappedColumn<std::uint32_t> node_counts, MappedColumn<std::uint32_t> edge_offsets,
+        MappedColumn<std::uint32_t> full_pre, MappedColumn<std::uint32_t> full_post,
+        MappedColumn<std::uint32_t> slots, MappedColumn<std::uint8_t> roots,
+        MappedColumn<std::uint32_t> pre, MappedColumn<std::uint32_t> post)
+    {
+        const auto fail = []
+        { throw std::runtime_error("invalid SPQRVIEW: structural microtree index"); };
+        if (slots.size == 0u)
+        {
+            if (roots.size || pre.size || post.size)
+                fail();
+            return;
+        }
+        const auto n = types.size;
+        if (slots.size != n || roots.size != n || parents.size != n || node_counts.size != n ||
+            child_offsets.size != n + 1u || edge_offsets.size != n + 1u || full_pre.size != n ||
+            full_post.size != n || pre.size == 0u || pre.size != post.size || root >= n)
+            fail();
+        std::uint64_t next_slot = 0u;
+        for (std::uint32_t node = 0u; node < n; ++node)
+        {
+            if (roots.at(node) > 1u)
+                fail();
+            const auto parent = parents.at(node);
+            const bool absorbed = node != root && parent < n && roots.at(parent) != 0u;
+            if (absorbed != (slots.at(node) == invalid_id))
+                fail();
+            if (absorbed)
+            {
+                if (types.at(node) != 0u || child_offsets.at(node) != child_offsets.at(node + 1u) ||
+                    node_counts.at(node) != 3u ||
+                    edge_offsets.at(node + 1u) - edge_offsets.at(node) != 3u)
+                    fail();
+            }
+            else if (slots.at(node) != next_slot++)
+                fail();
+            if (!roots.at(node))
+                continue;
+            const auto first = child_offsets.at(node), last = child_offsets.at(node + 1u);
+            if (types.at(node) != 1u || first >= last || last - first > 4u || last > children.size)
+                fail();
+            for (auto i = first; i < last; ++i)
+            {
+                const auto child = children.at(i);
+                if (child >= n || parents.at(child) != node || slots.at(child) != invalid_id)
+                    fail();
+            }
+        }
+        if (next_slot != pre.size)
+            fail();
+        std::uint64_t pi = 0u, qi = 0u;
+        for (std::uint64_t i = 0u; i < n; ++i)
+        {
+            const auto p = full_pre.at(i), q = full_post.at(i);
+            if (p >= n || q >= n)
+                fail();
+            if (slots.at(p) != invalid_id && (pi >= pre.size || pre.at(pi++) != p))
+                fail();
+            if (slots.at(q) != invalid_id && (qi >= post.size || post.at(qi++) != q))
+                fail();
+        }
+        if (pi != pre.size || qi != post.size)
+            fail();
+    }
 
     struct SpqrTreeBlockData
     {
         std::uint32_t block = invalid_id;
         std::uint32_t root = invalid_id;
         std::uint64_t input_edge_count = 0;
+        // Format version 3 can read these columns from the block list, so builders may
+        // leave them out. A reader that loads a block must then pass the same block list
+        bool external_input_endpoints = false;
+        bool external_input_edge_ids = false;
+        bool packed_sp_reduction_u31 = false;
+        bool packed_core_spqr_edges_u31 = false;
+        bool packed_sp_reduction_node_kind_bit = false;
+        bool packed_core_spqr_edges_u22_26 = false;
+        // Only a hint for the writer. Fast readers may prefer plain records over the packed 20 byte form
+        bool prefer_wide_static_edges = false;
+        // From format version 7, S and P nodes need no CSR (a cycle order or two poles). R nodes keep it
+        bool implicit_sp_csr = false;
 
         std::vector<std::uint8_t> node_types;
         std::vector<std::uint32_t> node_parents;
@@ -315,9 +582,26 @@ namespace spqr_partition_index::spqr_view
         std::vector<std::uint32_t> skeleton_csr_incidences;
         std::vector<std::uint32_t> edge_to_tree_node;
 
+        std::vector<std::uint32_t> traversal_preorder;
+        std::vector<std::uint32_t> traversal_postorder;
+        // edge to the parent and its twin in the parent skeleton, and invalid_id at the root
+        std::vector<std::uint32_t> transient_parent_edge;
+        std::vector<std::uint32_t> transient_parent_twin_edge;
+        // empty means not known, and {0} means no S node
+        std::vector<std::uint32_t> s_membership_offsets;
+        std::vector<std::uint32_t> s_membership_nodes;
+        // optional. Kept nodes get a state slot, merged leaves get invalid_id
+        std::vector<std::uint32_t> microtree_slots;
+        std::vector<std::uint8_t> microtree_roots;
+        std::vector<std::uint32_t> microtree_preorder, microtree_postorder;
+
         std::vector<SpReductionNodeRecord> sp_reduction_nodes;
         std::vector<std::uint64_t> sp_reduction_children;
         std::vector<SpReductionCoreEdgeRecord> sp_reduction_core_edges;
+        std::vector<PackedSpReductionNodeRecord> packed_sp_reduction_nodes;
+        std::vector<PackedSpReductionNode16Record> packed_sp_reduction_nodes16;
+        std::vector<std::uint32_t> packed_sp_reduction_children;
+        std::vector<PackedSpReductionCoreEdgeRecord> packed_sp_reduction_core_edges;
         std::vector<std::uint32_t> sp_reduction_core_nodes;
         std::vector<std::uint32_t> sp_reduction_input_endpoints;
         std::vector<std::uint32_t> sp_reduction_input_edge_ids;
@@ -330,6 +614,8 @@ namespace spqr_partition_index::spqr_view
         std::vector<std::uint32_t> sp_reduction_core_tree_children;
         std::vector<std::uint32_t> sp_reduction_core_tree_skeleton_offsets;
         std::vector<SpqrSkeletonEdgeRecord> sp_reduction_core_tree_skeleton_edges;
+        std::vector<PackedSpqrSkeletonEdgeRecord> packed_sp_reduction_core_tree_skeleton_edges;
+        std::vector<PackedSpqrSkeletonEdge16Record> packed16_sp_reduction_core_tree_skeleton_edges;
         std::vector<std::uint32_t> sp_reduction_core_tree_mapping_offsets;
         std::vector<std::uint32_t> sp_reduction_core_tree_mappings;
         std::vector<std::uint32_t> sp_reduction_core_tree_skeleton_node_counts;
@@ -345,7 +631,7 @@ namespace spqr_partition_index::spqr_view
         std::vector<SpqrTreeBlockData> tree_blocks;
     };
 
-    // same bytes as write_spqr_view(), but writes block by block to save memory
+    // same output as write_spqr_view(), but writes one block at a time to save memory
     class SpqrViewStreamWriter
     {
       public:
@@ -370,6 +656,7 @@ namespace spqr_partition_index::spqr_view
         // only the split writer calls this, with already checked data
         void append_validated(const SpqrTreeBlockData &tree);
         void append_impl(const SpqrTreeBlockData &tree);
+        void flush_catalogue();
 
         std::ostream *out_ = nullptr;
         SpqrViewHeaderDisk header_{};
@@ -377,29 +664,39 @@ namespace spqr_partition_index::spqr_view
         std::uint64_t cursor_ = 0;
         std::uint64_t expected_tree_blocks_ = 0;
         std::uint64_t appended_tree_blocks_ = 0;
+        std::vector<SpqrTreeBlockRecord> pending_catalogue_;
         std::uint32_t previous_block_ = 0;
         bool has_previous_block_ = false;
         bool finished_ = false;
     };
 
+    // Only run when the index is created. S cycles get new local ids but keep the same edges
+    void canonicalize_spqr_s_cycles(SpqrTreeBlockData &data);
+    void compact_spqr_sp_csr(SpqrTreeBlockData &data);
+    void reorder_spqr_dfs_layout(SpqrTreeBlockData &data);
+
     void validate_spqr_view_data(const SpqrViewData &data);
+    void prepare_spqr_navigation(SpqrTreeBlockData &data, bool index_s_memberships = true,
+                                 bool index_microtrees = true);
+    void validate_spqr_tree_block(const SpqrTreeBlockData &tree, bool has_previous,
+                                  std::uint32_t previous_block);
     void validate_spqr_tree_blocks(std::uint64_t shard_index,
                                    const std::vector<SpqrTreeBlockData> &tree_blocks);
     void write_spqr_view(std::ostream &out, const SpqrViewData &data);
 
-    template <class T> struct MappedColumn
+    struct IndexedSpqrEdgeColumn
     {
-        const T *data = nullptr;
-        std::uint64_t size = 0;
+        const SpqrSkeletonEdgeRecord *data = nullptr;
+        std::uint64_t size = 0u;
+        const PackedSpqrSkeletonEdgeRecord *packed = nullptr;
 
-        const T &at(std::uint64_t index) const
+        SpqrSkeletonEdgeRecord at(std::uint64_t index) const
         {
-            if (index >= size)
-                throw std::out_of_range("SPQRVIEW column index");
-            return data[static_cast<std::size_t>(index)];
+            if (index >= size || (!data && !packed))
+                throw std::out_of_range("indexed SPQR edge column");
+            return packed ? decode_packed_skeleton_edge(packed[index]) : data[index];
         }
-
-        bool empty() const noexcept { return size == 0; }
+        bool empty() const noexcept { return size == 0u; }
     };
 
     class SpqrBlockView
@@ -443,6 +740,30 @@ namespace spqr_partition_index::spqr_view
         {
             return column<std::uint32_t>(SpqrBlockArray::node_parents);
         }
+        MappedColumn<std::uint32_t> traversal_preorder() const
+        {
+            return version_ < navigation_format_version
+                       ? MappedColumn<std::uint32_t>{}
+                       : column<std::uint32_t>(SpqrBlockArray::traversal_preorder);
+        }
+        MappedColumn<std::uint32_t> traversal_postorder() const
+        {
+            return version_ < navigation_format_version
+                       ? MappedColumn<std::uint32_t>{}
+                       : column<std::uint32_t>(SpqrBlockArray::traversal_postorder);
+        }
+        MappedColumn<std::uint32_t> parent_edge() const
+        {
+            return version_ < navigation_format_version
+                       ? MappedColumn<std::uint32_t>{}
+                       : column<std::uint32_t>(SpqrBlockArray::parent_edge);
+        }
+        MappedColumn<std::uint32_t> parent_twin_edge() const
+        {
+            return version_ < navigation_format_version
+                       ? MappedColumn<std::uint32_t>{}
+                       : column<std::uint32_t>(SpqrBlockArray::parent_twin_edge);
+        }
         MappedColumn<std::uint32_t> skeleton_node_counts() const
         {
             return column<std::uint32_t>(SpqrBlockArray::skeleton_node_counts);
@@ -459,9 +780,17 @@ namespace spqr_partition_index::spqr_view
         {
             return column<std::uint32_t>(SpqrBlockArray::skeleton_offsets);
         }
-        MappedColumn<SpqrSkeletonEdgeRecord> skeleton_edges() const
+        IndexedSpqrEdgeColumn skeleton_edges() const
         {
-            return column<SpqrSkeletonEdgeRecord>(SpqrBlockArray::skeleton_edges);
+            if (!empty() && version_ >= membership_format_version &&
+                (blob_header().reserved & packed_static_edges_u31_flag))
+            {
+                const auto values =
+                    column<PackedSpqrSkeletonEdgeRecord>(SpqrBlockArray::skeleton_edges);
+                return {nullptr, values.size, values.data};
+            }
+            const auto values = column<SpqrSkeletonEdgeRecord>(SpqrBlockArray::skeleton_edges);
+            return {values.data, values.size, nullptr};
         }
         MappedColumn<std::uint32_t> mapping_offsets() const
         {
@@ -475,6 +804,11 @@ namespace spqr_partition_index::spqr_view
         {
             return column<std::uint32_t>(SpqrBlockArray::skeleton_csr_ranges);
         }
+        bool has_implicit_sp_csr() const
+        {
+            return !empty() && version_ >= implicit_sp_format_version &&
+                   (blob_header().reserved & implicit_sp_csr_flag) != 0u;
+        }
         MappedColumn<std::uint32_t> skeleton_csr_offsets() const
         {
             return column<std::uint32_t>(SpqrBlockArray::skeleton_csr_offsets);
@@ -487,17 +821,71 @@ namespace spqr_partition_index::spqr_view
         {
             return column<std::uint32_t>(SpqrBlockArray::edge_to_tree_node);
         }
+        MappedColumn<std::uint32_t> s_membership_offsets() const
+        {
+            return column<std::uint32_t>(SpqrBlockArray::s_membership_offsets);
+        }
+        MappedColumn<std::uint32_t> s_membership_nodes() const
+        {
+            return column<std::uint32_t>(SpqrBlockArray::s_membership_nodes);
+        }
+        MappedColumn<std::uint32_t> microtree_slots() const
+        {
+            return column<std::uint32_t>(SpqrBlockArray::microtree_slots);
+        }
+        MappedColumn<std::uint8_t> microtree_roots() const
+        {
+            return column<std::uint8_t>(SpqrBlockArray::microtree_roots);
+        }
+        MappedColumn<std::uint32_t> microtree_preorder() const
+        {
+            return column<std::uint32_t>(SpqrBlockArray::microtree_preorder);
+        }
+        MappedColumn<std::uint32_t> microtree_postorder() const
+        {
+            return column<std::uint32_t>(SpqrBlockArray::microtree_postorder);
+        }
         MappedColumn<SpReductionNodeRecord> sp_reduction_nodes() const
         {
+            if (uses_packed_sp_reduction_u31())
+                return {nullptr, 0};
             return column<SpReductionNodeRecord>(SpqrBlockArray::sp_reduction_nodes);
         }
         MappedColumn<std::uint64_t> sp_reduction_children() const
         {
+            if (uses_packed_sp_reduction_u31())
+                return {nullptr, 0};
             return column<std::uint64_t>(SpqrBlockArray::sp_reduction_children);
         }
         MappedColumn<SpReductionCoreEdgeRecord> sp_reduction_core_edges() const
         {
+            if (uses_packed_sp_reduction_u31())
+                return {nullptr, 0};
             return column<SpReductionCoreEdgeRecord>(SpqrBlockArray::sp_reduction_core_edges);
+        }
+        MappedColumn<PackedSpReductionNodeRecord> packed_sp_reduction_nodes() const
+        {
+            if (!uses_packed_sp_reduction_u31() || uses_packed_sp_reduction_node_kind_bit())
+                return {nullptr, 0};
+            return column<PackedSpReductionNodeRecord>(SpqrBlockArray::sp_reduction_nodes);
+        }
+        MappedColumn<PackedSpReductionNode16Record> packed_sp_reduction_nodes16() const
+        {
+            if (!uses_packed_sp_reduction_node_kind_bit())
+                return {nullptr, 0};
+            return column<PackedSpReductionNode16Record>(SpqrBlockArray::sp_reduction_nodes);
+        }
+        MappedColumn<std::uint32_t> packed_sp_reduction_children() const
+        {
+            if (!uses_packed_sp_reduction_u31())
+                return {nullptr, 0};
+            return column<std::uint32_t>(SpqrBlockArray::sp_reduction_children);
+        }
+        MappedColumn<PackedSpReductionCoreEdgeRecord> packed_sp_reduction_core_edges() const
+        {
+            if (!uses_packed_sp_reduction_u31())
+                return {nullptr, 0};
+            return column<PackedSpReductionCoreEdgeRecord>(SpqrBlockArray::sp_reduction_core_edges);
         }
         MappedColumn<std::uint32_t> sp_reduction_core_nodes() const
         {
@@ -546,7 +934,25 @@ namespace spqr_partition_index::spqr_view
         }
         MappedColumn<SpqrSkeletonEdgeRecord> sp_reduction_core_tree_skeleton_edges() const
         {
+            if (uses_packed_core_spqr_edges_u31())
+                return {nullptr, 0};
             return column<SpqrSkeletonEdgeRecord>(
+                SpqrBlockArray::sp_reduction_core_tree_skeleton_edges);
+        }
+        MappedColumn<PackedSpqrSkeletonEdgeRecord>
+        packed_sp_reduction_core_tree_skeleton_edges() const
+        {
+            if (!uses_packed_core_spqr_edges_u31() || uses_packed_core_spqr_edges_u22_26())
+                return {nullptr, 0};
+            return column<PackedSpqrSkeletonEdgeRecord>(
+                SpqrBlockArray::sp_reduction_core_tree_skeleton_edges);
+        }
+        MappedColumn<PackedSpqrSkeletonEdge16Record>
+        packed16_sp_reduction_core_tree_skeleton_edges() const
+        {
+            if (!uses_packed_core_spqr_edges_u22_26())
+                return {nullptr, 0};
+            return column<PackedSpqrSkeletonEdge16Record>(
                 SpqrBlockArray::sp_reduction_core_tree_skeleton_edges);
         }
         MappedColumn<std::uint32_t> sp_reduction_core_tree_mapping_offsets() const
@@ -562,10 +968,36 @@ namespace spqr_partition_index::spqr_view
             return column<std::uint32_t>(
                 SpqrBlockArray::sp_reduction_core_tree_skeleton_node_counts);
         }
-        bool has_sp_reduction_snapshot() const
+        bool has_sp_reduction_snapshot() const { return !sp_reduction_stats().empty(); }
+        bool uses_external_input_endpoints() const
         {
-            return !sp_reduction_nodes().empty() || !sp_reduction_core_edges().empty() ||
-                   !sp_reduction_stats().empty();
+            return version_ >= external_catalog_format_version &&
+                   (blob_header().reserved & external_input_endpoints_flag) != 0u;
+        }
+        bool uses_external_input_edge_ids() const
+        {
+            return version_ >= external_catalog_format_version &&
+                   (blob_header().reserved & external_input_edge_ids_flag) != 0u;
+        }
+        bool uses_packed_sp_reduction_u31() const
+        {
+            return version_ >= packed_format_version &&
+                   (blob_header().reserved & packed_sp_reduction_u31_flag) != 0u;
+        }
+        bool uses_packed_core_spqr_edges_u31() const
+        {
+            return version_ >= packed_format_version &&
+                   (blob_header().reserved & packed_core_spqr_edges_u31_flag) != 0u;
+        }
+        bool uses_packed_sp_reduction_node_kind_bit() const
+        {
+            return version_ >= packed_format_version &&
+                   (blob_header().reserved & packed_sp_reduction_node_kind_bit_flag) != 0u;
+        }
+        bool uses_packed_core_spqr_edges_u22_26() const
+        {
+            return version_ >= packed_format_version &&
+                   (blob_header().reserved & packed_core_spqr_edges_u22_26_flag) != 0u;
         }
 
       private:
@@ -603,14 +1035,29 @@ namespace spqr_partition_index::spqr_view
 
         static std::size_t array_count_for_version(std::uint32_t version) noexcept
         {
-            return version >= current_format_version ? spqr_block_array_count
-                                                     : spqr_block_array_v1_count;
+            if (version >= microtree_format_version)
+                return spqr_block_array_count;
+            if (version >= membership_format_version)
+                return spqr_block_array_v6_count;
+            if (version >= navigation_format_version)
+                return spqr_block_array_v5_count;
+            return version >= snapshot_format_version ? spqr_block_array_v2_count
+                                                      : spqr_block_array_v1_count;
         }
 
         const SpqrViewArrayRefDisk &array_ref(const SpqrTreeBlockBlobHeaderDisk &blob,
                                               std::size_t index) const
         {
-            if (version_ >= current_format_version)
+            if (version_ >= microtree_format_version)
+                return reinterpret_cast<const SpqrTreeBlockBlobHeaderV8Disk *>(&blob)
+                    ->arrays[index];
+            if (version_ >= membership_format_version)
+                return reinterpret_cast<const SpqrTreeBlockBlobHeaderV6Disk *>(&blob)
+                    ->arrays[index];
+            if (version_ >= navigation_format_version)
+                return reinterpret_cast<const SpqrTreeBlockBlobHeaderV5Disk *>(&blob)
+                    ->arrays[index];
+            if (version_ >= snapshot_format_version)
             {
                 const auto *const v2 =
                     reinterpret_cast<const SpqrTreeBlockBlobHeaderV2Disk *>(&blob);
@@ -771,11 +1218,54 @@ namespace spqr_partition_index::spqr_view
             return *reinterpret_cast<const std::uint8_t *>(&value) == 1;
         }
 
-        static std::uint64_t element_size(SpqrBlockArray array)
+        static bool packed_sp_reduction(std::uint32_t version, std::uint32_t flags) noexcept
+        {
+            return version >= packed_format_version && (flags & packed_sp_reduction_u31_flag) != 0u;
+        }
+
+        static bool packed_core_spqr_edges(std::uint32_t version, std::uint32_t flags) noexcept
+        {
+            return version >= packed_format_version &&
+                   (flags & packed_core_spqr_edges_u31_flag) != 0u;
+        }
+
+        static bool packed_sp_reduction_node_kind_bit(std::uint32_t version,
+                                                      std::uint32_t flags) noexcept
+        {
+            return version >= packed_format_version &&
+                   (flags & packed_sp_reduction_node_kind_bit_flag) != 0u;
+        }
+
+        static bool packed_core_spqr_edges_u22_26(std::uint32_t version,
+                                                  std::uint32_t flags) noexcept
+        {
+            return version >= packed_format_version &&
+                   (flags & packed_core_spqr_edges_u22_26_flag) != 0u;
+        }
+
+        static std::uint32_t flags_for_version(std::uint32_t version) noexcept
+        {
+            if (version < external_catalog_format_version)
+                return 0u;
+            if (version < packed_format_version)
+            {
+                return external_input_endpoints_flag | external_input_edge_ids_flag;
+            }
+            auto flags = supported_block_flags;
+            if (version < membership_format_version)
+                flags &= ~packed_static_edges_u31_flag;
+            if (version < implicit_sp_format_version)
+                flags &= ~implicit_sp_csr_flag;
+            return flags;
+        }
+
+        static std::uint64_t element_size(SpqrBlockArray array, std::uint32_t version,
+                                          std::uint32_t flags)
         {
             switch (array)
             {
             case SpqrBlockArray::node_types:
+            case SpqrBlockArray::microtree_roots:
                 return sizeof(std::uint8_t);
             case SpqrBlockArray::node_parents:
                 return sizeof(std::uint32_t);
@@ -788,7 +1278,10 @@ namespace spqr_partition_index::spqr_view
             case SpqrBlockArray::skeleton_offsets:
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::skeleton_edges:
-                return sizeof(SpqrSkeletonEdgeRecord);
+                return version >= membership_format_version &&
+                               (flags & packed_static_edges_u31_flag)
+                           ? sizeof(PackedSpqrSkeletonEdgeRecord)
+                           : sizeof(SpqrSkeletonEdgeRecord);
             case SpqrBlockArray::mapping_offsets:
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::mappings:
@@ -799,14 +1292,31 @@ namespace spqr_partition_index::spqr_view
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::skeleton_csr_incidences:
                 return sizeof(std::uint32_t);
+            case SpqrBlockArray::traversal_preorder:
+            case SpqrBlockArray::traversal_postorder:
+            case SpqrBlockArray::parent_edge:
+            case SpqrBlockArray::parent_twin_edge:
+            case SpqrBlockArray::s_membership_offsets:
+            case SpqrBlockArray::s_membership_nodes:
+            case SpqrBlockArray::microtree_slots:
+            case SpqrBlockArray::microtree_preorder:
+            case SpqrBlockArray::microtree_postorder:
             case SpqrBlockArray::edge_to_tree_node:
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_nodes:
-                return sizeof(SpReductionNodeRecord);
+                if (!packed_sp_reduction(version, flags))
+                {
+                    return sizeof(SpReductionNodeRecord);
+                }
+                return packed_sp_reduction_node_kind_bit(version, flags)
+                           ? sizeof(PackedSpReductionNode16Record)
+                           : sizeof(PackedSpReductionNodeRecord);
             case SpqrBlockArray::sp_reduction_children:
-                return sizeof(std::uint64_t);
+                return packed_sp_reduction(version, flags) ? sizeof(std::uint32_t)
+                                                           : sizeof(std::uint64_t);
             case SpqrBlockArray::sp_reduction_core_edges:
-                return sizeof(SpReductionCoreEdgeRecord);
+                return packed_sp_reduction(version, flags) ? sizeof(PackedSpReductionCoreEdgeRecord)
+                                                           : sizeof(SpReductionCoreEdgeRecord);
             case SpqrBlockArray::sp_reduction_core_nodes:
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_input_endpoints:
@@ -830,7 +1340,13 @@ namespace spqr_partition_index::spqr_view
             case SpqrBlockArray::sp_reduction_core_tree_skeleton_offsets:
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_core_tree_skeleton_edges:
-                return sizeof(SpqrSkeletonEdgeRecord);
+                if (!packed_core_spqr_edges(version, flags))
+                {
+                    return sizeof(SpqrSkeletonEdgeRecord);
+                }
+                return packed_core_spqr_edges_u22_26(version, flags)
+                           ? sizeof(PackedSpqrSkeletonEdge16Record)
+                           : sizeof(PackedSpqrSkeletonEdgeRecord);
             case SpqrBlockArray::sp_reduction_core_tree_mapping_offsets:
                 return sizeof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_core_tree_mappings:
@@ -843,11 +1359,13 @@ namespace spqr_partition_index::spqr_view
             fail("has an invalid block-array kind");
         }
 
-        static std::size_t element_alignment(SpqrBlockArray array)
+        static std::size_t element_alignment(SpqrBlockArray array, std::uint32_t version,
+                                             std::uint32_t flags)
         {
             switch (array)
             {
             case SpqrBlockArray::node_types:
+            case SpqrBlockArray::microtree_roots:
                 return alignof(std::uint8_t);
             case SpqrBlockArray::node_parents:
                 return alignof(std::uint32_t);
@@ -871,14 +1389,32 @@ namespace spqr_partition_index::spqr_view
                 return alignof(std::uint32_t);
             case SpqrBlockArray::skeleton_csr_incidences:
                 return alignof(std::uint32_t);
+            case SpqrBlockArray::traversal_preorder:
+            case SpqrBlockArray::traversal_postorder:
+            case SpqrBlockArray::parent_edge:
+            case SpqrBlockArray::parent_twin_edge:
+            case SpqrBlockArray::s_membership_offsets:
+            case SpqrBlockArray::s_membership_nodes:
+            case SpqrBlockArray::microtree_slots:
+            case SpqrBlockArray::microtree_preorder:
+            case SpqrBlockArray::microtree_postorder:
             case SpqrBlockArray::edge_to_tree_node:
                 return alignof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_nodes:
-                return alignof(SpReductionNodeRecord);
+                if (!packed_sp_reduction(version, flags))
+                {
+                    return alignof(SpReductionNodeRecord);
+                }
+                return packed_sp_reduction_node_kind_bit(version, flags)
+                           ? alignof(PackedSpReductionNode16Record)
+                           : alignof(PackedSpReductionNodeRecord);
             case SpqrBlockArray::sp_reduction_children:
-                return alignof(std::uint64_t);
+                return packed_sp_reduction(version, flags) ? alignof(std::uint32_t)
+                                                           : alignof(std::uint64_t);
             case SpqrBlockArray::sp_reduction_core_edges:
-                return alignof(SpReductionCoreEdgeRecord);
+                return packed_sp_reduction(version, flags)
+                           ? alignof(PackedSpReductionCoreEdgeRecord)
+                           : alignof(SpReductionCoreEdgeRecord);
             case SpqrBlockArray::sp_reduction_core_nodes:
                 return alignof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_input_endpoints:
@@ -902,7 +1438,13 @@ namespace spqr_partition_index::spqr_view
             case SpqrBlockArray::sp_reduction_core_tree_skeleton_offsets:
                 return alignof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_core_tree_skeleton_edges:
-                return alignof(SpqrSkeletonEdgeRecord);
+                if (!packed_core_spqr_edges(version, flags))
+                {
+                    return alignof(SpqrSkeletonEdgeRecord);
+                }
+                return packed_core_spqr_edges_u22_26(version, flags)
+                           ? alignof(PackedSpqrSkeletonEdge16Record)
+                           : alignof(PackedSpqrSkeletonEdgeRecord);
             case SpqrBlockArray::sp_reduction_core_tree_mapping_offsets:
                 return alignof(std::uint32_t);
             case SpqrBlockArray::sp_reduction_core_tree_mappings:
@@ -943,20 +1485,41 @@ namespace spqr_partition_index::spqr_view
 
         static std::size_t array_count_for_version(std::uint32_t version) noexcept
         {
-            return version >= current_format_version ? spqr_block_array_count
-                                                     : spqr_block_array_v1_count;
+            if (version >= microtree_format_version)
+                return spqr_block_array_count;
+            if (version >= membership_format_version)
+                return spqr_block_array_v6_count;
+            if (version >= navigation_format_version)
+                return spqr_block_array_v5_count;
+            return version >= snapshot_format_version ? spqr_block_array_v2_count
+                                                      : spqr_block_array_v1_count;
         }
 
         static std::uint64_t blob_header_bytes_for_version(std::uint32_t version) noexcept
         {
-            return version >= current_format_version ? sizeof(SpqrTreeBlockBlobHeaderV2Disk)
-                                                     : sizeof(SpqrTreeBlockBlobHeaderDisk);
+            if (version >= microtree_format_version)
+                return sizeof(SpqrTreeBlockBlobHeaderV8Disk);
+            if (version >= membership_format_version)
+                return sizeof(SpqrTreeBlockBlobHeaderV6Disk);
+            if (version >= navigation_format_version)
+                return sizeof(SpqrTreeBlockBlobHeaderV5Disk);
+            return version >= snapshot_format_version ? sizeof(SpqrTreeBlockBlobHeaderV2Disk)
+                                                      : sizeof(SpqrTreeBlockBlobHeaderDisk);
         }
 
         static const SpqrViewArrayRefDisk &array_ref(const SpqrTreeBlockBlobHeaderDisk &blob,
                                                      std::uint32_t version, std::size_t index)
         {
-            if (version >= current_format_version)
+            if (version >= microtree_format_version)
+                return reinterpret_cast<const SpqrTreeBlockBlobHeaderV8Disk *>(&blob)
+                    ->arrays[index];
+            if (version >= membership_format_version)
+                return reinterpret_cast<const SpqrTreeBlockBlobHeaderV6Disk *>(&blob)
+                    ->arrays[index];
+            if (version >= navigation_format_version)
+                return reinterpret_cast<const SpqrTreeBlockBlobHeaderV5Disk *>(&blob)
+                    ->arrays[index];
+            if (version >= snapshot_format_version)
             {
                 const auto *const v2 =
                     reinterpret_cast<const SpqrTreeBlockBlobHeaderV2Disk *>(&blob);
@@ -1114,8 +1677,24 @@ namespace spqr_partition_index::spqr_view
             const auto *const children = column_data<std::uint32_t>(blob_bytes, children_ref);
             const auto *const skeleton_offsets =
                 column_data<std::uint32_t>(blob_bytes, skeleton_offsets_ref);
+            const bool packed_core_edges = packed_core_spqr_edges(version, blob.reserved);
+            const bool packed_core_edges16 = packed_core_spqr_edges_u22_26(version, blob.reserved);
+            if (packed_core_edges16 && !packed_core_edges)
+            {
+                fail("has 16-byte residual-core edges without packed-u31 flag");
+            }
             const auto *const skeleton_edges =
-                column_data<SpqrSkeletonEdgeRecord>(blob_bytes, skeleton_edges_ref);
+                packed_core_edges
+                    ? nullptr
+                    : column_data<SpqrSkeletonEdgeRecord>(blob_bytes, skeleton_edges_ref);
+            const auto *const packed_skeleton_edges =
+                (!packed_core_edges || packed_core_edges16)
+                    ? nullptr
+                    : column_data<PackedSpqrSkeletonEdgeRecord>(blob_bytes, skeleton_edges_ref);
+            const auto *const packed_skeleton_edges16 =
+                !packed_core_edges16
+                    ? nullptr
+                    : column_data<PackedSpqrSkeletonEdge16Record>(blob_bytes, skeleton_edges_ref);
             const auto *const mapping_offsets =
                 column_data<std::uint32_t>(blob_bytes, mapping_offsets_ref);
             const auto *const mappings = column_data<std::uint32_t>(blob_bytes, mappings_ref);
@@ -1161,6 +1740,61 @@ namespace spqr_partition_index::spqr_view
                 }
             }
 
+            const auto core_edge_at = [&](std::uint64_t edge_index, std::uint32_t owner)
+            {
+                if (!packed_core_edges)
+                {
+                    return skeleton_edges[static_cast<std::size_t>(edge_index)];
+                }
+                SpqrSkeletonEdgeRecord edge{};
+                const auto at = static_cast<std::size_t>(edge_index);
+                std::uint32_t payload = 0, virtual_id = invalid_id, aux = invalid_id;
+                if (packed_core_edges16)
+                {
+                    const auto &packed = packed_skeleton_edges16[at];
+                    if (!packed.reserved_zero())
+                    {
+                        fail("has nonzero packed16 residual-core reserved bits");
+                    }
+                    edge.source = packed.source();
+                    edge.target = packed.target();
+                    payload = packed.payload();
+                    virtual_id = packed.virtual_id();
+                    aux = packed.aux();
+                }
+                else
+                {
+                    const auto &packed = packed_skeleton_edges[at];
+                    edge.source = packed.source;
+                    edge.target = packed.target;
+                    payload = packed.payload;
+                    virtual_id = packed.virtual_id;
+                    aux = packed.aux;
+                }
+                if ((payload & 0x80000000u) == 0u)
+                {
+                    edge.real_edge = payload;
+                    if (virtual_id != invalid_id || aux != invalid_id)
+                    {
+                        fail("has invalid packed residual-core SPQR real edge");
+                    }
+                    return edge;
+                }
+                edge.real_edge = invalid_id;
+                edge.virtual_id = virtual_id;
+                edge.twin_tree_node = payload & 0x7fffffffu;
+                edge.twin_edge_index = aux;
+                if (edge.virtual_id == invalid_id || edge.twin_tree_node >= node_count)
+                {
+                    fail("has invalid packed residual-core SPQR twin node");
+                }
+                if (parents[owner] != edge.twin_tree_node && parents[edge.twin_tree_node] != owner)
+                {
+                    fail("has packed residual-core SPQR non-tree virtual edge");
+                }
+                return edge;
+            };
+
             for (std::uint64_t local_node = 0; local_node != node_count; ++local_node)
             {
                 const std::uint64_t skeleton_begin =
@@ -1177,8 +1811,8 @@ namespace spqr_partition_index::spqr_view
                      ++edge_index)
                 {
                     const std::uint64_t local_edge_index = edge_index - skeleton_begin;
-                    const SpqrSkeletonEdgeRecord &edge =
-                        skeleton_edges[static_cast<std::size_t>(edge_index)];
+                    const SpqrSkeletonEdgeRecord edge =
+                        core_edge_at(edge_index, static_cast<std::uint32_t>(local_node));
                     if (edge.source >= skeleton_node_count || edge.target >= skeleton_node_count)
                     {
                         fail("has invalid residual-core SPQR skeleton endpoint");
@@ -1210,8 +1844,8 @@ namespace spqr_partition_index::spqr_view
                     {
                         fail("has invalid residual-core SPQR virtual twin index");
                     }
-                    const SpqrSkeletonEdgeRecord &twin =
-                        skeleton_edges[static_cast<std::size_t>(twin_begin + edge.twin_edge_index)];
+                    const SpqrSkeletonEdgeRecord twin = core_edge_at(
+                        twin_begin + edge.twin_edge_index, static_cast<std::uint32_t>(twin_node));
                     if (twin.twin_tree_node != static_cast<std::uint32_t>(local_node) ||
                         twin.twin_edge_index != static_cast<std::uint32_t>(local_edge_index))
                     {
@@ -1225,7 +1859,7 @@ namespace spqr_partition_index::spqr_view
                                                   const SpqrTreeBlockBlobHeaderDisk &blob,
                                                   std::uint32_t version)
         {
-            if (version < current_format_version)
+            if (version < snapshot_format_version)
                 return;
 
             bool present = false;
@@ -1240,8 +1874,24 @@ namespace spqr_partition_index::spqr_view
                     break;
                 }
             }
+            const bool external_endpoints = version >= external_catalog_format_version &&
+                                            (blob.reserved & external_input_endpoints_flag) != 0u;
+            const bool external_edge_ids = version >= external_catalog_format_version &&
+                                           (blob.reserved & external_input_edge_ids_flag) != 0u;
+            const bool packed = packed_sp_reduction(version, blob.reserved);
+            const bool packed16 = packed_sp_reduction_node_kind_bit(version, blob.reserved);
+            if (packed16 && !packed)
+            {
+                fail("has 16-byte SP-reduction nodes without packed-u31 flag");
+            }
             if (!present)
+            {
+                if (external_endpoints || external_edge_ids || packed || packed16)
+                {
+                    fail("has external input flags without an SP-reduction snapshot");
+                }
                 return;
+            }
 
             require_ref_count(blob, version, SpqrBlockArray::sp_reduction_stats, 1,
                               "has invalid SP-reduction stats count");
@@ -1263,6 +1913,12 @@ namespace spqr_partition_index::spqr_view
             {
                 fail("has inconsistent SP-reduction stats");
             }
+            constexpr std::uint32_t packed_payload_mask = 0x7fffffffu;
+            if (packed && (blob.input_edge_count > packed_payload_mask ||
+                           stats.macro_count > packed_payload_mask))
+            {
+                fail("has oversized packed SP-reduction domain");
+            }
 
             require_ref_count(blob, version, SpqrBlockArray::sp_reduction_nodes, stats.macro_count,
                               "has invalid SP-reduction node count");
@@ -1271,15 +1927,21 @@ namespace spqr_partition_index::spqr_view
             require_ref_count(blob, version, SpqrBlockArray::sp_reduction_core_nodes,
                               stats.core_nodes, "has invalid SP-reduction core-node count");
             require_ref_count(blob, version, SpqrBlockArray::sp_reduction_input_endpoints,
-                              checked_multiply(blob.input_edge_count, 2,
-                                               "has invalid SP-reduction endpoint count"),
+                              external_endpoints
+                                  ? 0u
+                                  : checked_multiply(blob.input_edge_count, 2,
+                                                     "has invalid SP-reduction endpoint count"),
                               "has invalid SP-reduction endpoint count");
             require_ref_count(blob, version, SpqrBlockArray::sp_reduction_input_edge_ids,
-                              blob.input_edge_count,
+                              external_edge_ids ? 0u : blob.input_edge_count,
                               "has invalid SP-reduction input-edge id count");
-            require_ref_count(blob, version, SpqrBlockArray::sp_reduction_core_node_inv,
-                              stats.input_nodes,
-                              "has invalid SP-reduction core-node inverse count");
+            const auto &core_node_inv_count_ref =
+                block_array_ref(blob, version, SpqrBlockArray::sp_reduction_core_node_inv);
+            if (core_node_inv_count_ref.count != 0u &&
+                core_node_inv_count_ref.count != stats.input_nodes)
+            {
+                fail("has invalid SP-reduction core-node inverse count");
+            }
 
             const auto &nodes_ref =
                 block_array_ref(blob, version, SpqrBlockArray::sp_reduction_nodes);
@@ -1295,10 +1957,29 @@ namespace spqr_partition_index::spqr_view
                 block_array_ref(blob, version, SpqrBlockArray::sp_reduction_input_edge_ids);
             const auto &core_node_inv_ref =
                 block_array_ref(blob, version, SpqrBlockArray::sp_reduction_core_node_inv);
-            const auto *const nodes = column_data<SpReductionNodeRecord>(blob_bytes, nodes_ref);
-            const auto *const children = column_data<std::uint64_t>(blob_bytes, children_ref);
+            if (packed && children_ref.count > std::numeric_limits<std::uint32_t>::max())
+            {
+                fail("has oversized packed SP-reduction child column");
+            }
+            const auto *const nodes =
+                packed ? nullptr : column_data<SpReductionNodeRecord>(blob_bytes, nodes_ref);
+            const auto *const packed_nodes =
+                (!packed || packed16)
+                    ? nullptr
+                    : column_data<PackedSpReductionNodeRecord>(blob_bytes, nodes_ref);
+            const auto *const packed_nodes16 =
+                !packed16 ? nullptr
+                          : column_data<PackedSpReductionNode16Record>(blob_bytes, nodes_ref);
+            const auto *const children =
+                packed ? nullptr : column_data<std::uint64_t>(blob_bytes, children_ref);
+            const auto *const packed_children =
+                !packed ? nullptr : column_data<std::uint32_t>(blob_bytes, children_ref);
             const auto *const core_edges =
-                column_data<SpReductionCoreEdgeRecord>(blob_bytes, core_edges_ref);
+                packed ? nullptr
+                       : column_data<SpReductionCoreEdgeRecord>(blob_bytes, core_edges_ref);
+            const auto *const packed_core_edges =
+                !packed ? nullptr
+                        : column_data<PackedSpReductionCoreEdgeRecord>(blob_bytes, core_edges_ref);
             const auto *const core_nodes = column_data<std::uint32_t>(blob_bytes, core_nodes_ref);
             const auto *const input_endpoints =
                 column_data<std::uint32_t>(blob_bytes, input_endpoints_ref);
@@ -1309,30 +1990,63 @@ namespace spqr_partition_index::spqr_view
 
             for (std::uint64_t i = 0; i != nodes_ref.count; ++i)
             {
-                const SpReductionNodeRecord &node = nodes[static_cast<std::size_t>(i)];
-                if ((node.kind != 1u && node.kind != 2u) || node.reserved[0] != 0 ||
-                    node.reserved[1] != 0 || node.reserved[2] != 0 ||
-                    node.left >= stats.input_nodes || node.right >= stats.input_nodes ||
-                    node.children_offset > children_ref.count ||
-                    node.children_count > children_ref.count - node.children_offset)
+                const std::size_t at = static_cast<std::size_t>(i);
+                const auto kind =
+                    packed16 ? ((packed_nodes16[at].kind_left & 0x80000000u) != 0u ? 2u : 1u)
+                             : (packed ? packed_nodes[at].kind : nodes[at].kind);
+                const std::array<std::uint8_t, 3> zero_reserved{};
+                const auto reserved =
+                    packed16 ? zero_reserved
+                             : (packed ? packed_nodes[at].reserved : nodes[at].reserved);
+                const auto left = packed16 ? packed_nodes16[at].kind_left & 0x7fffffffu
+                                           : (packed ? packed_nodes[at].left : nodes[at].left);
+                const auto right = packed16 ? packed_nodes16[at].right
+                                            : (packed ? packed_nodes[at].right : nodes[at].right);
+                const std::uint64_t children_offset =
+                    packed16
+                        ? packed_nodes16[at].children_offset
+                        : (packed ? packed_nodes[at].children_offset : nodes[at].children_offset);
+                const std::uint64_t children_count =
+                    packed16
+                        ? packed_nodes16[at].children_count
+                        : (packed ? packed_nodes[at].children_count : nodes[at].children_count);
+                if ((kind != 1u && kind != 2u) || reserved[0] != 0 || reserved[1] != 0 ||
+                    reserved[2] != 0 || left >= stats.input_nodes || right >= stats.input_nodes ||
+                    children_offset > children_ref.count ||
+                    children_count > children_ref.count - children_offset)
                 {
                     fail("has invalid SP-reduction node");
                 }
             }
             for (std::uint64_t i = 0; i != children_ref.count; ++i)
             {
-                if (!sp_reduction_child_ref_ok(children[static_cast<std::size_t>(i)],
-                                               blob.input_edge_count, stats.macro_count))
+                const std::uint64_t child =
+                    packed ? ((packed_children[static_cast<std::size_t>(i)] & 0x80000000u)
+                                  ? (0x8000000000000000ull |
+                                     (packed_children[static_cast<std::size_t>(i)] &
+                                      packed_payload_mask))
+                                  : packed_children[static_cast<std::size_t>(i)])
+                           : children[static_cast<std::size_t>(i)];
+                if (!sp_reduction_child_ref_ok(child, blob.input_edge_count, stats.macro_count))
                 {
                     fail("has invalid SP-reduction child reference");
                 }
             }
             for (std::uint64_t i = 0; i != core_edges_ref.count; ++i)
             {
-                const SpReductionCoreEdgeRecord &edge = core_edges[static_cast<std::size_t>(i)];
-                if (edge.source >= stats.input_nodes || edge.target >= stats.input_nodes ||
-                    !sp_reduction_child_ref_ok(edge.child, blob.input_edge_count,
-                                               stats.macro_count))
+                const auto source = packed ? packed_core_edges[static_cast<std::size_t>(i)].source
+                                           : core_edges[static_cast<std::size_t>(i)].source;
+                const auto target = packed ? packed_core_edges[static_cast<std::size_t>(i)].target
+                                           : core_edges[static_cast<std::size_t>(i)].target;
+                const auto stored_child =
+                    packed ? packed_core_edges[static_cast<std::size_t>(i)].child : 0u;
+                const std::uint64_t child =
+                    packed ? ((stored_child & 0x80000000u)
+                                  ? (0x8000000000000000ull | (stored_child & packed_payload_mask))
+                                  : stored_child)
+                           : core_edges[static_cast<std::size_t>(i)].child;
+                if (source >= stats.input_nodes || target >= stats.input_nodes ||
+                    !sp_reduction_child_ref_ok(child, blob.input_edge_count, stats.macro_count))
                 {
                     fail("has invalid SP-reduction core edge");
                 }
@@ -1358,7 +2072,7 @@ namespace spqr_partition_index::spqr_view
                 {
                     fail("has invalid SP-reduction core node");
                 }
-                if (core_node_inv[node] != i)
+                if (core_node_inv_ref.count != 0u && core_node_inv[node] != i)
                 {
                     fail("has inconsistent SP-reduction core-node inverse");
                 }
@@ -1377,13 +2091,133 @@ namespace spqr_partition_index::spqr_view
             validate_sp_reduction_core_tree_columns(blob_bytes, blob, version, stats);
         }
 
+        static void validate_s_membership_columns(const std::uint8_t *bytes,
+                                                  const SpqrTreeBlockBlobHeaderDisk &blob,
+                                                  std::uint32_t version)
+        {
+            if (version < membership_format_version)
+                return;
+            const auto &off = block_array_ref(blob, version, SpqrBlockArray::s_membership_offsets);
+            const auto &ids = block_array_ref(blob, version, SpqrBlockArray::s_membership_nodes);
+            if (off.count == 0u)
+            {
+                if (ids.count != 0u)
+                    fail("has S memberships without offsets");
+                return; // optional for caller built static trees
+            }
+            if (blob.tree_node_count == 0u)
+                fail("has S memberships without static tree");
+            const auto *offsets = column_data<std::uint32_t>(bytes, off);
+            const auto *owners = column_data<std::uint32_t>(bytes, ids);
+            validate_prefix_column(offsets, off.count, ids.count,
+                                   "has invalid S membership offsets");
+            const auto *types = column_data<std::uint8_t>(
+                bytes, block_array_ref(blob, version, SpqrBlockArray::node_types));
+            for (std::uint64_t v = 0u; v + 1u < off.count; ++v)
+            {
+                for (auto i = offsets[v]; i < offsets[v + 1u]; ++i)
+                {
+                    if (owners[i] >= blob.tree_node_count || types[owners[i]] != 0u ||
+                        (i != offsets[v] && owners[i - 1u] >= owners[i]))
+                        fail("has invalid or unsorted S membership owners");
+                }
+            }
+            const auto *map_offsets = column_data<std::uint32_t>(
+                bytes, block_array_ref(blob, version, SpqrBlockArray::mapping_offsets));
+            const auto *mappings = column_data<std::uint32_t>(
+                bytes, block_array_ref(blob, version, SpqrBlockArray::mappings));
+            // Only used by the full check, not by the quick mmap load
+            std::vector<std::uint8_t> matched(static_cast<std::size_t>(ids.count), 0u);
+            std::uint64_t matches = 0u;
+            for (std::uint32_t node = 0u; node < blob.tree_node_count; ++node)
+            {
+                if (types[node] != 0u)
+                    continue;
+                for (auto i = map_offsets[node]; i < map_offsets[node + 1u]; ++i)
+                {
+                    const auto v = mappings[i];
+                    if (static_cast<std::uint64_t>(v) + 1u >= off.count ||
+                        offsets[v] == offsets[v + 1u])
+                        fail("has missing S inverse mapping");
+                    const auto *first = owners + offsets[v];
+                    const auto *last = owners + offsets[v + 1u];
+                    const auto *found = std::lower_bound(first, last, node);
+                    if (found == last || *found != node)
+                        fail("has missing S membership");
+                    auto &flag = matched[static_cast<std::size_t>(found - owners)];
+                    if (!flag)
+                    {
+                        flag = 1u;
+                        ++matches;
+                    }
+                }
+            }
+            if (matches != ids.count)
+                fail("has extraneous S memberships");
+        }
+
+        static void validate_microtree_schema(const SpqrTreeBlockBlobHeaderDisk &blob,
+                                              std::uint32_t version)
+        {
+            if (version < microtree_format_version)
+                return;
+            const auto count = [&](SpqrBlockArray a)
+            { return block_array_ref(blob, version, a).count; };
+            const auto slots = count(SpqrBlockArray::microtree_slots);
+            const auto roots = count(SpqrBlockArray::microtree_roots);
+            const auto pre = count(SpqrBlockArray::microtree_preorder);
+            const auto post = count(SpqrBlockArray::microtree_postorder);
+            if (!slots)
+            {
+                if (roots || pre || post)
+                    fail("has partial microtree columns");
+            }
+            else if (slots != blob.tree_node_count || roots != slots || !pre || pre != post ||
+                     pre >= slots || count(SpqrBlockArray::traversal_preorder) != slots ||
+                     count(SpqrBlockArray::traversal_postorder) != slots)
+            {
+                fail("has invalid microtree column widths");
+            }
+        }
+
+        static void validate_microtree_columns(const std::uint8_t *bytes,
+                                               const SpqrTreeBlockBlobHeaderDisk &blob,
+                                               std::uint32_t version)
+        {
+            if (version < microtree_format_version)
+                return;
+            const auto u32 = [&](SpqrBlockArray a)
+            {
+                const auto &r = block_array_ref(blob, version, a);
+                return MappedColumn<std::uint32_t>{column_data<std::uint32_t>(bytes, r), r.count};
+            };
+            const auto u8 = [&](SpqrBlockArray a)
+            {
+                const auto &r = block_array_ref(blob, version, a);
+                return MappedColumn<std::uint8_t>{column_data<std::uint8_t>(bytes, r), r.count};
+            };
+            validate_spqr_microtrees(
+                blob.root, u8(SpqrBlockArray::node_types), u32(SpqrBlockArray::node_parents),
+                u32(SpqrBlockArray::child_offsets), u32(SpqrBlockArray::children),
+                u32(SpqrBlockArray::skeleton_node_counts), u32(SpqrBlockArray::skeleton_offsets),
+                u32(SpqrBlockArray::traversal_preorder), u32(SpqrBlockArray::traversal_postorder),
+                u32(SpqrBlockArray::microtree_slots), u8(SpqrBlockArray::microtree_roots),
+                u32(SpqrBlockArray::microtree_preorder), u32(SpqrBlockArray::microtree_postorder));
+        }
+
         static void validate_block_schema(const std::uint8_t *blob_bytes,
                                           const SpqrTreeBlockBlobHeaderDisk &blob,
                                           std::uint32_t version)
         {
             const auto ref = [&](SpqrBlockArray array) -> const SpqrViewArrayRefDisk &
             { return array_ref(blob, version, static_cast<std::size_t>(array)); };
+            validate_navigation_schema(blob, version);
+            validate_microtree_schema(blob, version);
 
+            if ((blob.reserved & ~flags_for_version(version)) != 0u)
+            {
+                fail("has unsupported block flags");
+            }
             const std::uint64_t tree_nodes = blob.tree_node_count;
             const std::uint64_t input_edges_count = blob.input_edge_count;
             if (tree_nodes > std::numeric_limits<std::uint32_t>::max() ||
@@ -1396,7 +2230,7 @@ namespace spqr_partition_index::spqr_view
                 for (std::size_t i = 0; i != array_count_for_version(version); ++i)
                 {
                     const bool is_sp_reduction_array =
-                        version >= current_format_version &&
+                        version >= snapshot_format_version &&
                         i >= static_cast<std::size_t>(SpqrBlockArray::sp_reduction_nodes) &&
                         i <= static_cast<std::size_t>(
                                  SpqrBlockArray::sp_reduction_core_tree_skeleton_node_counts);
@@ -1468,15 +2302,23 @@ namespace spqr_partition_index::spqr_view
                 }
             }
 
+            validate_s_membership_columns(blob_bytes, blob, version);
+            validate_microtree_columns(blob_bytes, blob, version);
             validate_sp_reduction_columns(blob_bytes, blob, version);
         }
 
         static void validate_block_schema_shallow(const SpqrTreeBlockBlobHeaderDisk &blob,
                                                   std::uint32_t version)
         {
+            validate_microtree_schema(blob, version);
             const auto ref = [&](SpqrBlockArray array) -> const SpqrViewArrayRefDisk &
             { return array_ref(blob, version, static_cast<std::size_t>(array)); };
+            validate_navigation_schema(blob, version);
 
+            if ((blob.reserved & ~flags_for_version(version)) != 0u)
+            {
+                fail("has unsupported block flags");
+            }
             const std::uint64_t tree_nodes = blob.tree_node_count;
             const std::uint64_t input_edges_count = blob.input_edge_count;
             if (tree_nodes > std::numeric_limits<std::uint32_t>::max() ||
@@ -1489,7 +2331,7 @@ namespace spqr_partition_index::spqr_view
                 for (std::size_t i = 0; i != array_count_for_version(version); ++i)
                 {
                     const bool is_sp_reduction_array =
-                        version >= current_format_version &&
+                        version >= snapshot_format_version &&
                         i >= static_cast<std::size_t>(SpqrBlockArray::sp_reduction_nodes) &&
                         i <= static_cast<std::size_t>(
                                  SpqrBlockArray::sp_reduction_core_tree_skeleton_node_counts);
@@ -1512,6 +2354,23 @@ namespace spqr_partition_index::spqr_view
                 ref(SpqrBlockArray::edge_to_tree_node).count != input_edges_count)
             {
                 fail("has inconsistent core tree columns");
+            }
+        }
+
+        static void validate_navigation_schema(const SpqrTreeBlockBlobHeaderDisk &blob,
+                                               std::uint32_t version)
+        {
+            if (version < navigation_format_version)
+                return;
+            const auto &pre = array_ref(
+                blob, version, static_cast<std::size_t>(SpqrBlockArray::traversal_preorder));
+            for (const auto array :
+                 {SpqrBlockArray::traversal_preorder, SpqrBlockArray::traversal_postorder,
+                  SpqrBlockArray::parent_edge, SpqrBlockArray::parent_twin_edge})
+            {
+                const auto size = array_ref(blob, version, static_cast<std::size_t>(array)).count;
+                if (size != pre.count || (size != 0u && size != blob.tree_node_count))
+                    fail("has inconsistent generic navigation columns");
             }
         }
 
@@ -1573,7 +2432,7 @@ namespace spqr_partition_index::spqr_view
                 const auto *const blob_bytes = header_bytes + block.blob_offset;
                 const auto *const blob =
                     reinterpret_cast<const SpqrTreeBlockBlobHeaderDisk *>(blob_bytes);
-                if (blob->reserved != 0 ||
+                if ((blob->reserved & ~flags_for_version(header.version)) != 0u ||
                     (blob->tree_node_count == 0 && blob->root != invalid_id) ||
                     (blob->tree_node_count != 0 && blob->root >= blob->tree_node_count))
                 {
@@ -1583,8 +2442,10 @@ namespace spqr_partition_index::spqr_view
                 {
                     const auto array = static_cast<SpqrBlockArray>(i);
                     const auto &ref = array_ref(*blob, header.version, i);
-                    validate_ref(ref, block.blob_size, element_size(array),
-                                 element_alignment(array), "has an invalid block array");
+                    validate_ref(ref, block.blob_size,
+                                 element_size(array, header.version, blob->reserved),
+                                 element_alignment(array, header.version, blob->reserved),
+                                 "has an invalid block array");
                 }
                 std::uint64_t previous_array_end = blob_header_bytes;
                 for (std::size_t i = 0; i != mapped_array_count; ++i)
@@ -1594,7 +2455,8 @@ namespace spqr_partition_index::spqr_view
                         continue;
                     const auto array = static_cast<SpqrBlockArray>(i);
                     const std::uint64_t column_bytes = checked_multiply(
-                        ref.count, element_size(array), "has an invalid block array size");
+                        ref.count, element_size(array, header.version, blob->reserved),
+                        "has an invalid block array size");
                     if (ref.offset < previous_array_end)
                     {
                         fail("has overlapping block arrays");
@@ -1630,6 +2492,11 @@ namespace spqr_partition_index
         inline constexpr std::array<char, 8> magic = {'B', 'F', 'T', 'O', 'P', 'O', 'L', 'G'};
         inline constexpr std::uint32_t format_version_v1 = 1;
         inline constexpr std::uint32_t format_version = 2;
+        // Format 3 keeps the header, array order and 8 byte alignment of format 2, but packs three columns.
+        // edge_records hold u32 source, u32 target and u32 (source_edge_id | orientation<<30).
+        // csr_offsets are u32, and csr_arcs hold u32 neighbor and u32 (edge | self_loop_flags<<30).
+        // Format 2 is written instead when ids >= 2^30 or offsets do not fit in 32 bits
+        inline constexpr std::uint32_t format_version_v3 = 3;
         inline constexpr std::uint32_t invalid_id = std::numeric_limits<std::uint32_t>::max();
 
         inline constexpr std::uint64_t has_components_flag = 1ull << 0;
@@ -1643,12 +2510,15 @@ namespace spqr_partition_index
         inline constexpr std::uint64_t has_snarl_ready_node_metadata_flag = 1ull << 7;
         // Optional degree code for each node, so reload can rebuild plus and minus degrees without a scan
         inline constexpr std::uint64_t has_block_node_degree_codes_flag = 1ull << 8;
+        // Optional per vertex counts of edges on each side. Describes the graph only, not results
+        inline constexpr std::uint64_t has_exact_block_degrees_flag = 1ull << 9;
         inline constexpr std::uint64_t required_header_flags =
             has_components_flag | has_nodes_flag | has_edges_flag | has_component_csr_flag |
             has_block_input_order_flag | has_cut_incidence_flag;
         inline constexpr std::uint64_t known_header_flags =
             required_header_flags | has_self_loop_incidences_flag |
-            has_snarl_ready_node_metadata_flag | has_block_node_degree_codes_flag;
+            has_snarl_ready_node_metadata_flag | has_block_node_degree_codes_flag |
+            has_exact_block_degrees_flag;
 
         inline constexpr std::uint32_t node_tip_flag = 1u << 0;
         inline constexpr std::uint32_t node_cut_flag = 1u << 1;
@@ -1985,6 +2855,59 @@ namespace spqr_partition_index
             bool empty() const noexcept { return size == 0; }
         };
 
+        // Format 2 reads records in place. Format 3 unpacks one record per call, with no allocation
+        struct MappedTopologyEdgeColumn
+        {
+            const TopologyEdgeRecord *data = nullptr;
+            const void *packed_data = nullptr;
+            std::uint64_t size = 0;
+
+            TopologyEdgeRecord at(std::uint64_t index) const;
+            bool empty() const noexcept { return size == 0; }
+        };
+
+        struct MappedTopologyCsrOffsetColumn
+        {
+            const std::uint64_t *data = nullptr;
+            const void *packed_data = nullptr;
+            std::uint64_t size = 0;
+
+            std::uint64_t at(std::uint64_t index) const;
+            bool empty() const noexcept { return size == 0; }
+        };
+
+        struct MappedTopologyArcColumn
+        {
+            const TopologyArcRecord *data = nullptr;
+            const void *packed_data = nullptr;
+            std::uint64_t size = 0;
+
+            TopologyArcRecord at(std::uint64_t index) const;
+            bool empty() const noexcept { return size == 0; }
+        };
+
+        struct MappedExactBlockDegrees
+        {
+            const void *data = nullptr;
+            std::uint64_t size = 0;
+            std::uint32_t word_bytes = 0;
+            bool empty() const noexcept { return size == 0; }
+            std::array<std::uint64_t, 2> at(std::uint64_t index) const
+            {
+                if (index >= size || data == nullptr)
+                    throw std::out_of_range("exact block degree index");
+                if (word_bytes == 4u)
+                {
+                    const auto *pair = static_cast<const std::uint32_t *>(data) + 2u * index;
+                    return {pair[0], pair[1]};
+                }
+                if (word_bytes != 8u)
+                    throw std::logic_error("exact block degree width");
+                const auto *pair = static_cast<const std::uint64_t *>(data) + 2u * index;
+                return {pair[0], pair[1]};
+            }
+        };
+
         struct LiveTopologyLogicalBinding
         {
             std::uint64_t shard_index = std::numeric_limits<std::uint64_t>::max();
@@ -2016,6 +2939,9 @@ namespace spqr_partition_index
 
             bool valid() const noexcept { return header_ != nullptr || use_header_storage_; }
             bool physical_binding() const noexcept { return !live_logical_binding_; }
+            std::uint64_t logical_global_node_count() const;
+            std::uint64_t logical_global_node_begin() const;
+            MappedColumn<std::uint64_t> logical_local_to_global() const;
             const TopologyViewHeaderDisk &header() const;
             const SectionDescriptor &section() const;
             const ShardDescriptor &shard() const;
@@ -2026,12 +2952,13 @@ namespace spqr_partition_index
 
             MappedColumn<TopologyComponentRecord> components() const;
             MappedColumn<TopologyNodeRecord> nodes() const;
-            MappedColumn<TopologyEdgeRecord> edges() const;
-            MappedColumn<std::uint64_t> csr_offsets() const;
-            MappedColumn<TopologyArcRecord> csr_arcs() const;
+            MappedTopologyEdgeColumn edges() const;
+            MappedTopologyCsrOffsetColumn csr_offsets() const;
+            MappedTopologyArcColumn csr_arcs() const;
             MappedColumn<TopologyBlockRecord> blocks() const;
             MappedColumn<std::uint32_t> block_nodes() const;
             MappedColumn<std::uint8_t> block_node_degree_codes() const;
+            MappedExactBlockDegrees exact_block_degrees() const noexcept { return exact_degrees_; }
             MappedColumn<std::uint32_t> block_input_edge_ids() const;
             MappedColumn<std::uint8_t> block_input_orientations() const;
             MappedColumn<TopologyEndpointRecord> block_input_endpoints() const;
@@ -2078,9 +3005,32 @@ namespace spqr_partition_index
             std::uint64_t global_node_begin_ = 0;
             bool identity_mapping_ = false;
             bool live_logical_binding_ = false;
+            MappedExactBlockDegrees exact_degrees_{};
         };
 
-        // Writes already checked arrays as they are. The topology data must still point at them
+        // Identity of the open topology data. Block callbacks check they all see the same one
+        // Holds only addresses and numbers, not a pointer, so it can be cleared later
+        class LiveTopologyFacadeIdentity
+        {
+          public:
+            void capture_once(const MappedTopologyView &facade, std::uint64_t expected_shard_index,
+                              std::uint64_t expected_global_node_count);
+            void require_same(const MappedTopologyView &facade) const;
+            void release_after_join();
+            bool active() const noexcept { return active_; }
+
+          private:
+            std::array<const void *, topology_view_array_count> column_data_{};
+            std::array<std::uint64_t, topology_view_array_count> column_sizes_{};
+            const std::uint64_t *mapping_data_ = nullptr;
+            std::uint64_t mapping_count_ = 0;
+            std::uint64_t shard_index_ = 0;
+            std::uint64_t global_node_count_ = 0;
+            std::uint64_t global_node_begin_ = 0;
+            bool active_ = false;
+        };
+
+        // Writes columns that were already checked. Uses format version 3 when that loses nothing
         void write_topology_view_owned_validated(std::ostream &out, const TopologyViewData &data,
                                                  const MappedTopologyView &validated,
                                                  std::uint64_t shard_index,
@@ -2457,8 +3407,8 @@ namespace haplobubble::spqr_topology
 
 }
 
-// reads the saved SP compression data straight from the mapped .spqri file, without copies
-// pointers stay valid only while MappedPartitionViews is alive
+// Lets the SP compression solver read SP reduction data straight from the mapped file
+// This data may point into the mapped file or a snapshot, so keep both alive while in use
 namespace spqr_partition_index::spqr_view
 {
 
@@ -2470,16 +3420,141 @@ namespace spqr_partition_index::spqr_view
         bool has_core_spqr = false;
         const std::uint32_t *core_node_inv = nullptr;
         std::uint32_t core_node_inv_len = 0;
+        // Blocks of format version 4 are decoded into the layout Rust expects. Versions 1 to 3 need no copy
+        std::vector<SpCompressNode> decoded_nodes;
+        std::vector<SpCompressChildRef> decoded_children;
+        std::vector<SpCompressCoreEdge> decoded_core_edges;
+        std::vector<SkeletonEdge> decoded_core_skeleton_edges;
     };
 
-    // returns false if the saved SP compression data is only partly there
-    // out points into itself, so do not move it after the call
+    // Points to the block's input edge list without copying. Endpoints are (source, target) pairs
+    struct SpReductionInputCatalogView
+    {
+        const std::uint32_t *endpoints = nullptr;
+        std::uint64_t endpoints_len = 0;
+        const std::uint32_t *edge_ids = nullptr;
+        std::uint64_t edge_ids_len = 0;
+        // Arcs are in input order, so an arc id is edge_id_begin plus its local index. No id array needed
+        bool implicit_dense_edge_ids = false;
+        std::uint32_t edge_id_begin = 0;
+    };
+
+    // Reads a saved SP reduction. `out` points into itself, so do not move it.
+    // Returns false and sets error if the saved data is incomplete
     bool bind_mapped_sp_reduction_snapshot(const SpqrBlockView &block,
                                            MappedSpReductionSnapshot &out,
                                            std::string *error = nullptr);
+    bool bind_mapped_sp_reduction_snapshot(const SpqrBlockView &block,
+                                           const SpReductionInputCatalogView &input_catalog,
+                                           MappedSpReductionSnapshot &out,
+                                           std::string *error = nullptr,
+                                           bool materialize_wide_tree = true);
+
+    // Same, for arrays built in memory. Keep them alive and unchanged while in use
+    bool bind_owned_sp_reduction_snapshot(const SpqrTreeBlockData &block,
+                                          MappedSpReductionSnapshot &out,
+                                          std::string *error = nullptr);
+    bool bind_owned_sp_reduction_snapshot(const SpqrTreeBlockData &block,
+                                          const SpReductionInputCatalogView &input_catalog,
+                                          MappedSpReductionSnapshot &out,
+                                          std::string *error = nullptr,
+                                          bool materialize_wide_tree = true);
 
     // Quick check that the block has a saved SP reduction, before loading it fully
     bool has_mapped_sp_reduction_snapshot(const SpqrBlockView &block);
+
+    // Reads an SPQR tree from a stored compressed snapshot, without changing it.
+    // One skeleton is built at a time
+
+    class CompactSpqrSkeleton
+    {
+      public:
+        struct VirtualTwin
+        {
+            std::uint32_t tree_node = invalid_id;
+            std::uint32_t edge_index = invalid_id;
+
+            bool valid() const noexcept { return tree_node != invalid_id; }
+        };
+
+        CompactSpqrSkeleton() = default;
+
+        bool valid() const noexcept { return tree_node_ != invalid_id; }
+        std::uint32_t tree_node() const noexcept { return tree_node_; }
+        std::uint32_t node_count() const noexcept { return view_.node_count; }
+        std::uint32_t edge_count() const noexcept { return view_.edges_len; }
+
+        BorrowedSpqrSpan<std::uint32_t> mapping() const noexcept
+        {
+            return {view_.mapping_ptr, view_.mapping_len};
+        }
+        std::uint32_t original(std::uint32_t local_node) const;
+
+        BorrowedSpqrSpan<SpCompressLogicalSkeletonEdge> edges() const noexcept
+        {
+            return {view_.edges_ptr, view_.edges_len};
+        }
+        const SpCompressLogicalSkeletonEdge &edge(std::uint32_t local_edge) const;
+        bool is_virtual(std::uint32_t local_edge) const;
+        std::uint32_t real_edge(std::uint32_t local_edge) const;
+        VirtualTwin twin(std::uint32_t local_edge) const;
+        VirtualTwin virtual_twin(std::uint32_t local_edge) const { return twin(local_edge); }
+
+      private:
+        friend class CompactSpqrTree;
+
+        CompactSpqrSkeleton(std::uint32_t tree_node, SpCompressLogicalSkeletonView view) noexcept
+            : tree_node_(tree_node), view_(view)
+        {
+        }
+
+        std::uint32_t tree_node_ = invalid_id;
+        SpCompressLogicalSkeletonView view_{};
+    };
+
+    class CompactSpqrTree
+    {
+      public:
+        CompactSpqrTree() = default;
+        CompactSpqrTree(const CompactSpqrTree &) = delete;
+        CompactSpqrTree &operator=(const CompactSpqrTree &) = delete;
+        CompactSpqrTree(CompactSpqrTree &&) noexcept = default;
+        CompactSpqrTree &operator=(CompactSpqrTree &&) noexcept = default;
+
+        // Always takes over the handle and frees it, even on error
+        static CompactSpqrTree bind_handle(std::uint32_t block_id, std::uint32_t input_edge_count,
+                                           SpCompressHandle *handle);
+        // Takes over a compressed tree that Rust already built
+        static CompactSpqrTree bind_plan(std::uint32_t block_id, std::uint32_t input_edge_count,
+                                         SpCompressLogicalPlan *plan);
+        static CompactSpqrTree bind_owned(std::uint32_t block_id, const SpqrTreeBlockData &block);
+        static CompactSpqrTree bind_mapped(const SpqrBlockView &block);
+
+        bool valid() const noexcept;
+        std::uint32_t block() const noexcept { return block_id_; }
+        std::uint32_t input_edge_count() const noexcept { return input_edge_count_; }
+        std::uint32_t root() const noexcept { return view_.root; }
+        std::uint32_t tree_node_count() const noexcept { return view_.node_count; }
+        std::uint8_t node_type(std::uint32_t tree_node) const;
+        haplobubble::spqr_topology::SpqrTraversalColumns traversal_columns() const;
+        CompactSpqrSkeleton skeleton(std::uint32_t tree_node) const;
+
+      private:
+        struct PlanDeleter
+        {
+            void operator()(SpCompressLogicalPlan *plan) const noexcept;
+        };
+        using PlanPtr = std::unique_ptr<SpCompressLogicalPlan, PlanDeleter>;
+
+        static CompactSpqrTree bind_snapshot(std::uint32_t block_id, std::uint32_t input_edge_count,
+                                             const SpCompressSnapshotView &snapshot);
+        void validate_binding() const;
+
+        std::uint32_t block_id_ = invalid_id;
+        std::uint32_t input_edge_count_ = 0u;
+        PlanPtr plan_{};
+        SpCompressLogicalPlanView view_{};
+    };
 
 }
 

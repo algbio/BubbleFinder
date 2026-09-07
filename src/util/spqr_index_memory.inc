@@ -64,8 +64,7 @@ std::vector<SnarlReadyNodeRecord> snarl_ready_nodes;
 std::vector<BubbleEdgeTypeRecord> bubble_edge_types;
 std::uint64_t bubble_edge_type_count_hint = 0;
 std::uint64_t graph_edge_count_hint = 0;
-const spqr_partition_index::topology_view::TopologyEdgeRecord *borrowed_graph_edge_records =
-    nullptr;
+spqr_partition_index::topology_view::MappedTopologyEdgeColumn borrowed_graph_edge_records{};
 std::uint64_t borrowed_graph_edge_record_count = 0;
 
 std::vector<std::uint32_t> block_to_tree_nodes;
@@ -174,14 +173,14 @@ void drop_graph_edge_tables()
     {
         graph_edge_count_hint = graph_edges.size();
     }
-    else if (borrowed_graph_edge_records != nullptr)
+    else if (has_borrowed_graph_edge_records())
     {
         graph_edge_count_hint = borrowed_graph_edge_record_count;
     }
     std::vector<GraphEdgeRecord>().swap(graph_edges);
     std::vector<std::uint8_t>().swap(graph_edge_type_pairs);
     std::vector<std::uint8_t>().swap(graph_edge_multi_flags);
-    borrowed_graph_edge_records = nullptr;
+    borrowed_graph_edge_records = {};
     borrowed_graph_edge_record_count = 0;
 }
 
@@ -193,30 +192,30 @@ graph_edge_type_pair_from_topology_orientation(std::uint8_t orientation) noexcep
     return static_cast<std::uint8_t>((source_type << 4u) | target_type);
 }
 
-void borrow_topology_graph_edges(spqr_partition_index::topology_view::MappedColumn<
-                                 spqr_partition_index::topology_view::TopologyEdgeRecord>
-                                     edges)
+void borrow_topology_graph_edges(
+    spqr_partition_index::topology_view::MappedTopologyEdgeColumn edges)
 {
     if (!graph_edges.empty() || !graph_edge_type_pairs.empty())
     {
         throw std::runtime_error(
             "cannot borrow mapped graph edges over materialized graph-edge tables");
     }
-    borrowed_graph_edge_records = edges.data;
+    borrowed_graph_edge_records = edges;
     borrowed_graph_edge_record_count = edges.size;
     graph_edge_count_hint = edges.size;
 }
 
 bool has_borrowed_graph_edge_records() const noexcept
 {
-    return borrowed_graph_edge_records != nullptr;
+    return borrowed_graph_edge_records.data != nullptr ||
+           borrowed_graph_edge_records.packed_data != nullptr;
 }
 
 std::uint64_t graph_edge_record_count() const
 {
     if (!graph_edges.empty())
         return graph_edges.size();
-    if (borrowed_graph_edge_records != nullptr)
+    if (has_borrowed_graph_edge_records())
         return borrowed_graph_edge_record_count;
     return 0;
 }
@@ -230,7 +229,7 @@ std::uint64_t graph_edge_type_pair_count() const
 {
     if (!graph_edge_type_pairs.empty())
         return graph_edge_type_pairs.size();
-    if (borrowed_graph_edge_records != nullptr)
+    if (has_borrowed_graph_edge_records())
         return borrowed_graph_edge_record_count;
     return 0;
 }
@@ -250,13 +249,13 @@ GraphEdgeRecord graph_edge_record_at(std::uint64_t i) const
         }
         return graph_edges[static_cast<std::size_t>(i)];
     }
-    if (borrowed_graph_edge_records != nullptr)
+    if (has_borrowed_graph_edge_records())
     {
         if (i >= borrowed_graph_edge_record_count)
         {
             throw std::out_of_range("SPQR index borrowed graph edge id out of range");
         }
-        const auto &edge = borrowed_graph_edge_records[static_cast<std::size_t>(i)];
+        const auto edge = borrowed_graph_edge_records.at(i);
         return GraphEdgeRecord{edge.source, edge.target};
     }
     throw std::out_of_range("SPQR index graph edge table is not loaded");
@@ -272,13 +271,13 @@ std::uint8_t graph_edge_type_pair_at(std::uint64_t i) const
         }
         return graph_edge_type_pairs[static_cast<std::size_t>(i)];
     }
-    if (borrowed_graph_edge_records != nullptr)
+    if (has_borrowed_graph_edge_records())
     {
         if (i >= borrowed_graph_edge_record_count)
         {
             throw std::out_of_range("SPQR index borrowed graph edge type id out of range");
         }
-        const auto &edge = borrowed_graph_edge_records[static_cast<std::size_t>(i)];
+        const auto edge = borrowed_graph_edge_records.at(i);
         return graph_edge_type_pair_from_topology_orientation(edge.orientation);
     }
     throw std::out_of_range("SPQR index graph edge type table is not loaded");
@@ -318,7 +317,7 @@ std::uint64_t graph_edge_count() const
 {
     if (!graph_edges.empty())
         return graph_edges.size();
-    if (borrowed_graph_edge_records != nullptr)
+    if (has_borrowed_graph_edge_records())
         return borrowed_graph_edge_record_count;
     return graph_edge_count_hint;
 }
