@@ -226,7 +226,8 @@ namespace haplobubble
                     fail("no TOPVIEW shards");
                 canonical_names_ = views_.front().header().canonical_name_count;
                 validate_and_merge_atoms();
-                build_lookup();
+                if (!entries_.empty())
+                    build_lookup();
             }
 
             std::uint64_t size() const noexcept { return canonical_names_; }
@@ -394,11 +395,25 @@ namespace haplobubble
                     {
                         fail("TOPVIEW atom rank merge did not finish");
                     }
-                    add(certificate_.alias_raws, views_[shard].alias_raws().size,
-                        "TOPVIEW alias count overflow");
+                    const auto atoms = views_[shard].atoms();
+                    const auto offsets = views_[shard].alias_offsets();
+                    const auto aliases = views_[shard].alias_raws();
+                    if (atoms.empty() && (offsets.size != 1u || offsets.at(0u) != 0u))
+                    {
+                        fail("TOPVIEW zero-atom alias offsets");
+                    }
+                    if (atoms.empty() &&
+                        (!aliases.empty() || !views_[shard].pair_factors().empty() ||
+                         !views_[shard].cliques().empty() ||
+                         !views_[shard].clique_endpoints().empty() ||
+                         !views_[shard].clique_exceptions().empty() ||
+                         !views_[shard].oriented_relations().empty() ||
+                         !views_[shard].oriented_rc_order().empty()))
+                    {
+                        fail("TOPVIEW zero-atom structural payload");
+                    }
+                    add(certificate_.alias_raws, aliases.size, "TOPVIEW alias count overflow");
                 }
-                if (!have_previous)
-                    fail("TOPVIEW has no referenced atoms");
                 certificate_.canonical_names = canonical_names_;
             }
 
@@ -450,6 +465,8 @@ namespace haplobubble
 
             std::uint32_t entry_index(std::uint32_t rank) const
             {
+                if (entries_.empty())
+                    fail("TOPVIEW zero-atom namespace lookup");
                 if (rank >= canonical_names_)
                     fail("name rank outside namespace");
                 if (lookup_mask_ == 0u)
@@ -1218,8 +1235,19 @@ namespace haplobubble
         const PartitionTopViewMergeCertificate &certificate,
         const PartitionAllStreamCertificate &writer)
     {
+        const bool inconsistent_zero_atoms =
+            certificate.atom_records == 0u &&
+            (certificate.alias_raws != 0u || certificate.pair_factors != 0u ||
+             certificate.clique_factors != 0u || certificate.clique_endpoints != 0u ||
+             certificate.clique_exceptions != 0u || certificate.oriented_relations != 0u ||
+             certificate.base_factor_occurrences != 0u || certificate.base_unique_pairs != 0u ||
+             certificate.oriented_unique_rows != 0u || certificate.exact_key_merges != 0u ||
+             certificate.final_rows != 0u || certificate.iso_rows != 0u ||
+             certificate.allo_rows != 0u || certificate.unknown_rows != 0u ||
+             certificate.profile_cache_misses != 0u || certificate.union_profiles != 0u ||
+             certificate.peak_factor_heap_entries != 0u);
         if (certificate.reader_version != 1u || certificate.shards == 0u ||
-            certificate.canonical_names == 0u || certificate.atom_records == 0u ||
+            certificate.canonical_names == 0u || inconsistent_zero_atoms ||
             certificate.alias_raws < certificate.atom_records ||
             certificate.base_unique_pairs > certificate.base_factor_occurrences ||
             certificate.exact_key_merges > certificate.base_unique_pairs ||
@@ -1916,21 +1944,23 @@ namespace haplobubble
         void
         validate_strict_stream_certificate_impl(const PartitionStrictStreamCertificate &certificate)
         {
-            if (certificate.reload_version != 3u)
+            if (certificate.reload_version != 4u)
             {
                 strict_fail("strict TOPVIEW stream certificate version");
             }
             validate_selection(certificate.selection);
             const auto &writer = certificate.writer;
-            if (certificate.all_topology_route || certificate.requested_workers == 0u ||
-                certificate.effective_workers != 1u || writer.writer_version != 2u ||
-                writer.sinks.size() != 1u ||
+            if (!certificate.all_topology_route || certificate.requested_workers == 0u ||
+                certificate.effective_workers == 0u ||
+                certificate.effective_workers > certificate.requested_workers ||
+                writer.writer_version != 3u || writer.sinks.size() != 1u ||
                 writer.sinks.front().selection != certificate.selection)
             {
                 strict_fail("strict TOPVIEW stream certificate");
             }
             validate_partition_top_view_merge_certificate(certificate.top_view, writer);
 
+            // Version 4 does not use the classifier counts. They must be zero
             if (certificate.classifier.input_pairs != 0u ||
                 certificate.classifier.emitted_pairs != 0u ||
                 certificate.oriented_overlay.input_superbubble_events != 0u ||
@@ -2033,14 +2063,15 @@ namespace haplobubble
         if (workers == 0u)
             strict_fail("zero workers");
 
-        PartitionTopViewStreamResult streamed = reload_partition_top_view_to_tsv(
-            outer_v4_path, output_path, selection, include_trivial);
+        // Bubbles are never read from the index. Recompute them from the mapped trees
+        PartitionTopViewStreamResult streamed = compute_partition_spqr_to_tsv(
+            outer_v4_path, output_path, selection, include_trivial, workers);
 
         PartitionStrictStreamCertificate certificate;
         certificate.selection = selection;
-        certificate.all_topology_route = false;
+        certificate.all_topology_route = true;
         certificate.requested_workers = workers;
-        certificate.effective_workers = 1u;
+        certificate.effective_workers = workers;
         certificate.writer = std::move(streamed.writer);
         certificate.top_view = std::move(streamed.merge);
         validate_partition_strict_stream_certificate(certificate);

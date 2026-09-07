@@ -16477,7 +16477,8 @@ namespace solver
                 const bool wantsStaticTree = C.spCompressMode == Context::SpCompressMode::Off;
                 bool mappedDirectMacroTreeDisabled =
                     std::getenv("BF_DISABLE_MAPPED_DIRECT_MACRO_TREE") != nullptr;
-                if (C.spCompressMode == Context::SpCompressMode::On &&
+                if (!requiresMappedPersistedSpqr() &&
+                    C.spCompressMode == Context::SpCompressMode::On &&
                     static_cast<std::uint64_t>(blockEdgeCount(blk)) < static_cast<std::uint64_t>(65536u)) {
                     mappedDirectMacroTreeDisabled = true;
                 }
@@ -16857,6 +16858,7 @@ namespace solver
             const std::uint32_t edgeCount = edgeEnd - edgeBegin;
 
             bool useExperimentalClassicDirectBlockOrder =
+                !requiresMappedPersistedSpqr() &&
                 mappedRawBlock &&
                 C.spCompressMode == Context::SpCompressMode::On &&
                 std::getenv("BF_EXPERIMENTAL_DIRECT_PREP_CLASSIC_NODE_ORDER") != nullptr;
@@ -16981,6 +16983,7 @@ namespace solver
             const bool useFlatDirectIndexedBlock =
                 (C.spCompressMode == Context::SpCompressMode::MacroDirect ||
                  offCanUseMappedFlatBlock ||
+                 (mappedRawBlock && requiresMappedPersistedSpqr()) ||
                  (C.spCompressMode == Context::SpCompressMode::On &&
                   static_cast<std::uint64_t>(edgeCount) >= directIndexedFlatEdgeThreshold)) &&
                 std::getenv("BF_DISABLE_MMAP_DIRECT_INDEX_FLAT_BLOCKS") == nullptr;
@@ -17311,6 +17314,12 @@ namespace solver
                     {
                         const auto mappedResult = tryBuildBlockSpqrFromMappedPartitionedView(
                             blk, prep);
+                        if (requiresMappedPersistedSpqr() &&
+                            mappedResult ==
+                                MappedPartitionedBlockSpqrResult::NotAvailable) {
+                            throw std::runtime_error(
+                                "mapped block shard refused its persisted SPQR representation");
+                        }
                         builtSpqr = mappedResult == MappedPartitionedBlockSpqrResult::StaticTree;
                         directMacroTreeReady =
                             mappedResult == MappedPartitionedBlockSpqrResult::DirectMacroTree;
@@ -23955,29 +23964,35 @@ void appendHaplobubbleRawCliques(
 static std::uint64_t writeDirectIndexedShardPairs(
     const Context& shard_context,
     const spqr_index::IndexedSpqrTree& index,
-    const std::string& output_path)
+    std::ostream& out,
+    bool include_trivial)
 {
-    auto unique = buildDirectUniqueNeighbors(
-        shard_context, index, shard_context.isTrashNodeByIndex);
+    DirectUniqueNeighbors unique;
+    if (!include_trivial) {
+        unique = buildDirectUniqueNeighbors(
+            shard_context, index, shard_context.isTrashNodeByIndex);
+    }
     std::vector<std::uint64_t> pairs;
     pairs.reserve(shard_context.fastSnarlPairs.size());
     for (std::uint64_t key : shard_context.fastSnarlPairs) {
-        if (!directPairIsTrivial(unique, key)) pairs.push_back(key);
+        if (include_trivial || !directPairIsTrivial(unique, key)) {
+            pairs.push_back(key);
+        }
     }
     for (const auto& clique : shard_context.fastSnarlCliques) {
         if (clique.size() < 2u) continue;
         for (std::size_t i = 0; i < clique.size(); ++i) {
             for (std::size_t j = i + 1u; j < clique.size(); ++j) {
                 const std::uint64_t key = directPackPairKey(clique[i], clique[j]);
-                if (!directPairIsTrivial(unique, key)) pairs.push_back(key);
+                if (include_trivial || !directPairIsTrivial(unique, key)) {
+                    pairs.push_back(key);
+                }
             }
         }
     }
     std::sort(pairs.begin(), pairs.end());
     pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
 
-    std::ofstream out(output_path, std::ios::binary);
-    if (!out) throw std::runtime_error("cannot create direct SPQRI shard output");
     out << pairs.size() << '\n';
     const DirectEndpointFormatter endpoint_formatter(
         index, &shard_context.isTrashNodeByIndex);
@@ -23997,8 +24012,7 @@ static std::uint64_t writeDirectIndexedShardPairs(
         }
     }
     if (!buf.empty()) out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-    out.close();
-    if (!out) throw std::runtime_error("cannot finish direct SPQRI shard output");
+    if (!out) throw std::runtime_error("cannot write direct SPQRI shard output");
     return pairs.size();
 }
 
@@ -24342,6 +24356,414 @@ std::unique_ptr<spqr_index::IndexedSpqrTree> makeMinimalIndexFromMappedViews(
 
 }
 
+bool tryRunMappedMixedPartitionedSnarls(
+    const spqr_partition_index::Reader& reader,
+    const std::string& index_path,
+    const std::vector<std::uint8_t>& active_shards,
+    const spqr_partition_index::BlockCutManifest& manifest,
+    const std::vector<std::size_t>& wide_sections)
+{
+    const Context& parent = ctx();
+    const std::size_t shard_count = reader.shards().size();
+    if (active_shards.size() != shard_count) {
+        throw std::runtime_error("mixed mapped snarl active-shard count mismatch");
+    }
+    spqr_partition_index::MappedPartitionViews mapped_views(index_path);
+    if (mapped_views.shard_count() != shard_count) {
+        throw std::runtime_error("mixed mapped snarl shard count mismatch");
+    }
+    std::vector<std::int8_t> kind(shard_count, -1);
+    for (const auto& block : manifest.blocks) {
+        const std::size_t shard = static_cast<std::size_t>(block.shard);
+        if (block.shard >= shard_count || kind[shard] != -1) {
+            throw std::runtime_error("mixed mapped block manifest reuses a shard");
+        }
+        kind[shard] =
+            (block.flags & spqr_partition_index::block_cut_wide_spqr_flag) != 0
+                ? 1 : 0;
+    }
+
+    bool saw_wide = false;
+    bool saw_narrow = false;
+    std::vector<std::uint8_t> narrow_shards(shard_count, 0);
+    std::vector<std::uint8_t> independent_narrow_shards(shard_count, 0);
+    for (std::size_t shard = 0; shard < shard_count; ++shard) {
+        if (active_shards[shard] == 0) continue;
+        if (kind[shard] < 0) {
+            // A part of the index that is its own component may be missing from the cut list. Solve it alone
+            const auto independent = mapped_views.try_bind_shard(shard);
+            if (!independent || !independent->valid()) {
+                throw std::runtime_error(
+                    "mixed mapped manifest omits an active non-u32 shard");
+            }
+            independent_narrow_shards[shard] = 1;
+            kind[shard] = 0;
+        }
+        if (kind[shard] == 0) {
+            narrow_shards[shard] = 1;
+            saw_narrow = true;
+        } else {
+            saw_wide = true;
+        }
+    }
+    if ((!saw_wide && !saw_narrow) || (wide_sections.empty() && !saw_wide)) return false;
+    if (std::getenv("BF_DISABLE_MMAP_SPQRVIEW_SOLVER") != nullptr) {
+        throw std::runtime_error(
+            "mapped block/cut recomposition requires the direct mmap solver");
+    }
+    if (parent.bubbleType != Context::BubbleType::SNARL ||
+        (parent.spCompressMode != Context::SpCompressMode::Off &&
+         parent.spCompressMode != Context::SpCompressMode::On &&
+         parent.spCompressMode != Context::SpCompressMode::MacroDirect) ||
+        parent.clsdTrees ||
+        parent.strictBubbleMode != Context::StrictBubbleMode::None ||
+        parent.haplobubbleCandidateSink) {
+        throw std::runtime_error(
+            "mapped block/cut recomposition received an unsupported command");
+    }
+
+    std::string contract_detail;
+    if (!partitionedSpqrViewHasVerifiedMappedSnarlContract(
+            index_path, narrow_shards, &contract_detail)) {
+        throw std::runtime_error(
+            "mixed mapped u32 shard contract failed: " + contract_detail);
+    }
+    auto global_names = readGlobalNodeNames(reader, index_path);
+    if (!global_names) {
+        throw std::runtime_error(
+            "mixed mapped snarls require GLOBNAM source-name metadata");
+    }
+
+    std::vector<MappedLoadedShard> shards(shard_count);
+    for (std::size_t shard = 0; shard < shard_count; ++shard) {
+        if (active_shards[shard] == 0) continue;
+        const auto& descriptor = reader.shards()[shard];
+        auto& loaded = shards[shard];
+        loaded.source_node_count = descriptor.counts.nodes;
+        if (kind[shard] == 0) {
+            loaded.narrow = mapped_views.try_bind_shard(shard);
+            if (!loaded.narrow || !loaded.narrow->valid()) {
+                throw std::runtime_error(
+                    "mixed mapped u32 shard lost TOPOLOGY/SPQRVIEW");
+            }
+            continue;
+        }
+        loaded.wide_mapping = mapped_views.index().shard_mapping(shard);
+        if (!loaded.wide_mapping.empty() &&
+            loaded.wide_mapping.size != descriptor.counts.nodes) {
+            throw std::runtime_error("mixed mapped wide shard mapping mismatch");
+        }
+        loaded.wide = readMappedWideSpqrPayload(
+            mapped_views.index().shard_payload(shard));
+        if (loaded.wide->source_node_count != descriptor.counts.nodes ||
+            loaded.wide->source_edge_count != descriptor.counts.edges ||
+            descriptor.counts.components != 1u ||
+            descriptor.counts.blocks != 1u) {
+            throw std::runtime_error("mixed mapped wide shard count mismatch");
+        }
+    }
+
+    std::vector<spqr_partition_index::ShardCounts> shard_counts;
+    shard_counts.reserve(shard_count);
+    for (const auto& shard : reader.shards()) shard_counts.push_back(shard.counts);
+    auto cut_degrees = readBlockCutDegrees(reader);
+    if (cut_degrees && cut_degrees->size() != manifest.cuts.size()) {
+        throw std::runtime_error("mixed mapped block-cut degree count mismatch");
+    }
+    auto prepared = prepareBlockSolve(
+        manifest,
+        reader.global_counts().nodes,
+        shard_counts,
+        std::move(global_names),
+        nullptr,
+        cut_degrees ? &*cut_degrees : nullptr,
+        "",
+        [&](std::uint64_t shard) -> const MappedLoadedShard& {
+            return shards.at(static_cast<std::size_t>(shard));
+        });
+
+    std::vector<std::vector<std::string>> independent_snarls;
+    for (std::size_t shard = 0; shard < shard_count; ++shard) {
+        if (independent_narrow_shards[shard] == 0) continue;
+        auto& loaded = shards[shard];
+        if (!loaded.narrow || loaded.isWide()) {
+            throw std::runtime_error(
+                "independent mixed shard lost its u32 mapped views");
+        }
+        auto index = makeMinimalIndexFromMappedViews(
+            *loaded.narrow, *prepared.global_names,
+            parent.spqrIndexInputGraphView);
+        const auto& descriptor = reader.shards()[shard];
+        if (index->graph_node_count() != descriptor.counts.nodes ||
+            index->graph_edge_count() != descriptor.counts.edges ||
+            index->block_count() != descriptor.counts.blocks) {
+            throw std::runtime_error(
+                "independent mixed u32 shard count mismatch");
+        }
+
+        Context shard_context;
+        initializeNodesOnlyIndexedSnarlContext(
+            shard_context, std::move(index), parent, false);
+        shard_context.outputPath.clear();
+        std::string serialized;
+        {
+            ScopedMappedPersistedSpqrRequirement persisted_spqr;
+            ScopedEnvironmentVariable bridge_bundle(
+                "BF_PARTITIONED_SPQRVIEW_BUNDLE", index_path);
+            ScopedEnvironmentVariable bridge_shard(
+                "BF_PARTITIONED_SPQRVIEW_SHARD", std::to_string(shard));
+            ScopedEnvironmentVariable trusted_sp_reduction_snapshot(
+                "BF_TRUST_MAPPED_SP_REDUCTION_SNAPSHOT", "1");
+            solver::snarls::ScopedMappedDirectBlockTopology mapped_tables(
+                &loaded.narrow->topology);
+            ContextOverride override(shard_context);
+            solver::snarls::solve();
+            if (!persisted_spqr.directPrepUsed()) {
+                throw std::runtime_error(
+                    "independent mixed u32 shard did not use direct mmap preparation");
+            }
+            if (!shard_context.fastSnarlPairsEnabled ||
+                !shard_context.snarls.empty() ||
+                !shard_context.spqrIndex) {
+                throw std::runtime_error(
+                    "independent mixed u32 shard produced non-fast snarl output");
+            }
+            std::ostringstream output;
+            writeDirectIndexedShardPairs(
+                shard_context, *shard_context.spqrIndex, output,
+                parent.includeTrivial);
+            if (!output) {
+                throw std::runtime_error(
+                    "cannot serialize independent mixed u32 snarls");
+            }
+            serialized = output.str();
+        }
+        shard_context.spqrIndex.reset();
+
+        std::istringstream input(serialized);
+        std::string header;
+        std::uint64_t count = 0;
+        if (!std::getline(input, header) ||
+            !parseShardOutputCountLine(header, count) ||
+            count > std::numeric_limits<std::size_t>::max()) {
+            throw std::runtime_error(
+                "independent mixed u32 output has no valid record count");
+        }
+        for (std::uint64_t record = 0; record < count; ++record) {
+            std::string line;
+            if (!std::getline(input, line) || line.empty()) {
+                throw std::runtime_error(
+                    "independent mixed u32 output is truncated");
+            }
+            std::istringstream fields(line);
+            std::vector<std::string> names;
+            std::string name;
+            while (fields >> name) names.push_back(std::move(name));
+            if (names.size() < 2) {
+                throw std::runtime_error(
+                    "independent mixed u32 output has an invalid record");
+            }
+            independent_snarls.push_back(std::move(names));
+        }
+        std::string extra;
+        while (std::getline(input, extra)) {
+            if (!extra.empty()) {
+                throw std::runtime_error(
+                    "independent mixed u32 output has extra records");
+            }
+        }
+    }
+
+    std::vector<PreparedRawSnarl> raw_snarls;
+    if (!wide_sections.empty()) {
+        if (!prepared.global_names) {
+            throw std::runtime_error("mixed mapped wide components lost global names");
+        }
+        for (const auto section : wide_sections) {
+            auto component = readWideGraphComponent(reader, index_path, section);
+            addWideCutNeighbors(prepared, component);
+            auto snarls = solveWideCutSnarls(
+                std::move(component), *prepared.global_names,
+                prepared.bad_cut_nodes, parent.threads);
+            raw_snarls.insert(
+                raw_snarls.end(),
+                std::make_move_iterator(snarls.begin()),
+                std::make_move_iterator(snarls.end()));
+        }
+        prepared.cut_snarls.clear();
+    }
+
+    std::vector<OutputSnarl> block_snarls;
+    for (std::size_t shard = 0; shard < shard_count; ++shard) {
+        if (active_shards[shard] == 0) continue;
+        if (independent_narrow_shards[shard] != 0) continue;
+        auto& loaded = shards[shard];
+        if (loaded.isWide()) {
+            if (!prepared.wide_contexts[shard]) {
+                throw std::runtime_error("mixed mapped wide shard has no snarl context");
+            }
+            auto records = solveWidePayload(
+                *loaded.wide, loaded, prepared,
+                *prepared.wide_contexts[shard]);
+            block_snarls.insert(
+                block_snarls.end(),
+                std::make_move_iterator(records.begin()),
+                std::make_move_iterator(records.end()));
+            continue;
+        }
+
+        if (!loaded.narrow || prepared.wide_contexts[shard] ||
+            prepared.block_contexts[shard].size() !=
+                loaded.narrow->topology.header().node_count) {
+            throw std::runtime_error("mixed mapped u32 shard has no block context");
+        }
+        auto index = makeMinimalIndexFromMappedViews(
+            *loaded.narrow, *prepared.global_names,
+            parent.spqrIndexInputGraphView);
+        const auto& descriptor = reader.shards()[shard];
+        if (index->graph_node_count() != descriptor.counts.nodes ||
+            index->graph_edge_count() != descriptor.counts.edges ||
+            index->block_count() != descriptor.counts.blocks) {
+            throw std::runtime_error("mixed mapped u32 shard count mismatch");
+        }
+
+        Context shard_context;
+        initializeNodesOnlyIndexedSnarlContext(
+            shard_context, std::move(index), parent, false);
+        // Keep trivial pairs here, because the parent filters them once below
+        shard_context.includeTrivial = true;
+        {
+            ScopedMappedPersistedSpqrRequirement persisted_spqr;
+            ScopedInMemoryBlockShardContext block_context(
+                std::move(prepared.block_contexts[shard]));
+            ScopedEnvironmentVariable bridge_bundle(
+                "BF_PARTITIONED_SPQRVIEW_BUNDLE", index_path);
+            ScopedEnvironmentVariable bridge_shard(
+                "BF_PARTITIONED_SPQRVIEW_SHARD", std::to_string(shard));
+            ScopedEnvironmentVariable trusted_sp_reduction_snapshot(
+                "BF_TRUST_MAPPED_SP_REDUCTION_SNAPSHOT", "1");
+            solver::snarls::ScopedMappedDirectBlockTopology mapped_tables(
+                &loaded.narrow->topology);
+            ContextOverride override(shard_context);
+            solver::snarls::solve();
+            if (!block_context.directPrepUsed() ||
+                !persisted_spqr.directPrepUsed()) {
+                throw std::runtime_error(
+                    "mixed mapped u32 shard did not consume SPQRVIEW directly");
+            }
+        }
+        if (!shard_context.fastSnarlPairs.empty() ||
+            !shard_context.fastSnarlCliques.empty()) {
+            throw std::runtime_error(
+                "mixed mapped block solve bypassed full-clique collection");
+        }
+        for (const auto& names : shard_context.snarls) {
+            block_snarls.push_back(makeOutputSnarl(names, prepared));
+        }
+        shard_context.spqrIndex.reset();
+    }
+    for (const auto& snarl : prepared.cut_snarls) {
+        block_snarls.push_back(makeOutputSnarl(snarl));
+    }
+
+    std::uint64_t emitted = 0;
+    const auto write_output = [&](std::ostream& output) {
+        if (parent.includeTrivial) {
+            std::vector<std::pair<std::string, std::string>> pairs;
+            const auto append_pairs = [&](const auto& names) {
+                for (std::size_t left = 0; left < names.size(); ++left) {
+                    for (std::size_t right = left + 1;
+                         right < names.size(); ++right) {
+                        std::pair<std::string, std::string> pair{
+                            names[left], names[right]};
+                        if (pair.second < pair.first) {
+                            std::swap(pair.first, pair.second);
+                        }
+                        pairs.push_back(std::move(pair));
+                    }
+                }
+            };
+            for (const auto& snarl : block_snarls) append_pairs(snarl.names);
+            for (const auto& snarl : raw_snarls) {
+                append_pairs(snarl.snarl.names);
+            }
+            for (const auto& snarl : independent_snarls) append_pairs(snarl);
+            std::sort(pairs.begin(), pairs.end());
+            pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+            if (parent.compactOutputChains) {
+                pairs = GraphIO::compactBubbleOutputChains(std::move(pairs));
+            }
+            emitted = pairs.size();
+            output << emitted << '\n';
+            for (const auto& pair : pairs) {
+                output << pair.first << ' ' << pair.second << '\n';
+            }
+        } else if (parent.spCompressMode ==
+                   Context::SpCompressMode::MacroDirect) {
+            auto snarls = collectBlockSnarls(
+                shard_count, prepared, block_snarls,
+                [&](std::size_t shard) -> const MappedLoadedShard& {
+                    return shards.at(shard);
+                });
+            for (const auto& snarl : raw_snarls) {
+                if (!snarl.trivial) snarls.insert(snarl.snarl.names);
+            }
+            for (const auto& snarl : independent_snarls) {
+                snarls.insert(snarl);
+            }
+            emitted = snarls.size();
+            writeSnarls(output, snarls, parent.compactOutputChains);
+        } else {
+            auto pairs = collectBlockPairs(
+                shard_count, prepared, block_snarls,
+                [&](std::size_t shard) -> const MappedLoadedShard& {
+                    return shards.at(shard);
+                });
+            for (const auto& snarl : raw_snarls) {
+                if (snarl.trivial) continue;
+                for (std::size_t left = 0;
+                     left < snarl.snarl.names.size(); ++left) {
+                    for (std::size_t right = left + 1;
+                         right < snarl.snarl.names.size(); ++right) {
+                        pairs.emplace_back(
+                            snarl.snarl.names[left], snarl.snarl.names[right]);
+                    }
+                }
+            }
+            for (const auto& snarl : independent_snarls) {
+                if (snarl.size() != 2) {
+                    throw std::runtime_error(
+                        "non-trivial independent snarl output is not pairwise");
+                }
+                pairs.emplace_back(snarl[0], snarl[1]);
+            }
+            std::sort(pairs.begin(), pairs.end());
+            pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+            if (parent.compactOutputChains) {
+                pairs = GraphIO::compactBubbleOutputChains(std::move(pairs));
+            }
+            emitted = pairs.size();
+            output << emitted << '\n';
+            for (const auto& pair : pairs) {
+                output << pair.first << ' ' << pair.second << '\n';
+            }
+        }
+        if (!output) {
+            throw std::runtime_error("cannot write mixed mapped snarl output");
+        }
+    };
+    if (parent.outputPath.empty()) {
+        write_output(std::cout);
+    } else {
+        atomic_output::write_stream(
+            parent.outputPath, "mixed mapped snarl output", write_output);
+    }
+    std::cerr << "[spqri-mmap] solved block/cut partition directly through "
+                 "BFWSPQR and/or TOPOLOGY+SPQRVIEW\n";
+    std::cout << "Snarls found: " << emitted << std::endl;
+    return true;
+}
+
 static void runPartitionedSpqrInput(int argc,
                                     char **argv,
                                     const std::string& index_path)
@@ -24453,6 +24875,38 @@ static void runPartitionedSpqrInput(int argc,
     if (strict && !bfcore::haplobubble::pair_export_requested()) {
         haplobubble::verify_direct_input_identity(C, "before partitioned payload extraction");
     }
+    const bool manifestHasWideBlocks =
+        manifest &&
+        std::any_of(
+            manifest->blocks.begin(), manifest->blocks.end(),
+            [](const auto& block) {
+                return (block.flags &
+                        spqr_partition_index::block_cut_wide_spqr_flag) != 0;
+            });
+    if (!strict && C.bubbleType == Context::BubbleType::SNARL) {
+        const bool needs_mapped_recomposition =
+            !wide_sections.empty() || manifestHasWideBlocks;
+        if (!wide_sections.empty() && !manifest) {
+            throw std::runtime_error(
+                "WIDECOMP snarl reload is missing its block-cut manifest");
+        }
+        if (needs_mapped_recomposition) {
+            if (!manifest || oriented_shards ||
+                partitioned_snarls::hasResidualGraph(reader)) {
+                throw std::runtime_error(
+                    "mapped block/cut snarl reload has incompatible metadata");
+            }
+            std::vector<std::uint8_t> mapped_active_shards(
+                reader.shards().size(), 1);
+            if (!partitioned_snarls::tryRunMappedMixedPartitionedSnarls(
+                    reader, index_path, mapped_active_shards,
+                    *manifest, wide_sections)) {
+                throw std::runtime_error(
+                    "block/cut manifest was not consumed by the direct mmap route");
+            }
+            return;
+        }
+    }
     std::string dir = secure_temp::path_pattern(
         secure_temp::temporary_directory(), "bubblefinder_spqri_");
     std::vector<char> name(dir.begin(), dir.end());
@@ -24495,6 +24949,7 @@ static void runPartitionedSpqrInput(int argc,
         C.bubbleType == Context::BubbleType::SNARL &&
         !C.includeTrivial &&
         !C.clsdTrees &&
+        !manifestHasWideBlocks &&
         wide_sections.empty() &&
         !oriented_shards &&
         !residualGraph;

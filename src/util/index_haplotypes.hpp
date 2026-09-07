@@ -809,13 +809,16 @@ namespace spqr_partition_index
         inline constexpr std::uint32_t eligibility_gbwt_all_explicit_v1 = 2;
         inline constexpr std::uint32_t name_exact_globname_union_v1 = 1;
         inline constexpr std::uint32_t profile_order_hash_bitmap_lex_v1 = 1;
+        inline constexpr std::uint32_t profile_order_interned_v1 = 2;
         inline constexpr std::uint32_t explicit_globhaps_v2_version = 2;
         inline constexpr std::uint32_t embedded_globhaps_v3_version = 3;
-        inline constexpr std::uint32_t explicit_globhaps_version = explicit_globhaps_v2_version;
+        inline constexpr std::uint32_t explicit_globhaps_v4_version = 4;
+        inline constexpr std::uint32_t explicit_globhaps_version = explicit_globhaps_v4_version;
 
         using Sha256Digest = std::array<std::uint8_t, 32>;
 
         class Prepared;
+        class PreparedProfileView;
         class ScientificNameLayout;
         class CanonicalNameNamespaceAuthority;
         class ExplicitEligibilityAuthority;
@@ -901,6 +904,7 @@ namespace spqr_partition_index
             std::uint64_t graph_nodes() const noexcept { return graph_nodes_; }
             std::uint64_t physical_records() const noexcept { return physical_records_; }
             std::uint64_t source_steps() const noexcept { return source_steps_; }
+            std::uint32_t version() const noexcept { return version_; }
             logical_haplotypes::EligibilityProvenance eligibility_provenance() const noexcept
             {
                 return eligibility_provenance_;
@@ -909,12 +913,14 @@ namespace spqr_partition_index
           private:
             GlobalHaplotypesReceipt(Sha256Digest digest, std::uint64_t graph_nodes,
                                     std::uint64_t physical_records, std::uint64_t source_steps,
+                                    std::uint32_t version,
                                     const gfa_wide::Graph *source_identity) noexcept;
 
             Sha256Digest digest_{};
             std::uint64_t graph_nodes_ = 0;
             std::uint64_t physical_records_ = 0;
             std::uint64_t source_steps_ = 0;
+            std::uint32_t version_ = 0;
             logical_haplotypes::EligibilityProvenance eligibility_provenance_ =
                 logical_haplotypes::EligibilityProvenance::Unknown;
             const gfa_wide::Graph *source_identity_ = nullptr;
@@ -922,7 +928,10 @@ namespace spqr_partition_index
             friend class Prepared;
             friend GlobalHaplotypesReceipt
             write_global_haplotypes_v2_with_receipt(std::ostream &, const gfa_wide::Graph &,
-                                                    const Prepared &);
+                                                    const Prepared &, std::uint32_t workers);
+            friend GlobalHaplotypesReceipt
+            write_global_haplotypes_with_receipt(std::ostream &, const gfa_wide::Graph &,
+                                                 const Prepared &, std::uint32_t workers);
             friend ExplicitEligibilityAuthority make_inline_v2_eligibility_authority(
                 const ScientificNameLayout &, const gfa_wide::Graph &,
                 const logical_haplotypes::LogicalHaplotypePartition &,
@@ -942,11 +951,13 @@ namespace spqr_partition_index
             std::uint64_t physical_records() const noexcept { return physical_records_; }
             std::uint64_t source_steps() const noexcept { return source_steps_; }
             std::uint64_t checked_transitions() const noexcept { return checked_transitions_; }
+            bool validated() const noexcept { return validated_; }
 
           private:
             TopologyReceipt(const gfa_wide::Graph *source_identity, std::uint64_t graph_nodes,
                             std::uint64_t graph_edges, std::uint64_t physical_records,
-                            std::uint64_t source_steps, std::uint64_t checked_transitions) noexcept;
+                            std::uint64_t source_steps, std::uint64_t checked_transitions,
+                            bool validated) noexcept;
 
             const gfa_wide::Graph *source_identity_ = nullptr;
             std::uint64_t graph_nodes_ = 0;
@@ -954,6 +965,7 @@ namespace spqr_partition_index
             std::uint64_t physical_records_ = 0;
             std::uint64_t source_steps_ = 0;
             std::uint64_t checked_transitions_ = 0;
+            bool validated_ = false;
 
             friend class Prepared;
             friend Prepared prepare(const gfa_wide::Graph &,
@@ -1004,6 +1016,13 @@ namespace spqr_partition_index
 
             // Off by default, because it adds name columns of size O(N). Only the result tables need it
             bool capture_canonical_name_namespace = false;
+
+            // Full edge and path check, and slow (sorts all edges), so off by default
+            // topology_validated_flag is only set when this is on
+            bool validate_haplotype_topology = false;
+
+            // Sorting profiles is slow and not needed, because ids are stored in node_ids
+            bool canonicalize_profile_order = false;
         };
 
         enum class EvidenceKind : std::uint32_t
@@ -1183,6 +1202,41 @@ namespace spqr_partition_index
                                                         const BuildOptions &);
         };
 
+        // Points into the view, which must stay alive. One bit per haplotype, no counts
+        struct PreparedProfileWords
+        {
+            const std::uint64_t *data = nullptr;
+            std::uint64_t size = 0;
+
+            bool empty() const noexcept { return size == 0; }
+            std::uint64_t at(std::uint64_t index) const;
+        };
+
+        // read only, stays valid after Prepared is gone, since it keeps the files mapped
+        class PreparedProfileView
+        {
+          public:
+            PreparedProfileView();
+            ~PreparedProfileView();
+            PreparedProfileView(const PreparedProfileView &) = delete;
+            PreparedProfileView &operator=(const PreparedProfileView &) = delete;
+            PreparedProfileView(PreparedProfileView &&) noexcept;
+            PreparedProfileView &operator=(PreparedProfileView &&) noexcept;
+
+            bool valid() const noexcept;
+            Encoding encoding() const noexcept;
+            const Counts &counts() const noexcept;
+            std::uint32_t profile_id(std::uint64_t graph_node) const;
+            PreparedProfileWords profile_words(std::uint32_t profile_id) const;
+
+          private:
+            struct Impl;
+            explicit PreparedProfileView(std::unique_ptr<Impl> impl);
+            std::unique_ptr<Impl> impl_;
+
+            friend class Prepared;
+        };
+
         class Prepared
         {
           public:
@@ -1197,6 +1251,10 @@ namespace spqr_partition_index
             const Counts &counts() const noexcept;
             bool topology_validated() const noexcept;
             const TopologyReceipt &topology_receipt() const;
+
+            // Read only view of the prepared arrays. Nothing is copied
+            PreparedProfileView profile_view() const;
+
             CanonicalNameNamespaceAuthority
             take_canonical_name_namespace_authority(const GlobalNodeNamesReceipt &names) &&;
 
@@ -1228,7 +1286,10 @@ namespace spqr_partition_index
                                                  const Prepared &);
             friend GlobalHaplotypesReceipt
             write_global_haplotypes_v2_with_receipt(std::ostream &, const gfa_wide::Graph &,
-                                                    const Prepared &);
+                                                    const Prepared &, std::uint32_t workers);
+            friend GlobalHaplotypesReceipt
+            write_global_haplotypes_with_receipt(std::ostream &, const gfa_wide::Graph &,
+                                                 const Prepared &, std::uint32_t workers);
         };
 
         Prepared prepare(const gfa_wide::Graph &graph,
@@ -1260,7 +1321,13 @@ namespace spqr_partition_index
                                              CanonicalNameNamespaceAuthority &authority);
 
         GlobalHaplotypesReceipt write_global_haplotypes_v2_with_receipt(
-            std::ostream &destination, const gfa_wide::Graph &graph, const Prepared &prepared);
+            std::ostream &destination, const gfa_wide::Graph &graph, const Prepared &prepared,
+            std::uint32_t workers = 1u);
+
+        GlobalHaplotypesReceipt write_global_haplotypes_with_receipt(std::ostream &destination,
+                                                                     const gfa_wide::Graph &graph,
+                                                                     const Prepared &prepared,
+                                                                     std::uint32_t workers = 1u);
 
         GlobalHaplotypesV3Receipt write_global_haplotypes_v3_with_receipt(
             std::ostream &destination, const gfa_wide::Graph &graph, const gbwt::GBWT &source,

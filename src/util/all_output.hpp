@@ -141,21 +141,44 @@ namespace haplobubble
 
     struct PartitionAllStreamCertificate
     {
-        std::uint32_t writer_version = 2;
+        std::uint32_t writer_version = 3;
         bool include_trivial = false;
         std::uint64_t canonical_names = 0;
-        // all 2 separation pairs, before the all/isobubbles/allobubbles filter
+        // all 2 separation pairs before filtering, and a factor row adds all its pairs
         std::uint64_t input_pairs = 0;
         std::uint64_t iso_pairs = 0;
         std::uint64_t allo_pairs = 0;
         std::uint64_t unknown_pairs = 0;
-        // Rows really written. Rows that are only trivial count only with include_trivial
+        // Pairs actually written. A clique counts all its pairs but is written as one line
         std::uint64_t rendered_pairs = 0;
         std::uint64_t rendered_iso_pairs = 0;
         std::uint64_t rendered_allo_pairs = 0;
         std::uint64_t rendered_unknown_pairs = 0;
         // same order as the outputs given
         std::vector<PartitionAllStreamSinkCertificate> sinks;
+    };
+
+    enum class PartitionAllFactorKind : std::uint8_t
+    {
+        Clique = 1u,
+        Bipartite = 2u,
+        CliqueExcept = 3u,
+        BipartiteExcept = 4u,
+        Exception = 5u,
+        Exclude = 6u,
+    };
+
+    struct PartitionAllFactorRow
+    {
+        PartitionAllFactorKind kind = PartitionAllFactorKind::Clique;
+        std::vector<NameId> left;
+        std::vector<NameId> right;
+        StrengthClass strength = StrengthClass::Unknown;
+        std::uint8_t topology_mask = 0;
+        std::uint8_t nontrivial_topology_mask = 0;
+        std::uint64_t represented_pairs = 0;
+        bool left_reverse = false;
+        bool right_reverse = false;
     };
 
     class PartitionAllStreamWriter;
@@ -186,8 +209,24 @@ namespace haplobubble
         PartitionAllStreamWriter &operator=(PartitionAllStreamWriter &&) = delete;
 
         void push(const PartitionAllRow &row);
+        void push_factor(const PartitionAllFactorRow &row);
+
+        // Builds clique rows in parallel and writes them in order. Pair rows are not allowed here.
+        // The name appender must be thread safe. The calling thread also does work
+        void factor_batches(
+            std::uint64_t count, std::uint32_t workers,
+            const std::function<void(std::uint64_t, PartitionAllStreamWriter &)> &producer);
+
+        // Same, but pair rows are allowed. Split only between whole groups
+        void ordered_row_batches(
+            std::uint64_t count, std::uint32_t workers,
+            const std::function<void(std::uint64_t, PartitionAllStreamWriter &)> &producer);
 
       private:
+        void
+        run_batches(std::uint64_t count, std::uint32_t workers,
+                    const std::function<void(std::uint64_t, PartitionAllStreamWriter &)> &producer,
+                    bool ordered_pairs);
         struct Impl;
 
         explicit PartitionAllStreamWriter(Impl *implementation) noexcept;

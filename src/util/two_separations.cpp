@@ -94,6 +94,14 @@ namespace haplobubble
                     edge.virtual_id, edge.twin_tree_node, edge.twin_edge_index};
         }
 
+        GenericSpqrEdge packed_edge_at(const void *state, std::uint64_t index)
+        {
+            const auto edge = spqrv::decode_packed_skeleton_edge(
+                static_cast<const spqrv::PackedSpqrSkeletonEdgeRecord *>(state)[index]);
+            return {edge.source,     edge.target,         edge.real_edge,
+                    edge.virtual_id, edge.twin_tree_node, edge.twin_edge_index};
+        }
+
         std::uint64_t outer_to_raw(const void *state, std::uint32_t block_local)
         {
             const auto &storage = *static_cast<const OuterProjectionStorage *>(state);
@@ -136,92 +144,6 @@ namespace haplobubble
 
     }
 
-    GenericSpqrTreeView borrow_mapped_generic_spqr_tree(const spqrv::SpqrBlockView &block)
-    {
-        if (!block.valid() || block.empty() || block.tree_node_count() == 0)
-        {
-            require_generic_columns();
-        }
-
-        const std::uint64_t tree_nodes = block.tree_node_count();
-        if (tree_nodes >= spqrv::invalid_id)
-        {
-            fail("generic SPQR tree exceeds u32 node ids");
-        }
-        (void)checked_u32(block.input_edge_count(), "generic SPQR input edge count exceeds u32");
-        const auto node_types = block.node_types();
-        const auto parents = block.node_parents();
-        const auto skeleton_node_counts = block.skeleton_node_counts();
-        const auto child_offsets = block.child_offsets();
-        const auto children = block.children();
-        const auto skeleton_offsets = block.skeleton_offsets();
-        const auto edges = block.skeleton_edges();
-        const auto mapping_offsets = block.mapping_offsets();
-        const auto mappings = block.mappings();
-        const auto edge_owners = block.edge_to_tree_node();
-
-        if (node_types.size != tree_nodes || parents.size != tree_nodes ||
-            skeleton_node_counts.size != tree_nodes || child_offsets.size != tree_nodes + 1u ||
-            skeleton_offsets.size != tree_nodes + 1u || mapping_offsets.size != tree_nodes + 1u ||
-            edge_owners.size != block.input_edge_count() || block.root() >= tree_nodes ||
-            node_types.data == nullptr || parents.data == nullptr ||
-            skeleton_node_counts.data == nullptr || child_offsets.data == nullptr ||
-            skeleton_offsets.data == nullptr || mapping_offsets.data == nullptr ||
-            (children.size != 0 && children.data == nullptr) ||
-            (edges.size != 0 && edges.data == nullptr) ||
-            (mappings.size != 0 && mappings.data == nullptr) ||
-            (edge_owners.size != 0 && edge_owners.data == nullptr))
-        {
-            require_generic_columns();
-        }
-        (void)checked_u32(edges.size, "generic SPQR edge count exceeds u32");
-        (void)checked_u32(mappings.size, "generic SPQR mapping count exceeds u32");
-
-        validate_prefix(child_offsets, children.size, "generic SPQR child prefix");
-        validate_prefix(skeleton_offsets, edges.size, "generic SPQR skeleton prefix");
-        validate_prefix(mapping_offsets, mappings.size, "generic SPQR mapping prefix");
-
-        for (std::uint64_t owner = 0; owner != edge_owners.size; ++owner)
-        {
-            const std::uint32_t tree_node = edge_owners.at(owner);
-            if (tree_node != spqrv::invalid_id && tree_node >= tree_nodes)
-            {
-                fail("generic SPQR real-edge owner");
-            }
-        }
-        for (std::uint64_t tree_node = 0; tree_node != tree_nodes; ++tree_node)
-        {
-            const std::uint64_t begin = skeleton_offsets.at(tree_node);
-            const std::uint64_t end = skeleton_offsets.at(tree_node + 1u);
-            for (std::uint64_t edge_index = begin; edge_index != end; ++edge_index)
-            {
-                const auto &edge = edges.at(edge_index);
-                if (edge.real_edge == spqrv::invalid_id)
-                    continue;
-                if (edge.real_edge >= edge_owners.size ||
-                    edge_owners.at(edge.real_edge) != tree_node)
-                {
-                    fail("generic SPQR real-edge owner binding");
-                }
-            }
-        }
-
-        GenericSpqrTreeView result;
-        result.tree_nodes = tree_nodes;
-        result.root = block.root();
-        result.parents = parents.data;
-        result.node_types = node_types.data;
-        result.skeleton_node_counts = skeleton_node_counts.data;
-        result.skeleton_offsets = skeleton_offsets.data;
-        result.mapping_offsets = mapping_offsets.data;
-        result.mappings = mappings.data;
-        result.skeleton_edges = edges.size;
-        result.mapping_values = mappings.size;
-        result.edge_state = edges.data;
-        result.edge_at = mapped_edge_at;
-        return result;
-    }
-
     GenericSpqrTreeView borrow_generic_spqr_tree(const spqrv::BorrowedSpqrTree &tree)
     {
         if (!tree.valid() || tree.tree_node_count() == 0u ||
@@ -255,8 +177,10 @@ namespace haplobubble
         result.mappings = tree.mappings_.data();
         result.skeleton_edges = tree.skeleton_edges_.size();
         result.mapping_values = tree.mappings_.size();
-        result.edge_state = tree.skeleton_edges_.data();
-        result.edge_at = mapped_edge_at;
+        result.edge_state = tree.skeleton_edges_.packed_data()
+                                ? static_cast<const void *>(tree.skeleton_edges_.packed_data())
+                                : tree.skeleton_edges_.data();
+        result.edge_at = tree.skeleton_edges_.packed_data() ? packed_edge_at : mapped_edge_at;
         return result;
     }
 

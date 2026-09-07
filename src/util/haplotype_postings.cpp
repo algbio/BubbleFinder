@@ -793,7 +793,7 @@ namespace spqr_partition_index
                 {
                     using Value = typename std::decay_t<decltype(values)>::value_type;
                     using Unsigned = std::make_unsigned_t<Value>;
-                    std::array<char, 8192> encoded{};
+                    std::array<std::uint8_t, 8192> encoded{};
                     std::size_t used = 0u;
                     for (const Value input : values)
                     {
@@ -802,17 +802,20 @@ namespace spqr_partition_index
                         {
                             const unsigned shift =
                                 static_cast<unsigned>((sizeof(Value) - byte - 1u) * 8u);
-                            encoded[used++] = static_cast<char>(value >> shift);
+                            encoded[used++] = static_cast<std::uint8_t>(
+                                (value >> shift) & static_cast<Unsigned>(0xffu));
                             if (used == encoded.size())
                             {
-                                certificate.update(std::string_view(encoded.data(), used));
+                                certificate.update(std::string_view(
+                                    reinterpret_cast<const char *>(encoded.data()), used));
                                 used = 0u;
                             }
                         }
                     }
                     if (used != 0u)
                     {
-                        certificate.update(std::string_view(encoded.data(), used));
+                        certificate.update(
+                            std::string_view(reinterpret_cast<const char *>(encoded.data()), used));
                     }
                 };
                 update_values(result.canonical_rank_by_raw);
@@ -3685,7 +3688,9 @@ namespace spqr_partition_index
                 header.grouping_policy == grouping_sample_haplotype_first_v1 &&
                 header.eligibility_policy == eligibility_fragment_and_v1;
             const bool inline_v2_policies =
-                has_globhaps && header.globhaps_version == explicit_globhaps_v2_version &&
+                has_globhaps &&
+                (header.globhaps_version == explicit_globhaps_v2_version ||
+                 header.globhaps_version == explicit_globhaps_v4_version) &&
                 header.grouping_policy == grouping_sample_haplotype_first_v1 &&
                 header.eligibility_policy == eligibility_fragment_and_v1;
             const bool embedded_v3_policies =
@@ -3696,7 +3701,8 @@ namespace spqr_partition_index
             if ((!absent_policies && !inline_v2_policies && !embedded_v3_policies) ||
                 header.name_policy != name_exact_globname_union_v1 || header.id_width != 4 ||
                 header.cardinality_width != 4 || header.word_width != 8 ||
-                header.profile_order_policy != profile_order_hash_bitmap_lex_v1)
+                (header.profile_order_policy != profile_order_hash_bitmap_lex_v1 &&
+                 header.profile_order_policy != profile_order_interned_v1))
             {
                 view_fail("policies");
             }
@@ -3972,7 +3978,7 @@ namespace spqr_partition_index
                 {
                     view_fail("profile cardinality or reachability");
                 }
-                if (id != 0)
+                if (id != 0 && header_.profile_order_policy == profile_order_hash_bitmap_lex_v1)
                 {
                     const std::uint64_t hash = profile_hash(words.data, words.size);
                     if (have_previous)
@@ -4004,7 +4010,9 @@ namespace spqr_partition_index
                 view_fail("sibling payload receipt mismatch");
             }
             if (haplotypes != nullptr &&
-                (header_.globhaps_version != explicit_globhaps_v2_version ||
+                ((header_.globhaps_version != explicit_globhaps_v2_version &&
+                  header_.globhaps_version != explicit_globhaps_v4_version) ||
+                 header_.globhaps_version != haplotypes->version() ||
                  haplotypes->graph_nodes() != header_.counts.graph_nodes ||
                  haplotypes->physical_records() != header_.counts.physical_records ||
                  haplotypes->source_steps() != header_.counts.source_steps ||
