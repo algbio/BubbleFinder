@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "util/spqr_partition_views.hpp"
@@ -489,6 +491,212 @@ namespace haplobubble::spqr_topology
 
     // Finds strong superbubbles on the saved doubled graph
 
+    // Read only access to edge endpoints for .spqri and GFA input, with ids and flags for added helper nodes
+    class SuperbubbleRawProjection
+    {
+        using Mapped = spqr_partition_index::topology_view::MappedTopologyView;
+        const Mapped *mapped_ = nullptr;
+        spqr_partition_index::topology_view::TopologyViewHeaderDisk header_{};
+        spqr_partition_index::ShardCounts counts_{};
+        const std::uint64_t *mapping_ = nullptr;
+        std::uint64_t global_count_ = 0u;
+        std::uint64_t trash_begin_ = std::numeric_limits<std::uint64_t>::max();
+        bool live_ = false;
+
+      public:
+        SuperbubbleRawProjection() = default;
+        SuperbubbleRawProjection(const Mapped &mapped) : mapped_(&mapped) {}
+        static SuperbubbleRawProjection live(std::uint64_t shard, std::uint64_t nodes,
+                                             std::uint64_t edges, std::uint64_t global_nodes,
+                                             const std::uint64_t *mapping,
+                                             std::uint64_t trash_begin)
+        {
+            SuperbubbleRawProjection result;
+            result.header_.shard_index = shard;
+            result.header_.node_count = nodes;
+            result.header_.edge_count = edges;
+            result.counts_.nodes = nodes;
+            result.counts_.edges = edges;
+            result.mapping_ = mapping;
+            result.global_count_ = global_nodes;
+            result.trash_begin_ = trash_begin;
+            result.live_ = true;
+            if (!mapping && nodes > global_nodes)
+                throw std::invalid_argument("superbubble identity projection range");
+            for (std::uint64_t i = 0; mapping && i != nodes; ++i)
+                if (mapping[i] >= global_nodes)
+                    throw std::invalid_argument("superbubble global projection range");
+            return result;
+        }
+        bool valid() const { return mapped_ ? mapped_->valid() : live_; }
+        bool physical_binding() const { return mapped_ && mapped_->physical_binding(); }
+        const auto &header() const { return mapped_ ? mapped_->header() : header_; }
+        const auto &counts() const { return mapped_ ? mapped_->counts() : counts_; }
+        std::uint64_t global_node(std::uint64_t local) const
+        {
+            if (mapped_)
+                return mapped_->global_node(local);
+            if (!live_ || local >= counts_.nodes)
+                throw std::out_of_range("superbubble local projection range");
+            return mapping_ ? mapping_[local] : local;
+        }
+        std::uint32_t node_flags(std::uint64_t local) const
+        {
+            if (mapped_)
+                return mapped_->nodes().at(local).flags;
+            return global_node(local) >= trash_begin_
+                       ? spqr_partition_index::topology_view::node_trash_flag
+                       : 0u;
+        }
+    };
+
+    // Handles a whole block without walking the tree. Used by both tree code paths
+    template <class Vertices, class Arcs, class GlobalDegree, class Workspace>
+    std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    find_whole_block_superbubble(const Vertices &vertices, const Arcs &arcs,
+                                 GlobalDegree global_degree, Workspace &workspace)
+    {
+        constexpr auto invalid_id = std::numeric_limits<std::uint32_t>::max();
+        auto fail = [](const char *message) { throw std::runtime_error(message); };
+        auto &block_offsets = workspace.block_offsets;
+        auto &block_adjacency = workspace.block_adjacency;
+        auto &block_cursor = workspace.block_cursor;
+        auto &block_indegree = workspace.block_indegree;
+        auto &block_queue = workspace.block_queue;
+        auto &block_seen = workspace.block_seen;
+        if (vertices.empty() || arcs.empty())
+            return std::nullopt;
+        if (vertices.size > invalid_id)
+            fail("whole-block vertex count");
+        const std::uint32_t node_count = static_cast<std::uint32_t>(vertices.size);
+
+        // Reject early from the vertex list, before copying edges. This matters for giant R nodes
+        std::uint32_t source = invalid_id;
+        std::uint32_t target = invalid_id;
+        for (std::uint32_t node = 0; node < node_count; ++node)
+        {
+            const auto &local = vertices.at(node);
+            const auto global = global_degree(local.split_vertex);
+            const bool is_source = local.local_in == 0u && local.local_out == global.global_out;
+            const bool is_target = local.local_out == 0u && local.local_in == global.global_in;
+            if (is_source == is_target)
+                continue;
+            if (is_source)
+            {
+                if (source != invalid_id)
+                    return std::nullopt;
+                source = node;
+            }
+            else
+            {
+                if (target != invalid_id)
+                    return std::nullopt;
+                target = node;
+            }
+        }
+        if (source == invalid_id || target == invalid_id || source == target)
+        {
+            return std::nullopt;
+        }
+
+        for (std::uint32_t node = 0; node < node_count; ++node)
+        {
+            const auto &local = vertices.at(node);
+            const auto global = global_degree(local.split_vertex);
+            if (node == source)
+            {
+                if (local.local_in != 0u || local.local_out != global.global_out)
+                    return std::nullopt;
+            }
+            else if (node == target)
+            {
+                if (local.local_out != 0u || local.local_in != global.global_in)
+                    return std::nullopt;
+            }
+            else if (local.local_in != global.global_in || local.local_out != global.global_out)
+            {
+                return std::nullopt;
+            }
+        }
+
+        block_offsets.assign(static_cast<std::size_t>(node_count) + 1u, 0u);
+        block_indegree.assign(node_count, 0u);
+        for (std::uint64_t index = 0; index < arcs.size; ++index)
+        {
+            const auto arc = arcs.at(index);
+            if (arc.source >= node_count || arc.target >= node_count)
+                fail("whole-block arc endpoint");
+            ++block_offsets[static_cast<std::size_t>(arc.source) + 1u];
+            ++block_indegree[arc.target];
+        }
+        for (std::uint32_t node = 0; node < node_count; ++node)
+        {
+            block_offsets[static_cast<std::size_t>(node) + 1u] += block_offsets[node];
+        }
+        block_adjacency.resize(static_cast<std::size_t>(arcs.size));
+        block_cursor = block_offsets;
+        for (std::uint64_t index = 0; index < arcs.size; ++index)
+        {
+            const auto arc = arcs.at(index);
+            block_adjacency[block_cursor[arc.source]++] = arc.target;
+        }
+        block_queue.resize(node_count);
+        std::uint32_t head = 0;
+        std::uint32_t tail = 0;
+        for (std::uint32_t node = 0; node < node_count; ++node)
+        {
+            if (block_indegree[node] == 0u)
+                block_queue[tail++] = node;
+        }
+        std::uint32_t seen_count = 0;
+        while (head < tail)
+        {
+            const std::uint32_t node = block_queue[head++];
+            ++seen_count;
+            for (std::uint64_t offset = block_offsets[node];
+                 offset < block_offsets[static_cast<std::uint64_t>(node) + 1u]; ++offset)
+            {
+                const std::uint32_t next = block_adjacency[offset];
+                if (--block_indegree[next] == 0u)
+                {
+                    block_queue[tail++] = next;
+                }
+            }
+        }
+        if (seen_count != node_count)
+            return std::nullopt;
+
+        block_seen.assign(node_count, 0u);
+        block_queue.clear();
+        block_queue.push_back(source);
+        block_seen[source] = 1u;
+        bool reaches = false;
+        while (!block_queue.empty() && !reaches)
+        {
+            const std::uint32_t node = block_queue.back();
+            block_queue.pop_back();
+            for (std::uint64_t offset = block_offsets[node];
+                 offset < block_offsets[static_cast<std::uint64_t>(node) + 1u]; ++offset)
+            {
+                const std::uint32_t next = block_adjacency[offset];
+                if (next == target)
+                {
+                    reaches = true;
+                    break;
+                }
+                if (block_seen[next] == 0u)
+                {
+                    block_seen[next] = 1u;
+                    block_queue.push_back(next);
+                }
+            }
+        }
+        if (!reaches)
+            return std::nullopt;
+
+        return std::pair{source, target};
+    }
+
     inline constexpr std::uint32_t superbubble_kernel_certificate_version = 2u;
     inline constexpr std::uint32_t superbubble_performance_certificate_version = 3u;
 
@@ -497,6 +705,15 @@ namespace haplobubble::spqr_topology
         mini = 0,
         spqr = 1,
         whole_block = 2
+    };
+
+    // Diagnostic only. It tells apart the two SPQR producers that share the same origin
+    enum class DirectedRawSuperbubbleKind : std::uint8_t
+    {
+        mini = 0,
+        spqr_edge = 1,
+        spqr_p_node = 2,
+        whole_block = 3
     };
 
     // A directed bubble, saved before its entry, exit and orientation are dropped
@@ -511,13 +728,92 @@ namespace haplobubble::spqr_topology
         bool target_reverse = false;
         bool nontrivial = false;
         DirectedRawSuperbubbleOrigin origin = DirectedRawSuperbubbleOrigin::mini;
+        DirectedRawSuperbubbleKind kind = DirectedRawSuperbubbleKind::mini;
     };
+    static_assert(sizeof(DirectedRawSuperbubbleEvent) == 40u,
+                  "directed superbubble diagnostics must reuse transient padding");
 
     class DirectedRawSuperbubbleSink
     {
       public:
         virtual ~DirectedRawSuperbubbleSink() = default;
         virtual void push(const DirectedRawSuperbubbleEvent &event) = 0;
+    };
+
+    enum class DirectedSpqrCandidateProbeKind : std::uint8_t
+    {
+        edge = 0u,
+        p_node = 1u,
+    };
+
+    inline constexpr std::uint32_t probe_reject_current_cyclic = 1u << 0u;
+    inline constexpr std::uint32_t probe_reject_current_source_sink = 1u << 1u;
+    inline constexpr std::uint32_t probe_reject_current_leakage = 1u << 2u;
+    inline constexpr std::uint32_t probe_reject_back_direct = 1u << 3u;
+    inline constexpr std::uint32_t probe_reject_source_out_zero = 1u << 4u;
+    inline constexpr std::uint32_t probe_reject_target_in_zero = 1u << 5u;
+    inline constexpr std::uint32_t probe_reject_source_in_nonzero = 1u << 6u;
+    inline constexpr std::uint32_t probe_reject_target_out_nonzero = 1u << 7u;
+    inline constexpr std::uint32_t probe_reject_source_global_degree = 1u << 8u;
+    inline constexpr std::uint32_t probe_reject_target_global_degree = 1u << 9u;
+    inline constexpr std::uint32_t probe_reject_additional_direct = 1u << 10u;
+    inline constexpr std::uint32_t probe_reject_p_branch_source_in = 1u << 11u;
+    inline constexpr std::uint32_t probe_reject_p_branch_target_out = 1u << 12u;
+    inline constexpr std::uint32_t probe_reject_p_branch_cyclic = 1u << 13u;
+    inline constexpr std::uint32_t probe_reject_p_branch_source_sink = 1u << 14u;
+    inline constexpr std::uint32_t probe_reject_p_branch_leakage = 1u << 15u;
+    inline constexpr std::uint32_t probe_reject_p_direct_reverse = 1u << 16u;
+    inline constexpr std::uint32_t probe_reject_p_branch_set_mismatch = 1u << 17u;
+    inline constexpr std::uint32_t probe_reject_p_empty = 1u << 18u;
+    inline constexpr std::uint32_t probe_reject_p_single = 1u << 19u;
+    inline constexpr std::uint32_t probe_reject_p_source_global_degree = 1u << 20u;
+    inline constexpr std::uint32_t probe_reject_p_target_global_degree = 1u << 21u;
+    inline constexpr std::uint32_t probe_reject_commit_trash = 1u << 22u;
+    inline constexpr std::uint32_t probe_reject_commit_entry_exit = 1u << 23u;
+    inline constexpr std::uint32_t probe_reject_commit_self_collapsed = 1u << 24u;
+
+    struct DirectedSpqrCandidateProbeRecord
+    {
+        std::uint32_t source_split = spqr_partition_index::split_view::invalid_id;
+        std::uint32_t target_split = spqr_partition_index::split_view::invalid_id;
+        std::uint32_t tree_node = spqr_partition_index::split_view::invalid_id;
+        std::uint32_t rejection_mask = 0u;
+        DirectedSpqrCandidateProbeKind kind = DirectedSpqrCandidateProbeKind::edge;
+    };
+
+    // Diagnostic only. Degrees are (in_s, out_s, in_t, out_t).
+    // current and back use their own pole order. adjusted and global use the candidate's order
+    struct DirectedSpqrCandidateProbeDetails
+    {
+        std::uint64_t current_degrees[4]{};
+        std::uint64_t back_degrees[4]{};
+        std::uint64_t adjusted_degrees[4]{};
+        std::uint64_t global_degrees[4]{};
+        std::uint32_t current_poles[2]{};
+        std::uint32_t back_poles[2]{};
+        std::uint64_t direct_forward = 0u;
+        std::uint64_t direct_reverse = 0u;
+        std::uint64_t good_source_branches = 0u;
+        std::uint64_t good_target_branches = 0u;
+        // Flag bits in order acyclic, leak, global source or sink, direct_st, direct_ts
+        std::uint8_t current_flags = 0u;
+        std::uint8_t back_flags = 0u;
+        bool swapped = false;
+        bool additional_check = false;
+        bool expansion_is_up = false;
+    };
+
+    class DirectedSpqrCandidateProbeSink
+    {
+      public:
+        virtual ~DirectedSpqrCandidateProbeSink() = default;
+        virtual void push(const DirectedSpqrCandidateProbeRecord &record) = 0;
+        virtual bool wants_details() const noexcept { return false; }
+        virtual void push_with_details(const DirectedSpqrCandidateProbeRecord &record,
+                                       const DirectedSpqrCandidateProbeDetails &)
+        {
+            push(record);
+        }
     };
 
     // Work counters (records seen or kept). No timing, no progress output
@@ -586,12 +882,24 @@ namespace haplobubble::spqr_topology
         friend SuperbubbleKernelCertificate run_split_superbubble_component(
             const spqr_partition_index::split_view::SplitView &,
             const spqr_partition_index::split_view::SplitComponentRecord &,
-            const spqr_partition_index::topology_view::MappedTopologyView &, std::uint64_t,
-            SuperbubbleWorkspace &, RawTopologySink &, DirectedRawSuperbubbleSink *);
+            const SuperbubbleRawProjection &, std::uint64_t, SuperbubbleWorkspace &,
+            RawTopologySink &, DirectedRawSuperbubbleSink *);
         friend SuperbubbleKernelCertificate run_owned_split_superbubble_component(
             const spqr_partition_index::split_view::ValidatedSplitViewData &,
-            const spqr_partition_index::topology_view::MappedTopologyView &, std::uint64_t,
-            SuperbubbleWorkspace &, DirectedRawSuperbubbleSink &);
+            const SuperbubbleRawProjection &, std::uint64_t, SuperbubbleWorkspace &,
+            DirectedRawSuperbubbleSink &);
+        friend SuperbubbleKernelCertificate run_owned_split_superbubble_component(
+            const spqr_partition_index::split_view::ValidatedSplitViewData &,
+            const SuperbubbleRawProjection &, std::uint64_t, SuperbubbleWorkspace &,
+            DirectedRawSuperbubbleSink &, DirectedSpqrCandidateProbeSink &);
+        friend SuperbubbleKernelCertificate
+        probe_tree_only_split_spqr_component(const spqr_partition_index::split_view::SplitView &,
+                                             const SuperbubbleRawProjection &, std::uint64_t,
+                                             SuperbubbleWorkspace &, const std::uint8_t *,
+                                             std::uint64_t, DirectedSpqrCandidateProbeSink &);
+        friend SuperbubbleKernelCertificate run_tree_only_split_superbubble_component(
+            const spqr_partition_index::split_view::SplitView &, const SuperbubbleRawProjection &,
+            std::uint64_t, SuperbubbleWorkspace &, DirectedRawSuperbubbleSink &, std::uint32_t);
         friend class OwnedSplitSuperbubbleComponentStream;
     };
 
@@ -602,9 +910,8 @@ namespace haplobubble::spqr_topology
       public:
         OwnedSplitSuperbubbleComponentStream(
             const spqr_partition_index::split_view::SplitGraphData &graph,
-            const spqr_partition_index::topology_view::MappedTopologyView &raw_projection,
-            std::uint64_t component_id, SuperbubbleWorkspace &workspace,
-            DirectedRawSuperbubbleSink &directed_sink);
+            const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
+            SuperbubbleWorkspace &workspace, DirectedRawSuperbubbleSink &directed_sink);
         ~OwnedSplitSuperbubbleComponentStream();
 
         OwnedSplitSuperbubbleComponentStream(const OwnedSplitSuperbubbleComponentStream &) = delete;
@@ -627,15 +934,36 @@ namespace haplobubble::spqr_topology
     SuperbubbleKernelCertificate run_split_superbubble_component(
         const spqr_partition_index::split_view::SplitView &split,
         const spqr_partition_index::split_view::SplitComponentRecord &component,
-        const spqr_partition_index::topology_view::MappedTopologyView &raw_projection,
-        std::uint64_t component_id, SuperbubbleWorkspace &workspace, RawTopologySink &sink,
+        const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
+        SuperbubbleWorkspace &workspace, RawTopologySink &sink,
         DirectedRawSuperbubbleSink *directed_sink = nullptr);
 
     // Same search for a component the caller already holds in memory. Only directed events are used
     SuperbubbleKernelCertificate run_owned_split_superbubble_component(
         const spqr_partition_index::split_view::ValidatedSplitViewData &split,
-        const spqr_partition_index::topology_view::MappedTopologyView &raw_projection,
-        std::uint64_t component_id, SuperbubbleWorkspace &workspace,
-        DirectedRawSuperbubbleSink &directed_sink);
+        const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
+        SuperbubbleWorkspace &workspace, DirectedRawSuperbubbleSink &directed_sink);
+
+    // Debug version that also tests every SPQR edge and P node candidate. Not used in normal runs
+    SuperbubbleKernelCertificate run_owned_split_superbubble_component(
+        const spqr_partition_index::split_view::ValidatedSplitViewData &split,
+        const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
+        SuperbubbleWorkspace &workspace, DirectedRawSuperbubbleSink &directed_sink,
+        DirectedSpqrCandidateProbeSink &probe_sink);
+
+    // Same kernel for tree only indices, with degrees from the block arcs and no rebuild.
+    // threads > 1 may split a big tree into subtrees, but output order stays the same
+    SuperbubbleKernelCertificate run_tree_only_split_superbubble_component(
+        const spqr_partition_index::split_view::SplitView &split,
+        const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
+        SuperbubbleWorkspace &workspace, DirectedRawSuperbubbleSink &directed_sink,
+        std::uint32_t threads = 1u);
+
+    // Test only. Rebuilds global degrees from the blocks, runs only the SPQR step
+    SuperbubbleKernelCertificate probe_tree_only_split_spqr_component(
+        const spqr_partition_index::split_view::SplitView &split,
+        const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
+        SuperbubbleWorkspace &workspace, const std::uint8_t *probe_split_vertex_mask,
+        std::uint64_t probe_split_vertex_count, DirectedSpqrCandidateProbeSink &probe_sink);
 
 }
