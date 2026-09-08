@@ -45,7 +45,7 @@ namespace haplobubble
 
     struct PartitionStrictStreamCertificate
     {
-        std::uint32_t reload_version = 3;
+        std::uint32_t reload_version = 4;
         CompactSelection selection = CompactSelection::All;
         bool all_topology_route = false;
         std::uint32_t requested_workers = 0;
@@ -59,11 +59,12 @@ namespace haplobubble
         spqr_topology::AllTopologyCertificate all_topology{};
     };
 
+    // Checks the run summary, in production and in tests. A summary built from cached answers is not accepted
     void validate_partition_strict_stream_certificate(
         const PartitionStrictStreamCertificate &certificate);
 
-    // Finds the 2 separation pairs in every part of the index. For all, it also adds
-    // the ultrabubbles and superbubbles. The rows stay valid after the file is unmapped
+    // Builds all rows in memory. isobubbles and allobubbles only use the 2 separation pairs
+    // The returned rows do not point into the mapped file
     PartitionAllRows
     classify_mapped_partition_strict(const spqr_partition_index::MappedPartitionViews &mapped,
                                      CompactSelection selection);
@@ -72,7 +73,8 @@ namespace haplobubble
     PartitionAllRows reload_partition_strict_rows(const std::string &outer_v4_path,
                                                   CompactSelection selection);
 
-    // opens the index once and writes the whole TSV, or nothing on error
+    // Main entry. Opens the index once and writes one TSV atomically.
+    // Computes all bubbles from the saved trees. No bubble results are read from or saved to disk
     PartitionStrictStreamCertificate
     reload_partition_strict_to_tsv(const std::string &outer_v4_path, const std::string &output_path,
                                    CompactSelection selection, bool include_trivial,
