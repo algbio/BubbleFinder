@@ -218,12 +218,36 @@ namespace haplobubble::spqr_topology
         return result;
     }
 
+    // Gets signed snarl results when snarls run alone. Never saved. Each worker has its own one
+    class SignedRawSnarlSink
+    {
+      public:
+        virtual ~SignedRawSnarlSink() = default;
+        // Only for the standalone pair format. It must not change the unsigned masks of the `all` output
+        virtual bool legacy_loop_triviality() const noexcept { return false; }
+        virtual void push_snarl(std::uint64_t first, std::uint8_t first_sign, std::uint64_t second,
+                                std::uint8_t second_sign, bool nontrivial,
+                                std::uint32_t first_local,
+                                std::uint32_t second_local) = 0; // 0=plus, 1=minus
+    };
+
     class RawTopologySink
     {
       public:
         virtual ~RawTopologySink() = default;
         virtual void push_pair(const RawTopologyPair &pair) = 0;
         virtual void push_clique(const RawTopologyCliqueView &clique) = 0;
+        virtual SignedRawSnarlSink *signed_snarl_sink() noexcept { return nullptr; }
+        // Off by default. Sinks get every event. Only a collector that opts in gets fewer
+        virtual bool accepts_known_p() const noexcept { return false; }
+        virtual void push_known_p_pair(std::uint32_t, const RawTopologyPair &pair)
+        {
+            push_pair(pair);
+        }
+        virtual void push_known_p_clique(std::uint32_t, const RawTopologyCliqueView &clique)
+        {
+            push_clique(clique);
+        }
     };
 
     class CountingRawTopologySink final : public RawTopologySink
@@ -232,6 +256,35 @@ namespace haplobubble::spqr_topology
         explicit CountingRawTopologySink(RawTopologySink &downstream) noexcept
             : downstream_(downstream)
         {
+        }
+
+        SignedRawSnarlSink *signed_snarl_sink() noexcept override
+        {
+            return downstream_.signed_snarl_sink();
+        }
+
+        bool accepts_known_p() const noexcept override { return downstream_.accepts_known_p(); }
+        void push_known_p_pair(std::uint32_t owner, const RawTopologyPair &pair) override
+        {
+            require_valid(pair);
+            if (pair_factors_ == std::numeric_limits<std::uint64_t>::max())
+                throw std::overflow_error("known P logical pair count overflow");
+            downstream_.push_known_p_pair(owner, pair);
+            ++pair_factors_;
+        }
+        void push_known_p_clique(std::uint32_t owner, const RawTopologyCliqueView &clique) override
+        {
+            require_valid(clique);
+            if (clique_factors_ == std::numeric_limits<std::uint64_t>::max() ||
+                clique_endpoints_ >
+                    std::numeric_limits<std::uint64_t>::max() - clique.endpoint_count ||
+                clique_exceptions_ >
+                    std::numeric_limits<std::uint64_t>::max() - clique.exception_count)
+                throw std::overflow_error("known P logical clique count overflow");
+            downstream_.push_known_p_clique(owner, clique);
+            ++clique_factors_;
+            clique_endpoints_ += clique.endpoint_count;
+            clique_exceptions_ += clique.exception_count;
         }
 
         void push_pair(const RawTopologyPair &pair) override

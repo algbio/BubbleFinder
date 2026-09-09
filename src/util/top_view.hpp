@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -566,8 +567,29 @@ namespace spqr_partition_index::top_view::writer
 
 }
 
+// Runs queries on saved SPQR trees and writes the bubbles from memory
+namespace spqr_partition_index
+{
+    namespace haplotype_postings
+    {
+        class PreparedProfileView;
+    }
+    namespace top_view
+    {
+        struct TopViewData;
+    }
+}
+
 namespace haplobubble
 {
+
+    struct PartitionTopViewStreamResult;
+
+    // Queries the saved trees. Bubble factors are kept only during this call
+    PartitionTopViewStreamResult compute_partition_spqr_to_tsv(const std::string &,
+                                                               const std::string &,
+                                                               CompactSelection, bool,
+                                                               std::uint32_t);
 
     struct PartitionTopViewMergeCertificate
     {
@@ -600,15 +622,40 @@ namespace haplobubble
         PartitionTopViewMergeCertificate merge{};
     };
 
-    // Maps the index file once. Every part of the index must have its saved bubble table,
-    // and there is no fallback
+    // Only for debugging, so use compute_partition_spqr_to_tsv instead
     PartitionTopViewStreamResult reload_partition_top_view_to_tsv(const std::string &outer_v4_path,
                                                                   const std::string &output_path,
                                                                   CompactSelection selection,
                                                                   bool include_trivial);
 
+    // Writes the TSV straight from in memory data. All inputs must outlive the call
+    PartitionTopViewStreamResult stream_prepared_top_view_to_tsv(
+        const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
+        const gfa_wide::Graph &names,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        const std::string &output_path, CompactSelection selection, bool include_trivial);
+
     void validate_partition_top_view_merge_certificate(
         const PartitionTopViewMergeCertificate &certificate,
         const PartitionAllStreamCertificate &writer);
+
+    std::optional<std::uint64_t> compute_gfa_superbubbles_to_tsv(const std::string &path,
+                                                                 std::uint32_t threads,
+                                                                 const std::string &output_path);
+
+    std::optional<std::uint64_t> compute_gfa_ultrabubbles_to_tsv(const std::string &path,
+                                                                 std::uint32_t threads,
+                                                                 const std::string &output_path,
+                                                                 bool include_trivial);
+    std::optional<std::uint64_t> try_reload_spqr_superbubbles(const std::string &path,
+                                                              const std::string &output_path,
+                                                              std::uint32_t threads = 1u);
+    std::optional<std::uint64_t> try_reload_spqr_snarls(const std::string &path,
+                                                        const std::string &output_path,
+                                                        bool include_trivial,
+                                                        std::uint32_t threads);
+    std::uint64_t reload_spqr_ultrabubbles_to_tsv(const std::string &path,
+                                                  const std::string &output_path,
+                                                  bool include_trivial, std::uint32_t threads = 1u);
 
 }

@@ -3,11 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -616,7 +621,8 @@ namespace haplobubble
         constexpr std::uint8_t writer_allowed_topology_mask = static_cast<std::uint8_t>(
             TopologySnarl | TopologyTwoSep | TopologySuperbubble | TopologyUltrabubble);
         constexpr std::size_t output_buffer_size = 4u * 1024u * 1024u;
-        constexpr char tsv_header[] = "left\tright\ttopology_class\thaplotype_class\n";
+        constexpr char tsv_header[] =
+            "factor_type\tleft\tright\ttopology_class\thaplotype_class\trepresented_pairs\n";
 
         [[noreturn]] void writer_fail(const std::string &detail)
         {
@@ -678,6 +684,35 @@ namespace haplobubble
                 return "unknown";
             }
             writer_fail("row strength");
+        }
+
+        const char *factor_kind_name(PartitionAllFactorKind kind)
+        {
+            switch (kind)
+            {
+            case PartitionAllFactorKind::Clique:
+                return "clique";
+            case PartitionAllFactorKind::Bipartite:
+                return "bipartite";
+            case PartitionAllFactorKind::CliqueExcept:
+                return "clique_except";
+            case PartitionAllFactorKind::BipartiteExcept:
+                return "bipartite_except";
+            case PartitionAllFactorKind::Exception:
+                return "exception";
+            case PartitionAllFactorKind::Exclude:
+                return "exclude";
+            }
+            writer_fail("factor kind");
+        }
+
+        void add_count(std::uint64_t &value, std::uint64_t amount, const char *counter)
+        {
+            if (amount > std::numeric_limits<std::uint64_t>::max() - value)
+            {
+                writer_fail(std::string(counter) + " counter overflow");
+            }
+            value += amount;
         }
 
         void increment(std::uint64_t &value, const char *counter)
@@ -885,24 +920,6 @@ namespace haplobubble
             }
         }
 
-        void add_rendered_strength(PartitionAllStreamCertificate &certificate,
-                                   StrengthClass strength)
-        {
-            increment(certificate.rendered_pairs, "rendered pair");
-            switch (strength)
-            {
-            case StrengthClass::Iso:
-                increment(certificate.rendered_iso_pairs, "rendered isobubble pair");
-                break;
-            case StrengthClass::Allo:
-                increment(certificate.rendered_allo_pairs, "rendered allobubble pair");
-                break;
-            case StrengthClass::Unknown:
-                increment(certificate.rendered_unknown_pairs, "rendered unknown pair");
-                break;
-            }
-        }
-
     }
 
     struct PartitionAllOrientedRowMerger::Impl
@@ -1036,9 +1053,11 @@ namespace haplobubble
     {
         Impl(std::uint64_t canonical_names_in, const PartitionAllNameAppender &append_name_in,
              bool include_trivial_in, const std::vector<PartitionAllStreamSinkSpec> &sink_specs_in,
-             const std::vector<std::FILE *> &outputs_in)
+             const std::vector<std::FILE *> &outputs_in,
+             std::vector<std::string> *batch_outputs_in = nullptr)
             : canonical_names(canonical_names_in), append_name(append_name_in),
-              include_trivial(include_trivial_in), sink_specs(sink_specs_in), outputs(outputs_in)
+              include_trivial(include_trivial_in), sink_specs(sink_specs_in), outputs(outputs_in),
+              batch_outputs(batch_outputs_in)
         {
             certificate.include_trivial = include_trivial;
             certificate.canonical_names = canonical_names;
@@ -1048,6 +1067,288 @@ namespace haplobubble
                 certificate.sinks.push_back({sink.selection, 0u});
             }
             row_buffer.reserve(256u);
+        }
+
+        bool any_sink_keeps(StrengthClass strength) const
+        {
+            for (const auto &sink : sink_specs)
+            {
+                if (selection_keeps(sink.selection, strength))
+                    return true;
+            }
+            return false;
+        }
+
+        void append_endpoint(NameId id, bool reverse)
+        {
+            const std::size_t begin = row_buffer.size();
+            append_name(id, row_buffer);
+            if (row_buffer.size() == begin)
+            {
+                writer_fail("empty mapped endpoint name");
+            }
+            row_buffer.push_back(reverse ? '-' : '+');
+        }
+
+        void append_rank(NameId id)
+        {
+            row_buffer.push_back('@');
+            row_buffer += std::to_string(id);
+        }
+
+        void append_endpoint_range(NameId first, NameId last, bool reverse)
+        {
+            append_rank(first);
+            row_buffer.push_back(':');
+            append_endpoint(first, reverse);
+            row_buffer += "..";
+            append_rank(last);
+            row_buffer.push_back(':');
+            append_endpoint(last, reverse);
+        }
+
+        void append_group_separator(bool &first_token)
+        {
+            if (first_token)
+            {
+                first_token = false;
+            }
+            else
+            {
+                row_buffer.push_back(',');
+            }
+        }
+
+        bool append_numeric_endpoint_group(const std::vector<NameId> &ids, bool reverse)
+        {
+            constexpr std::size_t maximum_numeric_sort = 1000000u;
+            if (ids.size() > maximum_numeric_sort)
+                return false;
+            struct NumericEndpoint
+            {
+                std::uint64_t value = 0u;
+                NameId id = 0u;
+            };
+            std::vector<NumericEndpoint> numeric;
+            numeric.reserve(ids.size());
+            std::string rendered;
+            for (NameId id : ids)
+            {
+                rendered.clear();
+                append_name(id, rendered);
+                if (rendered.empty())
+                    return false;
+                if (rendered.size() > 1u && rendered.front() == '0')
+                {
+                    return false;
+                }
+                std::uint64_t value = 0u;
+                const auto parsed =
+                    std::from_chars(rendered.data(), rendered.data() + rendered.size(), value);
+                if (parsed.ec != std::errc{} || parsed.ptr != rendered.data() + rendered.size() ||
+                    std::to_string(value) != rendered)
+                {
+                    return false;
+                }
+                numeric.push_back({value, id});
+            }
+            std::sort(numeric.begin(), numeric.end(),
+                      [](const NumericEndpoint &left, const NumericEndpoint &right)
+                      { return left.value < right.value; });
+            for (std::size_t index = 1u; index != numeric.size(); ++index)
+            {
+                if (numeric[index - 1u].value == numeric[index].value)
+                {
+                    return false;
+                }
+            }
+
+            constexpr std::size_t minimum_progression = 4u;
+            bool first_token = true;
+            auto append_value = [&](std::uint64_t value)
+            {
+                row_buffer += std::to_string(value);
+                row_buffer.push_back(reverse ? '-' : '+');
+            };
+
+            std::size_t index = 0u;
+            while (index != numeric.size())
+            {
+                std::size_t end = index + 1u;
+                std::uint64_t step = 0u;
+                if (index + 1u < numeric.size())
+                {
+                    step = numeric[index + 1u].value - numeric[index].value;
+                    if (step != 0u)
+                    {
+                        end = index + 2u;
+                        while (end != numeric.size() &&
+                               numeric[end].value - numeric[end - 1u].value == step)
+                        {
+                            ++end;
+                        }
+                    }
+                }
+                const std::size_t run = end - index;
+                if (step != 0u && run >= minimum_progression)
+                {
+                    append_group_separator(first_token);
+                    append_value(numeric[index].value);
+                    row_buffer += "..";
+                    append_value(numeric[end - 1u].value);
+                    if (step != 1u)
+                    {
+                        row_buffer.push_back('/');
+                        row_buffer += std::to_string(step);
+                    }
+                    index = end;
+                }
+                else
+                {
+                    append_group_separator(first_token);
+                    append_value(numeric[index].value);
+                    ++index;
+                }
+            }
+            return true;
+        }
+
+        void append_endpoint_group_explicit(const std::vector<NameId> &ids, bool reverse)
+        {
+            constexpr std::size_t minimum_range = 4u;
+            if (ids.size() >= minimum_range && append_numeric_endpoint_group(ids, reverse))
+            {
+                return;
+            }
+            bool first_token = true;
+            std::size_t index = 0u;
+            while (index != ids.size())
+            {
+                std::size_t end = index + 1u;
+                while (end != ids.size() && ids[end] == ids[end - 1u] + 1u)
+                {
+                    ++end;
+                }
+                const std::size_t run = end - index;
+                if (run >= minimum_range)
+                {
+                    append_group_separator(first_token);
+                    append_endpoint_range(ids[index], ids[end - 1u], reverse);
+                }
+                else
+                {
+                    for (std::size_t offset = index; offset != end; ++offset)
+                    {
+                        append_group_separator(first_token);
+                        append_endpoint(ids[offset], reverse);
+                    }
+                }
+                index = end;
+            }
+        }
+
+        void append_all_except_group(const std::vector<NameId> &ids, bool reverse)
+        {
+            std::vector<NameId> excluded;
+            const std::uint64_t total = canonical_names;
+            if (total > static_cast<std::uint64_t>(std::numeric_limits<NameId>::max()) + 1u)
+            {
+                writer_fail("canonical namespace exceeds endpoint id width");
+            }
+            excluded.reserve(static_cast<std::size_t>(total - ids.size()));
+            std::size_t present = 0u;
+            for (std::uint64_t value = 0u; value != total; ++value)
+            {
+                const NameId id = static_cast<NameId>(value);
+                if (present != ids.size() && ids[present] == id)
+                {
+                    ++present;
+                }
+                else
+                {
+                    excluded.push_back(id);
+                }
+            }
+            if (present != ids.size())
+                writer_fail("unsorted endpoint group for complement");
+            row_buffer += reverse ? "all-" : "all+";
+            if (!excluded.empty())
+            {
+                row_buffer += "_except(";
+                append_endpoint_group_explicit(excluded, reverse);
+                row_buffer.push_back(')');
+            }
+        }
+
+        void append_endpoint_group(const std::vector<NameId> &ids, bool reverse = false)
+        {
+            if (ids.empty())
+                return;
+            append_endpoint_group_explicit(ids, reverse);
+        }
+
+        void add_strength_counts(StrengthClass strength, std::uint64_t amount)
+        {
+            add_count(certificate.input_pairs, amount, "input pair");
+            switch (strength)
+            {
+            case StrengthClass::Iso:
+                add_count(certificate.iso_pairs, amount, "isobubble pair");
+                break;
+            case StrengthClass::Allo:
+                add_count(certificate.allo_pairs, amount, "allobubble pair");
+                break;
+            case StrengthClass::Unknown:
+                add_count(certificate.unknown_pairs, amount, "unknown pair");
+                break;
+            }
+        }
+
+        void add_rendered_strength_counts(StrengthClass strength, std::uint64_t amount)
+        {
+            add_count(certificate.rendered_pairs, amount, "rendered pair");
+            switch (strength)
+            {
+            case StrengthClass::Iso:
+                add_count(certificate.rendered_iso_pairs, amount, "rendered isobubble pair");
+                break;
+            case StrengthClass::Allo:
+                add_count(certificate.rendered_allo_pairs, amount, "rendered allobubble pair");
+                break;
+            case StrengthClass::Unknown:
+                add_count(certificate.rendered_unknown_pairs, amount, "rendered unknown pair");
+                break;
+            }
+        }
+
+        static bool sorted_unique_names(const std::vector<NameId> &ids)
+        {
+            for (std::size_t index = 1u; index < ids.size(); ++index)
+            {
+                if (ids[index - 1u] >= ids[index])
+                    return false;
+            }
+            return true;
+        }
+
+        static std::uint64_t choose_two_checked(std::uint64_t n)
+        {
+            if (n < 2u)
+                return 0u;
+            if (n > std::numeric_limits<std::uint64_t>::max() / (n - 1u))
+            {
+                writer_fail("clique represented pair count overflow");
+            }
+            return (n * (n - 1u)) / 2u;
+        }
+
+        static std::uint64_t multiply_checked(std::uint64_t left, std::uint64_t right)
+        {
+            if (left != 0u && right > std::numeric_limits<std::uint64_t>::max() / left)
+            {
+                writer_fail("bipartite represented pair count overflow");
+            }
+            return left * right;
         }
 
         void push(const PartitionAllRow &row)
@@ -1076,50 +1377,31 @@ namespace haplobubble
             }
 
             const char *rendered_strength = strength_name(row.strength);
-            increment(certificate.input_pairs, "input pair");
-            switch (row.strength)
-            {
-            case StrengthClass::Iso:
-                increment(certificate.iso_pairs, "isobubble pair");
-                break;
-            case StrengthClass::Allo:
-                increment(certificate.allo_pairs, "allobubble pair");
-                break;
-            case StrengthClass::Unknown:
-                increment(certificate.unknown_pairs, "unknown pair");
-                break;
-            }
+            add_strength_counts(row.strength, 1u);
 
             const std::uint8_t topology =
                 include_trivial ? row.topology_mask : row.nontrivial_topology_mask;
             const bool render = topology != 0u;
             if (render)
             {
-                add_rendered_strength(certificate, row.strength);
+                add_rendered_strength_counts(row.strength, 1u);
             }
 
-            if (render)
+            // Check and count every row, but only format the rows that some output keeps
+            if (render && any_sink_keeps(row.strength))
             {
                 row_buffer.clear();
-                const std::size_t first_begin = row_buffer.size();
-                append_name(row.first, row_buffer);
-                if (row_buffer.size() == first_begin)
-                {
-                    writer_fail("empty mapped first endpoint name");
-                }
-                row_buffer.push_back(row.first_reverse ? '-' : '+');
-                row_buffer.push_back('\t');
-                const std::size_t second_begin = row_buffer.size();
-                append_name(row.second, row_buffer);
-                if (row_buffer.size() == second_begin)
-                {
-                    writer_fail("empty mapped second endpoint name");
-                }
-                row_buffer.push_back(row.second_reverse ? '-' : '+');
-                row_buffer.push_back('\t');
+                row_buffer += "pair";
+                row_buffer.push_back('	');
+                append_endpoint(row.first, row.first_reverse);
+                row_buffer.push_back('	');
+                append_endpoint(row.second, row.second_reverse);
+                row_buffer.push_back('	');
                 append_topology(row_buffer, topology);
                 row_buffer.push_back('\t');
                 row_buffer += rendered_strength;
+                row_buffer.push_back('\t');
+                row_buffer += "1";
                 row_buffer.push_back('\n');
 
                 for (std::size_t index = 0; index != sink_specs.size(); ++index)
@@ -1128,13 +1410,163 @@ namespace haplobubble
                     {
                         continue;
                     }
-                    write_all(outputs[index], row_buffer.data(), row_buffer.size());
-                    increment(certificate.sinks[index].emitted_pairs, "emitted pair");
+                    if (batch_outputs != nullptr)
+                        batch_outputs->at(index).append(row_buffer);
+                    else
+                        write_all(outputs[index], row_buffer.data(), row_buffer.size());
+                    add_count(certificate.sinks[index].emitted_pairs, 1u, "emitted pair");
                 }
             }
 
+            if (!have_previous)
+                first_key = key;
             previous_key = key;
             have_previous = true;
+        }
+
+        void push_factor(const PartitionAllFactorRow &row)
+        {
+            if (finished)
+                writer_fail("factor push after finalization");
+            constexpr std::size_t reusable_endpoint_limit = 64u;
+            std::vector<NameId> large_left;
+            std::vector<NameId> large_right;
+            auto &left_endpoints =
+                row.left.size() <= reusable_endpoint_limit ? factor_left_scratch : large_left;
+            auto &right_endpoints =
+                row.right.size() <= reusable_endpoint_limit ? factor_right_scratch : large_right;
+            left_endpoints = row.left;
+            right_endpoints = row.right;
+            const bool excluded = row.kind == PartitionAllFactorKind::Exclude;
+            if ((!excluded && row.represented_pairs == 0u) ||
+                (excluded && row.represented_pairs != 0u) ||
+                (!excluded && row.topology_mask == 0u) || (excluded && row.topology_mask != 0u) ||
+                (row.topology_mask & static_cast<std::uint8_t>(~writer_allowed_topology_mask)) !=
+                    0u ||
+                (row.nontrivial_topology_mask &
+                 static_cast<std::uint8_t>(~writer_allowed_topology_mask)) != 0u ||
+                (row.nontrivial_topology_mask & static_cast<std::uint8_t>(~row.topology_mask)) !=
+                    0u ||
+                !sorted_unique_names(left_endpoints) || !sorted_unique_names(right_endpoints))
+            {
+                writer_fail("factor row");
+            }
+            for (NameId id : left_endpoints)
+            {
+                if (id >= canonical_names)
+                    writer_fail("factor left endpoint");
+            }
+            for (NameId id : right_endpoints)
+            {
+                if (id >= canonical_names)
+                    writer_fail("factor right endpoint");
+            }
+            if (row.kind == PartitionAllFactorKind::Clique ||
+                row.kind == PartitionAllFactorKind::CliqueExcept)
+            {
+                const std::uint64_t maximum = choose_two_checked(left_endpoints.size());
+                if (!right_endpoints.empty() || left_endpoints.size() < 2u ||
+                    (row.kind == PartitionAllFactorKind::Clique &&
+                     row.represented_pairs != maximum) ||
+                    (row.kind == PartitionAllFactorKind::CliqueExcept &&
+                     (row.represented_pairs == 0u || row.represented_pairs > maximum)))
+                {
+                    writer_fail("clique factor row shape");
+                }
+            }
+            else if (row.kind == PartitionAllFactorKind::Bipartite ||
+                     row.kind == PartitionAllFactorKind::BipartiteExcept)
+            {
+                const std::uint64_t maximum =
+                    multiply_checked(left_endpoints.size(), right_endpoints.size());
+                if (left_endpoints.empty() || right_endpoints.empty() ||
+                    (row.kind == PartitionAllFactorKind::Bipartite &&
+                     row.represented_pairs != maximum) ||
+                    (row.kind == PartitionAllFactorKind::BipartiteExcept &&
+                     (row.represented_pairs == 0u || row.represented_pairs > maximum)))
+                {
+                    writer_fail("bipartite factor row shape");
+                }
+                if (row.left_reverse == row.right_reverse)
+                {
+                    std::size_t left = 0u;
+                    std::size_t right = 0u;
+                    while (left != left_endpoints.size() && right != right_endpoints.size())
+                    {
+                        if (left_endpoints[left] == right_endpoints[right])
+                        {
+                            writer_fail("overlapping bipartite endpoint groups");
+                        }
+                        if (left_endpoints[left] < right_endpoints[right])
+                            ++left;
+                        else
+                            ++right;
+                    }
+                }
+            }
+            else if (row.kind == PartitionAllFactorKind::Exception ||
+                     row.kind == PartitionAllFactorKind::Exclude)
+            {
+                if (left_endpoints.size() != 1u || right_endpoints.size() != 1u ||
+                    (left_endpoints.front() == right_endpoints.front() &&
+                     row.left_reverse == row.right_reverse) ||
+                    (row.kind == PartitionAllFactorKind::Exception &&
+                     row.represented_pairs != 1u) ||
+                    (row.kind == PartitionAllFactorKind::Exclude && row.represented_pairs != 0u))
+                {
+                    writer_fail("exception factor row shape");
+                }
+            }
+            else
+            {
+                writer_fail("factor kind");
+            }
+
+            const char *rendered_strength = strength_name(row.strength);
+            if (!excluded)
+            {
+                add_strength_counts(row.strength, row.represented_pairs);
+            }
+            const std::uint8_t topology =
+                include_trivial ? row.topology_mask : row.nontrivial_topology_mask;
+            const bool render = !excluded && topology != 0u;
+            if (render)
+            {
+                add_rendered_strength_counts(row.strength, row.represented_pairs);
+            }
+            if (render && any_sink_keeps(row.strength))
+            {
+                row_buffer.clear();
+                row_buffer += factor_kind_name(row.kind);
+                row_buffer.push_back('\t');
+                append_endpoint_group(left_endpoints, row.left_reverse);
+                row_buffer.push_back('\t');
+                append_endpoint_group(right_endpoints, row.right_reverse);
+                row_buffer.push_back('\t');
+                if (excluded)
+                    row_buffer += "excluded";
+                else
+                    append_topology(row_buffer, topology);
+                row_buffer.push_back('\t');
+                row_buffer += rendered_strength;
+                row_buffer.push_back('\t');
+                row_buffer += std::to_string(row.represented_pairs);
+                row_buffer.push_back('\n');
+
+                for (std::size_t index = 0u; index != sink_specs.size(); ++index)
+                {
+                    if (!excluded && !selection_keeps(sink_specs[index].selection, row.strength))
+                    {
+                        continue;
+                    }
+                    if (batch_outputs != nullptr)
+                        (*batch_outputs)[index].append(row_buffer);
+                    else
+                        write_all(outputs[index], row_buffer.data(), row_buffer.size());
+                    add_count(certificate.sinks[index].emitted_pairs, row.represented_pairs,
+                              "emitted pair");
+                }
+            }
         }
 
         void finish()
@@ -1165,7 +1597,8 @@ namespace haplobubble
                 {
                     writer_fail("sink emitted counter");
                 }
-                if (std::fflush(outputs[index]) != 0 || std::ferror(outputs[index]) != 0)
+                if (batch_outputs == nullptr &&
+                    (std::fflush(outputs[index]) != 0 || std::ferror(outputs[index]) != 0))
                 {
                     writer_fail("failed while finalizing TSV output");
                 }
@@ -1178,9 +1611,14 @@ namespace haplobubble
         bool include_trivial = false;
         const std::vector<PartitionAllStreamSinkSpec> &sink_specs;
         const std::vector<std::FILE *> &outputs;
+        std::vector<std::string> *batch_outputs = nullptr;
         PartitionAllStreamCertificate certificate;
         std::string row_buffer;
+        std::vector<NameId> factor_left_scratch;
+        std::vector<NameId> factor_right_scratch;
         PartitionAllOrientedKey previous_key{};
+        PartitionAllOrientedKey first_key{};
+        bool allow_batch_pairs = false;
         bool have_previous = false;
         bool finished = false;
     };
@@ -1196,7 +1634,180 @@ namespace haplobubble
         {
             writer_fail("detached stream writer");
         }
+        if (implementation_->batch_outputs != nullptr && !implementation_->allow_batch_pairs)
+            writer_fail("ordered pair row in independent factor batch");
         implementation_->push(row);
+    }
+
+    void PartitionAllStreamWriter::push_factor(const PartitionAllFactorRow &row)
+    {
+        if (implementation_ == nullptr)
+        {
+            writer_fail("detached stream writer");
+        }
+        implementation_->push_factor(row);
+    }
+
+    void PartitionAllStreamWriter::factor_batches(
+        std::uint64_t count, std::uint32_t workers,
+        const std::function<void(std::uint64_t, PartitionAllStreamWriter &)> &producer)
+    {
+        run_batches(count, workers, producer, false);
+    }
+
+    void PartitionAllStreamWriter::ordered_row_batches(
+        std::uint64_t count, std::uint32_t workers,
+        const std::function<void(std::uint64_t, PartitionAllStreamWriter &)> &producer)
+    {
+        run_batches(count, workers, producer, true);
+    }
+
+    void PartitionAllStreamWriter::run_batches(
+        std::uint64_t count, std::uint32_t workers,
+        const std::function<void(std::uint64_t, PartitionAllStreamWriter &)> &producer,
+        bool ordered_pairs)
+    {
+        if (!implementation_ || implementation_->finished || !producer || workers == 0u ||
+            implementation_->batch_outputs != nullptr)
+            writer_fail("factor batch binding");
+        if (count == 0u)
+            return;
+        if (workers == 1u || count == 1u)
+        {
+            for (std::uint64_t i = 0; i < count; ++i)
+                producer(i, *this);
+            return;
+        }
+        auto &target = *implementation_;
+        const auto producers =
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(workers - 1u, count));
+        struct Product
+        {
+            std::vector<std::string> bytes;
+            PartitionAllStreamCertificate certificate;
+            PartitionAllOrientedKey first{}, last{};
+            bool has_pairs = false;
+            bool ready = false;
+        };
+        std::vector<Product> ring(producers * 2u);
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::uint64_t next = 0u, consumed = 0u;
+        bool stop = false;
+        std::exception_ptr error;
+        const auto work = [&]
+        {
+            try
+            {
+                while (true)
+                {
+                    std::uint64_t ordinal;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        changed.wait(
+                            lock,
+                            [&] { return stop || next == count || next - consumed < ring.size(); });
+                        if (stop || next == count)
+                            return;
+                        ordinal = next++;
+                    }
+                    Product product;
+                    product.bytes.resize(target.sink_specs.size());
+                    Impl local(target.canonical_names, target.append_name, target.include_trivial,
+                               target.sink_specs, target.outputs, &product.bytes);
+                    local.allow_batch_pairs = ordered_pairs;
+                    PartitionAllStreamWriter writer(&local);
+                    producer(ordinal, writer);
+                    local.finish();
+                    product.certificate = std::move(local.certificate);
+                    product.has_pairs = local.have_previous;
+                    product.first = local.first_key;
+                    product.last = local.previous_key;
+                    product.ready = true;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        ring[ordinal % ring.size()] = std::move(product);
+                    }
+                    changed.notify_all();
+                }
+            }
+            catch (...)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!error)
+                    error = std::current_exception();
+                stop = true;
+                changed.notify_all();
+            }
+        };
+        std::vector<std::thread> pool;
+        try
+        {
+            for (unsigned i = 0; i < producers; ++i)
+                pool.emplace_back(work);
+            for (std::uint64_t ordinal = 0; ordinal < count; ++ordinal)
+            {
+                Product product;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    changed.wait(lock, [&] { return stop || ring[ordinal % ring.size()].ready; });
+                    if (stop)
+                        break;
+                    auto &slot = ring[ordinal % ring.size()];
+                    product = std::move(slot);
+                    slot.ready = false;
+                    consumed = ordinal + 1u;
+                }
+                changed.notify_all();
+                const auto &c = product.certificate;
+                if (product.has_pairs)
+                {
+                    if (!ordered_pairs ||
+                        (target.have_previous && !(target.previous_key < product.first)))
+                        writer_fail("ordered pair key across batch boundary");
+                    if (!target.have_previous)
+                        target.first_key = product.first;
+                    target.previous_key = product.last;
+                    target.have_previous = true;
+                }
+                if (c.canonical_names != target.canonical_names ||
+                    c.include_trivial != target.include_trivial ||
+                    c.sinks.size() != target.sink_specs.size())
+                    writer_fail("factor batch certificate binding");
+                for (auto field : {&PartitionAllStreamCertificate::input_pairs,
+                                   &PartitionAllStreamCertificate::iso_pairs,
+                                   &PartitionAllStreamCertificate::allo_pairs,
+                                   &PartitionAllStreamCertificate::unknown_pairs,
+                                   &PartitionAllStreamCertificate::rendered_pairs,
+                                   &PartitionAllStreamCertificate::rendered_iso_pairs,
+                                   &PartitionAllStreamCertificate::rendered_allo_pairs,
+                                   &PartitionAllStreamCertificate::rendered_unknown_pairs})
+                    add_count(target.certificate.*field, c.*field, "factor batch");
+                for (std::size_t i = 0; i < c.sinks.size(); ++i)
+                {
+                    if (c.sinks[i].selection != target.sink_specs[i].selection)
+                        writer_fail("factor batch selection");
+                    write_all(target.outputs[i], product.bytes[i].data(), product.bytes[i].size());
+                    add_count(target.certificate.sinks[i].emitted_pairs, c.sinks[i].emitted_pairs,
+                              "factor batch sink");
+                }
+            }
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+            }
+            changed.notify_all();
+            for (auto &thread : pool)
+                thread.join();
+            throw;
+        }
+        for (auto &thread : pool)
+            thread.join();
+        if (error)
+            std::rethrow_exception(error);
     }
 
     PartitionAllStreamCertificate write_partition_all_streams_atomic_mapped(
