@@ -40,6 +40,7 @@
 #include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
 #include "util/mem_time.hpp"
+#include "sp_compress.h"
 #include "io/gfa_parser.hpp"
 #include "io/partitioned_input.hpp"
 
@@ -2124,6 +2125,25 @@ namespace bfcore::native_metrics
         State state;
         std::mutex state_mutex;
 
+        struct QueryBlocks
+        {
+            bool requested = false;
+            bool graph_ready = false;
+            bool solve_finished = false;
+            std::string mode;
+            std::uint64_t graph_vertices = 0, graph_edges = 0;
+            std::uint64_t backend_started = 0, backend_finished = 0, backend_ns = 0;
+            std::uint64_t compression_ns = 0, spqr_ns = 0;
+            std::uint64_t compression_calls = 0, spqr_phases = 0, spqr_kernel_calls = 0;
+            std::uint64_t blocks = 0, off_blocks = 0, on_blocks = 0;
+            std::uint64_t pre_vertices = 0, pre_edges = 0, post_vertices = 0, post_edges = 0;
+            std::uint64_t largest_pre_vertices = 0, largest_pre_edges = 0;
+            std::uint64_t largest_post_vertices = 0, largest_post_edges = 0;
+            std::uint64_t macros = 0, series = 0, parallel = 0;
+        };
+        QueryBlocks query_blocks;
+        std::atomic<bool> query_blocks_enabled{false};
+
         void add(std::uint64_t &target, std::uint64_t value, const char *label)
         {
             if (value > std::numeric_limits<std::uint64_t>::max() - target)
@@ -2293,12 +2313,194 @@ namespace bfcore::native_metrics
                                                         : metrics.largest_block_edges);
         }
 
+        // Caller holds state_mutex. Counts are per block, not per graph
+        void append_query_block(const BlockMetrics &metrics, std::uint64_t nodes,
+                                std::uint64_t edges, std::uint64_t macros, std::uint64_t series,
+                                std::uint64_t parallel, bool compressed)
+        {
+            if (!query_blocks_enabled.load(std::memory_order_relaxed))
+                return;
+            auto &q = query_blocks;
+            if (q.solve_finished || compressed != (q.mode == "on"))
+                throw std::logic_error("stats compression: block mode/lifecycle mismatch");
+            if (nodes > metrics.input_nodes || edges > metrics.input_edges)
+                throw std::logic_error("stats compression: core exceeds its input block");
+            add(q.blocks, 1, "query blocks");
+            add(compressed ? q.on_blocks : q.off_blocks, 1, "query mode blocks");
+            add(q.pre_vertices, metrics.input_nodes, "query pre vertices");
+            add(q.pre_edges, metrics.input_edges, "query pre edges");
+            add(q.post_vertices, nodes, "query post vertices");
+            add(q.post_edges, edges, "query post edges");
+            q.largest_pre_vertices = std::max(q.largest_pre_vertices, metrics.input_nodes);
+            q.largest_pre_edges = std::max(q.largest_pre_edges, metrics.input_edges);
+            q.largest_post_vertices = std::max(q.largest_post_vertices, nodes);
+            q.largest_post_edges = std::max(q.largest_post_edges, edges);
+            add(q.macros, macros, "query macro count");
+            add(q.series, series, "query series reductions");
+            add(q.parallel, parallel, "query parallel reductions");
+        }
+
     }
 
     bool requested() noexcept
     {
         const char *value = std::getenv("BUBBLEFINDER_METRICS_NATIVE_SIDECAR");
         return value != nullptr && value[0] != '\0';
+    }
+
+    void prepare_query_blocks(std::string_view mode)
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        if (query_blocks.requested || (mode != "on" && mode != "off"))
+            throw std::logic_error("stats compression: invalid/nested collection");
+        query_blocks = QueryBlocks{};
+        query_blocks.requested = true;
+        query_blocks.mode = std::string(mode);
+    }
+
+    void cancel_query_blocks() noexcept
+    {
+        query_blocks_enabled.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(state_mutex);
+        query_blocks = QueryBlocks{};
+    }
+
+    bool query_blocks_active() noexcept
+    {
+        return query_blocks_enabled.load(std::memory_order_acquire);
+    }
+
+    void query_blocks_graph_ready(std::uint64_t vertices, std::uint64_t edges)
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        if (!query_blocks.requested)
+            return;
+        if (query_blocks.graph_ready)
+            throw std::logic_error("stats compression: duplicate graph preparation");
+        query_blocks.graph_vertices = vertices;
+        query_blocks.graph_edges = edges;
+        query_blocks.graph_ready = true;
+        query_blocks_enabled.store(true, std::memory_order_release);
+    }
+
+    void query_blocks_begin_backend()
+    {
+        if (!query_blocks_active())
+            return;
+        std::lock_guard<std::mutex> lock(state_mutex);
+        add(query_blocks.backend_started, 1, "query backend started");
+        if (sp_compress_observation_begin() == 0)
+            throw std::logic_error("stats compression: nested Rust observation");
+    }
+
+    void query_blocks_finish_backend(std::uint64_t ns)
+    {
+        if (!query_blocks_active())
+            return;
+        SpCompressObservation phases{};
+        if (sp_compress_observation_end(&phases) == 0)
+            throw std::logic_error("stats compression: missing Rust observation");
+        std::lock_guard<std::mutex> lock(state_mutex);
+        const std::uint64_t expected_compression = query_blocks.mode == "on" ? 1 : 0;
+        if (phases.compression_calls != expected_compression || phases.spqr_phases != 1 ||
+            phases.spqr_kernel_calls > 1 ||
+            (query_blocks.mode == "off" && phases.spqr_kernel_calls != 1))
+            throw std::logic_error("stats compression: uncovered backend phase route");
+        add(query_blocks.backend_finished, 1, "query backend finished");
+        add(query_blocks.backend_ns, ns, "query backend elapsed ns");
+        add(query_blocks.compression_ns, phases.compression_ns, "query compression ns");
+        add(query_blocks.spqr_ns, phases.spqr_ns, "query SPQR ns");
+        add(query_blocks.compression_calls, phases.compression_calls, "query compression calls");
+        add(query_blocks.spqr_phases, phases.spqr_phases, "query SPQR phases");
+        add(query_blocks.spqr_kernel_calls, phases.spqr_kernel_calls, "query SPQR kernel calls");
+    }
+
+    QueryBackendProbe::QueryBackendProbe() : active_(query_blocks_active())
+    {
+        if (!active_)
+            return;
+        query_blocks_begin_backend();
+        start_ = Clock::now();
+    }
+
+    QueryBackendProbe::~QueryBackendProbe()
+    {
+        if (active_)
+            sp_compress_observation_end(nullptr);
+    }
+
+    void QueryBackendProbe::finish()
+    {
+        if (!active_)
+            return;
+        const auto ns = elapsed(start_);
+        active_ = false;
+        query_blocks_finish_backend(ns);
+    }
+
+    void query_blocks_solve_finished()
+    {
+        if (!query_blocks_active())
+            return;
+        std::lock_guard<std::mutex> lock(state_mutex);
+        auto &q = query_blocks;
+        if (q.solve_finished || q.backend_started != q.backend_finished ||
+            q.backend_finished != q.blocks)
+            throw std::logic_error("stats compression: incomplete block collection");
+        q.solve_finished = true;
+    }
+
+    std::string query_blocks_json()
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        const auto &q = query_blocks;
+        if (!q.requested)
+            return "null";
+        if (!q.graph_ready || !q.solve_finished)
+            return "{\"schema\":\"bubblefinder-query-compression/2\",\"available\":false,"
+                   "\"reason\":\"route_not_instrumented_native_narrow_graph_required\"}";
+        std::ostringstream out;
+        out << std::setprecision(17)
+            << "{\"schema\":\"bubblefinder-query-compression/2\",\"available\":true"
+            << ",\"mode\":" << quote(q.mode) << ",\"graph_input_vertices\":" << q.graph_vertices
+            << ",\"graph_input_edges\":" << q.graph_edges << ",\"pre_vertices\":" << q.pre_vertices
+            << ",\"pre_edges\":" << q.pre_edges << ",\"post_vertices\":" << q.post_vertices
+            << ",\"post_edges\":" << q.post_edges
+            << ",\"contracted_vertices\":" << q.pre_vertices - q.post_vertices
+            << ",\"removed_edges\":" << q.pre_edges - q.post_edges
+            << ",\"largest_block_pre_vertices\":" << q.largest_pre_vertices
+            << ",\"largest_block_pre_edges\":" << q.largest_pre_edges
+            << ",\"largest_block_post_vertices\":" << q.largest_post_vertices
+            << ",\"largest_block_post_edges\":" << q.largest_post_edges
+            << ",\"macro_count\":" << q.macros << ",\"series_reductions\":" << q.series
+            << ",\"parallel_reductions\":" << q.parallel
+            << ",\"backend_invocations_started\":" << q.backend_started
+            << ",\"backend_invocations_finished\":" << q.backend_finished
+            << ",\"observed_blocks\":" << q.blocks << ",\"off_blocks\":" << q.off_blocks
+            << ",\"on_blocks\":" << q.on_blocks
+            << ",\"combined_backend_time_s\":" << static_cast<double>(q.backend_ns) / 1e9
+            << ",\"compression_time_s\":" << static_cast<double>(q.compression_ns) / 1e9
+            << ",\"spqr_time_s\":" << static_cast<double>(q.spqr_ns) / 1e9
+            << ",\"reconstruction_time_s\":0,\"reconstruction_executed\":false"
+            << ",\"compression_calls\":" << q.compression_calls
+            << ",\"spqr_phases\":" << q.spqr_phases
+            << ",\"spqr_kernel_calls\":" << q.spqr_kernel_calls
+            << ",\"spqr_structural_skips\":" << q.spqr_phases - q.spqr_kernel_calls
+            << ",\"maximal_paths\":null,\"macroedges\":null"
+            << ",\"unavailable_reasons\":{"
+               "\"maximal_paths\":\"SP_series_reductions_are_not_maximal_path_counts\","
+               "\"macroedges\":\"SP_macro_count_includes_series_and_parallel_tree_nodes\"}"
+            << ",\"scopes\":{"
+               "\"graph_input\":\"loaded_native_graph_before_solveCurrentGraph_not_source_record_counts\","
+               "\"pre_post\":\"sum_over_blocks_passed_to_buildBlockSpqr_articulations_repeat_bridges_and_small_blocks_excluded\","
+               "\"largest_block\":\"independent_dimension_maxima_over_observed_pre_blocks_and_post_cores_not_one_paired_block\","
+               "\"post\":\"residual_core_counts_from_SpCompressStats_on_or_identity_input_block_off\","
+               "\"combined_backend_time_s\":\"sum_per_invocation_elapsed_plain_constructor_off_or_direct_compression_and_core_SPQR_FFI_on_not_wall_time\","
+               "\"compression_time_s\":\"sum_Rust_direct_graph_or_indexed_reducer_including_fallback_edge_conversion_excluding_core_graph_and_SPQR\","
+               "\"spqr_time_s\":\"sum_backend_SPQR_kernel_calls_OFF_build_spqr_or_raw_no_multi_ON_residual_raw_core_excludes_core_remap_and_graph_build\","
+               "\"reconstruction_time_s\":\"observed_not_executed_OFF_plain_and_ON_accepted_direct_routes_no_static_reconstruction\","
+               "\"timer_aggregation\":\"sum_per_block_elapsed_not_process_wall_time_no_overlap_between_compression_and_SPQR\"}}";
+        return out.str();
     }
 
     bool active() noexcept
@@ -2465,6 +2667,9 @@ namespace bfcore::native_metrics
     void record_uncompressed_block_metrics(const BlockMetrics &metrics)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
+        append_query_block(metrics, metrics.input_nodes, metrics.input_edges, 0, 0, 0, false);
+        if (!state.active && query_blocks_enabled.load(std::memory_order_relaxed))
+            return;
         require_active();
         append_block(metrics);
         add(state.core_nodes, metrics.input_nodes, "core_nodes");
@@ -2477,6 +2682,10 @@ namespace bfcore::native_metrics
                                          std::uint64_t parallel_reductions)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
+        append_query_block(metrics, core_nodes, core_edges, macro_count, series_reductions,
+                           parallel_reductions, true);
+        if (!state.active && query_blocks_enabled.load(std::memory_order_relaxed))
+            return;
         require_active();
         append_block(metrics);
         add(state.core_nodes, core_nodes, "core_nodes");

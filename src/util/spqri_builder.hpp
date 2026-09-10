@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -12,13 +13,110 @@
 #include "io/partitioned_input.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/spqr_bubbles.hpp"
+#include "util/index_haplotypes.hpp"
+#include "util/top_view.hpp"
 #include "util/spqr64_index_reader.hpp"
 
 // Builds partitioned SPQR index files from GFA or GBZ graphs.
 struct SpqrGraphFFI64;
 
+namespace spqr_partition_index
+{
+    namespace spqr_view
+    {
+        class BorrowedSpqrTree;
+    }
+    namespace topology_view
+    {
+        class MappedTopologyView;
+    }
+    namespace split_view
+    {
+        class SplitView;
+    }
+    namespace top_view::writer
+    {
+        class CanonicalNameNamespaceStorage;
+    }
+}
+
 namespace spqr_index
 {
+
+    struct NativeStructuralReadyRequest
+    {
+        std::string input_path;
+        // Only its parent folder is used, for temp files. Nothing is written to this path
+        std::string scratch_anchor_path;
+        std::uint32_t threads = 1u;
+        bool include_haplotypes = false;
+        bool include_directed = false;
+    };
+
+    struct NativeStructuralReadyCertificate
+    {
+        std::uint32_t version = 1u;
+        std::uint64_t graph_nodes = 0u;
+        std::uint64_t graph_edges = 0u;
+        std::uint64_t graph_components = 0u;
+        std::uint64_t isolated_components = 0u;
+        std::uint64_t shards = 0u;
+        std::uint64_t raw_blocks = 0u;
+        std::uint64_t raw_tree_blocks = 0u;
+        std::uint64_t raw_tree_nodes = 0u;
+        std::uint64_t directed_blocks = 0u;
+        std::uint64_t directed_tree_nodes = 0u;
+        std::uint64_t canonical_names = 0u;
+        std::uint64_t profile_count = 0u;
+        std::uint64_t eligible_groups = 0u;
+        std::uint64_t raw_observer_calls = 0u;
+        bool include_haplotypes = false;
+        bool include_directed = false;
+        bool structural_bindings_validated = false;
+        bool source_transients_released = false;
+        // Building the index runs no bubble search
+        std::uint64_t bubble_kernel_calls = 0u;
+        std::uint64_t serialized_index_bytes = 0u;
+    };
+
+    // Moving this handle never moves the data. Pointers into it must not outlive it
+    class NativeStructuralReady final
+    {
+      public:
+        NativeStructuralReady();
+        ~NativeStructuralReady();
+        NativeStructuralReady(NativeStructuralReady &&) noexcept;
+        NativeStructuralReady &operator=(NativeStructuralReady &&) noexcept;
+        NativeStructuralReady(const NativeStructuralReady &) = delete;
+        NativeStructuralReady &operator=(const NativeStructuralReady &) = delete;
+
+        bool valid() const noexcept;
+        const NativeStructuralReadyCertificate &certificate() const;
+        const gfa_wide::Graph &graph_names() const;
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &profiles() const;
+        const spqr_partition_index::top_view::writer::CanonicalNameNamespaceStorage &
+        canonical_names() const;
+        std::size_t shard_count() const;
+        const spqr_partition_index::topology_view::MappedTopologyView &
+        topology(std::size_t shard) const;
+        // An invalid tree means a trivial block
+        spqr_partition_index::spqr_view::BorrowedSpqrTree raw_tree(std::size_t shard,
+                                                                   std::uint32_t block) const;
+        // Throws unless include_directed was set
+        spqr_partition_index::split_view::SplitView directed(std::size_t shard) const;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+        const Impl &require_impl() const;
+        friend NativeStructuralReady
+        build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request);
+    };
+
+    // plain uncompressed GFA only and ids must fit 32 bits, and other input throws
+    // builds the SPQR blocks but runs no bubble code and writes no file
+    NativeStructuralReady
+    build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request);
 
     class DirSpqrSuperbubbleCertificateSink
     {
@@ -36,6 +134,17 @@ namespace spqr_index
         haplobubble::spqr_topology::DirectedRawSuperbubbleSink *directed_sink = nullptr;
         DirSpqrSuperbubbleCertificateSink *certificate_sink = nullptr;
     };
+
+    // Superbubbles only, no profiles or index. Callbacks run before it returns
+    bool
+    compute_gfa_superbubbles(const std::string &path, std::uint32_t threads,
+                             haplobubble::spqr_topology::DirectedRawSuperbubbleSink &sink,
+                             const std::function<void(const gfa_wide::Graph &)> &consume_names);
+
+    bool compute_gfa_ultrabubbles(const std::string &path, std::uint32_t threads,
+                                  haplobubble::spqr_topology::SignedRawUltrabubbleSink &sink,
+                                  const std::function<void(const gfa_wide::Graph &)> &consume_names,
+                                  bool synchronous_single_worker_sink = false);
 
     void apply_wide_spqr_profile(gfa_wide::Graph &graph, std::string_view profile,
                                  std::uint32_t threads);
@@ -100,6 +209,17 @@ namespace spqr_index
                                         std::string_view profile = "raw",
                                         bool macro_tree_cache = false,
                                         bool retain_source_metadata = false);
+
+    // The callback may use the graph names, results and profiles only during the call
+    using TransientTopViewConsumer =
+        std::function<void(const gfa_wide::Graph &,
+                           const spqr_partition_index::haplotype_postings::PreparedProfileView &,
+                           const std::vector<spqr_partition_index::top_view::TopViewData> &)>;
+
+    void build_transient_top_view_in_memory(
+        const std::string &gfa_path, const std::string &descriptor_path, std::uint32_t threads,
+        std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
+        bool retain_source_metadata, const TransientTopViewConsumer &consumer);
 
     void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,
                                      std::uint32_t threads, std::uint32_t max_component_workers = 0,

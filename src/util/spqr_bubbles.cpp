@@ -2409,20 +2409,29 @@ namespace haplobubble::spqr_topology
 
         struct EdgeState
         {
-            std::uint32_t s = invalid_id;
-            std::uint32_t t = invalid_id;
+            std::uint32_t s;
+            std::uint32_t t;
             // u32 is enough, because degrees can't exceed a block's arc count. Sums below use u64
-            std::uint32_t local_out_s = 0;
-            std::uint32_t local_in_t = 0;
-            std::uint32_t local_out_t = 0;
-            std::uint32_t local_in_s = 0;
-            bool global_source_sink = false;
-            bool direct_st = false;
-            bool direct_ts = false;
-            bool leakage = false;
-            bool acyclic = true;
+            std::uint32_t local_out_s;
+            std::uint32_t local_in_t;
+            std::uint32_t local_out_t;
+            std::uint32_t local_in_s;
+            // Packed into bits to save space, and the size checks below fail if packing changes
+            bool global_source_sink : 1;
+            bool direct_st : 1;
+            bool direct_ts : 1;
+            bool leakage : 1;
+            bool acyclic : 1;
             // Set only at query time and stored in spare bits. same_edge_state() ignores it
-            bool validated_s3_leaf = false;
+            bool validated_s3_leaf : 1;
+
+            // C++17 has no default values for bit fields, so set them here
+            EdgeState() noexcept
+                : s(invalid_id), t(invalid_id), local_out_s(0u), local_in_t(0u), local_out_t(0u),
+                  local_in_s(0u), global_source_sink(false), direct_st(false), direct_ts(false),
+                  leakage(false), acyclic(true), validated_s3_leaf(false)
+            {
+            }
 
             int direction() const noexcept
             {
@@ -2443,8 +2452,9 @@ namespace haplobubble::spqr_topology
             EdgeState down{};
             EdgeState up{};
         };
-        static_assert(sizeof(EdgeState) == 32u);
-        static_assert(sizeof(TreeNodeState) == 64u);
+        static_assert(std::is_trivially_copyable<EdgeState>::value);
+        static_assert(sizeof(EdgeState) == 28u);
+        static_assert(sizeof(TreeNodeState) == 56u);
 
         std::uint32_t checked_local_degree(std::uint64_t value)
         {
@@ -2646,6 +2656,9 @@ namespace haplobubble::spqr_topology
             std::uint32_t edge_count = 0u;
             std::uint32_t graph_edge_count = 0u;
             std::uint32_t branch_count = 0u;
+            std::uint32_t p_direct_01 = 0u;
+            std::uint32_t p_direct_10 = 0u;
+            bool p_summary_ready = false;
             std::array<std::uint32_t, small_sp_capacity> originals;
             std::array<split_view::SplitVertexDegreeRecord, small_sp_capacity> global_degrees;
             std::array<SmallSpEdge, small_sp_capacity> edges;
@@ -2666,6 +2679,9 @@ namespace haplobubble::spqr_topology
                 edge_count = edges_size;
                 graph_edge_count = 0u;
                 branch_count = 0u;
+                p_direct_01 = 0u;
+                p_direct_10 = 0u;
+                p_summary_ready = false;
                 for (std::uint32_t local = 0u; local != nodes; ++local)
                 {
                     local_in[local] = 0u;
@@ -3415,25 +3431,22 @@ namespace haplobubble::spqr_topology
             std::uint32_t skeleton_target = invalid_id;
         };
 
-        template <class Skeleton>
+        template <class SkeletonEdge>
         DirectedRealEdge directed_real_edge(const split_view::SplitBlockView &block,
-                                            const Skeleton &skeleton,
-                                            std::uint32_t skeleton_edge) const
+                                            const SkeletonEdge &incidence) const
         {
-            if (skeleton.is_virtual(skeleton_edge))
+            if (incidence.real_edge == invalid_id)
             {
                 fail("virtual SPQR edge has no directed real arc");
             }
-            const std::uint32_t real_edge = skeleton.real_edge(skeleton_edge);
             const auto arcs = block.arcs();
-            if (real_edge >= arcs.size)
+            if (incidence.real_edge >= arcs.size)
             {
                 fail("SPQR real edge is outside split block arcs");
             }
-            const auto &arc = arcs.at(real_edge);
+            const auto &arc = arcs.at(incidence.real_edge);
             const std::uint32_t source = skeleton_vertex(arc.source);
             const std::uint32_t target = skeleton_vertex(arc.target);
-            const auto &incidence = skeleton.edge(skeleton_edge);
             const bool same_incidence =
                 (incidence.source == source && incidence.target == target) ||
                 (incidence.source == target && incidence.target == source);
@@ -3571,7 +3584,25 @@ namespace haplobubble::spqr_topology
                 edge.block_target = arc.target;
                 edge.local_source = source;
                 edge.local_target = target;
+                if (type == p_node_type)
+                {
+                    const std::uint32_t pole0 = small_sp.originals[0u];
+                    const std::uint32_t pole1 = small_sp.originals[1u];
+                    if (arc.source == pole0 && arc.target == pole1)
+                    {
+                        ++small_sp.p_direct_01;
+                    }
+                    else if (arc.source == pole1 && arc.target == pole0)
+                    {
+                        ++small_sp.p_direct_10;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
             }
+            small_sp.p_summary_ready = type == p_node_type;
             return true;
         }
 
@@ -3609,10 +3640,10 @@ namespace haplobubble::spqr_topology
                                       std::uint32_t node,
                                       SpqrRerootWorkspace<TreeNodeState> &states)
         {
+            // No need to read child offsets. The triangle check below already shows this is a leaf
             if (node == plan.root() || tree.node_type(node) != s_node_type ||
-                !plan.children(node).empty() || !skeleton.has_cyclic_order() ||
-                skeleton.node_count() != 3u || skeleton.edges().size() != 3u ||
-                skeleton.mapping().size() != 3u)
+                !skeleton.has_cyclic_order() || skeleton.node_count() != 3u ||
+                skeleton.edges().size() != 3u || skeleton.mapping().size() != 3u)
             {
                 return false;
             }
@@ -3788,23 +3819,23 @@ namespace haplobubble::spqr_topology
 
             if (tree.node_type(node) == p_node_type)
             {
-                for (std::uint32_t edge_id = 0u; edge_id != small_sp.edge_count; ++edge_id)
+                if (!small_sp.p_summary_ready)
+                    return false;
+                const std::uint32_t pole0 = small_sp.originals[0u];
+                const std::uint32_t pole1 = small_sp.originals[1u];
+                if (down.s == pole0 && down.t == pole1)
                 {
-                    const SmallSpEdge &edge = small_sp.edges[edge_id];
-                    if (edge.virtual_edge)
-                        continue;
-                    if (edge.block_source == down.s && edge.block_target == down.t)
-                    {
-                        down.direct_st = true;
-                    }
-                    else if (edge.block_source == down.t && edge.block_target == down.s)
-                    {
-                        down.direct_ts = true;
-                    }
-                    else
-                    {
-                        return false;
-                    }
+                    down.direct_st = small_sp.p_direct_01 != 0u;
+                    down.direct_ts = small_sp.p_direct_10 != 0u;
+                }
+                else if (down.s == pole1 && down.t == pole0)
+                {
+                    down.direct_st = small_sp.p_direct_10 != 0u;
+                    down.direct_ts = small_sp.p_direct_01 != 0u;
+                }
+                else
+                {
+                    return false;
                 }
             }
 
@@ -3872,7 +3903,8 @@ namespace haplobubble::spqr_topology
             const auto edges = skeleton.edges();
             for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
             {
-                if (!skeleton.is_virtual(edge_id))
+                const auto incidence = skeleton.edge(edge_id);
+                if (incidence.real_edge != invalid_id)
                     continue;
                 const auto twin = skeleton.twin(edge_id);
                 if (twin.tree_node != parent)
@@ -3882,9 +3914,8 @@ namespace haplobubble::spqr_topology
                     fail("multiple parent virtual edges in SPQR skeleton");
                 }
                 parent_edge = edge_id;
-                const auto &edge = skeleton.edge(edge_id);
-                state.s = node_state.up.s = skeleton.original(edge.target);
-                state.t = node_state.up.t = skeleton.original(edge.source);
+                state.s = node_state.up.s = skeleton.original(incidence.target);
+                state.t = node_state.up.t = skeleton.original(incidence.source);
             }
             if (parent_edge == invalid_id || state.s == state.t)
             {
@@ -3893,9 +3924,10 @@ namespace haplobubble::spqr_topology
 
             for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
             {
-                if (!skeleton.is_virtual(edge_id))
+                const auto incidence = skeleton.edge(edge_id);
+                if (incidence.real_edge != invalid_id)
                 {
-                    const DirectedRealEdge directed = directed_real_edge(block, skeleton, edge_id);
+                    const DirectedRealEdge directed = directed_real_edge(block, incidence);
                     graph.add(directed.skeleton_source, directed.skeleton_target);
                     ++local_out[directed.skeleton_source];
                     ++local_in[directed.skeleton_target];
@@ -3931,9 +3963,10 @@ namespace haplobubble::spqr_topology
             {
                 for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
                 {
-                    if (skeleton.is_virtual(edge_id))
+                    const auto incidence = skeleton.edge(edge_id);
+                    if (incidence.real_edge == invalid_id)
                         continue;
-                    const DirectedRealEdge directed = directed_real_edge(block, skeleton, edge_id);
+                    const DirectedRealEdge directed = directed_real_edge(block, incidence);
                     if (directed.block_source == state.s && directed.block_target == state.t)
                     {
                         state.direct_st = true;
@@ -4131,28 +4164,12 @@ namespace haplobubble::spqr_topology
 
             if (tree.node_type(node) == p_node_type)
             {
+                if (!small_sp.p_summary_ready)
+                    return false;
                 const std::uint32_t pole0 = small_sp.originals[0u];
                 const std::uint32_t pole1 = small_sp.originals[1u];
-                bool direct01 = false;
-                bool direct10 = false;
-                for (std::uint32_t edge_id = 0u; edge_id != small_sp.edge_count; ++edge_id)
-                {
-                    const SmallSpEdge &edge = small_sp.edges[edge_id];
-                    if (edge.virtual_edge)
-                        continue;
-                    if (edge.block_source == pole0 && edge.block_target == pole1)
-                    {
-                        direct01 = true;
-                    }
-                    else if (edge.block_source == pole1 && edge.block_target == pole0)
-                    {
-                        direct10 = true;
-                    }
-                    else
-                    {
-                        return false;
-                    }
-                }
+                const bool direct01 = small_sp.p_direct_01 != 0u;
+                const bool direct10 = small_sp.p_direct_10 != 0u;
                 for (std::uint32_t index = 0u; index != small_sp.branch_count; ++index)
                 {
                     EdgeState &outgoing = small_sp.branches[index].proposed;
@@ -4276,9 +4293,10 @@ namespace haplobubble::spqr_topology
 
             for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
             {
-                if (!skeleton.is_virtual(edge_id))
+                const auto incidence = skeleton.edge(edge_id);
+                if (incidence.real_edge != invalid_id)
                 {
-                    const DirectedRealEdge directed = directed_real_edge(block, skeleton, edge_id);
+                    const DirectedRealEdge directed = directed_real_edge(block, incidence);
                     graph.add(directed.skeleton_source, directed.skeleton_target);
                     ++local_out[directed.skeleton_source];
                     ++local_in[directed.skeleton_target];
@@ -4347,9 +4365,10 @@ namespace haplobubble::spqr_topology
                 bool direct10 = false;
                 for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
                 {
-                    if (skeleton.is_virtual(edge_id))
+                    const auto incidence = skeleton.edge(edge_id);
+                    if (incidence.real_edge == invalid_id)
                         continue;
-                    const DirectedRealEdge directed = directed_real_edge(block, skeleton, edge_id);
+                    const DirectedRealEdge directed = directed_real_edge(block, incidence);
                     if (directed.block_source == pole0 && directed.block_target == pole1)
                     {
                         direct01 = true;
@@ -4547,10 +4566,11 @@ namespace haplobubble::spqr_topology
         {
             const EdgeState &down = states[node].down;
             const EdgeState &up = states[node].up;
+            // The flag already shows the leaf shape. No need to read child offsets
             if (!down.validated_s3_leaf || candidate_probe != nullptr || node == plan.root() ||
-                tree.node_type(node) != s_node_type || !plan.children(node).empty() ||
-                down.s == invalid_id || down.t == invalid_id || up.s == invalid_id ||
-                up.t == invalid_id || down.s != up.s || down.t != up.t)
+                tree.node_type(node) != s_node_type || down.s == invalid_id ||
+                down.t == invalid_id || up.s == invalid_id || up.t == invalid_id ||
+                down.s != up.s || down.t != up.t)
             {
                 return false;
             }
@@ -4689,17 +4709,11 @@ namespace haplobubble::spqr_topology
             append_candidate(tree_node, true, source_split, target_split);
         }
 
-        void record_try_bubble_cached(const split_view::SplitView &split,
-                                      const split_view::SplitBlockView &block,
-                                      PoleProjectionCache &cache, const EdgeState &current,
-                                      const EdgeState &back, bool swap, bool additional_check,
-                                      std::uint32_t tree_node)
+        void record_try_bubble_projected(const PoleProjection &source, const PoleProjection &target,
+                                         const EdgeState &current, const EdgeState &back, bool swap,
+                                         bool additional_check, std::uint32_t tree_node)
         {
-            if (current.s == invalid_id || current.t == invalid_id || back.s == invalid_id ||
-                back.t == invalid_id)
-            {
-                return;
-            }
+            // the four endpoint ids were checked in record_orientations
             std::uint64_t out_s = swap ? current.local_out_t : current.local_out_s;
             std::uint64_t out_t = swap ? current.local_out_s : current.local_out_t;
             std::uint64_t in_s = swap ? current.local_in_t : current.local_in_s;
@@ -4764,13 +4778,7 @@ namespace haplobubble::spqr_topology
                 rejection |= probe_reject_additional_direct;
             }
 
-            const std::uint32_t source_local = swap ? current.t : current.s;
-            const std::uint32_t target_local = swap ? current.s : current.t;
-            // always look up source then target, so bad input fails at the same point
-            const PoleProjection &source =
-                resolve_pole_projection(split, block, cache, source_local);
-            const PoleProjection &target =
-                resolve_pole_projection(split, block, cache, target_local);
+            // Both ends were checked before the first orientation, so no new lookup is needed for the reverse
             if (rejection != 0u)
                 return;
 
@@ -4847,37 +4855,63 @@ namespace haplobubble::spqr_topology
             }
             PoleProjectionCache cache;
 
+            const PoleProjection *first_projection = nullptr;
+            const PoleProjection *second_projection = nullptr;
+            const auto record_orientations =
+                [&](const EdgeState &current, const EdgeState &back, bool additional_check)
+            {
+                if (current.s == invalid_id || current.t == invalid_id || back.s == invalid_id ||
+                    back.t == invalid_id)
+                {
+                    return;
+                }
+                // down and up share their two poles, so reuse the checked pair for both orientations
+                const bool same = first_projection != nullptr &&
+                                  first_projection->block_local == current.s &&
+                                  second_projection->block_local == current.t;
+                const bool reverse = first_projection != nullptr &&
+                                     first_projection->block_local == current.t &&
+                                     second_projection->block_local == current.s;
+                if (!same && !reverse)
+                {
+                    first_projection = &resolve_pole_projection(split, block, cache, current.s);
+                    second_projection = &resolve_pole_projection(split, block, cache, current.t);
+                }
+                const PoleProjection &source = reverse ? *second_projection : *first_projection;
+                const PoleProjection &target = reverse ? *first_projection : *second_projection;
+                record_try_bubble_projected(source, target, current, back, false, additional_check,
+                                            child);
+                record_try_bubble_projected(target, source, current, back, true, additional_check,
+                                            child);
+            };
+
             if ((child_type == r_node_type && parent_type != p_node_type) ||
                 (child_type == p_node_type && parent_type == s_node_type))
             {
                 const bool check = child_type == p_node_type;
-                record_try_bubble_cached(split, block, cache, down, up, false, check, child);
-                record_try_bubble_cached(split, block, cache, down, up, true, check, child);
+                record_orientations(down, up, check);
             }
             if (child_type == s_node_type && parent_type == p_node_type)
             {
-                record_try_bubble_cached(split, block, cache, down, up, false, true, child);
-                record_try_bubble_cached(split, block, cache, down, up, true, true, child);
+                record_orientations(down, up, true);
             }
             if ((parent_type == r_node_type && child_type != p_node_type) ||
                 (parent_type == p_node_type && child_type == s_node_type))
             {
                 const bool check = parent_type == p_node_type;
-                record_try_bubble_cached(split, block, cache, up, down, false, check, child);
-                record_try_bubble_cached(split, block, cache, up, down, true, check, child);
+                record_orientations(up, down, check);
             }
             if (parent_type == s_node_type && child_type == p_node_type)
             {
-                record_try_bubble_cached(split, block, cache, up, down, false, true, child);
-                record_try_bubble_cached(split, block, cache, up, down, true, true, child);
+                record_orientations(up, down, true);
             }
         }
 
         template <class Tree>
-        void record_p_candidates(const split_view::SplitView &split,
-                                 const split_view::SplitBlockView &block, const Tree &tree,
-                                 const SpqrTraversalPlan &plan, std::uint32_t node,
-                                 SpqrRerootWorkspace<TreeNodeState> &states)
+        void record_p_candidates_general(const split_view::SplitView &split,
+                                         const split_view::SplitBlockView &block, const Tree &tree,
+                                         const SpqrTraversalPlan &plan, std::uint32_t node,
+                                         SpqrRerootWorkspace<TreeNodeState> &states)
         {
             if (tree.node_type(node) != p_node_type)
                 return;
@@ -4893,11 +4927,12 @@ namespace haplobubble::spqr_topology
             good_t.reserve(edges.size());
             for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
             {
-                if (skeleton.is_virtual(edge_id))
+                const auto incidence = skeleton.edge(edge_id);
+                if (incidence.real_edge == invalid_id)
                     continue;
-                const DirectedRealEdge directed =
-                    small_candidate_node == node ? small_directed_real_edge(node, edge_id)
-                                                 : directed_real_edge(block, skeleton, edge_id);
+                const DirectedRealEdge directed = small_candidate_node == node
+                                                      ? small_directed_real_edge(node, edge_id)
+                                                      : directed_real_edge(block, incidence);
                 if (directed.block_source == pole_s && directed.block_target == pole_t)
                 {
                     ++direct_st;
@@ -4922,7 +4957,8 @@ namespace haplobubble::spqr_topology
 
                 for (std::uint32_t edge_id = 0; edge_id < edges.size(); ++edge_id)
                 {
-                    if (!skeleton.is_virtual(edge_id))
+                    const auto incidence = skeleton.edge(edge_id);
+                    if (incidence.real_edge != invalid_id)
                         continue;
                     const std::uint32_t neighbor = skeleton.twin(edge_id).tree_node;
                     const EdgeState *state = nullptr;
@@ -5074,6 +5110,257 @@ namespace haplobubble::spqr_topology
                 }
                 std::swap(direct_st, direct_ts);
                 std::swap(pole_s, pole_t);
+            }
+        }
+
+        template <class Tree>
+        bool try_record_p_candidates_fused(const split_view::SplitView &split,
+                                           const split_view::SplitBlockView &block,
+                                           const Tree &tree, const SpqrTraversalPlan &plan,
+                                           std::uint32_t node,
+                                           SpqrRerootWorkspace<TreeNodeState> &states)
+        {
+            if (tree.node_type(node) != p_node_type)
+                return true;
+            std::uint32_t pole0 = invalid_id;
+            std::uint32_t pole1 = invalid_id;
+            std::uint64_t direct01 = 0u;
+            std::uint64_t direct10 = 0u;
+
+            struct Orientation
+            {
+                std::uint64_t direct_forward = 0u;
+                std::uint64_t direct_reverse = 0u;
+                std::uint64_t local_out_sum = 0u;
+                std::uint64_t local_in_sum = 0u;
+                std::uint64_t good_source_count = 0u;
+                std::uint64_t good_target_count = 0u;
+                std::uint32_t single_good_neighbor = invalid_id;
+                std::uint32_t rejection = 0u;
+            } orientation[2]{};
+
+            const auto initialize_direct = [&]() noexcept
+            {
+                orientation[0].direct_forward = direct01;
+                orientation[0].direct_reverse = direct10;
+                orientation[1].direct_forward = direct10;
+                orientation[1].direct_reverse = direct01;
+                for (auto &current : orientation)
+                {
+                    current.local_out_sum = current.direct_forward;
+                    current.local_in_sum = current.direct_forward;
+                }
+            };
+            const auto accumulate_branch = [&](std::uint32_t neighbor, const EdgeState &state)
+            {
+                const bool aligned01 = state.s == pole0 && state.t == pole1;
+                const bool aligned10 = state.s == pole1 && state.t == pole0;
+                if (!aligned01 && !aligned10)
+                    return false;
+
+                for (unsigned index = 0u; index != 2u; ++index)
+                {
+                    Orientation &current = orientation[index];
+                    const std::uint32_t pole_s = index == 0u ? pole0 : pole1;
+                    const std::uint32_t pole_t = index == 0u ? pole1 : pole0;
+                    const std::uint64_t local_out_s =
+                        state.s == pole_s ? state.local_out_s : state.local_out_t;
+                    const std::uint64_t local_in_t =
+                        state.t == pole_t ? state.local_in_t : state.local_in_s;
+                    current.local_out_sum += local_out_s;
+                    current.local_in_sum += local_in_t;
+                    const bool good_source = local_out_s != 0u;
+                    const bool good_target = local_in_t != 0u;
+                    if (good_source)
+                    {
+                        ++current.good_source_count;
+                        current.single_good_neighbor = neighbor;
+                        if ((state.s == pole_s && state.local_in_s != 0u) ||
+                            (state.s == pole_t && state.local_in_t != 0u))
+                        {
+                            current.rejection |= probe_reject_p_branch_source_in;
+                        }
+                        if (!state.acyclic)
+                        {
+                            current.rejection |= probe_reject_p_branch_cyclic;
+                        }
+                        if (state.global_source_sink)
+                        {
+                            current.rejection |= probe_reject_p_branch_source_sink;
+                        }
+                        if (state.leakage)
+                        {
+                            current.rejection |= probe_reject_p_branch_leakage;
+                        }
+                    }
+                    if (good_target)
+                    {
+                        ++current.good_target_count;
+                        if ((state.t == pole_t && state.local_out_t != 0u) ||
+                            (state.t == pole_s && state.local_out_s != 0u))
+                        {
+                            current.rejection |= probe_reject_p_branch_target_out;
+                        }
+                        if (!state.acyclic)
+                        {
+                            current.rejection |= probe_reject_p_branch_cyclic;
+                        }
+                        if (state.global_source_sink)
+                        {
+                            current.rejection |= probe_reject_p_branch_source_sink;
+                        }
+                        if (state.leakage)
+                        {
+                            current.rejection |= probe_reject_p_branch_leakage;
+                        }
+                    }
+                    // Each virtual edge has one neighbour and both lists use the same order, so == works
+                    if (good_source != good_target)
+                    {
+                        current.rejection |= probe_reject_p_branch_set_mismatch;
+                    }
+                }
+                return true;
+            };
+
+            if (small_candidate_node == node)
+            {
+                // Reuse what the small P node code already decoded, instead of reading the skeleton again
+                if (small_sp.tree_node != node || small_sp.node_count != 2u ||
+                    !small_sp.p_summary_ready || small_sp.branch_count > small_sp.edge_count)
+                {
+                    return false;
+                }
+                pole0 = small_sp.originals[0u];
+                pole1 = small_sp.originals[1u];
+                direct01 = small_sp.p_direct_01;
+                direct10 = small_sp.p_direct_10;
+                initialize_direct();
+                for (std::uint32_t index = 0u; index != small_sp.branch_count; ++index)
+                {
+                    const SmallSpBranch &branch = small_sp.branches[index];
+                    if (branch.incoming == nullptr || branch.neighbor >= tree.tree_node_count() ||
+                        !accumulate_branch(branch.neighbor, *branch.incoming))
+                    {
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                const auto skeleton = tree.skeleton(node);
+                // A valid P skeleton has two nodes. Anything else takes the general path
+                if (skeleton.node_count() != 2u)
+                    return false;
+                pole0 = skeleton.original(0u);
+                pole1 = skeleton.original(1u);
+                const auto edges = skeleton.edges();
+                for (std::uint32_t edge_id = 0u; edge_id < edges.size(); ++edge_id)
+                {
+                    const auto incidence = skeleton.edge(edge_id);
+                    if (incidence.real_edge == invalid_id)
+                        continue;
+                    const DirectedRealEdge directed = directed_real_edge(block, incidence);
+                    if (directed.block_source == pole0 && directed.block_target == pole1)
+                    {
+                        ++direct01;
+                    }
+                    else if (directed.block_source == pole1 && directed.block_target == pole0)
+                    {
+                        ++direct10;
+                    }
+                    else
+                    {
+                        fail("P skeleton real edge does not join its poles");
+                    }
+                }
+                initialize_direct();
+                for (std::uint32_t edge_id = 0u; edge_id < edges.size(); ++edge_id)
+                {
+                    const auto incidence = skeleton.edge(edge_id);
+                    if (incidence.real_edge != invalid_id)
+                        continue;
+                    const std::uint32_t neighbor = skeleton.twin(edge_id).tree_node;
+                    const EdgeState *state = nullptr;
+                    if (node != plan.root() && neighbor == plan.parent(node))
+                    {
+                        state = &states[node].up;
+                    }
+                    else if (neighbor < tree.tree_node_count() && neighbor != plan.root() &&
+                             plan.parent(neighbor) == node)
+                    {
+                        state = &states[neighbor].down;
+                    }
+                    else
+                    {
+                        fail("P skeleton virtual twin is not adjacent");
+                    }
+                    if (!accumulate_branch(neighbor, *state))
+                        return false;
+                }
+            }
+
+            const std::uint32_t source_poles[2]{pole0, pole1};
+            const std::uint32_t target_poles[2]{pole1, pole0};
+            PoleProjectionCache cache;
+            for (unsigned index = 0u; index != 2u; ++index)
+            {
+                Orientation &current = orientation[index];
+                if (current.direct_reverse != 0u)
+                {
+                    current.rejection |= probe_reject_p_direct_reverse;
+                }
+                if (current.good_source_count != current.good_target_count)
+                {
+                    current.rejection |= probe_reject_p_branch_set_mismatch;
+                }
+                if (current.good_source_count == 0u)
+                {
+                    current.rejection |= probe_reject_p_empty;
+                }
+                if (current.good_source_count == 1u &&
+                    (current.single_good_neighbor == invalid_id ||
+                     tree.node_type(current.single_good_neighbor) == s_node_type) &&
+                    current.direct_forward == 0u)
+                {
+                    current.rejection |= probe_reject_p_single;
+                }
+
+                // Resolve source then target. The reverse hits the same two cache entries
+                const PoleProjection &source =
+                    resolve_pole_projection(split, block, cache, source_poles[index]);
+                const PoleProjection &target =
+                    resolve_pole_projection(split, block, cache, target_poles[index]);
+                if (current.local_out_sum != source.degree.global_out)
+                {
+                    current.rejection |= probe_reject_p_source_global_degree;
+                }
+                if (current.local_in_sum != target.degree.global_in)
+                {
+                    current.rejection |= probe_reject_p_target_global_degree;
+                }
+                if (current.rejection == 0u)
+                {
+                    append_candidate(node, false, source.split_vertex, target.split_vertex);
+                }
+            }
+            return true;
+        }
+
+        template <class Tree>
+        void record_p_candidates(const split_view::SplitView &split,
+                                 const split_view::SplitBlockView &block, const Tree &tree,
+                                 const SpqrTraversalPlan &plan, std::uint32_t node,
+                                 SpqrRerootWorkspace<TreeNodeState> &states)
+        {
+            if (!pole_cache_enabled || candidate_probe != nullptr)
+            {
+                record_p_candidates_general(split, block, tree, plan, node, states);
+                return;
+            }
+            if (!try_record_p_candidates_fused(split, block, tree, plan, node, states))
+            {
+                record_p_candidates_general(split, block, tree, plan, node, states);
             }
         }
 

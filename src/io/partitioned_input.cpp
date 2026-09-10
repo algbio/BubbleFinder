@@ -1830,17 +1830,70 @@ namespace gfa_wide
         std::vector<char>().swap(node_name_bytes);
     }
 
+    class LegacyOrderCollector
+    {
+      public:
+        explicit LegacyOrderCollector(std::uint64_t node_count)
+            : seen_(as_size(node_count, "too many GFA segments"), 0)
+        {
+            legacy_to_wide_.reserve(as_size(node_count, "too many GFA segments"));
+        }
+
+        void assign(std::uint64_t wide)
+        {
+            const std::size_t index = as_size(wide, "invalid GFA segment id");
+            if (index >= seen_.size())
+            {
+                throw std::runtime_error("GFA link refers to an invalid segment id");
+            }
+            if (seen_[index] != 0)
+                return;
+
+            const std::uint64_t legacy = static_cast<std::uint64_t>(legacy_to_wide_.size());
+            seen_[index] = 1;
+            legacy_to_wide_.push_back(wide);
+            identity_ = identity_ && legacy == wide;
+        }
+
+        bool identity() const noexcept { return identity_; }
+
+        std::vector<std::uint64_t> finish(std::uint64_t node_count)
+        {
+            if (legacy_to_wide_.size() != as_size(node_count, "too many GFA segments"))
+            {
+                throw std::runtime_error(
+                    "GFA legacy first-occurrence scan missed segment declarations");
+            }
+            return std::move(legacy_to_wide_);
+        }
+
+      private:
+        std::vector<std::uint8_t> seen_;
+        std::vector<std::uint64_t> legacy_to_wide_;
+        bool identity_ = true;
+    };
+
     Graph parse_buffer_impl(const char *data, std::size_t size, std::uint32_t threads,
                             bool release_mapped_pages, BufferScan *previous_scan = nullptr,
-                            bool retain_source_metadata = false)
+                            bool retain_source_metadata = false,
+                            std::vector<std::uint64_t> *legacy_order_out = nullptr)
     {
         require_positive_threads(threads);
+        if (legacy_order_out != nullptr && threads != 1)
+        {
+            throw std::invalid_argument(
+                "collecting GFA legacy node order requires exactly one thread");
+        }
         if (size != 0 && data == nullptr)
         {
             throw std::invalid_argument("cannot parse a null GFA buffer");
         }
         if (size == 0)
+        {
+            if (legacy_order_out != nullptr)
+                legacy_order_out->clear();
             return {};
+        }
 
         BufferScan scan;
         if (previous_scan == nullptr)
@@ -1866,6 +1919,12 @@ namespace gfa_wide
             edge_count = checked_add(edge_count, counts[range].edges, "too many GFA links");
             name_bytes =
                 checked_add(name_bytes, counts[range].name_bytes, "GFA names are too large");
+        }
+
+        std::unique_ptr<LegacyOrderCollector> legacy_order;
+        if (legacy_order_out != nullptr)
+        {
+            legacy_order = std::make_unique<LegacyOrderCollector>(node_count);
         }
 
         bool dense_numeric = node_count != 0;
@@ -1992,20 +2051,34 @@ namespace gfa_wide
                         data, ranges[range],
                         [&](const char *line, const char *line_end)
                         {
-                            if (retain_source_metadata && line_end - line >= 2 && line[0] == 'S' &&
-                                line[1] == '\t')
+                            if (line_end - line >= 2 && line[0] == 'S' && line[1] == '\t')
                             {
-                                const auto [length, known] = segment_length(line, line_end);
-                                const std::size_t index = as_size(node++, "too many GFA segments");
-                                graph.node_bp_lengths[index] = length;
-                                graph.node_bp_length_known[index] = known ? 1u : 0u;
+                                if (legacy_order)
+                                    legacy_order->assign(node);
+                                if (retain_source_metadata)
+                                {
+                                    const auto [length, known] = segment_length(line, line_end);
+                                    const std::size_t index =
+                                        as_size(node, "too many GFA segments");
+                                    graph.node_bp_lengths[index] = length;
+                                    graph.node_bp_length_known[index] = known ? 1u : 0u;
+                                }
+                                if (retain_source_metadata || legacy_order)
+                                    ++node;
                             }
                             else if (line_end - line >= 2 && line[0] == 'L' && line[1] == '\t')
                             {
                                 const LinkFields fields = link_fields(line, line_end);
                                 const std::size_t index = as_size(edge, "too many GFA links");
-                                graph.edges.source[index] = resolver.resolve(fields.source);
-                                graph.edges.target[index] = resolver.resolve(fields.target);
+                                const std::uint64_t source = resolver.resolve(fields.source);
+                                const std::uint64_t target = resolver.resolve(fields.target);
+                                if (legacy_order)
+                                {
+                                    legacy_order->assign(source);
+                                    legacy_order->assign(target);
+                                }
+                                graph.edges.source[index] = source;
+                                graph.edges.target[index] = target;
                                 graph.edges.orientation[index] = static_cast<std::uint8_t>(
                                     (fields.source_orientation.begin[0] == '-' ? 1 : 0) |
                                     (fields.target_orientation.begin[0] == '-' ? 2 : 0));
@@ -2050,6 +2123,11 @@ namespace gfa_wide
                     if (retain_source_metadata && node != node_starts[range] + counts[range].nodes)
                     {
                         throw std::runtime_error("inconsistent GFA length scan");
+                    }
+                    if (!retain_source_metadata && legacy_order &&
+                        node != node_starts[range] + counts[range].nodes)
+                    {
+                        throw std::runtime_error("inconsistent GFA segment scan");
                     }
                     if (release_mapped_pages && !retain_source_metadata)
                     {
@@ -2172,6 +2250,13 @@ namespace gfa_wide
             rethrow_earliest(path_fill_failures);
         }
 
+        if (legacy_order)
+        {
+            graph.legacy_node_order_identity = node_count != 0 && legacy_order->identity();
+            auto exact_order = legacy_order->finish(node_count);
+            *legacy_order_out = std::move(exact_order);
+        }
+
         return graph;
     }
 
@@ -2260,6 +2345,21 @@ namespace gfa_wide
         MappedFile file(path);
         return parse_buffer_impl(file.data(), file.size(), threads, true, nullptr,
                                  retain_source_metadata);
+    }
+
+    Graph read_mmap_with_legacy_order(const std::string &path,
+                                      std::vector<std::uint64_t> &legacy_to_wide,
+                                      std::uint32_t threads, bool retain_source_metadata)
+    {
+        require_positive_threads(threads);
+        if (threads != 1)
+        {
+            throw std::invalid_argument(
+                "collecting GFA legacy node order requires exactly one thread");
+        }
+        MappedFile file(path);
+        return parse_buffer_impl(file.data(), file.size(), threads, true, nullptr,
+                                 retain_source_metadata, &legacy_to_wide);
     }
 
     Graph read_gzip(const std::string &path, std::uint32_t threads, bool retain_source_metadata)

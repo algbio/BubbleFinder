@@ -837,7 +837,19 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
 }
 
 
-void buildSnarlGraph(BiGraph& bg) {
+struct SnarlInputLink
+{
+    std::uint32_t src = 0;
+    std::uint32_t dst = 0;
+    char orient_src = '+';
+    char orient_dst = '+';
+};
+
+template <typename LinkAt, typename ReleaseLinks>
+void buildSnarlGraphFromLinks(BiGraph& bg,
+                              std::size_t link_count,
+                              LinkAt link_at,
+                              ReleaseLinks release_links) {
     auto &C = ctx();
     const bool debugSnarlGraphBuild = std::getenv("BF_DEBUG_SNARL_GRAPH_BUILD") != nullptr;
     auto snarlGraphPhaseT0 = std::chrono::high_resolution_clock::now();
@@ -848,7 +860,7 @@ void buildSnarlGraph(BiGraph& bg) {
         snarlGraphPhaseT0 = t1;
         std::cerr << "[snarl-graph-build] phase=" << phase
                   << " ms=" << (static_cast<double>(us) / 1000.0)
-                  << " links=" << bg.links.size()
+                  << " links=" << link_count
                   << " graph_nodes=" << C.G.numberOfNodes()
                   << " graph_edges=" << C.G.numberOfEdges()
                   << "\n";
@@ -857,13 +869,12 @@ void buildSnarlGraph(BiGraph& bg) {
     auto encodePair = [](uint32_t a, uint32_t b) -> uint64_t {
         return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
     };
-    const size_t link_count = bg.links.size();
 
     std::vector<uint8_t> link_is_multi;
     markRepeatedU64KeysByIndex(
         link_count,
         [&](std::size_t idx) -> std::uint64_t {
-            const auto& lk = bg.links[idx];
+            const SnarlInputLink lk = link_at(idx);
             const uint32_t src = lk.src;
             const uint32_t dst = lk.dst;
             const uint32_t a = std::min(src, dst);
@@ -893,11 +904,12 @@ void buildSnarlGraph(BiGraph& bg) {
             size_t local_multi = 0;
             bool local_has_repeated_self_loop = false;
             for (size_t i = begin; i < end; ++i) {
+                const SnarlInputLink lk = link_at(i);
                 const bool multi = link_is_multi[i] != 0;
                 local_multi += multi ? 1u : 0u;
                 local_has_repeated_self_loop =
                     local_has_repeated_self_loop ||
-                    (multi ? bg.links[i].src == bg.links[i].dst : false);
+                    (multi ? lk.src == lk.dst : false);
             }
             chunk_multi[tid] = local_multi;
             chunk_has_repeated_self_loop[tid] =
@@ -941,7 +953,7 @@ void buildSnarlGraph(BiGraph& bg) {
     if (precompute_mixed_self_loop_index && C.mixedSelfLoopByNodeIndex.empty()) {
         C.mixedSelfLoopByNodeIndex.assign(static_cast<size_t>(C.G.numberOfNodes()), 0);
         for (size_t i = 0; i < link_count; ++i) {
-            const auto& lk = bg.links[i];
+            const SnarlInputLink lk = link_at(i);
             const bool multi = !link_is_multi.empty() && link_is_multi[i] != 0;
             if (multi || lk.src != lk.dst) continue;
             const EdgePartType t1 = charToType(lk.orient_src);
@@ -984,7 +996,7 @@ void buildSnarlGraph(BiGraph& bg) {
         size_t mid_i = chunk_mid_base[tid];
 
         for (size_t i = begin; i < end; ++i) {
-            const auto& lk = bg.links[i];
+            const SnarlInputLink lk = link_at(i);
             EdgePartType t1 = charToType(lk.orient_src);
             EdgePartType t2 = charToType(flipSign(lk.orient_dst));
             uint32_t u = lk.src;
@@ -1030,11 +1042,22 @@ void buildSnarlGraph(BiGraph& bg) {
     logSnarlGraphPhase("edge_type_init");
     // A self loop split by a middle node gives two parallel edges between u and mid
     C.snarlGraphNoNonLoopMultiedges = !has_subdivided_self_loop;
-    std::vector<BiLink>().swap(bg.links);
+    release_links();
     logSnarlGraphPhase("release_input_links");
 }
 
-void buildUltrabubbleLightGraph(BiGraph& bg) {
+void buildSnarlGraph(BiGraph& bg) {
+    buildSnarlGraphFromLinks(
+        bg,
+        bg.links.size(),
+        [&](std::size_t index) -> SnarlInputLink {
+            const BiLink& link = bg.links[index];
+            return {link.src, link.dst, link.orient_src, link.orient_dst};
+        },
+        [&]() { std::vector<BiLink>().swap(bg.links); });
+}
+
+static void buildUltrabubbleLightGraphLegacy(BiGraph& bg) {
     auto &C = ctx();
     C.snarlGraphNoNonLoopMultiedges = false;
     ensureStringNodeNames(bg);
@@ -1109,6 +1132,139 @@ void buildUltrabubbleLightGraph(BiGraph& bg) {
 
     logger::info("graph built: {} nodes, {} edges (CSR: {} adj entries), {} tips",
                  N, E, C.ubEdges.size(), tip_count);
+}
+
+// Sort each adjacency row on its own instead of one big global sort
+// The high bit tags the two ends of a self loop while building, and is cleared after
+static void buildUltrabubbleLightGraphLocal(BiGraph& bg)
+{
+    auto& C = ctx();
+    C.snarlGraphNoNonLoopMultiedges = false;
+    ensureStringNodeNames(bg);
+    const std::uint32_t n = bg.n_nodes;
+    const std::size_t input_arcs = graph_index::checked_mul_size(
+        bg.links.size(), 2u, "ultrabubble input incidences");
+    graph_index::require_spqr_count_size(input_arcs, "ultrabubble CSR incidences");
+    C.ubNumNodes = n;
+    C.ubNodeNames = std::move(bg.node_names);
+    C.ubOffset.assign(static_cast<std::size_t>(n) + 1u, 0u);
+    for (const auto& link : bg.links) {
+        if (link.src >= n || link.dst >= n)
+            throw std::runtime_error("ultrabubble input endpoint out of range");
+        ++C.ubOffset[static_cast<std::size_t>(link.src) + 1u];
+        ++C.ubOffset[static_cast<std::size_t>(link.dst) + 1u];
+    }
+    for (std::size_t v = 1; v <= n; ++v)
+        C.ubOffset[v] += C.ubOffset[v - 1u];
+    C.ubEdges.resize(input_arcs);
+    std::vector<std::uint32_t> counts(C.ubOffset.begin(), C.ubOffset.end());
+    for (const auto& link : bg.links) {
+        const auto first = static_cast<std::uint8_t>(charToType(link.orient_src));
+        const auto second = static_cast<std::uint8_t>(charToType(flipSign(link.orient_dst)));
+        C.ubEdges[counts[link.src]++] = {link.dst, first, second};
+        C.ubEdges[counts[link.dst]++] = {
+            link.src,
+            static_cast<std::uint8_t>(second | (link.src == link.dst ? 0x80u : 0u)),
+            first};
+    }
+    std::vector<BiLink>().swap(bg.links);
+
+    #pragma omp parallel for schedule(dynamic, 1024) num_threads(C.threads) if(C.threads > 1 && n > 100000u)
+    for (std::int64_t vi = 0; vi < static_cast<std::int64_t>(n); ++vi) {
+        const auto v = static_cast<std::uint32_t>(vi);
+        const auto begin = C.ubOffset[v];
+        const auto end = C.ubOffset[v + 1u];
+        if (begin == end) { counts[v] = 0u; continue; }
+        auto* first = C.ubEdges.data() + begin;
+        auto* last = C.ubEdges.data() + end;
+        const auto less = [v](const UBEdge& a, const UBEdge& b) {
+            if (a.neighbor != b.neighbor) return a.neighbor < b.neighbor;
+            const auto key = [v](const UBEdge& e) {
+                const bool reverse = e.neighbor < v || (e.type_self & 0x80u) != 0u;
+                const auto self = static_cast<std::uint8_t>(e.type_self & 0x7fu);
+                const auto left = reverse ? e.type_neigh : self;
+                const auto right = reverse ? self : e.type_neigh;
+                return (static_cast<unsigned>(left) << 9u) |
+                    (static_cast<unsigned>(right) << 1u) | (e.type_self >> 7u);
+            };
+            return key(a) < key(b);
+        };
+        std::sort(first, last, less);
+        const auto unique_end = std::unique(first, last,
+            [](const UBEdge& a, const UBEdge& b) {
+                return a.neighbor == b.neighbor && a.type_self == b.type_self &&
+                    a.type_neigh == b.type_neigh;
+            });
+        counts[v] = static_cast<std::uint32_t>(unique_end - first);
+    }
+
+    // Move kept rows to the front. The write index never passes the read index
+    // Tip bits are set on one thread, because vector<bool> packs many bits into one word
+    C.ubIsTip.resize(n);
+    std::uint32_t write = 0u;
+    std::size_t tip_count = 0u;
+    for (std::uint32_t v = 0; v < n; ++v) {
+        const auto begin = C.ubOffset[v];
+        const auto count = counts[v];
+        C.ubOffset[v] = write;
+        if (count != 0u && begin != write)
+            std::memmove(C.ubEdges.data() + write, C.ubEdges.data() + begin,
+                         static_cast<std::size_t>(count) * sizeof(UBEdge));
+        bool plus = false, minus = false;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto& edge = C.ubEdges[write + i];
+            edge.type_self &= 0x7fu;
+            if (edge.type_self == static_cast<std::uint8_t>(EdgePartType::PLUS)) plus = true;
+            else minus = true;
+        }
+        C.ubIsTip[v] = !(plus && minus);
+        tip_count += C.ubIsTip[v];
+        write += count;
+    }
+    C.ubOffset[n] = write;
+    C.ubEdges.resize(write);
+    // Many links can be duplicates, so free the unused space before the SPQR step
+    if (write < input_arcs / 2u)
+        std::vector<UBEdge>(C.ubEdges.begin(), C.ubEdges.end()).swap(C.ubEdges);
+    logger::info("graph built: {} nodes, {} edges (CSR: {} adj entries), {} tips",
+                 n, write / 2u, write, tip_count);
+}
+
+void buildUltrabubbleLightGraph(BiGraph& bg)
+{
+    const auto begin = std::chrono::steady_clock::now();
+    const bool local = ctx().spqrWeakUltrabubbles &&
+        bg.links.size() <= std::numeric_limits<std::uint32_t>::max() / 2u &&
+        std::getenv("BF_LEGACY_ULTRABUBBLE_CSR") == nullptr;
+    const bool verify = local && std::getenv("BF_VERIFY_ULTRABUBBLE_CSR") != nullptr;
+    BiGraph oracle;
+    if (verify) {
+        if (bg.n_nodes > 250000u || bg.links.size() > 1000000u)
+            throw std::runtime_error("ultrabubble CSR oracle is limited to small fixtures");
+        oracle = bg;
+    }
+    if (local) buildUltrabubbleLightGraphLocal(bg);
+    else buildUltrabubbleLightGraphLegacy(bg);
+    const double seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - begin).count();
+    if (std::getenv("BF_PROFILE_ULTRABUBBLE_PREP") != nullptr)
+        std::cerr << "[ultrabubble-prep] local_csr=" << local << " seconds=" << seconds << '\n';
+    if (verify) {
+        auto offsets = ctx().ubOffset;
+        auto edges = ctx().ubEdges;
+        auto tips = ctx().ubIsTip;
+        auto names = ctx().ubNodeNames;
+        buildUltrabubbleLightGraphLegacy(oracle);
+        if (offsets != ctx().ubOffset || tips != ctx().ubIsTip || names != ctx().ubNodeNames ||
+            edges.size() != ctx().ubEdges.size())
+            throw std::runtime_error("ultrabubble CSR oracle differs in row catalogue");
+        for (std::size_t i = 0; i < edges.size(); ++i) {
+            const auto& a = edges[i]; const auto& b = ctx().ubEdges[i];
+            if (a.neighbor != b.neighbor || a.type_self != b.type_self || a.type_neigh != b.type_neigh)
+                throw std::runtime_error("ultrabubble CSR oracle differs in ordered incidence");
+        }
+        std::cerr << "[ultrabubble-prep] exact_ordered_csr_parity=PASS\n";
+    }
 }
 
 bool tryBuildUltrabubbleLightGraphDirectlyFromSpqrIndex(
@@ -2512,21 +2668,50 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
                      graph_only.node_count(), graph_only.edge_count());
         std::vector<std::uint64_t> legacy_node_order;
         const bool identity_legacy_order = graph_only.legacy_node_order_identity;
+        const bool direct_identity_snarl_graph =
+            identity_legacy_order && graph_only.node_count() != 0u &&
+            C.bubbleType == Context::BubbleType::SNARL &&
+            C.strictBubbleMode == Context::StrictBubbleMode::None &&
+            !C.haplobubbleCandidateSink &&
+            C.spCompressMode == Context::SpCompressMode::On &&
+            C.spqrIndexPath.empty() && C.threads == 1u &&
+            !bfcore::native_metrics::active();
+        if (direct_identity_snarl_graph) {
+            const std::uint64_t nodes = graph_only.node_count();
+            const std::uint64_t edges = graph_only.edge_count();
+            // clear these before the snarl graph is built, as the normal parser does
+            ctx().segmentBpLengthsByName.clear();
+            buildIdentityWideSnarlGraph(std::move(graph_only), threads);
+            direct_snarl_graph_built = true;
+            logger::info(
+                "GFA parser: built legacy-equivalent snarl graph directly from "
+                "identity-ordered topology: {} segments, {} links",
+                nodes, edges);
+            return std::nullopt;
+        }
+        // Use the parser's node order, not the GFA text order, so GFA and .spqri agree
+        const bool canonical_ultrabubble_order =
+            C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+            C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
+            !bfcore::native_metrics::active();
         const bool compact_numeric_order =
             !identity_legacy_order &&
             C.strictBubbleMode != Context::StrictBubbleMode::None &&
             graph_only.has_numeric_node_names() &&
             graph_only.named_node_count() == graph_only.node_count();
-        if (!identity_legacy_order && !compact_numeric_order) {
+        if (!identity_legacy_order && !compact_numeric_order && !canonical_ultrabubble_order) {
             legacy_node_order = compression == Context::Compression::Gzip
                 ? gfa_wide::legacy_first_occurrence_order_gzip(path, graph_only, threads)
                 : gfa_wide::legacy_first_occurrence_order_mmap(path, graph_only, threads);
         }
         bg = convertWideGraphToLegacyBiGraph(
             std::move(graph_only), threads,
-            (identity_legacy_order || compact_numeric_order) ? nullptr : &legacy_node_order);
+            (identity_legacy_order || compact_numeric_order || canonical_ultrabubble_order)
+                ? nullptr : &legacy_node_order);
         const char* order_message = identity_legacy_order
             ? " with proven identity node order"
+            : canonical_ultrabubble_order
+                ? " with canonical index node order"
             : compact_numeric_order
                 ? " with numeric compact node order"
                 : " with legacy node order";
@@ -4529,6 +4714,26 @@ void writeUltrabubblesBuffered(
     flushStringBuf(out, buf);
 }
 
+std::pair<std::string, std::string> canonicalBidirectedBubblePair(
+    std::string first, std::string second)
+{
+    auto flip = [](std::string value) {
+        if (!value.empty() && (value.back() == '+' || value.back() == '-'))
+            value.back() = value.back() == '+' ? '-' : '+';
+        return value;
+    };
+    using Pair = std::pair<std::string, std::string>;
+    Pair direct{first, second};
+    Pair mirror{flip(second), flip(first)};
+    Pair chosen = mirror < direct ? std::move(mirror) : std::move(direct);
+    chosen.first = flip(std::move(chosen.first));
+    if (chosen.second < chosen.first) std::swap(chosen.first, chosen.second);
+    for (auto* name : {&chosen.first, &chosen.second})
+        if (!name->empty() && (name->back() == '+' || name->back() == '-'))
+            name->pop_back();
+    return chosen;
+}
+
 class BidirectedBubblePairs
 {
 public:
@@ -4542,13 +4747,7 @@ public:
 
     void add(std::string first, std::string second)
             {
-        Pair direct{first, second};
-        Pair mirror{flip(second), flip(first)};
-        Pair chosen = mirror < direct ? std::move(mirror) : std::move(direct);
-        chosen.first = flip(std::move(chosen.first));
-        if (chosen.second < chosen.first) std::swap(chosen.first, chosen.second);
-        strip(chosen.first);
-        strip(chosen.second);
+        Pair chosen = canonicalBidirectedBubblePair(std::move(first), std::move(second));
         if (chosen.first != chosen.second && seen_.insert(chosen).second) {
             pairs_.push_back(std::move(chosen));
                 }

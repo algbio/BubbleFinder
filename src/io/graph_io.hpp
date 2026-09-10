@@ -17,6 +17,9 @@ struct BiGraph;
 
 namespace GraphIO {
 
+    std::pair<std::string, std::string> canonicalBidirectedBubblePair(
+        std::string first, std::string second);
+
     using WideBubbleEndpoint = wide_bubbles::Endpoint;
     using WideBubbleRecord = wide_bubbles::Bubble;
 
@@ -35,6 +38,8 @@ namespace GraphIO {
     std::string decompressInputToTempFile(const std::string& path,
                                           Context::Compression compression);
     void buildGfaGraph(BiGraph& graph);
+    // Takes the whole SPQR index and keeps it for one run. No shared Context is needed
+    void consumeRawReadySpqrIndex(std::unique_ptr<spqr_index::IndexedSpqrTree> index);
     void initializeGraphState();
 
     void readStandard(); // "graph" text format: n m, then m lines u v

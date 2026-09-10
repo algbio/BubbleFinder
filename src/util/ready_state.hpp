@@ -3,6 +3,7 @@
 #pragma once
 
 #include "util/spqr_index.hpp"
+#include "stats/current_rss_monitor.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -33,6 +34,9 @@ namespace bfcore::ready_state
         std::string report_path;
         std::uint32_t threads = 1;
         InputFormat input_format = InputFormat::Gfa;
+        // Generic stats callers get the format from the input, not a dataset ID
+        bool generic_contract = false;
+        bool include_haplotypes = true;
     };
 
     struct Measurement
@@ -42,6 +46,8 @@ namespace bfcore::ready_state
         std::size_t peak_rss_bytes_before_t0 = 0;
         std::size_t current_rss_bytes_after_t1 = 0;
         std::size_t peak_rss_bytes_after_t1 = 0;
+        std::size_t sampled_peak_current_rss_bytes = 0;
+        bool current_rss_monitored = false;
     };
 
     // Make this before parsing, call begin_native() right before readGraphDynamic(),
@@ -69,6 +75,7 @@ namespace bfcore::ready_state
         std::size_t current_rss_bytes_before_t0_ = 0;
         std::size_t peak_rss_bytes_before_t0_ = 0;
         bool started_ = false;
+        std::unique_ptr<bubblefinder::stats::CurrentRssMonitor> rss_monitor_;
     };
 
     struct ReadyState
@@ -94,6 +101,8 @@ namespace bfcore::ready_state
     // Hash the whole state while streaming it, then write the result file. Never overwrites a file.
     // Call only after the loader has returned
     void write_receipt(const ReadyState &state);
+    // Same checks, but returns the JSON instead of writing a file
+    std::string receipt_json(const ReadyState &state);
 
     const char *input_format_name(InputFormat format) noexcept;
     const char *route_name(Route route) noexcept;

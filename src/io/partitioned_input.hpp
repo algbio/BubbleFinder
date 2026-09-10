@@ -297,6 +297,11 @@ namespace gfa_wide
                        bool retain_source_metadata = false);
     Graph read_mmap(const std::string &path, std::uint32_t threads = 1,
                     bool retain_source_metadata = false);
+    // Reads records in file order on one thread, and fills legacy_to_wide with node ids in the order they first appear
+    Graph read_mmap_with_legacy_order(const std::string &path,
+                                      std::vector<std::uint64_t> &legacy_to_wide,
+                                      std::uint32_t threads = 1,
+                                      bool retain_source_metadata = false);
     Graph read_gzip(const std::string &path, std::uint32_t threads = 1,
                     bool retain_source_metadata = false);
     std::vector<std::uint64_t> legacy_first_occurrence_order_mmap(const std::string &path,
