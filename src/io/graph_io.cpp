@@ -1943,48 +1943,20 @@ void readSpqrIndexGraph()
 
 namespace {
 
-BiGraph convertWideGraphToLegacyBiGraph(gfa_wide::Graph&& graph,
-                                            int threads,
-                                            const std::vector<std::uint64_t>* legacy_to_wide = nullptr)
+void populateLegacyBiGraphMetadata(
+    const gfa_wide::Graph& graph,
+    BiGraph& bg,
+    int threads,
+    const std::vector<std::uint64_t>* legacy_to_wide)
 {
     const std::uint64_t nodes64 = graph.node_count();
-    const std::uint64_t edges64 = graph.edge_count();
-    gfa_detail::require_gfa_legacy_capacity(
-        nodes64, edges64, "converting forced wide GFA to legacy BiGraph");
-    if (nodes64 > std::numeric_limits<std::uint32_t>::max() ||
-        edges64 > std::numeric_limits<std::size_t>::max()) {
-        throw std::overflow_error("forced wide GFA cannot be represented by legacy BiGraph");
-    }
-    if (graph.edges.source.size() != graph.edges.target.size() ||
-        graph.edges.source.size() != graph.edges.orientation.size()) {
-        throw std::runtime_error("forced wide GFA edge columns are inconsistent");
-    }
-
-    BiGraph bg;
     bg.n_nodes = static_cast<std::uint32_t>(nodes64);
-    std::vector<std::uint64_t> wide_to_legacy;
-    if (legacy_to_wide != nullptr && !legacy_to_wide->empty()) {
-        if (legacy_to_wide->size() != static_cast<std::size_t>(nodes64)) {
-            throw std::runtime_error("legacy GFA node order has the wrong size");
-        }
-        wide_to_legacy.assign(static_cast<std::size_t>(nodes64),
-                              std::numeric_limits<std::uint64_t>::max());
-        for (std::size_t legacy = 0; legacy < legacy_to_wide->size(); ++legacy) {
-            const std::uint64_t wide = (*legacy_to_wide)[legacy];
-            if (wide >= nodes64 ||
-                wide_to_legacy[static_cast<std::size_t>(wide)] !=
-                    std::numeric_limits<std::uint64_t>::max()) {
-                throw std::runtime_error("legacy GFA node order is not a permutation");
-            }
-            wide_to_legacy[static_cast<std::size_t>(wide)] = legacy;
-        }
-    }
-    const bool remap_nodes = !wide_to_legacy.empty();
+    const bool remap_nodes =
+        legacy_to_wide != nullptr && !legacy_to_wide->empty();
     const auto legacy_to_source = [&](std::uint64_t legacy) -> std::uint64_t {
-        return remap_nodes ? (*legacy_to_wide)[static_cast<std::size_t>(legacy)] : legacy;
-    };
-    const auto source_to_legacy = [&](std::uint64_t source) -> std::uint64_t {
-        return remap_nodes ? wide_to_legacy[static_cast<std::size_t>(source)] : source;
+        return remap_nodes
+            ? (*legacy_to_wide)[static_cast<std::size_t>(legacy)]
+            : legacy;
     };
 
     if (!graph.node_bp_lengths.empty()) {
@@ -2014,9 +1986,53 @@ BiGraph convertWideGraphToLegacyBiGraph(gfa_wide::Graph&& graph,
         #pragma omp parallel for schedule(static) if(threads > 1 && nodes64 > 100000)
         for (std::int64_t i = 0; i < static_cast<std::int64_t>(nodes64); ++i) {
             const std::uint64_t source = legacy_to_source(static_cast<std::uint64_t>(i));
-            bg.node_names[static_cast<std::size_t>(i)] = graph.node_name_string(source);
+            bg.node_names[static_cast<std::size_t>(i)] =
+                graph.node_name_string(source);
         }
     }
+}
+
+BiGraph convertWideGraphToLegacyBiGraph(gfa_wide::Graph&& graph,
+                                            int threads,
+                                            const std::vector<std::uint64_t>* legacy_to_wide = nullptr)
+{
+    const std::uint64_t nodes64 = graph.node_count();
+    const std::uint64_t edges64 = graph.edge_count();
+    gfa_detail::require_gfa_legacy_capacity(
+        nodes64, edges64, "converting forced wide GFA to legacy BiGraph");
+    if (nodes64 > std::numeric_limits<std::uint32_t>::max() ||
+        edges64 > std::numeric_limits<std::size_t>::max()) {
+        throw std::overflow_error("forced wide GFA cannot be represented by legacy BiGraph");
+    }
+    if (graph.edges.source.size() != graph.edges.target.size() ||
+        graph.edges.source.size() != graph.edges.orientation.size()) {
+        throw std::runtime_error("forced wide GFA edge columns are inconsistent");
+    }
+
+    std::vector<std::uint64_t> wide_to_legacy;
+    if (legacy_to_wide != nullptr && !legacy_to_wide->empty()) {
+        if (legacy_to_wide->size() != static_cast<std::size_t>(nodes64)) {
+            throw std::runtime_error("legacy GFA node order has the wrong size");
+        }
+        wide_to_legacy.assign(static_cast<std::size_t>(nodes64),
+                              std::numeric_limits<std::uint64_t>::max());
+        for (std::size_t legacy = 0; legacy < legacy_to_wide->size(); ++legacy) {
+            const std::uint64_t wide = (*legacy_to_wide)[legacy];
+            if (wide >= nodes64 ||
+                wide_to_legacy[static_cast<std::size_t>(wide)] !=
+                    std::numeric_limits<std::uint64_t>::max()) {
+                throw std::runtime_error("legacy GFA node order is not a permutation");
+            }
+            wide_to_legacy[static_cast<std::size_t>(wide)] = legacy;
+        }
+    }
+    const bool remap_nodes = !wide_to_legacy.empty();
+    const auto source_to_legacy = [&](std::uint64_t source) -> std::uint64_t {
+        return remap_nodes ? wide_to_legacy[static_cast<std::size_t>(source)] : source;
+    };
+
+    BiGraph bg;
+    populateLegacyBiGraphMetadata(graph, bg, threads, legacy_to_wide);
 
     const std::size_t edges = static_cast<std::size_t>(edges64);
     bg.links.resize(edges);
@@ -2038,6 +2054,50 @@ BiGraph convertWideGraphToLegacyBiGraph(gfa_wide::Graph&& graph,
         };
     }
     return bg;
+}
+
+void buildIdentityWideSnarlGraph(gfa_wide::Graph&& graph, int threads)
+{
+    const std::uint64_t nodes64 = graph.node_count();
+    const std::uint64_t edges64 = graph.edge_count();
+    if (!graph.legacy_node_order_identity) {
+        throw std::logic_error(
+            "direct wide snarl graph requires proven identity legacy node order");
+    }
+    gfa_detail::require_gfa_legacy_capacity(
+        nodes64, edges64, "building direct wide GFA snarl graph");
+    if (nodes64 > std::numeric_limits<std::uint32_t>::max() ||
+        edges64 > std::numeric_limits<std::size_t>::max()) {
+        throw std::overflow_error(
+            "direct wide GFA cannot be represented by the legacy snarl graph");
+    }
+    if (graph.edges.source.size() != graph.edges.target.size() ||
+        graph.edges.source.size() != graph.edges.orientation.size()) {
+        throw std::runtime_error("direct wide GFA edge columns are inconsistent");
+    }
+
+    BiGraph metadata;
+    populateLegacyBiGraphMetadata(graph, metadata, threads, nullptr);
+    const std::size_t edge_count = static_cast<std::size_t>(edges64);
+    buildSnarlGraphFromLinks(
+        metadata,
+        edge_count,
+        [&](std::size_t index) -> SnarlInputLink {
+            const std::uint64_t src64 = graph.edges.source[index];
+            const std::uint64_t dst64 = graph.edges.target[index];
+            if (src64 > std::numeric_limits<std::uint32_t>::max() ||
+                dst64 > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::overflow_error(
+                    "direct wide GFA endpoint does not fit the legacy snarl graph");
+            }
+            const std::uint8_t orient = graph.edges.orientation[index];
+            return {
+                static_cast<std::uint32_t>(src64),
+                static_cast<std::uint32_t>(dst64),
+                (orient & 1u) != 0 ? '-' : '+',
+                (orient & 2u) != 0 ? '-' : '+'};
+        },
+        [&]() { graph.edges.clear(); });
 }
 
 bool isTopologicalGfaAnalysis(const Context& C)
@@ -2074,6 +2134,7 @@ bool canUseTopologyOnlyGfaParser(const Context& C,
 std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
                                                  int threads,
                                                  BiGraph& bg,
+                                                 bool& direct_snarl_graph_built,
                                                  bool is_gbz,
                                                  Context::Compression compression,
                                                  GBZParser::StreamedPathSource& streamed_source) {
@@ -2211,8 +2272,10 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
         std::string* path;
         ~RemoveTemporaryInput() { if (path != nullptr) std::remove(path->c_str()); }
     } remove_temporary{temporary_path.empty() ? nullptr : &temporary_path};
+    bool direct_snarl_graph_built = false;
     if (auto wide = parse_graph_input(
-            *input_path, (int)C.threads, bg, is_gbz, compression, streamed_gbz)) {
+            *input_path, (int)C.threads, bg, direct_snarl_graph_built,
+            is_gbz, compression, streamed_gbz)) {
         if (bfcore::native_metrics::active()) {
             if (is_gbz) {
                 bfcore::metrics_topology::StreamedHaplotypeProducer paths;
@@ -2235,6 +2298,11 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
             }
         }
         return wide;
+    }
+    if (direct_snarl_graph_built) {
+        logger::info("spqr-rust graph built: {} nodes, {} edges",
+                     C.G.numberOfNodes(), C.G.numberOfEdges());
+        return std::nullopt;
     }
     if (bfcore::native_metrics::active()) {
         if (is_gbz) {

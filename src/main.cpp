@@ -73,6 +73,7 @@
 #include "util/spqr_partition_strict_reload.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/ready_state.hpp"
+#include "stats/requests.hpp"
 #include "util/run_reports.hpp"
 #include "util/haplobubble.hpp"
 #include "util/haplobubble_pairs.hpp"
@@ -1062,6 +1063,12 @@ void readArgs(int argc, char **argv)
         }
     }
 
+    // --directed wins even when --gfa picked the parser
+    if (C.directedSuperbubbles &&
+        C.inputFormat == Context::InputFormat::Gfa) {
+        C.inputFormat = Context::InputFormat::GfaDirected;
+    }
+
     if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
         C.inputFormat == Context::InputFormat::GfaDirected)
     {
@@ -1081,8 +1088,7 @@ void readArgs(int argc, char **argv)
 
     if (C.explicitBinarySpqriOutput && C.gfaInput)
     {
-        // An index built from GFA or GBZ must load right away in the all command,
-        // so always use the partitioned format
+        // Use the partitioned layout so one .spqri file can also hold the haplotype data
         C.forcePartitionedSpqri = true;
     }
 
@@ -1091,10 +1097,10 @@ void readArgs(int argc, char **argv)
         (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
          outputCoreExt == "spqri");
 
-    if (!C.buildDirectedSpqrView && !binarySpqriOutputRequested)
+    if (C.buildDirectedSpqrViewExplicit && !binarySpqriOutputRequested)
     {
-        std::cerr << "Error: --no-directed-spqr-view is only valid while "
-                     "creating a persistent .spqri index.\n";
+        std::cerr << "Error: --directed-spqr-view/--no-directed-spqr-view "
+                     "are only valid while creating a persistent .spqri index.\n";
         std::exit(1);
     }
 
@@ -16522,13 +16528,57 @@ namespace solver
                 }
 
                 if (wantsDirectMacroTree) {
-                    spqr_partition_index::spqr_view::MappedSpReductionSnapshot mapped_snapshot;
+                    auto mapped_snapshot_owner = std::make_unique<
+                        spqr_partition_index::spqr_view::MappedSpReductionSnapshot>();
+                    auto& mapped_snapshot = *mapped_snapshot_owner;
+                    spqr_partition_index::spqr_view::SpReductionInputCatalogView
+                        input_catalog;
+                    if (block.uses_external_input_endpoints() ||
+                        block.uses_external_input_edge_ids()) {
+                        const auto topology_blocks =
+                            runtime.shard_views->topology.blocks();
+                        if (prep.directIndexBlock >= topology_blocks.size) {
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW external input catalogue block is missing");
+                        }
+                        const auto& topology_block =
+                            topology_blocks.at(prep.directIndexBlock);
+                        if (topology_block.block != prep.directIndexBlock) {
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW external input catalogue is not ordinal");
+                        }
+                        const auto topology_endpoints =
+                            runtime.shard_views->topology.block_input_endpoints();
+                        const auto topology_ids =
+                            runtime.shard_views->topology.block_input_edge_ids();
+                        const std::uint64_t count =
+                            topology_block.input_edge_end -
+                            topology_block.input_edge_begin;
+                        if (topology_block.input_edge_begin >
+                                topology_block.input_edge_end ||
+                            topology_block.input_edge_end >
+                                topology_endpoints.size ||
+                            topology_block.input_edge_end > topology_ids.size) {
+                            throw std::runtime_error(
+                                "mmap SPQRVIEW external input catalogue range is invalid");
+                        }
+                        static_assert(sizeof(
+                            spqr_partition_index::topology_view::TopologyEndpointRecord) ==
+                            2u * sizeof(std::uint32_t));
+                        input_catalog.endpoints = reinterpret_cast<const std::uint32_t*>(
+                            topology_endpoints.data +
+                            topology_block.input_edge_begin);
+                        input_catalog.endpoints_len = 2u * count;
+                        input_catalog.edge_ids = topology_ids.data +
+                            topology_block.input_edge_begin;
+                        input_catalog.edge_ids_len = count;
+                    }
                     std::string bind_error;
                     const bool has_sp_reduction_snapshot =
                         spqr_partition_index::spqr_view::has_mapped_sp_reduction_snapshot(block);
                     if (has_sp_reduction_snapshot &&
                         !spqr_partition_index::spqr_view::bind_mapped_sp_reduction_snapshot(
-                            block, mapped_snapshot, &bind_error)) {
+                            block, input_catalog, mapped_snapshot, &bind_error)) {
                         throw std::runtime_error(
                             std::string("mmap SPQRVIEW solver bridge cannot bind SP-reduction snapshot: ") +
                             bind_error);
@@ -16686,6 +16736,9 @@ namespace solver
                         // Same edge order as the topology data, so the temporary endpoint arrays can be freed
                         releaseValidatedMappedDirectEndpointArrays(
                             blk, prep.directIndexBlock);
+                        // Move the pointer, not the snapshot, because the snapshot points into itself
+                        // Columns from file format versions 1 to 3 are still read from the mapped file
+                        blk.mappedSpReductionSnapshot = std::move(mapped_snapshot_owner);
                         return MappedPartitionedBlockSpqrResult::DirectMacroTree;
                     }
                     if (directCoreAvailable && std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
@@ -16771,8 +16824,11 @@ namespace solver
                 flat.children = requireMappedColumnData(children, "children");
                 flat.numChildren = requireU32MappedCount(children.size, "children");
                 flat.skeletonOffsets = requireMappedColumnData(skeleton_offsets, "skeleton offsets");
-                flat.skeletonEdges = reinterpret_cast<const SkeletonEdge*>(
-                    requireMappedColumnData(skeleton_edges, "skeleton edges"));
+                flat.skeletonEdges = reinterpret_cast<const SkeletonEdge*>(skeleton_edges.data);
+                if (skeleton_edges.packed) {
+                    flat.packedSkeletonEdges = reinterpret_cast<const std::uint8_t*>(
+                        skeleton_edges.packed);
+                }
                 flat.numSkeletonEdges = requireU32MappedCount(
                     skeleton_edges.size, "skeleton edges");
                 flat.skeletonNumNodes = requireMappedColumnData(
@@ -17247,8 +17303,7 @@ namespace solver
                     if (types.first == EdgePartType::NONE ||
                         types.second == EdgePartType::NONE)
                         return false;
-                    if (ge.src == dstName && ge.dst == srcName)
-                        std::swap(types.first, types.second);
+                    // Keep the signs in the same order as srcLocal/dstLocal above
                 }
 
                 if (useFlatDirectIndexedBlock)
@@ -23345,7 +23400,7 @@ void validatePartitionedIndexDeep(
 
             if (spqr_partition_index::split_view::find_dir_spqr_section(
                     mappedViews->index(), shardNumber) != nullptr) {
-                (void)spqr_partition_index::split_view::bind_dir_spqr_for_shard(
+                (void)spqr_partition_index::split_view::bind_dir_spqr_tree_for_shard(
                     mappedViews->index(), shardNumber, topology,
                     spqr_partition_index::split_view::GraphProfile::
                         oriented_bidirected,
@@ -24769,6 +24824,118 @@ static void runPartitionedSpqrInput(int argc,
                                     const std::string& index_path)
 {
     auto &C = ctx();
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+        C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
+        !C.compactOutputChains && !bfcore::native_metrics::active()) {
+        const auto count = haplobubble::reload_spqr_ultrabubbles_to_tsv(
+            index_path, C.outputPath, C.includeTrivial, C.threads);
+        std::cout << "Bubbles found: " << count << std::endl;
+        return;
+    }
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+        C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
+        std::getenv("BF_LEGACY_ULTRABUBBLE_SHARD_RELOAD") == nullptr) {
+        // An index of the unchanged input graph keeps its edges in the topology data, so read them from there.
+        // The saved tree is not reused, because orientation can add nodes and solve() rebuilds it
+        spqr_partition_index::Reader reader(index_path);
+        reader.validate();
+        if (spqr_index::graph_profile_is_raw(partitioned_snarls::readGraphProfile(reader)) &&
+            !partitioned_snarls::readBlockCutManifest(reader, index_path) &&
+            partitioned_snarls::wideGraphComponentSections(reader).empty() &&
+            !partitioned_snarls::readOrientedShards(reader)) {
+            spqr_partition_index::MappedPartitionViews mapped(index_path);
+            bool modern = mapped.shard_count() != 0u &&
+                mapped.index().global_counts().nodes < (std::uint64_t(1) << 31u);
+            for (std::uint64_t shard = 0; shard != mapped.shard_count(); ++shard)
+                modern = modern && mapped.find_topology_section(shard) != nullptr &&
+                    mapped.find_spqr_view_section(shard) != nullptr;
+            if (modern) {
+            auto names = partitioned_snarls::readGlobalNodeNames(reader, index_path);
+            if (!names) throw std::runtime_error("ultrabubble reload requires GLOBNAME");
+            if (names->count >= (std::uint64_t(1) << 31u))
+                throw std::runtime_error("ultrabubble reload exceeds packed endpoint width");
+            BiGraph graph;
+            graph.n_nodes = static_cast<std::uint32_t>(names->count);
+            graph.node_names.resize(graph.n_nodes);
+            for (std::uint32_t n = 0; n != graph.n_nodes; ++n)
+                graph.node_names[n] = names->get(n);
+            names.reset();
+            std::vector<std::uint8_t> seen(graph.n_nodes, 0u);
+            std::vector<bool> persistedCuts;
+            if (std::getenv("BF_LEGACY_ULTRABUBBLE_CUTS") == nullptr)
+                persistedCuts.assign(graph.n_nodes, false);
+            for (std::uint64_t shard = 0; shard != mapped.shard_count(); ++shard) {
+                const auto views = mapped.bind_shard(shard);
+                const auto& topology = views.topology;
+                for (std::uint64_t n = 0; n != topology.header().node_count; ++n) {
+                    const auto global = topology.global_node(static_cast<std::uint32_t>(n));
+                    if (global >= graph.n_nodes || seen[global])
+                        throw std::runtime_error("ultrabubble reload requires disjoint component shards");
+                    seen[global] = 1u;
+                }
+                if (!persistedCuts.empty()) {
+                    // Loops and parallel edges don't change cut nodes, so the saved block data is still right
+                    const auto blocks = topology.blocks();
+                    const auto cuts = topology.cuts();
+                    const auto incidences = topology.cut_incidences();
+                    for (std::uint64_t i = 0; i < cuts.size; ++i) {
+                        const auto cut = cuts.at(i);
+                        if (cut.node >= topology.header().node_count ||
+                            cut.incidence_begin > cut.incidence_end ||
+                            cut.incidence_end > incidences.size)
+                            throw std::runtime_error("ultrabubble cut catalogue range");
+                        unsigned sides = 0;
+                        for (auto j = cut.incidence_begin; j < cut.incidence_end; ++j) {
+                            const auto incidence = incidences.at(j);
+                            if (incidence.block >= blocks.size)
+                                throw std::runtime_error("ultrabubble cut block range");
+                            const auto block = blocks.at(incidence.block);
+                            if (block.node_begin > block.node_end)
+                                throw std::runtime_error("ultrabubble cut block node range");
+                            sides += block.node_end - block.node_begin > 1u;
+                            if (sides >= 2u) break;
+                        }
+                        persistedCuts[topology.global_node(cut.node)] = sides >= 2u;
+                    }
+                }
+                const auto edges = topology.edges();
+                if (edges.size > graph.links.max_size() - graph.links.size())
+                    throw std::overflow_error("ultrabubble reload edge count");
+                graph.links.reserve(graph.links.size() + static_cast<std::size_t>(edges.size));
+                for (std::uint64_t i = 0; i != edges.size; ++i) {
+                    const auto e = edges.at(i);
+                    if (e.source >= topology.header().node_count || e.target >= topology.header().node_count ||
+                        e.orientation > 3u)
+                        throw std::runtime_error("ultrabubble reload invalid raw edge");
+                    graph.links.push_back({
+                        static_cast<std::uint32_t>(topology.global_node(e.source)),
+                        static_cast<std::uint32_t>(topology.global_node(e.target)),
+                        (e.orientation & 1u) ? '-' : '+',
+                        (e.orientation & 2u) ? '-' : '+'});
+                }
+            }
+            // Unused named nodes stay on purpose, because they can't form a real bubble
+            std::vector<std::uint8_t>().swap(seen);
+            resetWholeGraphMaterializationState(C);
+            GraphIO::buildGfaGraph(graph);
+            GraphIO::initializeGraphState();
+            std::cerr << "[ultrabubbles-spqr] loaded TOPOLOGY directly; running legacy weak-SPQR construction (not a tree-only reload)\n";
+            solver::ultrabubble_spqr::solve(persistedCuts.empty() ? nullptr : &persistedCuts);
+            GraphIO::writeSuperbubbles();
+            return;
+            }
+        }
+    }
+    if (std::getenv("BF_LEGACY_STANDALONE_SUPERBUBBLES") == nullptr &&
+        C.bubbleType == Context::BubbleType::SUPERBUBBLE &&
+        !C.directedSuperbubbles && !C.weakSuperbubbles &&
+        !C.compactOutputChains && !bfcore::native_metrics::active()) {
+            if (const auto count = haplobubble::try_reload_spqr_superbubbles(
+                    index_path, C.outputPath, C.threads, C.includeTrivial)) {
+            std::cout << "Bubbles found: " << *count << std::endl;
+            return;
+        }
+    }
     const bool strict = C.strictBubbleMode != Context::StrictBubbleMode::None;
     if (strict && !bfcore::haplobubble::pair_export_requested()) {
         haplobubble::CompactSelection selection = haplobubble::CompactSelection::All;
@@ -24953,6 +25120,17 @@ static void runPartitionedSpqrInput(int argc,
         wide_sections.empty() &&
         !oriented_shards &&
         !residualGraph;
+    if (directIndexedSnarlsEligible && active_count == shard_count &&
+        !C.compactOutputChains && !C.haplobubbleCandidateSink && !bfcore::native_metrics::active() &&
+        C.spCompressMode != Context::SpCompressMode::MacroDirect &&
+        std::getenv("BF_LEGACY_STANDALONE_SNARLS") == nullptr) {
+        const auto count = haplobubble::try_reload_spqr_snarls(
+            index_path, C.outputPath, C.includeTrivial, C.threads);
+        if (count) {
+            std::cout << "Snarls found: " << *count << std::endl;
+            return;
+        }
+    }
     if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI")) {
         std::cerr << "[spqri-direct-debug] partitioned flags: strict=" << strict
                   << " is_snarl=" << (C.bubbleType == Context::BubbleType::SNARL)
@@ -26301,6 +26479,189 @@ static void runWideGraphInMemory(
             throw std::runtime_error("cannot finish wide in-memory output");
         }
     }
+}
+
+static bool runWideGfaInput(int argc, char **argv)
+{
+    auto& C = ctx();
+    if (std::getenv("BF_EXPERIMENTAL_SHARED_ULTRABUBBLES") != nullptr &&
+        C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+        C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
+        !C.compactOutputChains && C.spqrIndexPath.empty() &&
+        C.inputFormat == Context::InputFormat::Gfa &&
+        C.compression == Context::Compression::None &&
+        !spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz") &&
+        !bfcore::native_metrics::active()) {
+        ::spqr_set_thread_count(C.threads);
+        if (const auto count = haplobubble::compute_gfa_ultrabubbles_to_tsv(
+                C.graphPath, C.threads, C.outputPath, C.includeTrivial)) {
+            std::cout << "Bubbles found: " << *count << std::endl;
+            return true;
+        }
+    }
+    const bool shared_superbubbles =
+        std::getenv("BF_LEGACY_STANDALONE_SUPERBUBBLES") == nullptr &&
+        C.bubbleType == Context::BubbleType::SUPERBUBBLE &&
+        !C.directedSuperbubbles && !C.weakSuperbubbles &&
+        !C.compactOutputChains && C.spqrIndexPath.empty() &&
+        C.inputFormat == Context::InputFormat::Gfa &&
+        !spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz");
+    if (shared_superbubbles && C.compression == Context::Compression::None &&
+        !bfcore::native_metrics::active()) {
+        ::spqr_set_thread_count(C.threads);
+        const auto count = haplobubble::compute_gfa_superbubbles_to_tsv(
+            C.graphPath, C.threads, C.outputPath, C.includeTrivial);
+        if (count) {
+            std::cout << "Bubbles found: " << *count << std::endl;
+            return true;
+        }
+    }
+    const bool is_gfa =
+        C.inputFormat == Context::InputFormat::Gfa ||
+        C.inputFormat == Context::InputFormat::GfaDirected;
+    if (is_gfa && !C.forcePartitionedSpqri && !C.spqrIndexPath.empty() &&
+        spqr_partition_index::is_partitioned(C.spqrIndexPath)) {
+        throw std::runtime_error(
+            "a partitioned .spqri is self-contained and cannot be used as an "
+            "optional cache for a GFA; pass the .spqri directly with -g");
+    }
+    if (!C.forcePartitionedSpqri) return false;
+    if (!is_gfa || C.compression != Context::Compression::None) {
+        throw std::runtime_error(
+            "invalid forced partitioned .spqri configuration");
+    }
+    const bool is_gbz =
+        spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz");
+
+    const std::uint32_t max_component_workers =
+        C.partitionedSpqriWorkers == 0
+            ? std::min<std::uint32_t>(8, std::max<std::uint32_t>(1, C.threads))
+            : C.partitionedSpqriWorkers;
+    ::spqr_set_thread_count(C.threads);
+    std::cerr << "[spqri] forced component-partitioned construction for "
+              << C.graphPath << "; max concurrent components "
+              << max_component_workers << '\n';
+    const bool persistent_index =
+        C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY;
+    // saved indexes never store bubble results
+    const bool build_top_view = !persistent_index &&
+        C.strictBubbleMode != Context::StrictBubbleMode::None;
+    const bool build_dir_spqr =
+        persistent_index ? C.buildDirectedSpqrView : build_top_view;
+    const auto build_partitioned = [&](const std::string& output_path) {
+        if (is_gbz) {
+            spqr_index::build_partitioned_gbz_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
+                nullptr, build_top_view);
+        } else if (persistent_index) {
+            spqr_index::build_partitioned_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
+                build_dir_spqr, nullptr, build_top_view);
+        } else {
+            spqr_index::build_transient_top_view_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes);
+        }
+    };
+
+    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
+        if (C.outputPath.empty() ||
+            !spqr_index::detail::ends_with_case_insensitive(
+                C.outputPath, ".spqri")) {
+            throw std::runtime_error(
+                "forced partitioned construction needs .spqri output");
+        }
+        build_partitioned(C.outputPath);
+        return true;
+    }
+    if (!C.spqrIndexPath.empty()) {
+        throw std::runtime_error(
+            "--spqr-index cannot be combined with forced partitioned construction");
+    }
+
+    std::string path = secure_temp::path_pattern(
+        secure_temp::temporary_directory(), "bubblefinder_wide_");
+    std::vector<char> pattern(path.begin(), path.end());
+    pattern.push_back('\0');
+    ScopedFd fd(::mkstemp(pattern.data()));
+    if (fd.get() < 0) throw std::runtime_error("cannot create temporary wide .spqri");
+    closeChecked(fd, "cannot close temporary wide .spqri");
+    path.assign(pattern.data());
+    struct RemoveFile {
+        std::string path;
+        ~RemoveFile() { std::remove(path.c_str()); }
+    } remove_file{path};
+
+    if (!is_gbz && !bfcore::haplobubble::pair_export_requested()) {
+        haplobubble::CompactSelection selection = haplobubble::CompactSelection::All;
+        const char* default_name = "bubbles.tsv";
+        switch (C.strictBubbleMode) {
+            case Context::StrictBubbleMode::Iso:
+                selection = haplobubble::CompactSelection::Iso;
+                default_name = "isobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::Allo:
+                selection = haplobubble::CompactSelection::Allo;
+                default_name = "allobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::All:
+                selection = haplobubble::CompactSelection::All;
+                default_name = "bubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::None:
+            default:
+                throw std::logic_error(
+                    "direct in-memory TOPVIEW has no strict command mode");
+        }
+
+        struct stat metadata {};
+        const bool separator =
+            !C.outputPath.empty() &&
+            (C.outputPath.back() == '/' || C.outputPath.back() == '\\');
+        const bool directory =
+            ::stat(C.outputPath.c_str(), &metadata) == 0 &&
+            S_ISDIR(metadata.st_mode);
+        std::string output_path = C.outputPath;
+        if (separator || directory) {
+            if (!separator) output_path.push_back('/');
+            output_path += default_name;
+        }
+
+        bool consumed = false;
+        std::uint64_t emitted = 0u;
+        spqr_index::build_transient_top_view_in_memory(
+            C.graphPath, path, C.threads, max_component_workers,
+            C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
+            [&](const gfa_wide::Graph& graph,
+                const spqr_partition_index::haplotype_postings::
+                    PreparedProfileView& profiles,
+                const std::vector<
+                    spqr_partition_index::top_view::TopViewData>& top_views) {
+                if (consumed) {
+                    throw std::logic_error(
+                        "direct in-memory TOPVIEW consumer replay");
+                }
+                consumed = true;
+                const auto certificate =
+                    haplobubble::stream_prepared_top_view_to_tsv(
+                        top_views, graph, profiles, output_path,
+                        selection, C.includeTrivial);
+                emitted = certificate.writer.sinks.empty()
+                    ? 0u : certificate.writer.sinks.front().emitted_pairs;
+            });
+        if (!consumed) {
+            throw std::logic_error(
+                "direct in-memory TOPVIEW consumer was not called");
+        }
+        std::cout << "Bubbles found: " << emitted << std::endl;
+        return true;
+    }
+
+    build_partitioned(path);
+    runPartitionedSpqrInput(argc, argv, path);
+    return true;
 }
 
 int main(int argc, char **argv)

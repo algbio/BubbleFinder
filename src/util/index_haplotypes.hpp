@@ -688,6 +688,8 @@ namespace spqr_partition_index
 
     inline constexpr SectionType global_haplotypes_section_type = {'G', 'L', 'O', 'B',
                                                                    'H', 'A', 'P', 'S'};
+    inline constexpr std::uint32_t global_haplotypes_v2_version = 2;
+    inline constexpr std::uint32_t global_haplotypes_packed_v4_version = 4;
 
     struct GlobalHaplotypes
     {
@@ -696,7 +698,11 @@ namespace spqr_partition_index
         std::vector<gfa_wide::HaplotypePath> paths;
         gfa_wide::HaplotypeSteps steps;
 
-        bool has_explicit_eligibility() const noexcept { return source_version == 2; }
+        bool has_explicit_eligibility() const noexcept
+        {
+            return source_version == global_haplotypes_v2_version ||
+                   source_version == global_haplotypes_packed_v4_version;
+        }
         void validate() const;
         static GlobalHaplotypes read(std::istream &in);
         static GlobalHaplotypes read(std::istream &in, std::uint64_t size);
@@ -705,6 +711,9 @@ namespace spqr_partition_index
     void write_global_haplotypes(std::ostream &out, const gfa_wide::Graph &graph);
     void write_global_haplotypes(std::ostream &out, const gfa_wide::Graph &graph,
                                  std::uint32_t workers);
+    bool can_write_global_haplotypes_v4(const gfa_wide::Graph &graph) noexcept;
+    void write_global_haplotypes_v4(std::ostream &out, const gfa_wide::Graph &graph,
+                                    std::uint32_t workers);
 
 }
 

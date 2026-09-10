@@ -51,7 +51,8 @@ namespace spqr_partition_index
 
         constexpr std::array<char, 8> magic = {'B', 'F', 'H', 'A', 'P', 'S', '\0', '\0'};
         constexpr std::uint32_t legacy_version = 1;
-        constexpr std::uint32_t version = 2;
+        constexpr std::uint32_t version = global_haplotypes_v2_version;
+        constexpr std::uint32_t packed_version = global_haplotypes_packed_v4_version;
         constexpr std::uint8_t path_ineligible_flag = 1u << 0;
         constexpr std::uint64_t u40_max = (std::uint64_t(1) << 40) - 1;
         // Chunk sizes are fixed on purpose and don't depend on the thread count
@@ -373,6 +374,30 @@ namespace spqr_partition_index
             read_bytes(in, reinterpret_cast<char *>(steps.reverse.data()), count);
         }
 
+        void read_packed_steps(std::istream &in, gfa_wide::HaplotypeSteps &steps, std::size_t count)
+        {
+            steps.nodes.resize(count, std::uint64_t{0x7fffffffu});
+            steps.reverse.resize(count);
+            constexpr std::size_t chunk_values = 1u << 17;
+            std::vector<std::uint8_t> buffer(chunk_values * sizeof(std::uint32_t));
+            for (std::size_t first = 0; first < count; first += chunk_values)
+            {
+                const std::size_t current = std::min(chunk_values, count - first);
+                read_bytes(in, reinterpret_cast<char *>(buffer.data()),
+                           current * sizeof(std::uint32_t));
+                for (std::size_t i = 0; i < current; ++i)
+                {
+                    const std::size_t offset = i * sizeof(std::uint32_t);
+                    const std::uint32_t value = std::uint32_t{buffer[offset]} |
+                                                (std::uint32_t{buffer[offset + 1u]} << 8u) |
+                                                (std::uint32_t{buffer[offset + 2u]} << 16u) |
+                                                (std::uint32_t{buffer[offset + 3u]} << 24u);
+                    steps.nodes[first + i] = value & 0x7fffffffu;
+                    steps.reverse[first + i] = static_cast<std::uint8_t>(value >> 31u);
+                }
+            }
+        }
+
         void write_parallel_paths(std::ostream &out,
                                   const std::vector<gfa_wide::HaplotypePath> &paths,
                                   std::uint32_t workers)
@@ -404,6 +429,29 @@ namespace spqr_partition_index
                                           {
                                               bytes[(i - begin) * width + byte] =
                                                   static_cast<char>(value >> (byte * 8));
+                                          }
+                                      }
+                                      return bytes;
+                                  });
+        }
+
+        void write_parallel_packed_steps(std::ostream &out, const gfa_wide::HaplotypeSteps &steps,
+                                         std::uint32_t workers)
+        {
+            write_parallel_chunks(out, steps.size(), step_nodes_per_chunk, workers,
+                                  [&](std::size_t begin, std::size_t end)
+                                  {
+                                      std::string bytes((end - begin) * sizeof(std::uint32_t),
+                                                        char{0});
+                                      for (std::size_t i = begin; i < end; ++i)
+                                      {
+                                          const std::uint32_t value =
+                                              static_cast<std::uint32_t>(steps.nodes[i]) |
+                                              (static_cast<std::uint32_t>(steps.reverse[i]) << 31u);
+                                          for (std::size_t byte = 0; byte < sizeof(value); ++byte)
+                                          {
+                                              bytes[(i - begin) * sizeof(value) + byte] =
+                                                  static_cast<char>(value >> (byte * 8u));
                                           }
                                       }
                                       return bytes;
@@ -458,13 +506,17 @@ namespace spqr_partition_index
             throw std::runtime_error("unsupported global haplotypes");
         }
         const std::uint32_t file_version = read_number<std::uint32_t>(in);
-        if (file_version != legacy_version && file_version != version)
+        if (file_version != legacy_version && file_version != version &&
+            file_version != packed_version)
         {
             throw std::runtime_error("unsupported global haplotypes");
         }
         const std::size_t width = read_u8(in);
-        if (width != 5 && width != 8)
+        if ((file_version == packed_version && width != 4) ||
+            (file_version != packed_version && width != 5 && width != 8))
+        {
             throw std::runtime_error("invalid haplotype id width");
+        }
         for (unsigned i = 0; i != 3; ++i)
         {
             if (read_u8(in) != 0)
@@ -477,11 +529,12 @@ namespace spqr_partition_index
         const std::uint64_t path_count = read_number<std::uint64_t>(in);
         const std::uint64_t step_count_u64 = read_number<std::uint64_t>(in);
         const std::uint64_t payload = size - 40;
-        if (step_count_u64 > payload / (width + 1))
+        const std::uint64_t step_stride = file_version == packed_version ? 4u : width + 1u;
+        if (step_count_u64 > payload / step_stride)
         {
             throw std::runtime_error("invalid global haplotype size");
         }
-        const std::uint64_t step_bytes = step_count_u64 * (width + 1);
+        const std::uint64_t step_bytes = step_count_u64 * step_stride;
         std::uint64_t path_bytes = payload - step_bytes;
         if (path_count > path_bytes / 64)
         {
@@ -501,7 +554,8 @@ namespace spqr_partition_index
             path.sense = read_u8(in);
             const std::uint8_t path_flags = read_u8(in);
             if ((file_version == legacy_version && path_flags != 0) ||
-                (file_version == version && (path_flags & ~path_ineligible_flag) != 0))
+                ((file_version == version || file_version == packed_version) &&
+                 (path_flags & ~path_ineligible_flag) != 0))
             {
                 throw std::runtime_error("invalid global haplotype flags");
             }
@@ -518,7 +572,14 @@ namespace spqr_partition_index
         }
         if (path_bytes != 0)
             throw std::runtime_error("invalid global haplotype size");
-        read_steps(in, result.steps, step_count, width);
+        if (file_version == packed_version)
+        {
+            read_packed_steps(in, result.steps, step_count);
+        }
+        else
+        {
+            read_steps(in, result.steps, step_count, width);
+        }
         result.validate();
         return result;
     }
@@ -573,6 +634,38 @@ namespace spqr_partition_index
         write_parallel_step_nodes(out, graph.haplotype_steps, workers);
         write_bytes(out, reinterpret_cast<const char *>(graph.haplotype_steps.reverse.data()),
                     graph.haplotype_steps.reverse.size());
+        if (!out)
+            throw std::runtime_error("cannot write global haplotypes");
+    }
+
+    bool can_write_global_haplotypes_v4(const gfa_wide::Graph &graph) noexcept
+    {
+        return graph.nodes <= (std::uint64_t{1} << 31u);
+    }
+
+    void write_global_haplotypes_v4(std::ostream &out, const gfa_wide::Graph &graph,
+                                    std::uint32_t workers)
+    {
+        if (workers == 0u)
+        {
+            throw std::runtime_error("global haplotype writer requires at least one worker");
+        }
+        if (!can_write_global_haplotypes_v4(graph))
+        {
+            throw std::runtime_error("global haplotype v4 requires at most 2^31 graph nodes");
+        }
+        validate_haplotype_data(graph.nodes, graph.haplotype_paths, graph.haplotype_steps);
+
+        out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+        write_number<std::uint32_t>(out, packed_version);
+        out.put(4);
+        for (unsigned i = 0; i != 3; ++i)
+            out.put(0);
+        write_number<std::uint64_t>(out, graph.nodes);
+        write_number<std::uint64_t>(out, graph.haplotype_paths.size());
+        write_number<std::uint64_t>(out, graph.haplotype_steps.size());
+        write_parallel_paths(out, graph.haplotype_paths, workers);
+        write_parallel_packed_steps(out, graph.haplotype_steps, workers);
         if (!out)
             throw std::runtime_error("cannot write global haplotypes");
     }
