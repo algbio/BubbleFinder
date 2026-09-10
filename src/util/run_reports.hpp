@@ -209,6 +209,29 @@ namespace bfcore::native_metrics
     bool requested() noexcept;
     bool active() noexcept;
 
+    void prepare_query_blocks(std::string_view mode);
+    void cancel_query_blocks() noexcept;
+    bool query_blocks_active() noexcept;
+    void query_blocks_graph_ready(std::uint64_t vertices, std::uint64_t edges);
+    void query_blocks_begin_backend();
+    void query_blocks_finish_backend(std::uint64_t elapsed_ns);
+    void query_blocks_solve_finished();
+    std::string query_blocks_json();
+
+    class QueryBackendProbe
+    {
+      public:
+        QueryBackendProbe();
+        ~QueryBackendProbe();
+        QueryBackendProbe(const QueryBackendProbe &) = delete;
+        QueryBackendProbe &operator=(const QueryBackendProbe &) = delete;
+        void finish();
+
+      private:
+        bool active_ = false;
+        std::chrono::steady_clock::time_point start_{};
+    };
+
     struct RawTopologySummary
     {
         std::uint64_t graph_input_nodes = 0;
@@ -255,8 +278,7 @@ namespace bfcore::native_metrics
     void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
                                          std::uint64_t core_edges, std::uint64_t macro_count,
                                          std::uint64_t series_reductions,
-                                         std::uint64_t parallel_reductions,
-                                         bool fully_sp_reducible = false);
+                                         std::uint64_t parallel_reductions);
 
     void begin_scientific_output();
     void record_scientific_pair(std::string_view first, std::string_view second);

@@ -7,10 +7,13 @@
 #include "util/safe_files.hpp"
 
 #include <atomic>
+#include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
+#include <ext/stdio_filebuf.h>
 #include <limits>
 #include <numeric>
 #include <ostream>
@@ -31,57 +34,68 @@ namespace bfcore::ready_state
 
         using Clock = std::chrono::steady_clock;
 
-        // Sends the index writer output straight into SHA256, without writing a file
-        class Sha256StreamBuffer final : public std::streambuf
+        struct ReadyStateDigest
         {
-          public:
-            explicit Sha256StreamBuffer(bfcore::Sha256 &digest) : digest_(digest) {}
-
-          protected:
-            std::streamsize xsputn(const char *data, std::streamsize size) override
-            {
-                if (size <= 0)
-                    return 0;
-                digest_.update(std::string_view(data, static_cast<std::size_t>(size)));
-                return size;
-            }
-
-            int_type overflow(int_type value) override
-            {
-                if (traits_type::eq_int_type(value, traits_type::eof()))
-                {
-                    return traits_type::not_eof(value);
-                }
-                const char byte = traits_type::to_char_type(value);
-                digest_.update(std::string_view(&byte, 1));
-                return value;
-            }
-
-            int sync() override { return 0; }
-
-          private:
-            bfcore::Sha256 &digest_;
+            std::string sha256;
+            std::uint64_t serialized_bytes = 0;
         };
 
-        std::string complete_ready_state_sha256(const spqr_index::IndexedSpqrTree &index)
+        ReadyStateDigest complete_ready_state_sha256(const spqr_index::IndexedSpqrTree &index,
+                                                     const std::string &report_path)
         {
-            bfcore::Sha256 digest;
-            Sha256StreamBuffer buffer(digest);
-            std::ostream output(&buffer);
+            // writers patch headers later, so hash the final bytes of a private temp file
+            std::string pattern = report_path + ".hash-XXXXXX";
+            std::vector<char> name(pattern.begin(), pattern.end());
+            name.push_back(0);
+            const int fd = ::mkstemp(name.data());
+            if (fd < 0)
+                throw std::runtime_error("cannot create ready-state hash spool: " +
+                                         std::string(std::strerror(errno)));
+            if (::unlink(name.data()) != 0)
+            {
+                const int error = errno;
+                ::close(fd);
+                throw std::runtime_error("cannot unlink ready-state hash spool: " +
+                                         std::string(std::strerror(error)));
+            }
+            // The FILE closes fd. The filebuf built from the FILE* does not
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> file(::fdopen(fd, "w+b"),
+                                                                    &std::fclose);
+            if (!file)
+            {
+                ::close(fd);
+                throw std::runtime_error("cannot open ready-state hash spool stream");
+            }
+            __gnu_cxx::stdio_filebuf<char> buffer(file.get(), std::ios::in | std::ios::out, 65536);
+            std::iostream output(&buffer);
+            output.exceptions(std::ios::badbit | std::ios::failbit);
             index.save_binary(output);
             output.flush();
-            if (!output)
+            struct stat info
             {
-                throw std::runtime_error("failed to hash the complete ready state serialization");
+            };
+            if (::fstat(fd, &info) != 0 || info.st_size < 0)
+                throw std::runtime_error("cannot stat ready-state hash spool");
+            output.seekg(0, std::ios::beg);
+            output.exceptions(std::ios::badbit);
+            bfcore::Sha256 digest;
+            std::array<char, 65536> bytes{};
+            while (output.read(bytes.data(), bytes.size()) || output.gcount())
+            {
+                digest.update(
+                    std::string_view(bytes.data(), static_cast<std::size_t>(output.gcount())));
             }
-            return digest.finish_hex();
+            if (!output.eof())
+                throw std::runtime_error("cannot read ready-state hash spool");
+            return {digest.finish_hex(), static_cast<std::uint64_t>(info.st_size)};
         }
 
         void require_request(const ReadyStateRequest &request)
         {
-            if (request.dataset_id.size() != 3 || request.dataset_id[0] != 'd' ||
-                request.dataset_id[1] != '0' || request.dataset_id[2] < '1' ||
-                request.dataset_id[2] > '7')
+            if (!request.generic_contract &&
+                (request.dataset_id.size() != 3 || request.dataset_id[0] != 'd' ||
+                 request.dataset_id[1] != '0' || request.dataset_id[2] < '1' ||
+                 request.dataset_id[2] > '7'))
             {
                 throw std::invalid_argument("ready state dataset id must be one of d01..d07");
             }
@@ -99,7 +113,7 @@ namespace bfcore::ready_state
                 throw std::invalid_argument(
                     "ready-state ready-state request needs at least one thread");
             }
-            if (request.input_format != InputFormat::Spqri)
+            if (!request.generic_contract && request.input_format != InputFormat::Spqri)
             {
                 const InputFormat required =
                     request.dataset_id == "d05" ? InputFormat::Gbz : InputFormat::Gfa;
@@ -180,130 +194,6 @@ namespace bfcore::ready_state
             return output.str();
         }
 
-        std::string parent_directory(const std::string &path)
-        {
-            const auto slash = path.find_last_of('/');
-            if (slash == std::string::npos)
-                return ".";
-            if (slash == 0)
-                return "/";
-            return path.substr(0, slash);
-        }
-
-        void write_all(int fd, std::string_view value)
-        {
-            std::size_t offset = 0;
-            while (offset < value.size())
-            {
-                const ssize_t written = ::write(fd, value.data() + offset, value.size() - offset);
-                if (written < 0)
-                {
-                    if (errno == EINTR)
-                        continue;
-                    throw std::runtime_error("cannot write ready state receipt: " +
-                                             std::string(std::strerror(errno)));
-                }
-                if (written == 0)
-                {
-                    throw std::runtime_error("short write of ready state receipt");
-                }
-                offset += static_cast<std::size_t>(written);
-            }
-        }
-
-        void fsync_parent(const std::string &path)
-        {
-            int flags = O_RDONLY;
-#ifdef O_DIRECTORY
-            flags |= O_DIRECTORY;
-#endif
-#ifdef O_CLOEXEC
-            flags |= O_CLOEXEC;
-#endif
-            const std::string directory = parent_directory(path);
-            const int fd = ::open(directory.c_str(), flags);
-            if (fd < 0)
-            {
-                throw std::runtime_error("cannot open ready-state receipt directory: " +
-                                         std::string(std::strerror(errno)));
-            }
-            const int sync_status = ::fsync(fd);
-            const int sync_error = errno;
-            const int close_status = ::close(fd);
-            if (sync_status != 0)
-            {
-                throw std::runtime_error("cannot fsync ready-state receipt directory: " +
-                                         std::string(std::strerror(sync_error)));
-            }
-            if (close_status != 0)
-            {
-                throw std::runtime_error("cannot close ready-state receipt directory: " +
-                                         std::string(std::strerror(errno)));
-            }
-        }
-
-        void publish_noreplace(const std::string &target, std::string_view contents)
-        {
-            static std::atomic<std::uint64_t> sequence{0};
-            const std::string temporary =
-                target + ".tmp." + std::to_string(::getpid()) + "." +
-                std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
-
-            int flags = O_WRONLY | O_CREAT | O_EXCL;
-#ifdef O_CLOEXEC
-            flags |= O_CLOEXEC;
-#endif
-            int fd = ::open(temporary.c_str(), flags, 0666);
-            if (fd < 0)
-            {
-                throw std::runtime_error("cannot create ready state receipt temporary: " +
-                                         std::string(std::strerror(errno)));
-            }
-
-            bool linked = false;
-            try
-            {
-                write_all(fd, contents);
-                if (::fsync(fd) != 0)
-                {
-                    throw std::runtime_error("cannot fsync ready state receipt: " +
-                                             std::string(std::strerror(errno)));
-                }
-                if (::close(fd) != 0)
-                {
-                    fd = -1;
-                    throw std::runtime_error("cannot close ready state receipt: " +
-                                             std::string(std::strerror(errno)));
-                }
-                fd = -1;
-
-                // A hard link in the same folder is atomic, never replaces the target and needs no renameat2
-                if (::link(temporary.c_str(), target.c_str()) != 0)
-                {
-                    throw std::runtime_error(
-                        "cannot publish ready state receipt without replacement: " + target + ": " +
-                        std::string(std::strerror(errno)));
-                }
-                linked = true;
-                if (::unlink(temporary.c_str()) != 0)
-                {
-                    throw std::runtime_error(
-                        "cannot unlink published ready-state receipt temporary: " +
-                        std::string(std::strerror(errno)));
-                }
-                fsync_parent(target);
-            }
-            catch (...)
-            {
-                if (fd >= 0)
-                    ::close(fd);
-                ::unlink(temporary.c_str());
-                // Once linked, the target is a complete file on disk, so never delete it during the throw
-                (void)linked;
-                throw;
-            }
-        }
-
         Measurement finish_measurement(Clock::time_point t0, Clock::time_point t1, std::size_t rss0,
                                        std::size_t peak0)
         {
@@ -335,6 +225,8 @@ namespace bfcore::ready_state
         }
         window.current_rss_bytes_before_t0_ = memtime::currentRSSBytes();
         window.peak_rss_bytes_before_t0_ = memtime::peakRSSBytes();
+        if (window.request_.generic_contract)
+            window.rss_monitor_ = std::make_unique<bubblefinder::stats::CurrentRssMonitor>();
         window.t0_ = Clock::now();
         window.started_ = true;
     }
@@ -473,8 +365,13 @@ namespace bfcore::ready_state
                              NativeBuildWindow window)
     {
         const auto t1 = Clock::now();
-        const Measurement measurement = finish_measurement(
+        Measurement measurement = finish_measurement(
             window.t0_, t1, window.current_rss_bytes_before_t0_, window.peak_rss_bytes_before_t0_);
+        if (window.rss_monitor_)
+        {
+            measurement.sampled_peak_current_rss_bytes = window.rss_monitor_->finish();
+            measurement.current_rss_monitored = true;
+        }
 
         if (!window.started_)
         {
@@ -513,7 +410,6 @@ namespace bfcore::ready_state
         load_options.skip_real_edge_types = false;
         load_options.graph_only = false;
         load_options.load_graph_components = true;
-        load_options.load_haplotypes = true;
         load_options.skip_macro_tree_cache = false;
         load_options.strict_linear_direct = false;
         load_options.eager_graph_node_name_lookup = false;
@@ -522,11 +418,19 @@ namespace bfcore::ready_state
 
         const std::size_t rss0 = memtime::currentRSSBytes();
         const std::size_t peak0 = memtime::peakRSSBytes();
+        auto monitor = request.generic_contract
+                           ? std::make_unique<bubblefinder::stats::CurrentRssMonitor>()
+                           : nullptr;
         const auto t0 = Clock::now();
         auto loaded_index =
             spqr_index::IndexedSpqrTree::load_binary(request.input_path, load_options);
         const auto t1 = Clock::now();
-        const Measurement measurement = finish_measurement(t0, t1, rss0, peak0);
+        Measurement measurement = finish_measurement(t0, t1, rss0, peak0);
+        if (monitor)
+        {
+            measurement.sampled_peak_current_rss_bytes = monitor->finish();
+            measurement.current_rss_monitored = true;
+        }
 
         // everything below is outside the timed load on purpose
         require_raw_ready_index(loaded_index);
@@ -541,21 +445,26 @@ namespace bfcore::ready_state
         return state;
     }
 
-    void write_receipt(const ReadyState &state)
+    std::string receipt_json(const ReadyState &state)
     {
         if (!state.index)
         {
             throw std::logic_error("cannot certify an empty ready-state ready state");
         }
 
-        const std::string ready_state_sha256 = complete_ready_state_sha256(*state.index);
+        // Both hashes are taken after the timed part (t1). The full state hash uses an unnamed temp file
+        const auto ready_digest =
+            complete_ready_state_sha256(*state.index, state.request.report_path);
         const auto certificate =
             bfcore::spqri_certificate::canonical_certificate_from_index(*state.index);
         const auto &index = *state.index;
 
         std::ostringstream output;
-        output << "{\"schema\":\"bubblefinder-ready-state/1.0.0\","
-                  "\"completed\":true,\"dataset_id\":"
+        output << "{\"schema\":"
+               << json_string(state.request.generic_contract ? "bubblefinder-stats-ready/1"
+                                                             : "bubblefinder-ready-state/1.0.0")
+               << (state.request.generic_contract ? ",\"completed\":true,\"label\":"
+                                                  : ",\"completed\":true,\"dataset_id\":")
                << json_string(state.request.dataset_id)
                << ",\"route\":" << json_string(route_name(state.route))
                << ",\"input_format\":" << json_string(input_format_name(state.request.input_format))
@@ -577,20 +486,30 @@ namespace bfcore::ready_state
                << ",\"peak_rss_bytes_before_t0\":" << state.measurement.peak_rss_bytes_before_t0
                << ",\"current_rss_bytes_after_t1\":" << state.measurement.current_rss_bytes_after_t1
                << ",\"peak_rss_bytes_after_t1\":" << state.measurement.peak_rss_bytes_after_t1
+               << ",\"sampled_peak_current_rss_bytes\":"
+               << (state.measurement.current_rss_monitored
+                       ? std::to_string(state.measurement.sampled_peak_current_rss_bytes)
+                       : "null")
+               << ",\"current_rss_peak_method\":"
+               << (state.measurement.current_rss_monitored
+                       ? "\"sampled_1ms_lower_bound_with_endpoint_samples\""
+                       : "null")
+               << ",\"monitor_threads\":" << (state.measurement.current_rss_monitored ? 1 : 0)
                << "},\"ready_state_contract\":{"
                   "\"object_type\":\"spqr_index::IndexedSpqrTree\","
                   "\"ownership\":\"unique_ptr\","
                   "\"graph_profile\":\"raw\","
                   "\"runtime_indices_built\":true,"
                   "\"graph_components_loaded\":true,"
-                  "\"haplotypes_loaded\":true,"
                   "\"source_transients_released_before_t1\":"
                << (state.source_transients_released_before_t1 ? "true" : "false")
                << ",\"serialized_inside_timed_window\":false},"
+                  "\"postcondition_storage\":\"anonymous_seekable_file_next_to_report_post_t1\","
                   "\"postcondition\":{"
                   "\"kind\":\"complete-indexed-spqri-v34\","
                   "\"ready_state_sha256\":"
-               << json_string(ready_state_sha256)
+               << json_string(ready_digest.sha256)
+               << ",\"serialized_state_bytes\":" << ready_digest.serialized_bytes
                << ",\"spqr_certificate_sha256\":" << json_string(certificate.semantic_sha256)
                << ",\"counts\":{\"nodes\":" << index.graph_node_count()
                << ",\"edges\":" << index.graph_edge_count()
@@ -601,9 +520,9 @@ namespace bfcore::ready_state
                   "\"post_t1_checks\":{\"raw_profile_validated\":true,"
                   "\"complete_ready_state_hash_computed\":true,"
                   "\"canonical_certificate_computed\":true,"
-                  "\"receipt_published_noreplace\":true}}\n";
-
-        publish_noreplace(state.request.report_path, output.str());
+                  "\"receipt_published_noreplace\":"
+               << (state.request.generic_contract ? "false" : "true") << "}}\n";
+        return output.str();
     }
 
     const char *input_format_name(InputFormat format) noexcept

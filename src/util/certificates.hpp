@@ -93,9 +93,11 @@ namespace bfcore::spqr
     BlockCertificate canonicalize_block(const Block &block);
     // Same result as one thread, but may use several threads inside one block
     BlockCertificate canonicalize_block(const Block &block, std::uint32_t threads);
-    Certificate canonicalize_block_certificates(std::vector<BlockCertificate> blocks);
+    Certificate canonicalize_block_certificates(std::vector<BlockCertificate> blocks,
+                                                bool boundedMemory = false);
     Certificate canonicalize(const std::vector<Block> &blocks);
-    void write_certificate_json_value(std::ostream &output, const Certificate &certificate);
+    void write_certificate_json_value(std::ostream &output, const Certificate &certificate,
+                                      bool fastStrings = false);
     void write_certificate_json(const std::filesystem::path &output, const Certificate &certificate,
                                 std::string_view backend);
 

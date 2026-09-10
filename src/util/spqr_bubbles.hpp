@@ -2,9 +2,11 @@
 // The same search for very big blocks with 64 bit ids is in spqr64_bubbles.hpp.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -13,6 +15,7 @@
 
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_topology_types.hpp"
+#include "util/haplobubble.hpp"
 
 // linear time cycle checks for bidirected SPQR skeletons
 namespace haplobubble::spqr_topology
@@ -489,7 +492,39 @@ namespace haplobubble::spqr_topology
         UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
         SignedRawUltrabubbleSink *signed_sink = nullptr);
 
-    // Finds strong superbubbles on the saved doubled graph
+}
+
+// Shared step that reserves room for directed superbubble results, without allocating
+namespace haplobubble::spqr_topology::superbubble_commit
+{
+
+    enum class Outcome : std::uint8_t
+    {
+        trash,
+        entry_exit_used,
+        self_collapsed,
+        accepted,
+    };
+
+    // Checks run in this order. Helper (trash) node, entry or exit already used, reserve both, same node, accept.
+    // Flags stay set on rejection, and entry and exit may be the same byte
+    inline Outcome commit(bool trash, bool same_global, std::uint8_t &entry,
+                          std::uint8_t &exit) noexcept
+    {
+        if (trash)
+            return Outcome::trash;
+        if (entry != 0u || exit != 0u)
+            return Outcome::entry_exit_used;
+        entry = 1u;
+        exit = 1u;
+        return same_global ? Outcome::self_collapsed : Outcome::accepted;
+    }
+
+}
+
+// Finds strong superbubbles on the saved doubled graph
+namespace haplobubble::spqr_topology
+{
 
     // Read only access to edge endpoints for .spqri and GFA input, with ids and flags for added helper nodes
     class SuperbubbleRawProjection
@@ -922,7 +957,8 @@ namespace haplobubble::spqr_topology
         operator=(OwnedSplitSuperbubbleComponentStream &&) = delete;
 
         void consume_block(std::uint64_t block_index,
-                           const spqr_partition_index::spqr_view::CompactSpqrTree *tree);
+                           const spqr_partition_index::spqr_view::CompactSpqrTree *tree,
+                           std::uint32_t requested_workers = 1u);
         SuperbubbleKernelCertificate finish();
 
       private:
@@ -965,5 +1001,225 @@ namespace haplobubble::spqr_topology
         const SuperbubbleRawProjection &raw_projection, std::uint64_t component_id,
         SuperbubbleWorkspace &workspace, const std::uint8_t *probe_split_vertex_mask,
         std::uint64_t probe_split_vertex_count, DirectedSpqrCandidateProbeSink &probe_sink);
+
+    // Experimental guesses of four port superbubbles from ultrabubble events, not real results
+    // Turn on four port details in the ultrabubble pass before using this
+
+    inline std::uint32_t
+    four_port_superbubble_rejection_mask(const SignedRawUltrabubbleEvent &event) noexcept
+    {
+        return static_cast<std::uint32_t>(event.origin_detail0) |
+               (static_cast<std::uint32_t>(event.origin_detail1) << 8u) |
+               (static_cast<std::uint32_t>(event.origin_detail2) << 16u);
+    }
+
+    // same mapping as four_port_directed_kind in the topology view writer
+    inline DirectedRawSuperbubbleKind four_port_superbubble_kind(SignedRawUltrabubbleOrigin origin)
+    {
+        switch (origin)
+        {
+        case SignedRawUltrabubbleOrigin::trivial:
+            return DirectedRawSuperbubbleKind::mini;
+        case SignedRawUltrabubbleOrigin::whole_block:
+            return DirectedRawSuperbubbleKind::whole_block;
+        case SignedRawUltrabubbleOrigin::p_node:
+            return DirectedRawSuperbubbleKind::spqr_p_node;
+        case SignedRawUltrabubbleOrigin::r_expansion:
+            return DirectedRawSuperbubbleKind::spqr_edge;
+        }
+        throw std::invalid_argument("unknown experimental four-port origin");
+    }
+
+    inline DirectedRawSuperbubbleEvent
+    make_four_port_superbubble_prediction(const SignedRawUltrabubbleEvent &event)
+    {
+        constexpr auto ub = static_cast<std::uint8_t>(::haplobubble::TopologyUltrabubble);
+        constexpr auto snarl = static_cast<std::uint8_t>(::haplobubble::TopologySnarl);
+        constexpr auto known = static_cast<std::uint8_t>(
+            ::haplobubble::TopologySnarl | ::haplobubble::TopologySuperbubble |
+            ::haplobubble::TopologyUltrabubble | ::haplobubble::TopologyTwoSep);
+        constexpr auto max_global = std::numeric_limits<std::uint64_t>::max() / 2u;
+        if (event.first_sign > 1u || event.second_sign > 1u ||
+            event.first_topology_node == event.second_topology_node ||
+            event.first_raw_ordinal == event.second_raw_ordinal ||
+            event.first_raw_ordinal > max_global || event.second_raw_ordinal > max_global ||
+            !valid_topology_masks(event.topology_mask, event.nontrivial_topology_mask) ||
+            (event.topology_mask & static_cast<std::uint8_t>(~known)) != 0u ||
+            (event.topology_mask & ub) == 0u || (event.topology_mask & snarl) == 0u ||
+            ((event.nontrivial_topology_mask & ub) != 0u &&
+             (event.nontrivial_topology_mask & snarl) == 0u))
+        {
+            throw std::invalid_argument("invalid experimental four-port UB witness");
+        }
+        DirectedRawSuperbubbleEvent prediction{};
+        prediction.source_raw_ordinal = event.first_topology_node;
+        prediction.target_raw_ordinal = event.second_topology_node;
+        prediction.source_global_raw_ordinal = event.first_raw_ordinal;
+        prediction.target_global_raw_ordinal = event.second_raw_ordinal;
+        const auto orientation = ::haplobubble::partition_ultrabubble_sides_to_handle_orientation(
+            event.first_sign, event.second_sign);
+        prediction.source_reverse = orientation.first_reverse;
+        prediction.target_reverse = orientation.second_reverse;
+        prediction.nontrivial = (event.nontrivial_topology_mask & ub) != 0u;
+        prediction.kind = four_port_superbubble_kind(event.origin);
+        switch (prediction.kind)
+        {
+        case DirectedRawSuperbubbleKind::mini:
+            prediction.origin = DirectedRawSuperbubbleOrigin::mini;
+            break;
+        case DirectedRawSuperbubbleKind::whole_block:
+            prediction.origin = DirectedRawSuperbubbleOrigin::whole_block;
+            break;
+        case DirectedRawSuperbubbleKind::spqr_p_node:
+        case DirectedRawSuperbubbleKind::spqr_edge:
+            prediction.origin = DirectedRawSuperbubbleOrigin::spqr;
+            break;
+        }
+        return prediction;
+    }
+
+    struct FourPortSuperbubbleProbeCounts
+    {
+        std::uint64_t occurrences = 0u;
+        std::uint64_t rejected = 0u;
+        std::uint64_t accepted_witnesses = 0u;
+        std::uint64_t predicted_events = 0u;
+    };
+
+    struct FourPortSuperbubbleProbeCounters
+    {
+        FourPortSuperbubbleProbeCounts total{};
+        // indexed by origin (trivial, whole_block, P, R)
+        std::array<FourPortSuperbubbleProbeCounts, 4> by_origin{};
+        // Includes mask zero. Counts real events only, not the added reverse complement ones
+        std::map<std::uint32_t, std::uint64_t> rejection_mask_histogram;
+        // Trivial ultrabubble events that the small directed check took over. Still counted
+        std::uint64_t superseded_trivial = 0u;
+        // Separate from the ultrabubble counters above
+        std::uint64_t directed_mini_accepted = 0u;
+        std::uint64_t directed_mini_events = 0u;
+    };
+
+    // Test receiver that only counts events and does not keep them.
+    // An output error stops it, so a partial run is not a full result
+    class FourPortSuperbubbleProbeSink final : public SignedRawUltrabubbleSink
+    {
+        class DirectedMiniSink final : public DirectedRawSuperbubbleSink
+        {
+          public:
+            explicit DirectedMiniSink(FourPortSuperbubbleProbeSink &owner) : owner_(owner) {}
+            void push(const DirectedRawSuperbubbleEvent &event) override
+            {
+                if (event.origin != DirectedRawSuperbubbleOrigin::mini ||
+                    event.kind != DirectedRawSuperbubbleKind::mini || event.nontrivial)
+                {
+                    throw std::invalid_argument(
+                        "experimental directed mini channel received a non-mini event");
+                }
+                auto &counters = owner_.counters_;
+                require_room(counters.directed_mini_events, 1u);
+                const bool completes_pair = (counters.directed_mini_events & 1u) != 0u;
+                if (completes_pair)
+                    require_room(counters.directed_mini_accepted, 1u);
+                owner_.output_.push(event); // passed on as is
+                increment(counters.directed_mini_events);
+                if (completes_pair)
+                    increment(counters.directed_mini_accepted);
+            }
+
+          private:
+            FourPortSuperbubbleProbeSink &owner_;
+        };
+
+      public:
+        static constexpr bool experimental_reverse_complement_synthesis = true;
+        static constexpr bool provides_exact_superbubble_results = false;
+
+        explicit FourPortSuperbubbleProbeSink(DirectedRawSuperbubbleSink &output)
+            : output_(output), directed_mini_sink_(*this)
+        {
+        }
+
+        FourPortSuperbubbleProbeSink(const FourPortSuperbubbleProbeSink &) = delete;
+        FourPortSuperbubbleProbeSink &operator=(const FourPortSuperbubbleProbeSink &) = delete;
+        FourPortSuperbubbleProbeSink(FourPortSuperbubbleProbeSink &&) = delete;
+        FourPortSuperbubbleProbeSink &operator=(FourPortSuperbubbleProbeSink &&) = delete;
+
+        // Off by default. Turn on only when the producer also writes four port details
+        void enable_experimental_directed_mini_channel() noexcept { directed_mini_enabled_ = true; }
+
+        DirectedRawSuperbubbleSink *experimental_directed_mini_sink() noexcept override
+        {
+            return directed_mini_enabled_ ? &directed_mini_sink_ : nullptr;
+        }
+
+        const FourPortSuperbubbleProbeCounters &counters() const noexcept { return counters_; }
+
+        void push(const SignedRawUltrabubbleEvent &event) override
+        {
+            // check every event, even rejected ones, so bad data is not hidden in the counts
+            auto prediction = make_four_port_superbubble_prediction(event);
+            const auto mask = four_port_superbubble_rejection_mask(event);
+            // Trivial events ignore the source in and target out bits. Other events use the mask as is
+            const auto decision_mask =
+                event.origin == SignedRawUltrabubbleOrigin::trivial
+                    ? mask & ~(probe_reject_source_in_nonzero | probe_reject_target_out_nonzero)
+                    : mask;
+            auto &per_origin = counters_.by_origin.at(static_cast<std::size_t>(event.origin));
+            auto &histogram = counters_.rejection_mask_histogram[mask];
+            increment(counters_.total.occurrences);
+            increment(per_origin.occurrences);
+            increment(histogram);
+            if (directed_mini_enabled_ && event.origin == SignedRawUltrabubbleOrigin::trivial)
+            {
+                increment(counters_.superseded_trivial);
+                return;
+            }
+            if (decision_mask != 0u)
+            {
+                increment(counters_.total.rejected);
+                increment(per_origin.rejected);
+                return;
+            }
+            // Check there is room for both records before sending either
+            require_room(counters_.total.predicted_events, 2u);
+            require_room(per_origin.predicted_events, 2u);
+            increment(counters_.total.accepted_witnesses);
+            increment(per_origin.accepted_witnesses);
+            output_.push(prediction);
+            increment(counters_.total.predicted_events);
+            increment(per_origin.predicted_events);
+
+            // To make the reverse event, swap the endpoints, then flip both orientations
+            std::swap(prediction.source_raw_ordinal, prediction.target_raw_ordinal);
+            std::swap(prediction.source_global_raw_ordinal, prediction.target_global_raw_ordinal);
+            const bool source_reverse = prediction.source_reverse;
+            prediction.source_reverse = !prediction.target_reverse;
+            prediction.target_reverse = !source_reverse;
+            output_.push(prediction);
+            increment(counters_.total.predicted_events);
+            increment(per_origin.predicted_events);
+        }
+
+      private:
+        static void require_room(std::uint64_t value, std::uint64_t amount)
+        {
+            if (value > std::numeric_limits<std::uint64_t>::max() - amount)
+            {
+                throw std::overflow_error("experimental four-port probe counter overflow");
+            }
+        }
+
+        static void increment(std::uint64_t &value)
+        {
+            require_room(value, 1u);
+            ++value;
+        }
+
+        DirectedRawSuperbubbleSink &output_;
+        FourPortSuperbubbleProbeCounters counters_{};
+        bool directed_mini_enabled_ = false;
+        DirectedMiniSink directed_mini_sink_;
+    };
 
 }

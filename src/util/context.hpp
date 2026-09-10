@@ -134,7 +134,13 @@ struct Context
     std::string spqriSourceSha256 = "";
     // Optional cache to rebuild compressed SPQR trees. Off by default, not ready yet
     bool spqriMacroTreeCache = false;
-    bool spqrHaplotypes = false;
+    // On by default, so the index stores both the plain and the directed SPQR tree
+    // It stores trees, never bubble results. --no-directed-spqr-view keeps only the plain tree
+    bool buildDirectedSpqrView = true;
+    bool buildDirectedSpqrViewExplicit = false;
+    bool forcePartitionedSpqri = false;
+    bool blockShardContext = false;
+    unsigned partitionedSpqriWorkers = 0;
     std::unique_ptr<spqr_index::IndexedSpqrTree> spqrIndex;
     bool spqrIndexBubbleEdgeTypesChecked = false;
     bool spqrIndexHasCompleteBubbleEdgeTypes = false;
@@ -250,7 +256,6 @@ struct Context
     std::unordered_set<std::vector<std::string>, VectorStringHash, VectorStringEqual> snarls;
 
     bool fastSnarlPairsEnabled = false;
-    bool fastTwoSepPairsEnabled = false;
     std::vector<std::uint64_t> fastSnarlPairs;
     std::vector<std::vector<std::uint32_t>> fastSnarlCliques;
 
