@@ -3,9 +3,13 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 
-#include "util/spqr_index.hpp"
+namespace spqr_index
+{
+    class IndexedSpqrTree;
+}
 
 namespace bfcore::batch
 {
@@ -33,126 +37,8 @@ namespace bfcore::batch
         virtual void publish(const std::filesystem::path &target) = 0;
     };
 
-    class AnalysisBackend
-    {
-      public:
-        virtual ~AnalysisBackend() = default;
-        virtual Binding binding(Analysis analysis) const = 0;
-        virtual std::unique_ptr<AnalysisArtifact> execute(Analysis analysis, ReadyState &state) = 0;
-    };
-
-    struct SessionRequest
-    {
-        Dataset dataset = Dataset::D02;
-        Workflow workflow = Workflow::B;
-        // Set for new A and C runs. Empty for B and D, which run their analyses in a fixed order
-        std::optional<Analysis> selected_analysis;
-        std::filesystem::path output_directory;
-        std::string ready_state_semantic_id;
-        std::filesystem::path input_path;
-        unsigned threads = 0;
-    };
-
-    struct AnalysisRecord
-    {
-        Analysis analysis = Analysis::Snarls;
-        AnalysisStatus status = AnalysisStatus::Pass;
-        std::uint64_t analysis_ns = 0;
-        std::uint64_t cumulative_ns = 0;
-        std::uint64_t publication_ns = 0;
-        std::filesystem::path output;
-        Binding binding;
-    };
-
-    struct SessionResult
-    {
-        Dataset dataset = Dataset::D02;
-        Workflow workflow = Workflow::B;
-        ReadyRoute ready_route = ReadyRoute::NativeSource;
-        std::uint64_t ready_state_ns = 0;
-        std::uint64_t total_analysis_ns = 0;
-        std::uint64_t total_measured_ns = 0;
-        std::uint64_t total_publication_ns = 0;
-        std::uint64_t process_wall_ns = 0;
-        std::uint64_t first_result_ns = 0;
-        std::uint64_t included_cost_ns = 0;
-        std::uint64_t excluded_cost_ns = 0;
-        std::uint64_t breakeven_task_count = 0;
-        std::vector<AnalysisRecord> analyses;
-    };
-
-    class UnfrozenBinding final : public std::runtime_error
-    {
-      public:
-        UnfrozenBinding(Analysis analysis, std::string authority, std::string reason);
-        Analysis analysis() const noexcept { return analysis_; }
-        const std::string &authority() const noexcept { return authority_; }
-
-      private:
-        Analysis analysis_;
-        std::string authority_;
-    };
-
-    const std::vector<Analysis> &canonical_analysis_order();
-    std::vector<Analysis> applicable_analyses(Dataset dataset);
-    std::vector<Analysis> requested_analyses(const SessionRequest &request);
-    bool is_applicable(Dataset dataset, Analysis analysis) noexcept;
-    bool is_fresh(Workflow workflow) noexcept;
-    bool uses_native_source(Workflow workflow) noexcept;
-    const char *to_string(Dataset dataset) noexcept;
-    const char *to_string(Workflow workflow) noexcept;
-    const char *to_string(ReadyRoute route) noexcept;
-    const char *to_string(Analysis analysis) noexcept;
-    const char *to_string(AnalysisStatus status) noexcept;
-    const char *initial_state(Workflow workflow) noexcept;
-    const char *cost_class(Workflow workflow) noexcept;
-    const char *inclusion_class(Workflow workflow) noexcept;
-    const char *exclusion_class(Workflow workflow) noexcept;
-
-    SessionResult run_session(const SessionRequest &request, ReadyStateLoader &loader,
-                              AnalysisBackend &backend);
-
-    // Tells the batch code, for each analysis, which command runs it and if it may run.
-
-    Binding v3_binding(Analysis analysis);
-
-}
-
-// Runs the batch analyses on one loaded SPQR index, so the index is built or loaded only once.
-// Defined in src/main.cpp
-void solveCurrentGraph();
-
-namespace bfcore::batch
-{
-
-    class IndexedReadyState final : public ReadyState
-    {
-      public:
-        IndexedReadyState(ReadyStateDescriptor descriptor,
-                          std::shared_ptr<spqr_index::IndexedSpqrTree> index);
-
-        const ReadyStateDescriptor &descriptor() const noexcept override { return descriptor_; }
-        const std::shared_ptr<spqr_index::IndexedSpqrTree> &index() const noexcept
-        {
-            return index_;
-        }
-
-      private:
-        ReadyStateDescriptor descriptor_;
-        std::shared_ptr<spqr_index::IndexedSpqrTree> index_;
-    };
-
-    // Runs the stats analyses (topology, sites and `all`) on one loaded SPQR index
-    // Each analysis gets its own short lived wrapper around that index
-    class V3TopologyBackend final : public AnalysisBackend
-    {
-      public:
-        explicit V3TopologyBackend(unsigned threads);
-        Binding binding(Analysis analysis) const override;
-        std::unique_ptr<AnalysisArtifact> execute(Analysis analysis, ReadyState &state) override;
-
-      private:
-        unsigned threads_;
-    };
-
+    std::unique_ptr<AnalysisArtifact> make_reported_sites_artifact(ReportedSites counts);
+    std::unique_ptr<AnalysisArtifact>
+    execute_native_analysis(Analysis analysis, std::unique_ptr<spqr_index::IndexedSpqrTree> index,
+                            unsigned threads, const std::function<void()> &solve);
 }

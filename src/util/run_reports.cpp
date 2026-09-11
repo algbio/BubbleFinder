@@ -214,6 +214,7 @@ namespace bfcore::spqr_live
         Metadata metadata;
         std::optional<std::uint64_t> blocks_total;
         std::chrono::seconds interval;
+        bool coalesce_work_samples = false;
         std::uint64_t started_ns = monotonic_ns();
         std::uint64_t heartbeat_sequence = 0;
         std::uint64_t progress_sequence = 0;
@@ -231,6 +232,18 @@ namespace bfcore::spqr_live
         bool have_worker_resources = false;
         std::map<std::string, std::uint64_t> timings;
         std::string phase = "starting";
+        struct PhaseInterval
+        {
+            std::string phase;
+            std::uint64_t begin, end;
+        };
+        std::vector<PhaseInterval> phase_intervals;
+        std::uint64_t phase_begin_ns = started_ns;
+        bool work_enabled = false;
+        std::string work_scope;
+        std::string work_unit;
+        std::uint64_t work_completed = 0;
+        std::optional<std::uint64_t> work_total;
         bool completed = false;
         bool stopped = false;
         bool external_harness_durability = false;
@@ -242,9 +255,9 @@ namespace bfcore::spqr_live
         std::thread thread;
 
         Impl(std::string output, Metadata values, std::optional<std::uint64_t> total,
-             std::chrono::seconds heartbeat)
+             std::chrono::seconds heartbeat, bool coalesce)
             : path(std::move(output)), metadata(std::move(values)), blocks_total(total),
-              interval(heartbeat)
+              interval(heartbeat), coalesce_work_samples(coalesce)
         {
             if (path.empty() || metadata.operation.empty() || interval.count() <= 0)
                 throw std::invalid_argument("invalid SPQR live progress configuration");
@@ -263,11 +276,26 @@ namespace bfcore::spqr_live
                 metadata.durability_owner = "external_harness";
             }
             progress_sequence = 1;
+            if (metadata.operation == "spqri-create" && coalesce_work_samples)
+                temporary_space::begin();
             publish();
             thread = std::thread([this] { run(); });
         }
 
         ~Impl() { stop_thread(); }
+
+        void change_phase(const std::string &next)
+        {
+            if (phase == next)
+                return;
+            if (metadata.operation == "spqri-create" && coalesce_work_samples)
+            {
+                const auto now = monotonic_ns();
+                phase_intervals.push_back({phase, phase_begin_ns, now});
+                phase_begin_ns = now;
+            }
+            phase = next;
+        }
 
         std::string serialize()
         {
@@ -314,8 +342,40 @@ namespace bfcore::spqr_live
             else
                 out << "null";
             out << ", \"nodes_processed\": " << nodes_processed
-                << ", \"edges_processed\": " << edges_processed << "},\n"
-                << "  \"path_counters\": {\"native_u32_blocks\": " << native_u32_blocks
+                << ", \"edges_processed\": " << edges_processed << "},\n";
+            if (work_enabled)
+            {
+                out << "  \"progress_scope\": \"" << json_escape(work_scope) << "\",\n"
+                    << "  \"progress_unit\": \"" << json_escape(work_unit) << "\",\n"
+                    << "  \"progress_completed_units\": " << work_completed << ",\n"
+                    << "  \"progress_total_units\": ";
+                if (work_total)
+                    out << *work_total;
+                else
+                    out << "null";
+                out << ",\n";
+            }
+            if (metadata.operation == "spqri-create" && coalesce_work_samples)
+            {
+                const auto temporary = temporary_space::snapshot();
+                out << "  \"tmp_current_bytes\": " << temporary.disk << ",\n"
+                    << "  \"tmp_peak_bytes\": " << temporary.disk_peak << ",\n"
+                    << "  \"tmp_ram_current_bytes\": " << temporary.ram << ",\n"
+                    << "  \"tmp_ram_peak_bytes\": " << temporary.ram_peak << ",\n"
+                    << "  \"tmp_accounting_valid\": " << (temporary.valid ? "true" : "false")
+                    << ",\n"
+                    << "  \"tmp_accounting_basis\": \"owned_scratch_logical_extents_excluding_final_output\",\n";
+                out << "  \"phase_interval_basis\": \"primary_control_flow_not_exclusive_cpu_cost\",\n"
+                    << "  \"phase_intervals_monotonic_ns\": [";
+                for (const auto &interval : phase_intervals)
+                {
+                    out << "{\"phase\":\"" << json_escape(interval.phase)
+                        << "\",\"begin\":" << interval.begin << ",\"end\":" << interval.end << "},";
+                }
+                out << "{\"phase\":\"" << json_escape(phase) << "\",\"begin\":" << phase_begin_ns
+                    << ",\"end\":" << now << "}],\n";
+            }
+            out << "  \"path_counters\": {\"native_u32_blocks\": " << native_u32_blocks
                 << ", \"wide_u64_blocks\": " << wide_u64_blocks << "},\n"
                 << "  \"phase_timings_ns\": {";
             bool first = true;
@@ -443,19 +503,40 @@ namespace bfcore::spqr_live
         void run() noexcept
         {
             std::unique_lock<std::mutex> lock(state_mutex);
+            std::uint64_t sampled_progress = 0;
+            std::uint64_t sampled_temporary = 0;
+            auto next_heartbeat = std::chrono::steady_clock::now();
             while (!stopped)
             {
                 if (condition.wait_for(lock, interval, [this] { return stopped; }))
                     break;
+                // Skip rewriting an unchanged file, but still write a heartbeat every 60 seconds
+                const auto temporary_sequence =
+                    metadata.operation == "spqri-create" && coalesce_work_samples
+                        ? temporary_space::snapshot().sequence
+                        : 0;
+                if (coalesce_work_samples && sampled_progress == progress_sequence &&
+                    sampled_temporary == temporary_sequence &&
+                    std::chrono::steady_clock::now() < next_heartbeat)
+                    continue;
+                const auto observed_progress = progress_sequence;
                 lock.unlock();
+                bool success = false;
                 try
                 {
                     publish();
+                    success = true;
                 }
                 catch (...)
                 {
                 }
                 lock.lock();
+                if (success)
+                {
+                    sampled_progress = observed_progress;
+                    sampled_temporary = temporary_sequence;
+                    next_heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                }
             }
         }
 
@@ -474,9 +555,9 @@ namespace bfcore::spqr_live
     };
 
     Writer::Writer(std::string path, Metadata metadata, std::optional<std::uint64_t> blocks_total,
-                   std::chrono::seconds heartbeat_interval)
+                   std::chrono::seconds heartbeat_interval, bool coalesce_work_samples)
         : impl_(std::make_unique<Impl>(std::move(path), std::move(metadata), blocks_total,
-                                       heartbeat_interval))
+                                       heartbeat_interval, coalesce_work_samples))
     {
     }
 
@@ -490,7 +571,7 @@ namespace bfcore::spqr_live
                 std::lock_guard<std::mutex> lock(impl_->state_mutex);
                 if (!impl_->completed)
                 {
-                    impl_->phase = "failed";
+                    impl_->change_phase("failed");
                     impl_->mark_progress();
                 }
             }
@@ -500,6 +581,8 @@ namespace bfcore::spqr_live
         {
         }
         impl_->stop_thread();
+        if (impl_->metadata.operation == "spqri-create" && impl_->coalesce_work_samples)
+            temporary_space::enabled.store(false, std::memory_order_relaxed);
     }
 
     void Writer::set_phase(const std::string &phase)
@@ -508,7 +591,14 @@ namespace bfcore::spqr_live
             throw std::invalid_argument("empty SPQR live phase");
         {
             std::lock_guard<std::mutex> lock(impl_->state_mutex);
-            impl_->phase = phase;
+            impl_->change_phase(phase);
+            if (impl_->work_enabled)
+            {
+                impl_->work_scope.clear();
+                impl_->work_unit.clear();
+                impl_->work_completed = 0;
+                impl_->work_total.reset();
+            }
             impl_->mark_progress();
         }
         impl_->publish();
@@ -519,7 +609,39 @@ namespace bfcore::spqr_live
         if (phase.empty())
             throw std::invalid_argument("empty SPQR live phase");
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
-        impl_->phase = phase;
+        impl_->change_phase(phase);
+        if (impl_->work_enabled)
+        {
+            impl_->work_scope.clear();
+            impl_->work_unit.clear();
+            impl_->work_completed = 0;
+            impl_->work_total.reset();
+        }
+        impl_->mark_progress();
+    }
+
+    void Writer::set_work_deferred(const std::string &phase, const std::string &scope,
+                                   const std::string &unit, std::uint64_t completed,
+                                   std::uint64_t total)
+    {
+        if (phase.empty() || scope.empty() || unit.empty() || completed > total)
+            throw std::invalid_argument("invalid SPQR work progress scope/counts");
+        std::lock_guard<std::mutex> lock(impl_->state_mutex);
+        impl_->work_enabled = true;
+        impl_->change_phase(phase);
+        impl_->work_scope = scope;
+        impl_->work_unit = unit;
+        impl_->work_completed = completed;
+        impl_->work_total = total;
+        impl_->mark_progress();
+    }
+
+    void Writer::advance_work_deferred(std::uint64_t amount)
+    {
+        std::lock_guard<std::mutex> lock(impl_->state_mutex);
+        if (!impl_->work_total || amount > *impl_->work_total - impl_->work_completed)
+            throw std::logic_error("SPQR work progress exceeds its declared scope");
+        impl_->work_completed += amount;
         impl_->mark_progress();
     }
 
@@ -595,7 +717,14 @@ namespace bfcore::spqr_live
     {
         {
             std::lock_guard<std::mutex> lock(impl_->state_mutex);
-            impl_->phase = "complete";
+            impl_->change_phase("complete");
+            if (impl_->work_enabled)
+            {
+                impl_->work_scope = "command_completion";
+                impl_->work_unit = "commands";
+                impl_->work_completed = 1;
+                impl_->work_total = 1;
+            }
             impl_->completed = true;
             impl_->mark_progress();
         }

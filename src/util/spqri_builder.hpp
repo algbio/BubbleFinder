@@ -18,6 +18,10 @@
 
 // Builds partitioned SPQR index files from GFA or GBZ graphs.
 struct SpqrGraphFFI64;
+namespace bfcore::spqr_live
+{
+    class Writer;
+}
 
 namespace spqr_partition_index
 {
@@ -193,7 +197,16 @@ namespace spqr_index
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
                                  bool build_dir_spqr = false,
                                  const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr,
-                                 bool build_top_view = false);
+                                 bfcore::spqr_live::Writer *progress = nullptr);
+
+    // Optional. Also saves the haplotype path data
+    // Costs one more read of the source and more peak memory. Needs the profile "raw"
+    void build_partitioned_spqri_with_source_carriers(
+        const std::string &gfa_path, const std::string &output_path, std::uint32_t threads,
+        std::uint32_t max_component_workers = 0, std::string_view profile = "raw",
+        bool macro_tree_cache = false, bool build_dir_spqr = false,
+        const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr, bool build_top_view = false,
+        bfcore::spqr_live::Writer *progress = nullptr);
 
     // Builds a temporary index when a command runs straight on GFA. Saving a .spqri uses the full builder
     void build_transient_top_view_spqri(const std::string &gfa_path, const std::string &output_path,
@@ -219,7 +232,7 @@ namespace spqr_index
                                      std::string_view profile = "raw",
                                      bool macro_tree_cache = false, bool build_dir_spqr = false,
                                      const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr,
-                                     bool build_top_view = false);
+                                     bfcore::spqr_live::Writer *progress = nullptr);
 
     WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                             std::size_t component, std::uint32_t threads);

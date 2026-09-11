@@ -1,5 +1,6 @@
 // Small tool that builds the SPQR tree of a block with OGDF and writes stats about it.
 #include "util/spqr_stats_io.hpp"
+#include "stats/commands.hpp"
 
 #include <ogdf/basic/Graph.h>
 #include <ogdf/decomposition/StaticSPQRTree.h>
@@ -16,6 +17,57 @@
 
 namespace
 {
+
+    // Kept apart from the solve code. Input is read and checked before the timed build
+    int prepare_only(const char *input_path, const char *result_path)
+    {
+        bubblefinder::stats::BlockReader input(input_path);
+        const auto blocks = input.header();
+        std::uint64_t prepared = 0, skipped = 0, conversion_ns = 0;
+        for (std::uint64_t block = 0; block < blocks; ++block)
+        {
+            const auto [n, e] = input.block_header();
+            if (!spqr_stats_io::eligible(n, e))
+            {
+                input.validate_edges(n, e);
+                ++skipped;
+                continue;
+            }
+            if (n > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+                e > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+                throw std::overflow_error("an SPQR block exceeds OGDF's int-sized graph limit");
+            std::vector<std::uint64_t> sources, targets;
+            input.arrays(n, e, sources, targets);
+            const auto started = std::chrono::steady_clock::now();
+            ogdf::Graph graph;
+            std::vector<ogdf::node> nodes;
+            nodes.reserve(static_cast<std::size_t>(n));
+            for (std::uint64_t i = 0; i < n; ++i)
+                nodes.push_back(graph.newNode());
+            for (std::uint64_t i = 0; i < e; ++i)
+                graph.newEdge(nodes[sources[i]], nodes[targets[i]]);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+            if (elapsed < 0)
+                throw std::runtime_error("preparation clock moved backwards");
+            if (static_cast<std::uint64_t>(graph.numberOfNodes()) != n ||
+                static_cast<std::uint64_t>(graph.numberOfEdges()) != e)
+                throw std::runtime_error("OGDF preparation graph counts differ from input");
+            spqr_stats_io::add(conversion_ns, static_cast<std::uint64_t>(elapsed),
+                               "OGDF preparation nanoseconds");
+            ++prepared;
+        }
+        input.finish();
+        // The CLI keeps this temp path and publishes the JSON only after checking it
+        std::ofstream out(result_path, std::ios::trunc);
+        out << "BFSPQRP 1 ogdf " << blocks << ' ' << prepared << ' ' << skipped << " 0 0 "
+            << conversion_ns << " 0\n";
+        out.close();
+        if (!out)
+            throw std::runtime_error("cannot finish OGDF preparation receipt");
+        return 0;
+    }
 
     bfcore::spqr::NodeKind node_kind(ogdf::SPQRTree::NodeType type)
     {
@@ -127,7 +179,10 @@ int main(int argc, char **argv)
 {
     try
     {
-        if (argc != 3)
+        if (argc == 4 && std::string(argv[1]) == "--prepare-only")
+            return prepare_only(argv[2], argv[3]);
+        const bool measure_conversion = argc == 4 && std::string(argv[3]) == "--measure-conversion";
+        if (argc != 3 && !measure_conversion)
         {
             std::cerr << "usage: BubbleFinder-spqr-ogdf <blocks.bin> <result.bin>\n";
             return 2;
@@ -140,9 +195,10 @@ int main(int argc, char **argv)
                          std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
         if (!out)
             throw std::runtime_error("cannot create OGDF SPQR stats result");
-        spqr_stats_io::write_result_header(out, {});
+        spqr_stats_io::write_result_header(out, {0, 0, 0, 0, 0, measure_conversion});
 
         std::uint64_t result_count = 0;
+        std::uint64_t conversion_ns = 0;
         spqr_stats_io::DecompositionMeter meter;
         for (std::uint64_t block = 0; block < block_count; ++block)
         {
@@ -156,6 +212,22 @@ int main(int argc, char **argv)
                 edge_count > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
                 throw std::overflow_error("an SPQR block exceeds OGDF's int-sized graph limit");
 
+            std::vector<std::uint64_t> sources, targets;
+            if (measure_conversion)
+            {
+                sources.resize(static_cast<std::size_t>(edge_count));
+                targets.resize(static_cast<std::size_t>(edge_count));
+                for (std::size_t i = 0; i < sources.size(); ++i)
+                {
+                    sources[i] = spqr_stats_io::read_u64(in);
+                    targets[i] = spqr_stats_io::read_u64(in);
+                    if (sources[i] >= node_count || targets[i] >= node_count ||
+                        sources[i] == targets[i])
+                        throw std::runtime_error("invalid edge in SPQR stats block stream");
+                }
+            }
+            const auto graph_started = measure_conversion ? std::chrono::steady_clock::now()
+                                                          : std::chrono::steady_clock::time_point{};
             ogdf::Graph graph;
             std::vector<ogdf::node> nodes;
             nodes.reserve(static_cast<std::size_t>(node_count));
@@ -163,13 +235,28 @@ int main(int argc, char **argv)
                 nodes.push_back(graph.newNode());
             for (std::uint64_t i = 0; i < edge_count; ++i)
             {
-                const std::uint64_t source = spqr_stats_io::read_u64(in);
-                const std::uint64_t target = spqr_stats_io::read_u64(in);
-                if (source >= node_count || target >= node_count || source == target)
+                const std::uint64_t source =
+                    measure_conversion ? sources[i] : spqr_stats_io::read_u64(in);
+                const std::uint64_t target =
+                    measure_conversion ? targets[i] : spqr_stats_io::read_u64(in);
+                if (!measure_conversion &&
+                    (source >= node_count || target >= node_count || source == target))
                     throw std::runtime_error("invalid edge in SPQR stats block stream");
                 graph.newEdge(nodes[static_cast<std::size_t>(source)],
                               nodes[static_cast<std::size_t>(target)]);
             }
+            if (measure_conversion)
+            {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - graph_started)
+                                    .count();
+                if (ns < 0)
+                    throw std::runtime_error("OGDF conversion clock moved backwards");
+                spqr_stats_io::add(conversion_ns, static_cast<std::uint64_t>(ns),
+                                   "OGDF conversion time");
+            }
+            std::vector<std::uint64_t>().swap(sources);
+            std::vector<std::uint64_t>().swap(targets);
             std::vector<ogdf::node>().swap(nodes);
 
             meter.begin();
@@ -202,7 +289,8 @@ int main(int argc, char **argv)
 
         out.seekp(0);
         spqr_stats_io::write_result_header(out, {meter.elapsed_ns(), meter.peak_rss_bytes(),
-                                                 meter.peak_rss_delta_bytes(), result_count});
+                                                 meter.peak_rss_delta_bytes(), result_count,
+                                                 conversion_ns, measure_conversion});
         out.close();
         if (!out)
             throw std::runtime_error("cannot finish OGDF SPQR stats result");

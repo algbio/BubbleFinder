@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -78,13 +79,7 @@ namespace bfcore::batch
         class ReportedSitesArtifact final : public AnalysisArtifact
         {
           public:
-            ReportedSitesArtifact(std::uint64_t sites, std::uint64_t cliques,
-                                  std::uint64_t explicit_pairs)
-                : sites_(sites), cliques_(cliques), explicit_pairs_(explicit_pairs)
-            {
-            }
-
-            std::string_view suffix() const noexcept override { return ".json"; }
+            explicit ReportedSitesArtifact(ReportedSites counts) : counts_(counts) {}
 
             void publish(const std::filesystem::path &target) override
             {
@@ -104,11 +99,10 @@ namespace bfcore::batch
                     {
                         throw std::runtime_error("cannot create reported-site output partial");
                     }
-                    output << "{\"schema\":\"bubblefinder-batch-primary-reported-sites/1\","
-                           << "\"reported_spqr_site_count\":" << sites_
-                           << ",\"snarl_clique_count\":" << cliques_
-                           << ",\"explicit_pair_count\":" << explicit_pairs_
-                           << ",\"output_comparison_performed\":false}\n";
+                    output << "{\"schema\":\"bubblefinder-stats-native-reported-sites/1\","
+                           << "\"reported_spqr_site_count\":" << counts_.sites
+                           << ",\"snarl_clique_count\":" << counts_.cliques
+                           << ",\"explicit_pair_count\":0,\"output_comparison_performed\":false}\n";
                     output.close();
                     if (!output)
                     {
@@ -130,64 +124,7 @@ namespace bfcore::batch
             }
 
           private:
-            std::uint64_t sites_;
-            std::uint64_t cliques_;
-            std::uint64_t explicit_pairs_;
-        };
-
-        class HaplotypeArtifact final : public AnalysisArtifact
-        {
-          public:
-            explicit HaplotypeArtifact(haplobubble::CompactIndex index) : index_(std::move(index))
-            {
-            }
-
-            std::string_view suffix() const noexcept override { return ".bfpairs"; }
-
-            void publish(const std::filesystem::path &target) override
-            {
-                const std::filesystem::path partial = target.string() + ".partial";
-                std::error_code error;
-                if (std::filesystem::exists(target, error) ||
-                    std::filesystem::exists(partial, error))
-                {
-                    throw std::runtime_error(
-                        "batch-session refuses to replace haplotype output or partial");
-                }
-                std::FILE *output = nullptr;
-                try
-                {
-                    output = std::fopen(partial.c_str(), "wb");
-                    if (output == nullptr)
-                    {
-                        throw std::runtime_error("cannot create haplotype output partial");
-                    }
-                    haplobubble::write_compact_index(output, index_);
-                    if (std::fflush(output) != 0 || std::fclose(output) != 0)
-                    {
-                        output = nullptr;
-                        throw std::runtime_error("cannot finish haplotype output partial");
-                    }
-                    output = nullptr;
-                    std::filesystem::rename(partial, target, error);
-                    if (error)
-                    {
-                        throw std::runtime_error("cannot publish haplotype output: " +
-                                                 error.message());
-                    }
-                }
-                catch (...)
-                {
-                    if (output != nullptr)
-                        std::fclose(output);
-                    std::error_code ignored;
-                    std::filesystem::remove(partial, ignored);
-                    throw;
-                }
-            }
-
-          private:
-            haplobubble::CompactIndex index_;
+            ReportedSites counts_;
         };
 
         Context::BubbleType bubble_type(Analysis analysis)
@@ -205,8 +142,9 @@ namespace bfcore::batch
             throw std::logic_error("unknown batch-session analysis");
         }
 
-        std::unique_ptr<Context>
-        execute_topology_context(Analysis analysis, IndexedReadyState &ready, unsigned threads)
+        std::unique_ptr<Context> execute_topology_context(
+            Analysis analysis, unsigned threads,
+            std::unique_ptr<spqr_index::IndexedSpqrTree> index, const std::function<void()> &solve)
         {
             auto context = std::make_unique<Context>();
             context->threads = threads;
@@ -228,13 +166,26 @@ namespace bfcore::batch
             ::spqr_set_canonicalize_root_enabled(context->skipCanonicalizeRoot ? 0u : 1u);
             {
                 ContextOverride use_context(*context);
-                GraphIO::materializeRawReadySpqrIndex(ready.index());
-                solveCurrentGraph();
+                GraphIO::consumeRawReadySpqrIndex(std::move(index));
+                solve();
             }
             return context;
         }
 
-        std::uint64_t checked_site_count(const haplobubble::CompactIdCandidates &candidates)
+        constexpr std::uint32_t invalid_unique_neighbor() noexcept
+        {
+            return std::numeric_limits<std::uint32_t>::max();
+        }
+
+        struct TrashNeighbors
+        {
+            std::uint32_t first = invalid_unique_neighbor();
+            std::uint32_t second = invalid_unique_neighbor();
+            std::uint32_t third = invalid_unique_neighbor();
+        };
+
+        void build_trash_node_flags(const Context &context, std::size_t node_count,
+                                           std::vector<std::uint8_t> &is_trash)
         {
             is_trash.assign(node_count, 0u);
             const std::size_t compact_trash_count =
@@ -471,62 +422,157 @@ namespace bfcore::batch
             return std::to_string(node);
         }
 
-    }
-
-    IndexedReadyState::IndexedReadyState(ReadyStateDescriptor descriptor,
-                                         std::shared_ptr<spqr_index::IndexedSpqrTree> index)
-        : descriptor_(std::move(descriptor)), index_(std::move(index))
-    {
-        if (!index_)
+        struct SnarlEnd
         {
-            throw std::invalid_argument("batch-session IndexedReadyState cannot own a null index");
+            std::string name;
+            std::uint32_t node = invalid_unique_neighbor();
+            std::uint8_t sign = 0;
+        };
+
+        ReportedSites count_reported_sites(const Context &context)
+        {
+            std::vector<std::uint32_t> unique_plus, unique_minus;
+            build_unique_real_neighbors(context, unique_plus, unique_minus);
+            std::vector<SnarlEnd> members;
+            std::unordered_map<std::uint64_t, std::size_t> first_position;
+            ReportedSites counts;
+
+            const auto key = [](std::uint32_t node, std::uint8_t sign)
+            {
+                return 2u * std::uint64_t(node) + sign;
+            };
+            const auto neighbor = [&](const SnarlEnd &end)
+            {
+                if (end.node >= unique_plus.size())
+                    return invalid_unique_neighbor();
+                return end.sign == 0 ? unique_plus[end.node] : unique_minus[end.node];
+            };
+            const auto add_clique = [&]
+            {
+                first_position.clear();
+                for (std::size_t i = 0; i < members.size(); ++i)
+                    if (members[i].node < unique_plus.size())
+                        first_position.emplace(key(members[i].node, members[i].sign), i);
+
+                std::uint64_t trivial = 0;
+                for (std::size_t i = 0; i < members.size(); ++i)
+                {
+                    const auto &first = members[i];
+                    const auto next = neighbor(first);
+                    if (next >= unique_plus.size())
+                        continue;
+                    for (std::uint8_t sign = 0; sign < 2; ++sign)
+                    {
+                        const auto found = first_position.find(key(next, sign));
+                        if (found == first_position.end() || found->second <= i)
+                            continue;
+                        const auto &second = members[found->second];
+                        if (first.name != second.name && neighbor(second) == first.node)
+                            ++trivial;
+                    }
+                }
+                counts.add_clique(members.size(), trivial);
+                members.clear();
+            };
+
+            const auto push_packed = [&](std::uint32_t side)
+            {
+                const std::uint32_t node = side >> 1;
+                if (node >= unique_plus.size())
+                    throw std::runtime_error("snarl endpoint is outside the graph");
+                const auto direct = context.node2name.find(spqr_compat::node{node});
+                const auto *sparse = context.sparseNodeNameAt(node);
+                const auto *index_name = context.spqrIndex
+                    ? spqr_string_name_lookup(context.spqrIndex->graph_node_string_names, node)
+                    : nullptr;
+                auto name = resolve_packed_node_name(context, node,
+                    direct == context.node2name.end() ? nullptr : &direct->second,
+                    sparse, index_name);
+                if (name != "_trash")
+                    members.push_back({std::move(name), node, static_cast<std::uint8_t>(side & 1u)});
+            };
+
+            for (const auto pair : context.fastSnarlPairs)
+            {
+                push_packed(static_cast<std::uint32_t>(pair >> 32u));
+                push_packed(static_cast<std::uint32_t>(pair));
+                add_clique();
+            }
+            for (const auto &clique : context.fastSnarlCliques)
+            {
+                if (clique.size() < 2)
+                    continue;
+                for (const auto side : clique)
+                    push_packed(side);
+                add_clique();
+            }
+
+            auto fallback_names = decltype(context.name2node){};
+            const auto *names = &context.name2node;
+            if (names->empty() && !context.snarls.empty())
+            {
+                for (const auto &item : context.node2name)
+                    fallback_names.emplace(item.second, item.first);
+                names = &fallback_names;
+            }
+            for (const auto &clique : context.snarls)
+            {
+                if (clique.size() < 2)
+                    continue;
+                for (const auto &oriented : clique)
+                {
+                    if (oriented.size() < 2 || (oriented.back() != '+' && oriented.back() != '-'))
+                        throw std::runtime_error("snarl has an invalid endpoint name");
+                    std::string name(oriented.data(), oriented.size() - 1);
+                    if (name == "_trash")
+                        continue;
+                    const auto found = names->find(name);
+                    const auto node = found == names->end()
+                        ? invalid_unique_neighbor() : static_cast<std::uint32_t>(found->second.idx);
+                    members.push_back({std::move(name), node,
+                                       static_cast<std::uint8_t>(oriented.back() == '-')});
+                }
+                add_clique();
+            }
+            return counts;
         }
     }
 
-    V3TopologyBackend::V3TopologyBackend(unsigned threads) : threads_(threads)
+    void ReportedSites::add_clique(std::uint64_t members, std::uint64_t trivial_pairs)
     {
-        if (threads_ == 0)
-        {
-            throw std::invalid_argument("batch-session thread count must be positive");
-        }
+        if (members < 2)
+            return;
+        if (members > std::numeric_limits<std::uint64_t>::max() / (members - 1))
+            throw std::overflow_error("reported site count overflow");
+        const auto pairs = members * (members - 1) / 2;
+        if (trivial_pairs > pairs)
+            throw std::runtime_error("snarl clique has more trivial pairs than pairs");
+        add({pairs - trivial_pairs, 1});
     }
 
-    Binding V3TopologyBackend::binding(Analysis analysis) const
+    void ReportedSites::add(const ReportedSites &other)
     {
-        return v3_binding(analysis);
+        const auto max = std::numeric_limits<std::uint64_t>::max();
+        if (other.sites > max - sites || other.cliques > max - cliques)
+            throw std::overflow_error("reported site count overflow");
+        sites += other.sites;
+        cliques += other.cliques;
     }
 
-    std::unique_ptr<AnalysisArtifact> V3TopologyBackend::execute(Analysis analysis,
-                                                                 ReadyState &state)
+    std::unique_ptr<AnalysisArtifact> make_reported_sites_artifact(ReportedSites counts)
     {
-        auto *ready = dynamic_cast<IndexedReadyState *>(&state);
-        if (ready == nullptr)
-        {
-            throw std::invalid_argument("V3 batch-session backend requires IndexedReadyState");
-        }
-        const Binding contract = binding(analysis);
-        if (!contract.frozen)
-        {
-            throw UnfrozenBinding(analysis, contract.authority, contract.blocked_reason);
-        }
+        return std::make_unique<ReportedSitesArtifact>(counts);
+    }
 
-        auto context = execute_topology_context(analysis, *ready, threads_);
+    std::unique_ptr<AnalysisArtifact>
+    execute_native_analysis(Analysis analysis, std::unique_ptr<spqr_index::IndexedSpqrTree> index,
+                            unsigned threads, const std::function<void()> &solve)
+    {
+        if (!index || threads == 0)
+            throw std::invalid_argument("stats analysis requires an index and worker threads");
+        auto context = execute_topology_context(analysis, threads, std::move(index), solve);
         if (analysis == Analysis::ReportedSpqrSites)
-        {
-            const auto candidates = haplobubble::extract_snarl_factors_id(*context);
-            const std::uint64_t site_count = checked_site_count(candidates);
-            return std::make_unique<ReportedSitesArtifact>(
-                site_count, static_cast<std::uint64_t>(candidates.snarls.size()),
-                static_cast<std::uint64_t>(candidates.explicit_pairs.size()));
-        }
-        if (analysis == Analysis::HaplotypeClassification)
-        {
-            const auto candidates = haplobubble::extract_snarl_factors_id(*context);
-            const auto evidence = haplobubble::compact_evidence_from_spqri(*ready->index());
-            auto compact = haplobubble::build_compact_index(
-                evidence, candidates, haplobubble::CompactSelection::All, false, false, false);
-            return std::make_unique<HaplotypeArtifact>(std::move(compact));
-        }
+            return make_reported_sites_artifact(count_reported_sites(*context));
         return std::make_unique<TopologyArtifact>(std::move(context));
     }
 }

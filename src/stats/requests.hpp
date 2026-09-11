@@ -40,7 +40,48 @@ namespace bubblefinder::stats
         std::chrono::steady_clock::time_point start_;
     };
 
-    // runs one query through the normal command code, and lives until successful_exit
+    // Hooks only used by stats query --analysis snarls, on the dispatcher thread
+    // Null by default, so normal commands do nothing here
+    struct QueryEndpointHooks
+    {
+        void (*read_ready)(const char *) = nullptr;
+        bool (*output_begin)(const std::string &, const char *, const char *, bool, bool) = nullptr;
+        void (*output_end)() noexcept = nullptr;
+    };
+    inline QueryEndpointHooks query_endpoint_hooks{};
+
+    inline void query_endpoint_read_ready(const char *scope)
+    {
+        if (query_endpoint_hooks.read_ready)
+            query_endpoint_hooks.read_ready(scope);
+    }
+    class QueryEndpointOutputScope
+    {
+      public:
+        QueryEndpointOutputScope(const std::string &output_path, const char *route,
+                                 const char *scope, bool combined = true,
+                                 bool recomposition = false)
+        {
+            if (query_endpoint_hooks.output_begin)
+                active_ = query_endpoint_hooks.output_begin(output_path, route, scope, combined,
+                                                            recomposition);
+        }
+        ~QueryEndpointOutputScope() { finish(); }
+        void finish() noexcept
+        {
+            if (!active_)
+                return;
+            active_ = false;
+            if (query_endpoint_hooks.output_end)
+                query_endpoint_hooks.output_end();
+        }
+        QueryEndpointOutputScope(const QueryEndpointOutputScope &) = delete;
+        QueryEndpointOutputScope &operator=(const QueryEndpointOutputScope &) = delete;
+
+      private:
+        bool active_ = false;
+    };
+
     class QueryRequest
     {
       public:
@@ -50,13 +91,20 @@ namespace bubblefinder::stats
         void finish();
 
       private:
+        static void endpoint_read_ready(const char *scope);
+        static bool endpoint_output_begin(const std::string &output_path, const char *route,
+                                          const char *scope, bool combined, bool recomposition);
+        static void endpoint_output_end() noexcept;
         QueryRequest() = default;
         std::string input_, output_, report_, analysis_, result_tmp_, report_tmp_;
-        std::string compression_mode_;
-        bool compression_collection_ = false;
         std::vector<std::string> locks_, arguments_;
         std::vector<char *> argv_;
         std::uint32_t threads_ = 1;
         std::chrono::steady_clock::time_point start_;
+        std::chrono::steady_clock::time_point read_ready_, output_begin_, output_end_;
+        std::string endpoint_route_, endpoint_output_scope_, endpoint_read_scope_;
+        bool endpoint_read_ready_ = false, endpoint_output_started_ = false;
+        bool endpoint_output_finished_ = false, endpoint_combined_ = true;
+        bool endpoint_recomposition_ = false;
     };
 }

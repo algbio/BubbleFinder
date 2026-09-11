@@ -282,6 +282,140 @@ namespace secure_temp
 
 }
 
+// Temp space counters for one request. Counts logical file sizes, not disk blocks
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <sys/stat.h>
+
+namespace bfcore::temporary_space
+{
+    struct Snapshot
+    {
+        std::uint64_t disk = 0, disk_peak = 0, ram = 0, ram_peak = 0, sequence = 0;
+        bool valid = true;
+    };
+    struct Entry
+    {
+        std::uint64_t bytes;
+        int fd;
+        bool ram;
+    };
+    struct State
+    {
+        std::mutex mutex;
+        std::map<std::uint64_t, Entry> entries;
+        std::uint64_t next = 0;
+        Snapshot sample;
+
+        void refresh() noexcept
+        {
+            std::uint64_t disk = 0, ram = 0;
+            for (auto &item : entries)
+            {
+                auto &entry = item.second;
+                if (entry.fd >= 0)
+                {
+                    struct stat info
+                    {
+                    };
+                    if (::fstat(entry.fd, &info) != 0 || info.st_size < 0)
+                    {
+                        sample.valid = false;
+                    }
+                    else
+                    {
+                        // The given size also counts stdio bytes not flushed yet
+                        entry.bytes =
+                            std::max(entry.bytes, static_cast<std::uint64_t>(info.st_size));
+                    }
+                }
+                auto &sum = entry.ram ? ram : disk;
+                if (entry.bytes > std::numeric_limits<std::uint64_t>::max() - sum)
+                {
+                    sample.valid = false;
+                }
+                else
+                {
+                    sum += entry.bytes;
+                }
+            }
+            if (disk != sample.disk || ram != sample.ram)
+                ++sample.sequence;
+            sample.disk = disk;
+            sample.ram = ram;
+            sample.disk_peak = std::max(sample.disk_peak, disk);
+            sample.ram_peak = std::max(sample.ram_peak, ram);
+        }
+    };
+    inline std::atomic<bool> enabled{false};
+    inline State &state()
+    {
+        static State value;
+        return value;
+    }
+    inline void begin()
+    {
+        auto &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.entries.empty())
+            throw std::logic_error("temporary telemetry started with live owners");
+        s.sample = {};
+        enabled.store(true, std::memory_order_relaxed);
+    }
+    inline Snapshot snapshot()
+    {
+        auto &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.refresh();
+        return s.sample;
+    }
+    class Allocation
+    {
+      public:
+        Allocation(std::uint64_t bytes, bool ram, int fd)
+        {
+            auto &s = state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            id_ = ++s.next;
+            s.entries.emplace(id_, Entry{bytes, fd, ram});
+            s.refresh();
+        }
+        ~Allocation()
+        {
+            auto &s = state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            s.refresh();
+            s.entries.erase(id_);
+            s.refresh();
+        }
+        Allocation(const Allocation &) = delete;
+        Allocation &operator=(const Allocation &) = delete;
+        void resize(std::uint64_t bytes)
+        {
+            auto &s = state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            s.entries.at(id_).bytes = bytes;
+            s.refresh();
+        }
+
+      private:
+        std::uint64_t id_;
+    };
+    using Owner = std::shared_ptr<Allocation>;
+    inline Owner track(std::uint64_t bytes, bool ram = false, int fd = -1)
+    {
+        if (!enabled.load(std::memory_order_relaxed))
+            return {};
+        return std::make_shared<Allocation>(bytes, ram, fd);
+    }
+}
+
 // A small group of threads that is joined when it is destroyed.
 namespace util
 {
