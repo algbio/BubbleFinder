@@ -1,7 +1,7 @@
 // Stores a GBWT inside the partition index file and reads it back, with a hash of the content.
 #include "util/spqr_partition_embedded_gbwt.hpp"
-
 #include "util/safe_files.hpp"
+
 #include "util/spqr_partition_views.hpp"
 
 #include <sdsl/simple_sds.hpp>
@@ -395,7 +395,10 @@ namespace spqr_partition_index
             {
               public:
                 ScratchFile() = default;
-                ScratchFile(int fd, std::uint64_t size) noexcept : fd_(fd), size_(size) {}
+                ScratchFile(int fd, std::uint64_t size)
+                    : fd_(fd), size_(size), temporary_owner_(bfcore::temporary_space::track(size))
+                {
+                }
 
                 ~ScratchFile()
                 {
@@ -407,7 +410,8 @@ namespace spqr_partition_index
                 ScratchFile &operator=(const ScratchFile &) = delete;
 
                 ScratchFile(ScratchFile &&other) noexcept
-                    : fd_(std::exchange(other.fd_, -1)), size_(std::exchange(other.size_, 0))
+                    : fd_(std::exchange(other.fd_, -1)), size_(std::exchange(other.size_, 0)),
+                      temporary_owner_(std::move(other.temporary_owner_))
                 {
                 }
 
@@ -418,6 +422,7 @@ namespace spqr_partition_index
                     if (fd_ >= 0)
                         ::close(fd_);
                     fd_ = std::exchange(other.fd_, -1);
+                    temporary_owner_ = std::move(other.temporary_owner_);
                     size_ = std::exchange(other.size_, 0);
                     return *this;
                 }
@@ -461,6 +466,7 @@ namespace spqr_partition_index
               private:
                 int fd_ = -1;
                 std::uint64_t size_ = 0;
+                bfcore::temporary_space::Owner temporary_owner_;
             };
 
             ScratchFile allocate_scratch(const secure_temp::PrivateDirectory &directory,
@@ -492,7 +498,15 @@ namespace spqr_partition_index
                 (void)::posix_fadvise(created.fd, 0, as_off(bytes, "scratch advice size"),
                                       POSIX_FADV_SEQUENTIAL);
 #endif
-                return ScratchFile(created.fd, bytes);
+                try
+                {
+                    return ScratchFile(created.fd, bytes);
+                }
+                catch (...)
+                {
+                    ::close(created.fd);
+                    throw;
+                }
             }
 
             class HashingFdOutputBuffer : public std::streambuf

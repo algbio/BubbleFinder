@@ -7,6 +7,7 @@ import struct
 import sys
 import threading
 import time
+from array import array
 
 from sage.all import Graph
 from sage.graphs.connectivity import TriconnectivitySPQR
@@ -218,8 +219,61 @@ class DecompositionMeter:
         self.thread = None
 
 
+def prepare_only(input_path, result_path):
+    # Separate BFSPQRP v1 contract. No solver/decomposition meter is constructed.
+    prepared = skipped = conversion_ns = 0
+    with open(input_path, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        magic, version, blocks = BLOCK_HEADER.unpack(read_exact(stream, BLOCK_HEADER.size))
+        if magic != BLOCK_MAGIC or version != 1:
+            raise RuntimeError("unsupported SPQR stats block stream")
+        if blocks > (size - stream.tell()) // BLOCK.size:
+            raise RuntimeError("truncated SPQR stats block headers")
+        for block_id in range(blocks):
+            n, e = BLOCK.unpack(read_exact(stream, BLOCK.size))
+            if e > (size - stream.tell()) // EDGE.size:
+                raise RuntimeError("truncated SPQR stats block edges")
+            eligible = n >= 3 or (n == 2 and e >= 3)
+            sources, targets = array("Q"), array("Q")
+            remaining = e
+            while remaining:
+                count = min(remaining, CHUNK_EDGES)
+                data = read_exact(stream, count * EDGE.size)
+                for u, v in EDGE.iter_unpack(data):
+                    if u >= n or v >= n or u == v:
+                        raise RuntimeError("invalid edge in SPQR stats block stream")
+                    if eligible:
+                        sources.append(u)
+                        targets.append(v)
+                remaining -= count
+                del data
+            if not eligible:
+                skipped += 1
+                continue
+            started = time.perf_counter_ns()
+            graph = Graph(multiedges=True, loops=False)
+            graph.add_vertices(range(n))
+            graph.add_edges((sources[i], targets[i], i) for i in range(e))
+            elapsed = time.perf_counter_ns() - started
+            if elapsed < 0:
+                raise RuntimeError("preparation clock moved backwards")
+            if graph.num_verts() != n or graph.num_edges() != e:
+                raise RuntimeError("SageMath preparation graph counts differ from input")
+            conversion_ns += elapsed
+            prepared += 1
+            del graph, sources, targets
+        if stream.read(1):
+            raise RuntimeError("trailing data in SPQR stats block stream")
+    with open(result_path, "w", encoding="ascii") as output:
+        output.write(f"BFSPQRP 1 sagemath {blocks} {prepared} {skipped} 0 0 {conversion_ns} 0\n")
+
+
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) == 4 and sys.argv[1] == "--prepare-only":
+        prepare_only(sys.argv[2], sys.argv[3])
+        return
+    measure_conversion = len(sys.argv) == 4 and sys.argv[3] == "--measure-conversion"
+    if len(sys.argv) != 3 and not measure_conversion:
         raise RuntimeError("usage: BubbleFinder-spqr-sage <blocks.bin> <result.bin>")
 
     meter = DecompositionMeter()
@@ -230,17 +284,26 @@ def main():
             )
             if magic != BLOCK_MAGIC or version != 1:
                 raise RuntimeError("unsupported SPQR stats block stream")
-            output.write(RESULT_HEADER.pack(RESULT_MAGIC, 3, 0, 0, 0, 0))
+            header = struct.Struct("<8sIQQQQQ") if measure_conversion else RESULT_HEADER
+            version = 4 if measure_conversion else 3
+            output.write(header.pack(RESULT_MAGIC, version, 0, 0, 0, 0,
+                                     *([0] if measure_conversion else [])))
 
             result_count = 0
+            conversion_ns = 0
             for block_id in range(block_count):
                 node_count, edge_count = BLOCK.unpack(read_exact(stream, BLOCK.size))
                 if not (node_count >= 3 or (node_count == 2 and edge_count >= 3)):
                     skip_exact(stream, edge_count * EDGE.size)
                     continue
 
-                graph = Graph(multiedges=True, loops=False)
-                graph.add_vertices(range(node_count))
+                # Only the explicit conversion-measuring mode buffers u64
+                # columns. Default solve-only keeps its existing chunked path.
+                if measure_conversion:
+                    sources, targets = array("Q"), array("Q")
+                else:
+                    graph = Graph(multiedges=True, loops=False)
+                    graph.add_vertices(range(node_count))
                 remaining = edge_count
                 original_edges = []
                 while remaining:
@@ -250,17 +313,36 @@ def main():
                     if any(u >= node_count or v >= node_count or u == v for u, v in edges):
                         raise RuntimeError("invalid edge in SPQR stats block stream")
                     first_edge = edge_count - remaining
-                    labeled = [
-                        (u, v, first_edge + offset)
-                        for offset, (u, v) in enumerate(edges)
-                    ]
-                    graph.add_edges(labeled)
-                    original_edges.extend(
-                        (first_edge + offset, u, v)
-                        for offset, (u, v) in enumerate(edges)
-                    )
+                    if measure_conversion:
+                        sources.extend(u for u, v in edges)
+                        targets.extend(v for u, v in edges)
+                    else:
+                        labeled = [
+                            (u, v, first_edge + offset)
+                            for offset, (u, v) in enumerate(edges)
+                        ]
+                        graph.add_edges(labeled)
+                        original_edges.extend(
+                            (first_edge + offset, u, v)
+                            for offset, (u, v) in enumerate(edges)
+                        )
+                        del labeled
                     remaining -= count
-                    del data, edges, labeled
+                    del data, edges
+                if measure_conversion:
+                    graph_started = time.perf_counter_ns()
+                    graph = Graph(multiedges=True, loops=False)
+                    graph.add_vertices(range(node_count))
+                    graph.add_edges((sources[i], targets[i], i) for i in range(edge_count))
+                    elapsed = time.perf_counter_ns() - graph_started
+                    if elapsed < 0:
+                        raise RuntimeError("SageMath conversion clock moved backwards")
+                    conversion_ns += elapsed
+                    if conversion_ns > (1 << 64) - 1:
+                        raise OverflowError("SageMath conversion time overflow")
+                    # Certificate provenance is not backend graph conversion.
+                    original_edges = [(i, sources[i], targets[i]) for i in range(edge_count)]
+                    del sources, targets
 
                 meter.begin()
                 started = time.perf_counter_ns()
@@ -309,13 +391,14 @@ def main():
             meter.close()
             output.seek(0)
             output.write(
-                RESULT_HEADER.pack(
+                header.pack(
                     RESULT_MAGIC,
-                    3,
+                    version,
                     meter.elapsed_ns,
                     meter.peak_rss,
                     meter.peak_delta,
                     result_count,
+                    *([conversion_ns] if measure_conversion else []),
                 )
             )
     finally:

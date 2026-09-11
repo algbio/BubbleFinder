@@ -66,7 +66,8 @@ namespace bfcore::spqr_live
       public:
         Writer(std::string path, Metadata metadata,
                std::optional<std::uint64_t> blocks_total = std::nullopt,
-               std::chrono::seconds heartbeat_interval = std::chrono::seconds(60));
+               std::chrono::seconds heartbeat_interval = std::chrono::seconds(60),
+               bool coalesce_work_samples = false);
         ~Writer();
 
         Writer(const Writer &) = delete;
@@ -75,6 +76,11 @@ namespace bfcore::spqr_live
         void set_phase(const std::string &phase);
         // Sets the phase for the heartbeat thread without doing I/O here
         void set_phase_deferred(const std::string &phase);
+        // Optional work counters kept in memory. The periodic progress writer saves them
+        void set_work_deferred(const std::string &phase, const std::string &scope,
+                               const std::string &unit, std::uint64_t completed,
+                               std::uint64_t total);
+        void advance_work_deferred(std::uint64_t amount = 1);
         void add_phase_time(const std::string &phase, std::uint64_t elapsed_ns);
         void advance(std::uint64_t blocks, std::uint64_t nodes, std::uint64_t edges);
         void record_native_u32_block();

@@ -7,6 +7,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <cerrno>
 #include <cstdint>
 #include <fstream>
 #include <istream>
@@ -20,6 +22,7 @@
 
 #include <sys/resource.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -34,8 +37,45 @@ namespace spqr_stats_io
     inline constexpr std::uint32_t result_version = 3;
     inline constexpr std::uint64_t rss_sample_interval_ms = 2;
 
+    // Opt in per stream. The bytes are the same, only the transfer size changes
+    // Never keep a reference to iword across another stream call
+    inline int bulk_io_slot()
+    {
+        static const int slot = std::ios_base::xalloc();
+        return slot;
+    }
+    inline void enable_bulk_io(std::ios_base &stream)
+    {
+        stream.iword(bulk_io_slot()) = 1;
+    }
+    template <class T> inline void write_bulk_integer(std::ostream &out, T value)
+    {
+        std::array<char, sizeof(T)> bytes;
+        for (unsigned i = 0; i < sizeof(T); ++i)
+            bytes[i] = static_cast<char>(value >> (8 * i));
+        out.write(bytes.data(), bytes.size());
+        if (!out)
+            throw std::runtime_error("cannot write SPQR stats stream");
+    }
+    template <class T> inline T read_bulk_integer(std::istream &in)
+    {
+        std::array<unsigned char, sizeof(T)> bytes;
+        in.read(reinterpret_cast<char *>(bytes.data()), bytes.size());
+        if (!in)
+            throw std::runtime_error("truncated SPQR stats stream");
+        T value = 0;
+        for (unsigned i = 0; i < sizeof(T); ++i)
+            value |= static_cast<T>(bytes[i]) << (8 * i);
+        return value;
+    }
+
     inline void write_u32(std::ostream &out, std::uint32_t value)
     {
+        if (out.iword(bulk_io_slot()))
+        {
+            write_bulk_integer(out, value);
+            return;
+        }
         for (unsigned shift = 0; shift != 32; shift += 8)
             out.put(static_cast<char>(value >> shift));
         if (!out)
@@ -44,6 +84,11 @@ namespace spqr_stats_io
 
     inline void write_u64(std::ostream &out, std::uint64_t value)
     {
+        if (out.iword(bulk_io_slot()))
+        {
+            write_bulk_integer(out, value);
+            return;
+        }
         for (unsigned shift = 0; shift != 64; shift += 8)
             out.put(static_cast<char>(value >> shift));
         if (!out)
@@ -52,6 +97,8 @@ namespace spqr_stats_io
 
     inline std::uint32_t read_u32(std::istream &in)
     {
+        if (in.iword(bulk_io_slot()))
+            return read_bulk_integer<std::uint32_t>(in);
         std::uint32_t value = 0;
         for (unsigned shift = 0; shift != 32; shift += 8)
         {
@@ -65,6 +112,8 @@ namespace spqr_stats_io
 
     inline std::uint64_t read_u64(std::istream &in)
     {
+        if (in.iword(bulk_io_slot()))
+            return read_bulk_integer<std::uint64_t>(in);
         std::uint64_t value = 0;
         for (unsigned shift = 0; shift != 64; shift += 8)
         {
@@ -171,27 +220,82 @@ namespace spqr_stats_io
         }
     }
 
-    // start it after the graph is built, stop it right after the SPQR tree is done
+    // Call begin() after building the graph, end() right after the SPQR tree is made
+    // Reads /proc by position, so the sampler and begin/end don't share a file cursor
+    class RssReader
+    {
+        int fd_ = -1;
+        long page_ = 0;
+
+      public:
+        explicit RssReader(bool enabled)
+        {
+#ifdef __linux__
+            if (enabled)
+            {
+                page_ = ::sysconf(_SC_PAGESIZE);
+                if (page_ > 0)
+                    fd_ = ::open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+            }
+#else
+            (void)enabled;
+#endif
+        }
+        RssReader(const RssReader &) = delete;
+        RssReader &operator=(const RssReader &) = delete;
+        ~RssReader()
+        {
+            if (fd_ >= 0)
+                ::close(fd_);
+        }
+        std::uint64_t read() const
+        {
+            if (fd_ < 0)
+                return current_rss_bytes();
+            char buffer[96];
+            ssize_t size;
+            do
+            {
+                size = ::pread(fd_, buffer, sizeof(buffer), 0);
+            } while (size < 0 && errno == EINTR);
+            if (size <= 0)
+                return current_rss_bytes();
+            const char *end = buffer + size;
+            std::uint64_t ignored = 0, resident = 0;
+            const auto first = std::from_chars(buffer, end, ignored);
+            if (first.ec != std::errc{})
+                return current_rss_bytes();
+            auto pos = first.ptr;
+            while (pos != end && (*pos == ' ' || *pos == '\t'))
+                ++pos;
+            const auto second = std::from_chars(pos, end, resident);
+            if (second.ec != std::errc{} || resident > std::numeric_limits<std::uint64_t>::max() /
+                                                           static_cast<std::uint64_t>(page_))
+                return current_rss_bytes();
+            return resident * static_cast<std::uint64_t>(page_);
+        }
+    };
+
     class DecompositionMeter
     {
       public:
-        DecompositionMeter()
-            : sampler_(
-                  [this]
-                  {
-                      while (!stop_.load(std::memory_order_relaxed))
-                      {
-                          if (active_.load(std::memory_order_acquire))
-                          {
-                              sampling_.fetch_add(1, std::memory_order_acq_rel);
-                              if (active_.load(std::memory_order_acquire))
-                                  sample();
-                              sampling_.fetch_sub(1, std::memory_order_release);
-                          }
-                          std::this_thread::sleep_for(
-                              std::chrono::milliseconds(rss_sample_interval_ms));
-                      }
-                  })
+        explicit DecompositionMeter(bool reuseProcFd = false)
+            : rss_(reuseProcFd), sampler_(
+                                     [this]
+                                     {
+                                         while (!stop_.load(std::memory_order_relaxed))
+                                         {
+                                             if (active_.load(std::memory_order_acquire))
+                                             {
+                                                 sampling_.fetch_add(1, std::memory_order_acq_rel);
+                                                 if (active_.load(std::memory_order_acquire))
+                                                     sample();
+                                                 sampling_.fetch_sub(1, std::memory_order_release);
+                                             }
+                                             std::this_thread::sleep_for(
+                                                 std::chrono::milliseconds(rss_sample_interval_ms));
+                                         }
+                                     })
         {
         }
 
@@ -208,7 +312,7 @@ namespace spqr_stats_io
 
         void begin()
         {
-            baseline_ = current_rss_bytes();
+            baseline_ = rss_.read();
             process_peak_before_ = process_peak_rss_bytes();
             active_peak_.store(baseline_, std::memory_order_relaxed);
             active_.store(true, std::memory_order_release);
@@ -242,8 +346,9 @@ namespace spqr_stats_io
         std::uint64_t peak_rss_delta_bytes() const noexcept { return peak_rss_delta_bytes_; }
 
       private:
-        void sample() { update_max(active_peak_, current_rss_bytes()); }
+        void sample() { update_max(active_peak_, rss_.read()); }
 
+        RssReader rss_; // Built before the sampler, and destroyed after its thread joins
         std::atomic<bool> stop_{false};
         std::atomic<bool> active_{false};
         std::atomic<unsigned> sampling_{0};
@@ -273,25 +378,37 @@ namespace spqr_stats_io
         std::uint64_t peak_rss_bytes = 0;
         std::uint64_t peak_rss_delta_bytes = 0;
         std::uint64_t blocks = 0;
+        std::uint64_t backend_conversion_ns = 0;
+        bool conversion_measured = false;
     };
 
     inline void write_result_header(std::ostream &out, const ResultHeader &result)
     {
         out.write(result_magic.data(), static_cast<std::streamsize>(result_magic.size()));
-        write_u32(out, result_version);
+        // Optional extension. The default solve only output stays version 3
+        write_u32(out, result.conversion_measured ? 4u : result_version);
         write_u64(out, result.decomposition_ns);
         write_u64(out, result.peak_rss_bytes);
         write_u64(out, result.peak_rss_delta_bytes);
         write_u64(out, result.blocks);
+        if (result.conversion_measured)
+            write_u64(out, result.backend_conversion_ns);
     }
 
     inline ResultHeader read_result_header(std::istream &in)
     {
         std::array<char, result_magic.size()> magic{};
         in.read(magic.data(), static_cast<std::streamsize>(magic.size()));
-        if (!in || magic != result_magic || read_u32(in) != result_version)
+        if (!in || magic != result_magic)
             throw std::runtime_error("invalid SPQR stats backend result");
-        return {read_u64(in), read_u64(in), read_u64(in), read_u64(in)};
+        const auto version = read_u32(in);
+        if (version != result_version && version != 4u)
+            throw std::runtime_error("invalid SPQR stats backend result version");
+        ResultHeader result{read_u64(in), read_u64(in), read_u64(in), read_u64(in)};
+        result.conversion_measured = version == 4u;
+        if (result.conversion_measured)
+            result.backend_conversion_ns = read_u64(in);
+        return result;
     }
 
     inline void write_block_result(std::ostream &out, const BlockResult &block)

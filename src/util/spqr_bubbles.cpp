@@ -320,6 +320,7 @@ namespace haplobubble::spqr_topology
         std::vector<std::uint32_t> s_cycle_edges;
         std::vector<SCutSides> s_cuts;
         std::vector<OrientedEndpoint> cut_oriented;
+        std::vector<SignedRawSnarlSide> signed_clique_occurrence;
         std::vector<std::uint64_t> clique_endpoints;
         std::vector<std::uint64_t> clique_group_offsets;
         std::vector<std::uint32_t> clique_single_nodes;
@@ -339,7 +340,11 @@ namespace haplobubble::spqr_topology
         bool is_prepared = false;
         bool is_finished = false;
         bool known_p_enabled = false;
+        SignedRawSnarlSink *signed_sink = nullptr;
+        bool legacy_signed_loop_triviality = false;
         bool local_s3_enabled = false;
+        bool profile_local_s3 = false;
+        std::uint64_t local_s3_nodes = 0u;
         std::uint32_t known_p_owner = invalid32;
         std::uint64_t known_p_lo = 0, known_p_hi = 0;
         std::vector<std::uint8_t> known_p_signatures;
@@ -365,6 +370,7 @@ namespace haplobubble::spqr_topology
             include(saturating_vector_capacity_bytes(s_cuts));
             include(saturating_vector_capacity_bytes(cut_oriented));
             include(saturating_vector_capacity_bytes(clique_endpoints));
+            include(saturating_vector_capacity_bytes(signed_clique_occurrence));
             include(saturating_vector_capacity_bytes(clique_group_offsets));
             include(saturating_vector_capacity_bytes(clique_single_nodes));
             include(saturating_vector_capacity_bytes(clique_exceptions));
@@ -858,7 +864,14 @@ namespace haplobubble::spqr_topology
             for (std::uint64_t i = range.first; i < range.second && !ambiguous; ++i)
             {
                 const auto &arc = csr_arcs.at(i);
-                if (arc_signs(node, arc).first != sign)
+                const auto signs = arc_signs(node, arc);
+                // The writer with end sides uses the source side for both ends of a self loop,
+                // so do the same here
+                const auto incident_sign =
+                    legacy_signed_loop_triviality && arc.flags == topov::arc_self_loop_second_flag
+                        ? signs.second
+                        : signs.first;
+                if (incident_sign != sign)
                     continue;
                 if (!trash(arc.neighbor))
                 {
@@ -966,6 +979,10 @@ namespace haplobubble::spqr_topology
             const bool known = matches_known_p(first_raw, second_raw);
             const bool nontrivial = known ? known_nontrivial(first, second, first_raw, second_raw)
                                           : oriented_pair_nontrivial(first, second);
+            if (signed_sink)
+                signed_sink->push_snarl(first_raw, static_cast<std::uint8_t>(first.sign),
+                                        second_raw, static_cast<std::uint8_t>(second.sign),
+                                        nontrivial, first.node, second.node);
             const auto pair = make_raw_topology_pair(first_raw, second_raw, snarl_mask(),
                                                      nontrivial ? snarl_mask() : 0u);
             if (known)
@@ -995,6 +1012,11 @@ namespace haplobubble::spqr_topology
             const bool nontrivial =
                 known ? known_nontrivial(first, second, raw_node(first.node), raw_node(second.node))
                       : oriented_pair_nontrivial(first, second);
+            if (signed_sink)
+                signed_sink->push_snarl(raw_node(first.node), static_cast<std::uint8_t>(first.sign),
+                                        raw_node(second.node),
+                                        static_cast<std::uint8_t>(second.sign), nontrivial,
+                                        first.node, second.node);
             const auto clique = make_raw_topology_clique_view(
                 clique_endpoints.data(), clique_endpoints.size(), snarl_mask(),
                 nontrivial ? snarl_mask() : 0u, factor_id);
@@ -1214,6 +1236,8 @@ namespace haplobubble::spqr_topology
                     result.s_cuts[result.s_cut_count++] = mapped[i];
                 }
             }
+            if (profile_local_s3)
+                ++local_s3_nodes;
             // Keep the cycle order of events, because emit_p() must still run after all S cuts are ready
             if (count < 2u)
                 return true;
@@ -1710,6 +1734,8 @@ namespace haplobubble::spqr_topology
             known_p_owner = invalid32;
             local_s3_enabled = phase_barriers && std::getenv("BF_EXPERIMENTAL_J1_PIPELINE") &&
                                !std::getenv("BF_DISABLE_LOCAL_SNARL_S3");
+            profile_local_s3 = std::getenv("BF_PROFILE_ALL_TOPOLOGY") != nullptr;
+            local_s3_nodes = 0u;
             require_spqr_traversal_plan_binding(borrowed_tree, traversal_plan);
             if (!mapped_topology.valid() || topology_block.block != borrowed_tree.block() ||
                 traversal_plan.block() != borrowed_tree.block())
@@ -1849,6 +1875,25 @@ namespace haplobubble::spqr_topology
         void make_clique_factor(const std::vector<OrientedEndpoint> &oriented,
                                 std::uint64_t factor_id, RawTopologySink &sink)
         {
+            const bool observe_occurrence = signed_sink && signed_sink->wants_clique_occurrences();
+            if (observe_occurrence)
+            {
+                signed_clique_occurrence.clear();
+                signed_clique_occurrence.reserve(oriented.size());
+                for (const auto &endpoint : oriented)
+                {
+                    if (endpoint.node == invalid32 || endpoint.sign == Sign::none ||
+                        trash(endpoint.node))
+                        continue;
+                    signed_clique_occurrence.push_back(
+                        {raw_node(endpoint.node), endpoint.node,
+                         unique_neighbor(endpoint.node, endpoint.sign),
+                         static_cast<std::uint8_t>(endpoint.sign)});
+                }
+                if (signed_clique_occurrence.size() >= 2u)
+                    signed_sink->push_snarl_clique(signed_clique_occurrence.data(),
+                                                   signed_clique_occurrence.size());
+            }
             oriented_raw.clear();
             oriented_raw.reserve(oriented.size());
             for (const auto &endpoint : oriented)
@@ -1865,6 +1910,28 @@ namespace haplobubble::spqr_topology
                                oriented_raw.end());
             if (oriented_raw.size() < 2u)
                 return;
+
+            // The standalone output needs each pair with its sides,
+            // so save the sides before they are dropped
+            if (signed_sink && !observe_occurrence)
+            {
+                for (std::size_t i = 0; i < oriented_raw.size(); ++i)
+                {
+                    for (std::size_t j = i + 1u; j < oriented_raw.size(); ++j)
+                    {
+                        const auto &a = oriented_raw[i];
+                        const auto &b = oriented_raw[j];
+                        if (std::get<0>(a) == std::get<0>(b) && std::get<2>(a) == std::get<2>(b))
+                            continue;
+                        signed_sink->push_snarl(
+                            std::get<0>(a), static_cast<std::uint8_t>(std::get<2>(a)),
+                            std::get<0>(b), static_cast<std::uint8_t>(std::get<2>(b)),
+                            oriented_pair_nontrivial({std::get<1>(a), std::get<2>(a)},
+                                                     {std::get<1>(b), std::get<2>(b)}),
+                            std::get<1>(a), std::get<1>(b));
+                    }
+                }
+            }
 
             clique_endpoints.clear();
             clique_group_offsets.clear();
@@ -2011,6 +2078,9 @@ namespace haplobubble::spqr_topology
             throw std::logic_error("snarl policy reroot began twice");
         }
         impl.reroot_begun = true;
+        impl.signed_sink = sink.signed_snarl_sink();
+        impl.legacy_signed_loop_triviality =
+            impl.signed_sink && impl.signed_sink->legacy_loop_triviality();
         impl.compute_all_up(root);
         impl.emit_e(sink);
         impl.mark_tree_node_ready(root, sink);
@@ -2099,6 +2169,9 @@ namespace haplobubble::spqr_topology
 
         auto &impl = *workspace.impl_;
         impl.topology = &topology;
+        impl.signed_sink = sink.signed_snarl_sink();
+        impl.legacy_signed_loop_triviality =
+            impl.signed_sink && impl.signed_sink->legacy_loop_triviality();
         impl.nodes = topology.nodes();
         impl.edges = topology.edges();
         impl.csr_offsets = topology.csr_offsets();
@@ -2263,6 +2336,14 @@ namespace haplobubble::spqr_topology
                 contexts.push_back(forks.back().get());
             }
         }
+        for (std::size_t lane = 0; lane < contexts.size(); ++lane)
+        {
+            contexts[lane]->profile_local_s3 = state.profile_local_s3;
+            contexts[lane]->signed_sink = outputs[lane]->signed_snarl_sink();
+            contexts[lane]->legacy_signed_loop_triviality =
+                contexts[lane]->signed_sink &&
+                contexts[lane]->signed_sink->legacy_loop_triviality();
+        }
         if (!serial && !std::getenv("BF_DISABLE_PARALLEL_LOCAL_SNARL"))
         {
             for (std::size_t lane = 0; lane < contexts.size(); ++lane)
@@ -2317,6 +2398,14 @@ namespace haplobubble::spqr_topology
         state.p_remaining = 0;
         state.is_finished = true;
         const auto certificate = subtree_certificate(plan, sinks, post, pre);
+        if (state.profile_local_s3)
+        {
+            std::uint64_t local_s3_nodes = 0u;
+            for (const auto *context : contexts)
+                local_s3_nodes += context->local_s3_nodes;
+            if (local_s3_nodes)
+                std::cerr << "[snarl-query-s3] nodes=" << local_s3_nodes << '\n';
+        }
         // Free a big block's states early. Nothing reads them after output
         if (plan.tree_node_count() >= 100000u)
         {

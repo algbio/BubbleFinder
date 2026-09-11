@@ -1,6 +1,5 @@
 // Command line for the graph and block stats commands. Reads a graph and writes stats files.
 #include "stats/commands.hpp"
-#include "stats/block_reader.hpp"
 #include "stats/local_nodes.hpp"
 #include "io/partitioned_input.hpp"
 #include "io/gbz_parser.hpp"
@@ -31,25 +30,32 @@ namespace bubblefinder::stats
         struct Options
         {
             std::string command, input, output, blocks;
+            std::string backend = "rust", mode = "solve-only";
+            std::string select = "all";
             std::uint32_t threads = 1;
         };
 
         void help()
         {
             std::cout
-                << "Usage: BubbleFinder stats <graph|blocks|spqr|index|ready|session|query|export> ...\n"
+                << "Usage: BubbleFinder stats <graph|blocks|spqr|build|index|ready|session|query|export> ...\n"
                    "  graph   Raw undirected topology of GFA/GFA.gz/GBZ; connected and biconnected components.\n"
                    "          --blocks-out FILE also exports BFSPQRB v1 in the same BC-tree pass.\n"
+                   "          --select all|largest selects exported blocks (default all).\n"
                    "  blocks  Validate and summarize an existing BFSPQRB v1 stream without solving it.\n"
-                   "  spqr    Run the built-in Rust SPQR backend on a BFSPQRB v1 stream.\n"
+                   "          --select largest --blocks-out FILE extracts one already-built block.\n"
+                   "  spqr    Run --backend rust|ogdf|sagemath on a BFSPQRB v1 stream.\n"
+                   "          --mode solve-only (default), solve, or prepare-only; requires -j 1.\n"
+                   "          solve measures conversion and SPQR separately, building each graph once.\n"
                    "          Emits REPORT.json plus REPORT.json.progress.json[.helper.json].\n"
+                   "  build   Create a structural .spqri through the production constructor.\n"
                    "  index   Inspect a partitioned .spqri and its stored section counts.\n"
                    "  ready   Measure preparation of a retained monolithic SPQR state.\n"
                    "  session Measure source/index preparation in explicit order (not a query bundle).\n"
                    "  query   Run a normal bubble analysis with TSV and JSON metrics.\n"
                    "  export  Export indexed nodes or haplotype profiles as JSONL.\n"
                    "Use stats COMMAND --help for options. Outputs must not exist.\n"
-                   "No stats command creates a .spqri. Only query invokes a bubble analysis.\n"
+                   "Build stores structural indexes, never bubble answers; query/export compute requested results.\n"
                    "Graph counts preserve parallel links and self-loops; exported blocks omit self-loops.\n";
         }
 
@@ -80,7 +86,8 @@ namespace bubblefinder::stats
                     key = "-o";
                 if (key == "--threads")
                     key = "-j";
-                if (key != "-g" && key != "-o" && key != "-j" && key != "--blocks-out")
+                if (key != "-g" && key != "-o" && key != "-j" && key != "--blocks-out" &&
+                    key != "--backend" && key != "--mode" && key != "--select")
                     throw std::runtime_error("stats: unknown option '" + key + "'");
                 if (!seen.insert(key).second)
                     throw std::runtime_error("stats: repeated option " + key);
@@ -92,18 +99,38 @@ namespace bubblefinder::stats
                     o.output = argv[i];
                 else if (key == "-j")
                     o.threads = thread_count(argv[i]);
+                else if (key == "--backend")
+                    o.backend = argv[i];
+                else if (key == "--mode")
+                    o.mode = argv[i];
+                else if (key == "--select")
+                    o.select = argv[i];
                 else
                     o.blocks = argv[i];
             }
             if (o.input.empty() || o.output.empty())
                 throw std::runtime_error("stats: -g INPUT and -o REPORT.json are required");
-            if (!o.blocks.empty() && o.command != "graph")
-                throw std::runtime_error("stats: --blocks-out is only valid for stats graph");
+            if ((seen.count("--select") || !o.blocks.empty()) && o.command == "spqr")
+                throw std::runtime_error(
+                    "stats: --select/--blocks-out require stats graph or blocks");
+            if (o.select != "all" && o.select != "largest")
+                throw std::runtime_error("stats: --select expects all or largest");
+            if (o.select != "all" && o.blocks.empty())
+                throw std::runtime_error("stats: --select largest requires --blocks-out");
+            if (o.command == "blocks" && !o.blocks.empty() && o.select != "largest")
+                throw std::runtime_error("stats blocks: --blocks-out requires --select largest");
+            if (o.command != "spqr" && (seen.count("--backend") || seen.count("--mode")))
+                throw std::runtime_error("stats: --backend/--mode require stats spqr");
+            if (o.command == "spqr" &&
+                ((o.mode != "solve-only" && o.mode != "solve") ||
+                 (o.backend != "rust" && o.backend != "ogdf" && o.backend != "sagemath")))
+                throw std::runtime_error(
+                    "stats spqr: use --mode solve-only|solve and --backend rust|ogdf|sagemath");
             if (o.command == "blocks" && seen.count("-j"))
                 throw std::runtime_error("stats blocks is a serial stream validation; omit -j");
             if (o.command == "spqr" && o.threads != 1)
                 throw std::runtime_error(
-                    "stats spqr uses the existing single-thread Rust measurement contract; use -j 1");
+                    "stats spqr uses the existing single-thread backend measurement contract; use -j 1");
             return o;
         }
 
@@ -189,13 +216,15 @@ namespace bubblefinder::stats
         {
             std::uint64_t vertices = 0, edges = 0, components = 0, blocks = 0;
             std::uint64_t largest_nodes = 0, largest_edges = 0, eligible = 0;
+            std::uint64_t largest_ordinal = 0;
             std::uint64_t exported_edges = 0, exported_nodes = 0;
-            void block(std::uint64_t n, std::uint64_t e)
+            void block(std::uint64_t n, std::uint64_t e, std::uint64_t ordinal)
             {
-                if (e > largest_edges || (e == largest_edges && n > largest_nodes))
+                if (ordinal == 0 || e > largest_edges || (e == largest_edges && n > largest_nodes))
                 {
                     largest_nodes = n;
                     largest_edges = e;
+                    largest_ordinal = ordinal;
                 }
             }
         };
@@ -280,6 +309,12 @@ namespace bubblefinder::stats
                     out << ",\n  \"biconnected_blocks\": " << s.blocks
                         << ",\n  \"largest_block_vertices\": " << s.largest_nodes
                         << ",\n  \"largest_block_edges\": " << s.largest_edges
+                        << ",\n  \"largest_block_ordinal\": ";
+                    if (s.blocks)
+                        out << s.largest_ordinal;
+                    else
+                        out << "null";
+                    out << ",\n  \"block_ordinal_space\": \"input_block_stream_or_source_bc_order_zero_based\""
                         << ",\n  \"largest_block_selection\": \"max_edges_then_vertices\""
                         << ",\n  \"read_time_s\": " << read_s << ",\n  \"bc_tree_time_s\": " << bc_s
                         << ",\n  \"block_write_time_s\": " << write_s;
@@ -293,6 +328,17 @@ namespace bubblefinder::stats
                         {
                             out << ",\n  \"blocks_file\": ";
                             json_string(out, o.blocks);
+                            out << ",\n  \"exported_block_selection\": ";
+                            json_string(out, o.select);
+                            out << ",\n  \"exported_block_count\": "
+                                << (o.select == "largest" ? std::min<std::uint64_t>(s.blocks, 1)
+                                                          : s.blocks);
+                            out << ",\n  \"exported_block_ordinal_in_input\": ";
+                            if (o.select == "largest" && s.blocks)
+                                out << s.largest_ordinal;
+                            else
+                                out << "null";
+                            out << ",\n  \"block_local_vertex_order_preserved\": true";
                         }
                     }
                     out << "\n}\n";
@@ -336,7 +382,7 @@ namespace bubblefinder::stats
             s.blocks = blocks.node_offsets.size() - 1;
             for (std::size_t b = 0; b < s.blocks; ++b)
                 s.block(blocks.node_offsets[b + 1] - blocks.node_offsets[b],
-                        blocks.edge_offsets[b + 1] - blocks.edge_offsets[b]);
+                        blocks.edge_offsets[b + 1] - blocks.edge_offsets[b], b);
             if (!o.blocks.empty())
             {
                 LocalNodes local;
@@ -344,10 +390,14 @@ namespace bubblefinder::stats
                     o.blocks, "stats block stream",
                     [&](std::ostream &out)
                     {
-                        spqr_stats_io::write_header(out, s.blocks);
+                        spqr_stats_io::write_header(out, o.select == "largest"
+                                                             ? std::min<std::uint64_t>(s.blocks, 1)
+                                                             : s.blocks);
                         BlockWriter writer(out);
                         for (std::size_t b = 0; b < s.blocks; ++b)
                         {
+                            if (o.select == "largest" && b != s.largest_ordinal)
+                                continue;
                             const auto nb = blocks.node_offsets[b], ne = blocks.node_offsets[b + 1];
                             const auto eb = blocks.edge_offsets[b], ee = blocks.edge_offsets[b + 1];
                             local.reset(blocks.nodes, nb, ne);
@@ -389,10 +439,14 @@ namespace bubblefinder::stats
             BlockReader in(o.input);
             Summary s;
             s.blocks = in.header();
+            std::uint64_t selected_offset = 0;
             for (std::uint64_t b = 0; b < s.blocks; ++b)
             {
+                const auto block_offset = in.position();
                 const auto [n, e] = in.block_header();
-                s.block(n, e);
+                s.block(n, e, b);
+                if (s.largest_ordinal == b)
+                    selected_offset = block_offset;
                 spqr_stats_io::add(s.exported_nodes, n, "block node occurrences");
                 spqr_stats_io::add(s.exported_edges, e, "block edges");
                 if (spqr_stats_io::eligible(n, e))
@@ -400,7 +454,38 @@ namespace bubblefinder::stats
                 in.validate_edges(n, e);
             }
             in.finish();
-            write_report(o, s, seconds(started, Clock::now()), 0, 0);
+            const auto validated = Clock::now();
+            if (!o.blocks.empty())
+            {
+                s.exported_nodes = s.exported_edges = s.eligible = 0;
+                atomic_output::write_stream(
+                    o.blocks, "selected stats block",
+                    [&](std::ostream &out)
+                    {
+                        spqr_stats_io::write_header(out, std::min<std::uint64_t>(s.blocks, 1));
+                        if (!s.blocks)
+                            return;
+                        in.seek_block(selected_offset);
+                        const auto [n, e] = in.block_header();
+                        if (n != s.largest_nodes || e != s.largest_edges)
+                            throw std::runtime_error(
+                                "stats: selected block changed after validation");
+                        BlockWriter writer(out);
+                        writer.u64(n);
+                        writer.u64(e);
+                        in.edges(n, e,
+                                 [&](std::uint64_t, std::uint64_t u, std::uint64_t v)
+                                 {
+                                     writer.u64(u);
+                                     writer.u64(v);
+                                 });
+                        writer.flush();
+                        s.exported_nodes = n;
+                        s.exported_edges = e;
+                        s.eligible = spqr_stats_io::eligible(n, e) ? 1 : 0;
+                    });
+            }
+            write_report(o, s, seconds(started, validated), 0, seconds(validated, Clock::now()));
         }
     }
 
@@ -430,7 +515,7 @@ namespace bubblefinder::stats
         else if (o.command == "blocks")
             block_stats(o);
         else
-            spqr(o.input, o.output, o.threads);
+            spqr(o.input, o.output, o.threads, o.backend, o.mode == "solve");
         return 0;
     }
 }

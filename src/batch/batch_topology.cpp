@@ -11,9 +11,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace bfcore::batch
@@ -83,8 +85,9 @@ namespace bfcore::batch
         {
           public:
             ReportedSitesArtifact(std::uint64_t sites, std::uint64_t cliques,
-                                  std::uint64_t explicit_pairs)
-                : sites_(sites), cliques_(cliques), explicit_pairs_(explicit_pairs)
+                                  std::uint64_t explicit_pairs, bool generic)
+                : sites_(sites), cliques_(cliques), explicit_pairs_(explicit_pairs),
+                  generic_(generic)
             {
             }
 
@@ -108,7 +111,10 @@ namespace bfcore::batch
                     {
                         throw std::runtime_error("cannot create reported-site output partial");
                     }
-                    output << "{\"schema\":\"bubblefinder-batch-primary-reported-sites/1\","
+                    output << "{\"schema\":\""
+                           << (generic_ ? "bubblefinder-stats-native-reported-sites/1"
+                                        : "bubblefinder-batch-primary-reported-sites/1")
+                           << "\","
                            << "\"reported_spqr_site_count\":" << sites_
                            << ",\"snarl_clique_count\":" << cliques_
                            << ",\"explicit_pair_count\":" << explicit_pairs_
@@ -137,6 +143,7 @@ namespace bfcore::batch
             std::uint64_t sites_;
             std::uint64_t cliques_;
             std::uint64_t explicit_pairs_;
+            bool generic_;
         };
 
         class HaplotypeArtifact final : public AnalysisArtifact
@@ -210,8 +217,9 @@ namespace bfcore::batch
             throw std::logic_error("unknown batch-session analysis");
         }
 
-        std::unique_ptr<Context>
-        execute_topology_context(Analysis analysis, IndexedReadyState &ready, unsigned threads)
+        std::unique_ptr<Context> execute_topology_context(Analysis analysis, unsigned threads,
+                                                          const std::function<void()> &materialize,
+                                                          const std::function<void()> &solve)
         {
             auto context = std::make_unique<Context>();
             context->threads = threads;
@@ -236,13 +244,13 @@ namespace bfcore::batch
             ::spqr_set_canonicalize_root_enabled(context->skipCanonicalizeRoot ? 0u : 1u);
             {
                 ContextOverride use_context(*context);
-                GraphIO::materializeRawReadySpqrIndex(ready.index());
-                solveCurrentGraph();
+                materialize();
+                solve();
             }
             return context;
         }
 
-        std::uint64_t checked_site_count(const haplobubble::CompactIdCandidates &candidates)
+        template <class Candidates> std::uint64_t checked_site_count(const Candidates &candidates)
         {
             std::uint64_t count = 0;
             for (const auto &clique : candidates.snarls)
@@ -281,63 +289,98 @@ namespace bfcore::batch
             return count;
         }
 
+        // Gives each endpoint name a small id. Keeps the found cliques as they are, even those of size two
+        haplobubble::CompactIdCandidates
+        intern_native_factors(const haplobubble::CompactCandidates &input)
+        {
+            haplobubble::CompactIdCandidates result;
+            std::unordered_map<std::string, haplobubble::NameId> names;
+            const auto side = [&](const haplobubble::Endpoint &endpoint)
+            {
+                auto found = names.find(endpoint.name);
+                if (found == names.end())
+                {
+                    if (result.names.size() >= std::numeric_limits<haplobubble::NameId>::max())
+                        throw std::overflow_error("native factor name domain exceeds u32");
+                    const auto id = static_cast<haplobubble::NameId>(result.names.size());
+                    result.names.push_back(endpoint.name);
+                    found = names.emplace(endpoint.name, id).first;
+                }
+                return haplobubble::CompactSide{found->second, endpoint.reverse};
+            };
+            result.snarls.reserve(input.snarls.size());
+            for (const auto &source : input.snarls)
+            {
+                haplobubble::CompactIdSnarlClique target;
+                target.default_nontrivial = source.default_nontrivial;
+                target.trivial_pairs = source.trivial_pairs;
+                target.endpoints.reserve(source.endpoints.size());
+                for (const auto &endpoint : source.endpoints)
+                    target.endpoints.push_back(side(endpoint));
+                result.snarls.push_back(std::move(target));
+            }
+            result.explicit_pairs.reserve(input.explicit_pairs.size());
+            for (const auto &pair : input.explicit_pairs)
+                result.explicit_pairs.push_back({side(pair.first), side(pair.second),
+                                                 pair.topology_mask,
+                                                 pair.nontrivial_topology_mask});
+            return result;
+        }
+
+        std::unique_ptr<AnalysisArtifact>
+        collect_artifact(Analysis analysis, std::unique_ptr<Context> context, bool generic)
+        {
+            if (analysis == Analysis::ReportedSpqrSites)
+            {
+                const auto candidates = haplobubble::extract_snarl_factors(*context);
+                const std::uint64_t site_count = checked_site_count(candidates);
+                return std::make_unique<ReportedSitesArtifact>(
+                    site_count, static_cast<std::uint64_t>(candidates.snarls.size()),
+                    static_cast<std::uint64_t>(candidates.explicit_pairs.size()), generic);
+            }
+            if (analysis == Analysis::HaplotypeClassification)
+            {
+                const auto candidates =
+                    intern_native_factors(haplobubble::extract_snarl_factors(*context));
+                if (!context->spqrIndex)
+                    throw std::runtime_error("native analysis lost its index owner");
+                const auto evidence = haplobubble::compact_evidence_from_spqri(*context->spqrIndex);
+                auto compact = haplobubble::build_compact_index(
+                    evidence, candidates, haplobubble::CompactSelection::All, false, false, false);
+                return std::make_unique<HaplotypeArtifact>(std::move(compact));
+            }
+            return std::make_unique<TopologyArtifact>(std::move(context));
+        }
+
     }
 
-    IndexedReadyState::IndexedReadyState(ReadyStateDescriptor descriptor,
-                                         std::shared_ptr<spqr_index::IndexedSpqrTree> index)
-        : descriptor_(std::move(descriptor)), index_(std::move(index))
+    std::unique_ptr<AnalysisArtifact>
+    execute_native_factor_analysis(Analysis analysis, const haplobubble::CompactCandidates &factors,
+                                   const haplobubble::CompactEvidence &evidence)
     {
-        if (!index_)
-        {
-            throw std::invalid_argument("batch-session IndexedReadyState cannot own a null index");
-        }
-    }
-
-    V3TopologyBackend::V3TopologyBackend(unsigned threads) : threads_(threads)
-    {
-        if (threads_ == 0)
-        {
-            throw std::invalid_argument("batch-session thread count must be positive");
-        }
-    }
-
-    Binding V3TopologyBackend::binding(Analysis analysis) const
-    {
-        return v3_binding(analysis);
-    }
-
-    std::unique_ptr<AnalysisArtifact> V3TopologyBackend::execute(Analysis analysis,
-                                                                 ReadyState &state)
-    {
-        auto *ready = dynamic_cast<IndexedReadyState *>(&state);
-        if (ready == nullptr)
-        {
-            throw std::invalid_argument("V3 batch-session backend requires IndexedReadyState");
-        }
-        const Binding contract = binding(analysis);
-        if (!contract.frozen)
-        {
-            throw UnfrozenBinding(analysis, contract.authority, contract.blocked_reason);
-        }
-
-        auto context = execute_topology_context(analysis, *ready, threads_);
         if (analysis == Analysis::ReportedSpqrSites)
-        {
-            const auto candidates = haplobubble::extract_snarl_factors_id(*context);
-            const std::uint64_t site_count = checked_site_count(candidates);
             return std::make_unique<ReportedSitesArtifact>(
-                site_count, static_cast<std::uint64_t>(candidates.snarls.size()),
-                static_cast<std::uint64_t>(candidates.explicit_pairs.size()));
-        }
+                checked_site_count(factors), static_cast<std::uint64_t>(factors.snarls.size()),
+                static_cast<std::uint64_t>(factors.explicit_pairs.size()), true);
         if (analysis == Analysis::HaplotypeClassification)
         {
-            const auto candidates = haplobubble::extract_snarl_factors_id(*context);
-            const auto evidence = haplobubble::compact_evidence_from_spqri(*ready->index());
-            auto compact = haplobubble::build_compact_index(
-                evidence, candidates, haplobubble::CompactSelection::All, false, false, false);
-            return std::make_unique<HaplotypeArtifact>(std::move(compact));
+            const auto candidates = intern_native_factors(factors);
+            return std::make_unique<HaplotypeArtifact>(haplobubble::build_compact_index(
+                evidence, candidates, haplobubble::CompactSelection::All, false, false, false));
         }
-        return std::make_unique<TopologyArtifact>(std::move(context));
+        throw std::invalid_argument(
+            "native factor artifact requires reported-sites or haplotype-classification");
+    }
+
+    std::unique_ptr<AnalysisArtifact>
+    execute_native_analysis(Analysis analysis, std::unique_ptr<spqr_index::IndexedSpqrTree> index,
+                            unsigned threads, const std::function<void()> &solve)
+    {
+        if (!index || threads == 0)
+            throw std::invalid_argument("native analysis requires an owner and workers");
+        auto context = execute_topology_context(
+            analysis, threads, [&] { GraphIO::consumeRawReadySpqrIndex(std::move(index)); }, solve);
+        return collect_artifact(analysis, std::move(context), true);
     }
 
 }

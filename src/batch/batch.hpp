@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "util/spqr_index.hpp"
+#include "util/haplobubble.hpp"
 
 // A batch session loads the index of one dataset once, then runs several analyses on it and times each one.
 namespace bfcore::batch
@@ -188,6 +190,16 @@ void solveCurrentGraph();
 
 namespace bfcore::batch
 {
+
+    // Runs the analysis using only the given candidate pairs and haplotype paths
+    std::unique_ptr<AnalysisArtifact>
+    execute_native_factor_analysis(Analysis analysis, const haplobubble::CompactCandidates &factors,
+                                   const haplobubble::CompactEvidence &evidence);
+
+    // Runs one stats request and takes over the index from the caller
+    std::unique_ptr<AnalysisArtifact>
+    execute_native_analysis(Analysis analysis, std::unique_ptr<spqr_index::IndexedSpqrTree> index,
+                            unsigned threads, const std::function<void()> &solve);
 
     class IndexedReadyState final : public ReadyState
     {

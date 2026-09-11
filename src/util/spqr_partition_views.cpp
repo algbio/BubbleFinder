@@ -92,7 +92,27 @@ namespace spqr_partition_index::topology_view
             return index;
         }
 
-        std::uint64_t element_size(TopologyViewArray array)
+        struct PackedTopologyEdgeRecordV3
+        {
+            std::uint32_t source = invalid_id;
+            std::uint32_t target = invalid_id;
+            std::uint32_t edge_and_orientation = invalid_id;
+        };
+
+        struct PackedTopologyArcRecordV3
+        {
+            std::uint32_t neighbor = invalid_id;
+            std::uint32_t edge_and_flags = invalid_id;
+        };
+
+        static_assert(sizeof(PackedTopologyEdgeRecordV3) == 12);
+        static_assert(sizeof(PackedTopologyArcRecordV3) == 8);
+
+        constexpr std::uint32_t packed_id_bits = 30u;
+        constexpr std::uint32_t packed_id_limit = std::uint32_t{1} << packed_id_bits;
+        constexpr std::uint32_t packed_id_mask = packed_id_limit - 1u;
+
+        std::uint64_t element_size(TopologyViewArray array, std::uint32_t physical_version)
         {
             switch (array)
             {
@@ -101,11 +121,14 @@ namespace spqr_partition_index::topology_view
             case TopologyViewArray::node_records:
                 return sizeof(TopologyNodeRecord);
             case TopologyViewArray::edge_records:
-                return sizeof(TopologyEdgeRecord);
+                return physical_version == format_version_v3 ? sizeof(PackedTopologyEdgeRecordV3)
+                                                             : sizeof(TopologyEdgeRecord);
             case TopologyViewArray::csr_offsets:
-                return sizeof(std::uint64_t);
+                return physical_version == format_version_v3 ? sizeof(std::uint32_t)
+                                                             : sizeof(std::uint64_t);
             case TopologyViewArray::csr_arcs:
-                return sizeof(TopologyArcRecord);
+                return physical_version == format_version_v3 ? sizeof(PackedTopologyArcRecordV3)
+                                                             : sizeof(TopologyArcRecord);
             case TopologyViewArray::blocks:
                 return sizeof(TopologyBlockRecord);
             case TopologyViewArray::block_nodes:
@@ -126,6 +149,11 @@ namespace spqr_partition_index::topology_view
                 break;
             }
             fail("array type");
+        }
+
+        std::uint64_t element_size(TopologyViewArray array)
+        {
+            return element_size(array, format_version);
         }
 
         void write_bytes(std::ostream &out, const void *source, std::uint64_t bytes)
@@ -194,6 +222,84 @@ namespace spqr_partition_index::topology_view
             if (column.data == nullptr)
                 fail("memory column source");
             write_bytes(out, column.data, bytes);
+        }
+
+        void write_packed_edge_column(std::ostream &out, const Column &column, std::uint64_t bytes)
+        {
+            if (bytes != multiply(column.values, sizeof(PackedTopologyEdgeRecordV3),
+                                  "packed edge bytes") ||
+                (column.values != 0u && column.data == nullptr))
+            {
+                fail("packed edge column source");
+            }
+            const auto *source = static_cast<const TopologyEdgeRecord *>(column.data);
+            constexpr std::size_t chunk_records = 1u << 16;
+            std::vector<PackedTopologyEdgeRecordV3> packed(chunk_records);
+            for (std::uint64_t first = 0; first < column.values;)
+            {
+                const std::size_t current = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(chunk_records, column.values - first));
+                for (std::size_t i = 0; i < current; ++i)
+                {
+                    const TopologyEdgeRecord &value = source[static_cast<std::size_t>(first) + i];
+                    packed[i] = {value.source, value.target,
+                                 value.source_edge_id |
+                                     (std::uint32_t{value.orientation} << packed_id_bits)};
+                }
+                write_bytes(out, packed.data(), current * sizeof(packed.front()));
+                first += current;
+            }
+        }
+
+        void write_packed_offset_column(std::ostream &out, const Column &column,
+                                        std::uint64_t bytes)
+        {
+            if (bytes != multiply(column.values, sizeof(std::uint32_t), "packed offset bytes") ||
+                (column.values != 0u && column.data == nullptr))
+            {
+                fail("packed offset column source");
+            }
+            const auto *source = static_cast<const std::uint64_t *>(column.data);
+            constexpr std::size_t chunk_values = 1u << 17;
+            std::vector<std::uint32_t> packed(chunk_values);
+            for (std::uint64_t first = 0; first < column.values;)
+            {
+                const std::size_t current = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(chunk_values, column.values - first));
+                for (std::size_t i = 0; i < current; ++i)
+                {
+                    packed[i] =
+                        static_cast<std::uint32_t>(source[static_cast<std::size_t>(first) + i]);
+                }
+                write_bytes(out, packed.data(), current * sizeof(packed.front()));
+                first += current;
+            }
+        }
+
+        void write_packed_arc_column(std::ostream &out, const Column &column, std::uint64_t bytes)
+        {
+            if (bytes != multiply(column.values, sizeof(PackedTopologyArcRecordV3),
+                                  "packed arc bytes") ||
+                (column.values != 0u && column.data == nullptr))
+            {
+                fail("packed arc column source");
+            }
+            const auto *source = static_cast<const TopologyArcRecord *>(column.data);
+            constexpr std::size_t chunk_records = 1u << 16;
+            std::vector<PackedTopologyArcRecordV3> packed(chunk_records);
+            for (std::uint64_t first = 0; first < column.values;)
+            {
+                const std::size_t current = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(chunk_records, column.values - first));
+                for (std::size_t i = 0; i < current; ++i)
+                {
+                    const TopologyArcRecord &value = source[static_cast<std::size_t>(first) + i];
+                    packed[i] = {value.neighbor,
+                                 value.edge | (std::uint32_t{value.flags} << packed_id_bits)};
+                }
+                write_bytes(out, packed.data(), current * sizeof(packed.front()));
+                first += current;
+            }
         }
 
         void write_stream_column(std::ostream &out, const Column &column, std::uint64_t bytes)
@@ -300,6 +406,62 @@ namespace spqr_partition_index::topology_view
                  column(TopologyViewArray::cut_incidences, data.cut_incidences)}};
         }
 
+        bool can_pack_v3(const TopologyViewData &data)
+        {
+            if (data.edges.size() >= packed_id_limit ||
+                data.csr_arcs.size() > std::numeric_limits<std::uint32_t>::max())
+            {
+                return false;
+            }
+            for (const TopologyEdgeRecord &edge : data.edges)
+            {
+                if (edge.source_edge_id >= packed_id_limit || edge.orientation > 3u ||
+                    edge.reserved0 != 0u || edge.reserved1 != 0u || edge.reserved2 != 0u)
+                {
+                    return false;
+                }
+            }
+            for (const TopologyArcRecord &arc : data.csr_arcs)
+            {
+                if (arc.edge >= packed_id_limit || arc.flags > 3u || arc.reserved0 != 0u ||
+                    arc.reserved1 != 0u || arc.reserved2 != 0u)
+                {
+                    return false;
+                }
+            }
+            return std::all_of(data.csr_offsets.begin(), data.csr_offsets.end(),
+                               [](std::uint64_t value)
+                               { return value <= std::numeric_limits<std::uint32_t>::max(); });
+        }
+
+        std::array<Column, topology_view_array_count>
+        packed_v3_columns(const TopologyViewData &data)
+        {
+            auto result = columns(data);
+            result[array_index(TopologyViewArray::edge_records)] = {
+                TopologyViewArray::edge_records,
+                data.edges.empty() ? nullptr : data.edges.data(),
+                nullptr,
+                count(data.edges.size(), "packed edge count"),
+                sizeof(PackedTopologyEdgeRecordV3),
+                write_packed_edge_column};
+            result[array_index(TopologyViewArray::csr_offsets)] = {
+                TopologyViewArray::csr_offsets,
+                data.csr_offsets.empty() ? nullptr : data.csr_offsets.data(),
+                nullptr,
+                count(data.csr_offsets.size(), "packed offset count"),
+                sizeof(std::uint32_t),
+                write_packed_offset_column};
+            result[array_index(TopologyViewArray::csr_arcs)] = {
+                TopologyViewArray::csr_arcs,
+                data.csr_arcs.empty() ? nullptr : data.csr_arcs.data(),
+                nullptr,
+                count(data.csr_arcs.size(), "packed arc count"),
+                sizeof(PackedTopologyArcRecordV3),
+                write_packed_arc_column};
+            return result;
+        }
+
         std::array<Column, topology_view_array_count> columns(const TopologyViewStreamData &data)
         {
             const auto &source = data.columns;
@@ -390,11 +552,68 @@ namespace spqr_partition_index::topology_view
             }
         }
 
+        struct ExactDegreeTrailer
+        {
+            std::array<char, 8> magic{'B', 'F', 'D', 'E', 'G', 'R', 'E', 'E'};
+            std::uint32_t version = 1u;
+            std::uint32_t word_bytes = 4u;
+            std::uint64_t nodes = 0u;
+        };
+        static_assert(sizeof(ExactDegreeTrailer) == 24u);
+
+        bool can_write_exact_degrees(const TopologyViewData &data)
+        {
+            if (std::getenv("BF_DISABLE_EXACT_DEGREE_INDEX") != nullptr || data.block_nodes.empty())
+                return false;
+            std::uint64_t cursor = 0u;
+            for (const auto &block : data.blocks)
+            {
+                if (block.node_begin != cursor || block.node_end < cursor)
+                    return false;
+                cursor = block.node_end;
+            }
+            return cursor == data.block_nodes.size();
+        }
+
+        template <class Word>
+        void write_exact_degrees(std::ostream &out, const TopologyViewData &data)
+        {
+            std::vector<std::array<Word, 2>> values;
+            for (const auto &block : data.blocks)
+            {
+                values.assign(
+                    native_size(block.node_end - block.node_begin, "exact degree block nodes"), {});
+                for (auto edge = block.input_edge_begin; edge < block.input_edge_end; ++edge)
+                {
+                    const auto endpoints = data.block_input_endpoints.at(edge);
+                    const auto orientation = data.block_input_orientations.at(edge);
+                    if (orientation > 3u)
+                        fail("exact degree edge orientation");
+                    const auto increment = [&](std::uint32_t vertex, unsigned side)
+                    {
+                        auto &value = values.at(vertex)[side];
+                        if (value == std::numeric_limits<Word>::max())
+                            fail("exact degree overflow");
+                        ++value;
+                    };
+                    increment(endpoints.source, orientation & 1u);
+                    increment(endpoints.target, (orientation & 2u) == 0u ? 1u : 0u);
+                }
+                write_bytes(out, values.data(),
+                            multiply(values.size(), sizeof(values[0]), "exact degree block bytes"));
+            }
+        }
+
         void write_topology_view_columns(
             std::ostream &out, std::uint64_t shard_index, std::uint64_t shard_offset,
-            std::uint64_t shard_size, std::uint64_t flags,
-            const std::array<Column, topology_view_array_count> &all_columns)
+            std::uint64_t shard_size, std::uint64_t flags, std::uint32_t physical_version,
+            const std::array<Column, topology_view_array_count> &all_columns,
+            const TopologyViewData *exact_source = nullptr)
         {
+            if (physical_version != format_version && physical_version != format_version_v3)
+            {
+                fail("writer physical version");
+            }
             const std::uint64_t section_begin = output_offset(out);
             const std::uint64_t header_begin =
                 align(add(section_begin, sizeof(TopologyViewPreambleDisk), "header begin"),
@@ -405,12 +624,12 @@ namespace spqr_partition_index::topology_view
 
             TopologyViewPreambleDisk preamble{};
             preamble.magic = magic;
-            preamble.version = format_version;
+            preamble.version = physical_version;
             preamble.header_offset = static_cast<std::uint32_t>(header_offset);
 
             TopologyViewHeaderDisk header{};
             header.magic = magic;
-            header.version = format_version;
+            header.version = physical_version;
             header.header_bytes = sizeof(TopologyViewHeaderDisk);
             header.shard_index = shard_index;
             header.shard_offset = shard_offset;
@@ -425,6 +644,23 @@ namespace spqr_partition_index::topology_view
             header.cut_incidence_count =
                 column_values(all_columns, TopologyViewArray::cut_incidences);
 
+            ExactDegreeTrailer degree_header;
+            if (exact_source != nullptr)
+            {
+                header.flags |= has_exact_block_degrees_flag;
+                degree_header.nodes = exact_source->block_nodes.size();
+                for (const auto &block : exact_source->blocks)
+                {
+                    if (block.input_edge_end - block.input_edge_begin >
+                        std::numeric_limits<std::uint32_t>::max() / 2u)
+                        degree_header.word_bytes = 8u;
+                }
+            }
+            else if ((header.flags & has_exact_block_degrees_flag) != 0u)
+            {
+                fail("exact degree flag without source");
+            }
+
             std::uint64_t cursor = align(sizeof(TopologyViewHeaderDisk), "header size");
             for (const Column &column : all_columns)
             {
@@ -432,6 +668,16 @@ namespace spqr_partition_index::topology_view
                 header.arrays[array_index(column.array)] = {cursor, column.values};
                 cursor = add(cursor, multiply(column.values, column.stride, "column bytes"),
                              "column end");
+            }
+            const std::uint64_t degree_begin = align(cursor, "degree trailer alignment");
+            if (exact_source != nullptr)
+            {
+                cursor = add(degree_begin,
+                             add(sizeof(degree_header),
+                                 multiply(degree_header.nodes, 2u * degree_header.word_bytes,
+                                          "exact degree payload"),
+                                 "degree trailer"),
+                             "degree trailer end");
             }
             const std::uint64_t total_cursor = align(cursor, "section size alignment");
             header.total_bytes = add(header_offset, total_cursor, "section size");
@@ -454,6 +700,16 @@ namespace spqr_partition_index::topology_view
                     column.write(out, column, bytes);
                 }
                 written = add(ref.offset, bytes, "write end");
+            }
+            if (exact_source != nullptr)
+            {
+                write_zeroes(out, degree_begin - written);
+                write_bytes(out, &degree_header, sizeof(degree_header));
+                if (degree_header.word_bytes == 4u)
+                    write_exact_degrees<std::uint32_t>(out, *exact_source);
+                else
+                    write_exact_degrees<std::uint64_t>(out, *exact_source);
+                written = cursor;
             }
             if (written > total_cursor)
                 fail("section layout");
@@ -487,6 +743,12 @@ namespace spqr_partition_index::topology_view
         void validate_header(const TopologyViewHeaderDisk &header, std::uint64_t header_offset,
                              std::uint64_t section_size)
         {
+            if (header.version == format_version_v3 &&
+                (header.edge_count >= packed_id_limit ||
+                 header.arc_count > std::numeric_limits<std::uint32_t>::max()))
+            {
+                fail("packed header counts");
+            }
             if (header.arrays[array_index(TopologyViewArray::components)].count !=
                     header.component_count ||
                 header.arrays[array_index(TopologyViewArray::node_records)].count !=
@@ -535,7 +797,8 @@ namespace spqr_partition_index::topology_view
                 if (ref.offset < previous_end)
                     fail("column order");
                 native_size(ref.count, "column count");
-                const std::uint64_t bytes = multiply(ref.count, element_size(array), "column size");
+                const std::uint64_t bytes =
+                    multiply(ref.count, element_size(array, header.version), "column size");
                 native_size(bytes, "column native size");
                 const std::uint64_t end = add(ref.offset, bytes, "column end");
                 if (header_offset > section_size || end > section_size - header_offset)
@@ -557,7 +820,7 @@ namespace spqr_partition_index::topology_view
 
             ColumnSpool(ColumnSpool &&other) noexcept
                 : directory_(other.directory_), file_(other.file_), values_(other.values_),
-                  bytes_(other.bytes_)
+                  bytes_(other.bytes_), temporary_owner_(std::move(other.temporary_owner_))
             {
                 other.directory_ = nullptr;
                 other.file_ = nullptr;
@@ -574,6 +837,7 @@ namespace spqr_partition_index::topology_view
                     file_ = other.file_;
                     values_ = other.values_;
                     bytes_ = other.bytes_;
+                    temporary_owner_ = std::move(other.temporary_owner_);
                     other.directory_ = nullptr;
                     other.file_ = nullptr;
                     other.values_ = 0;
@@ -586,6 +850,10 @@ namespace spqr_partition_index::topology_view
             {
                 if (file_ != nullptr)
                 {
+                    // include the buffered tail and record the peak before closing the file
+                    if (temporary_owner_)
+                        temporary_owner_->resize(bytes_);
+                    temporary_owner_.reset();
                     std::fclose(file_);
                     file_ = nullptr;
                 }
@@ -670,12 +938,14 @@ namespace spqr_partition_index::topology_view
                                              std::string(std::strerror(error)));
                 }
                 file_ = opened;
+                temporary_owner_ = bfcore::temporary_space::track(0, false, ::fileno(file_));
             }
 
             const secure_temp::PrivateDirectory *directory_ = nullptr;
             mutable std::FILE *file_ = nullptr;
             std::uint64_t values_ = 0;
             std::uint64_t bytes_ = 0;
+            bfcore::temporary_space::Owner temporary_owner_;
         };
 
         void write_spooled_column(std::ostream &out, const void *context, std::uint64_t bytes)
@@ -686,6 +956,53 @@ namespace spqr_partition_index::topology_view
             spool->write_to(out, bytes);
         }
 
+    }
+
+    TopologyEdgeRecord MappedTopologyEdgeColumn::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            throw std::out_of_range("TOPOLOGY edge index");
+        if (data != nullptr)
+            return data[static_cast<std::size_t>(index)];
+        if (packed_data == nullptr)
+            fail("packed edge access");
+        const auto &packed = static_cast<const PackedTopologyEdgeRecordV3 *>(
+            packed_data)[static_cast<std::size_t>(index)];
+        TopologyEdgeRecord result{};
+        result.source = packed.source;
+        result.target = packed.target;
+        result.source_edge_id = packed.edge_and_orientation & packed_id_mask;
+        result.orientation =
+            static_cast<std::uint8_t>(packed.edge_and_orientation >> packed_id_bits);
+        return result;
+    }
+
+    std::uint64_t MappedTopologyCsrOffsetColumn::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            throw std::out_of_range("TOPOLOGY CSR offset index");
+        if (data != nullptr)
+            return data[static_cast<std::size_t>(index)];
+        if (packed_data == nullptr)
+            fail("packed CSR offset access");
+        return static_cast<const std::uint32_t *>(packed_data)[static_cast<std::size_t>(index)];
+    }
+
+    TopologyArcRecord MappedTopologyArcColumn::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            throw std::out_of_range("TOPOLOGY CSR arc index");
+        if (data != nullptr)
+            return data[static_cast<std::size_t>(index)];
+        if (packed_data == nullptr)
+            fail("packed CSR arc access");
+        const auto &packed = static_cast<const PackedTopologyArcRecordV3 *>(
+            packed_data)[static_cast<std::size_t>(index)];
+        TopologyArcRecord result{};
+        result.neighbor = packed.neighbor;
+        result.edge = packed.edge_and_flags & packed_id_mask;
+        result.flags = static_cast<std::uint8_t>(packed.edge_and_flags >> packed_id_bits);
+        return result;
     }
 
     void validate_topology_view_structure(const TopologyViewData &data)
@@ -856,8 +1173,11 @@ namespace spqr_partition_index::topology_view
             if (arc.flags != 0)
                 flags |= has_self_loop_incidences_flag;
         }
+        const bool packed = can_pack_v3(data);
         write_topology_view_columns(out, data.shard_index, data.shard_offset, data.shard_size,
-                                    flags, columns(data));
+                                    flags, packed ? format_version_v3 : format_version,
+                                    packed ? packed_v3_columns(data) : columns(data),
+                                    can_write_exact_degrees(data) ? &data : nullptr);
     }
 
     void validate_topology_view_stream_data(const TopologyViewStreamData &data)
@@ -884,7 +1204,7 @@ namespace spqr_partition_index::topology_view
     {
         validate_topology_view_stream_data(data);
         write_topology_view_columns(out, data.shard_index, data.shard_offset, data.shard_size,
-                                    data.flags, columns(data));
+                                    data.flags, format_version, columns(data));
     }
 
     TopologyViewData &TopologyViewBuilder::begin(std::uint64_t flags)
@@ -1408,8 +1728,9 @@ namespace spqr_partition_index::topology_view
         const std::uint8_t *section_bytes = file + section.offset;
         TopologyViewPreambleDisk preamble{};
         std::memcpy(&preamble, section_bytes, sizeof(preamble));
-        const bool supported_version =
-            preamble.version == format_version || preamble.version == format_version_v1;
+        const bool supported_version = preamble.version == format_version_v1 ||
+                                       preamble.version == format_version ||
+                                       preamble.version == format_version_v3;
         const std::uint64_t minimum_header_bytes =
             preamble.version == format_version_v1
                 ? static_cast<std::uint64_t>(sizeof(TopologyViewHeaderDiskV1))
@@ -1453,7 +1774,8 @@ namespace spqr_partition_index::topology_view
         else
         {
             header = reinterpret_cast<const TopologyViewHeaderDisk *>(header_bytes);
-            if (header->magic != magic || header->version != format_version ||
+            if (header->magic != magic || header->version != preamble.version ||
+                (header->version != format_version && header->version != format_version_v3) ||
                 header->header_bytes != sizeof(TopologyViewHeaderDisk))
             {
                 fail("header binding");
@@ -1503,6 +1825,31 @@ namespace spqr_partition_index::topology_view
         }
         view.mapping_count_ = mapping_count;
         view.identity_mapping_ = mapping_count == 0;
+        if ((header->flags & has_exact_block_degrees_flag) != 0u)
+        {
+            const auto last = header->arrays[array_index(TopologyViewArray::cut_incidences)];
+            const auto offset =
+                align(add(last.offset,
+                          multiply(last.count, sizeof(TopologyCutIncidenceRecord), "last column"),
+                          "last column end"),
+                      "degree trailer alignment");
+            const auto relative_limit = section.size - preamble.header_offset;
+            if (offset > relative_limit || relative_limit - offset < sizeof(ExactDegreeTrailer))
+                fail("exact degree trailer bounds");
+            ExactDegreeTrailer degree_header;
+            std::memcpy(&degree_header, header_bytes + offset, sizeof(degree_header));
+            if (degree_header.magic != ExactDegreeTrailer{}.magic || degree_header.version != 1u ||
+                (degree_header.word_bytes != 4u && degree_header.word_bytes != 8u) ||
+                degree_header.nodes !=
+                    header->arrays[array_index(TopologyViewArray::block_nodes)].count)
+                fail("exact degree trailer header");
+            const auto bytes = multiply(degree_header.nodes, 2u * degree_header.word_bytes,
+                                        "exact degree payload");
+            if (bytes != relative_limit - offset - sizeof(degree_header))
+                fail("exact degree payload bounds");
+            view.exact_degrees_ = {header_bytes + offset + sizeof(degree_header),
+                                   degree_header.nodes, degree_header.word_bytes};
+        }
         return view;
     }
 
@@ -1559,7 +1906,7 @@ namespace spqr_partition_index::topology_view
         header.shard_index = binding.shard_index;
         header.shard_offset = 0u;
         header.shard_size = 0u;
-        header.flags = data.flags;
+        header.flags = required_header_flags | data.flags;
         header.component_count = data.components.size();
         header.node_count = data.nodes.size();
         header.edge_count = data.edges.size();
@@ -1610,7 +1957,8 @@ namespace spqr_partition_index::topology_view
             shard_index == std::numeric_limits<std::uint64_t>::max() ||
             data.shard_index != std::numeric_limits<std::uint64_t>::max() ||
             data.shard_offset != 0u || data.shard_size != 0u ||
-            validated.header().shard_index != shard_index || validated.header().flags != data.flags)
+            validated.header().shard_index != shard_index ||
+            validated.header().flags != (required_header_flags | data.flags))
         {
             fail("owned validated writer binding");
         }
@@ -1643,8 +1991,11 @@ namespace spqr_partition_index::topology_view
         {
             fail("owned validated writer logical counts");
         }
+        const bool packed = can_pack_v3(data);
         write_topology_view_columns(out, shard_index, shard_offset, shard_size, data.flags,
-                                    columns(data));
+                                    packed ? format_version_v3 : format_version,
+                                    packed ? packed_v3_columns(data) : columns(data),
+                                    can_write_exact_degrees(data) ? &data : nullptr);
     }
 
     void LiveTopologyFacadeIdentity::capture_once(const MappedTopologyView &facade,
@@ -1852,9 +2203,6 @@ namespace spqr_partition_index::topology_view
 
     BF_TOPOLOGY_COLUMN(components, TopologyComponentRecord, components)
     BF_TOPOLOGY_COLUMN(nodes, TopologyNodeRecord, node_records)
-    BF_TOPOLOGY_COLUMN(edges, TopologyEdgeRecord, edge_records)
-    BF_TOPOLOGY_COLUMN(csr_offsets, std::uint64_t, csr_offsets)
-    BF_TOPOLOGY_COLUMN(csr_arcs, TopologyArcRecord, csr_arcs)
     BF_TOPOLOGY_COLUMN(blocks, TopologyBlockRecord, blocks)
     BF_TOPOLOGY_COLUMN(block_nodes, std::uint32_t, block_nodes)
     BF_TOPOLOGY_COLUMN(block_node_degree_codes, std::uint8_t, block_node_degree_codes)
@@ -1865,6 +2213,39 @@ namespace spqr_partition_index::topology_view
     BF_TOPOLOGY_COLUMN(cut_incidences, TopologyCutIncidenceRecord, cut_incidences)
 
 #undef BF_TOPOLOGY_COLUMN
+
+    MappedTopologyEdgeColumn MappedTopologyView::edges() const
+    {
+        if (!use_owned_columns_ && header().version == format_version_v3)
+        {
+            const auto &ref = header().arrays[array_index(TopologyViewArray::edge_records)];
+            return {nullptr, header_bytes_ + ref.offset, ref.count};
+        }
+        const auto native = column<TopologyEdgeRecord>(TopologyViewArray::edge_records);
+        return {native.data, nullptr, native.size};
+    }
+
+    MappedTopologyCsrOffsetColumn MappedTopologyView::csr_offsets() const
+    {
+        if (!use_owned_columns_ && header().version == format_version_v3)
+        {
+            const auto &ref = header().arrays[array_index(TopologyViewArray::csr_offsets)];
+            return {nullptr, header_bytes_ + ref.offset, ref.count};
+        }
+        const auto native = column<std::uint64_t>(TopologyViewArray::csr_offsets);
+        return {native.data, nullptr, native.size};
+    }
+
+    MappedTopologyArcColumn MappedTopologyView::csr_arcs() const
+    {
+        if (!use_owned_columns_ && header().version == format_version_v3)
+        {
+            const auto &ref = header().arrays[array_index(TopologyViewArray::csr_arcs)];
+            return {nullptr, header_bytes_ + ref.offset, ref.count};
+        }
+        const auto native = column<TopologyArcRecord>(TopologyViewArray::csr_arcs);
+        return {native.data, nullptr, native.size};
+    }
 
 }
 

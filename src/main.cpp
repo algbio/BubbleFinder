@@ -1,6 +1,5 @@
 #include "util/safe_files.hpp"
 #include "stats/commands.hpp"
-#include "stats/block_reader.hpp"
 #include "util/nested_tree.hpp"
 #include "util/spqr_rust_all.hpp"
 
@@ -245,6 +244,7 @@ using namespace spqr_compat;
 static std::string g_report_json_path;
 static std::vector<std::string> g_process_argv;
 static std::unique_ptr<bfcore::spqr_live::Writer> g_spqr_command_live_progress;
+static bool g_spqri_progress_work = false;
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
 static bool g_spqr_stats = false;
 enum class SpqrStatsBackend { Rust, Ogdf, Sage, All };
@@ -491,6 +491,7 @@ static void usage(const char *prog, int exitCode)
         { "-o", "<file>",    "Output file" },
         { "-j", "<threads>", "Number of threads" },
         { "--progress-sidecar", "<file>", "Atomic live SPQR progress sidecar" },
+        { "--progress-work", "", "Sample scoped build work counters (spqri-create only)" },
         { "--watchdog-mode", "<pilot|measured>", "Predeclared watchdog policy mode" },
         { "--watchdog-ceiling-seconds", "<seconds>", "Predeclared absolute watchdog ceiling" },
         { "--pilot-policy-sha256", "<sha256>", "Frozen pilot policy receipt for measured runs" },
@@ -1078,6 +1079,10 @@ void readArgs(int argc, char **argv)
                 std::exit(1);
             }
         }
+        else if (s == "--progress-work")
+        {
+            g_spqri_progress_work = true;
+        }
         else if (s == "--progress-sidecar")
         {
             C.spqrProgressSidecarPath = nextArgOrDie(args, i, "--progress-sidecar");
@@ -1376,7 +1381,9 @@ void readArgs(int argc, char **argv)
                                 std::optional<std::uint32_t>{
                                     C.forcePartitionedSpqri ? 4u : 34u},
                 statsProgress ? "stats_parent_watchdog" :
-                    "external_harness_fsync_file_rename_noreplace_fsync_parent"});
+                    "external_harness_fsync_file_rename_noreplace_fsync_parent"},
+            std::nullopt, std::chrono::seconds(g_spqri_progress_work ? 1 : 60),
+            g_spqri_progress_work);
         g_spqr_command_live_progress->set_phase(
             statsProgress ? "prepare_stats_input" : "load_graph");
     }
@@ -1790,7 +1797,8 @@ static std::optional<bfcore::spqr_live::Snapshot> runSpqrStatsBackend(
     SpqrStatsBackend backend,
     const std::string &blocksPath,
     const std::string &resultPath,
-    bool bulkStatsIo = false)
+    bool bulkStatsIo = false,
+    bool measureConversion = false)
 {
     const std::string runner = spqrStatsRunner(backend);
     std::vector<std::string> arguments{runner};
@@ -1814,6 +1822,7 @@ static std::optional<bfcore::spqr_live::Snapshot> runSpqrStatsBackend(
             throw std::runtime_error("SPQR command progress writer was not initialized");
         g_spqr_command_live_progress->set_phase("launch_spqr_rust_helper");
     }
+    if (measureConversion) arguments.push_back("--measure-conversion");
     std::vector<char *> raw;
     raw.reserve(arguments.size() + 1u);
     for (auto &argument : arguments) raw.push_back(argument.data());
@@ -2158,7 +2167,8 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
                                   const std::string &watchdogMode,
                                   std::uint64_t watchdogCeilingSeconds,
                                   const std::string &pilotPolicySha256,
-                                  bool bulkStatsIo = false)
+                                  bool bulkStatsIo = false,
+                                  bool measureConversion = false)
 {
     bubblefinder::stats::BlockReader in(blocksPath);
     const std::uint64_t blockCount = in.header();
@@ -2172,9 +2182,10 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
                                  std::ios::out | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot create SPQR-Rust stats result");
     if (bulkStatsIo) spqr_stats_io::enable_bulk_io(out);
-    spqr_stats_io::write_result_header(out, {});
+    spqr_stats_io::write_result_header(out, {0, 0, 0, 0, 0, measureConversion});
 
     std::uint64_t resultCount = 0;
+    std::uint64_t conversionNs = 0;
     spqr_stats_io::DecompositionMeter meter(bulkStatsIo);
     std::uint64_t pendingBlocks = 0, pendingNodes = 0, pendingEdges = 0;
     auto lastPublication = std::chrono::steady_clock::now();
@@ -2207,19 +2218,30 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
         std::uint64_t s = 0, p = 0, r = 0, treeNodes = 0, treeEdges = 0;
         if (useNative32) {
             std::vector<std::uint32_t> sources32, targets32;
-            in.arrays(nodeCount, edgeCount, sources32, targets32);
+            std::vector<std::uint64_t> sources, targets;
+            if (measureConversion) in.arrays(nodeCount, edgeCount, sources, targets);
+            else in.arrays(nodeCount, edgeCount, sources32, targets32);
             live.set_phase_deferred("graph_materialization");
             const auto graphStarted = std::chrono::steady_clock::now();
+            if (measureConversion) {
+                sources32.assign(sources.begin(), sources.end());
+                targets32.assign(targets.begin(), targets.end());
+            }
             using Graph32 = std::unique_ptr<SpqrGraphFFI, decltype(&spqr_graph_free)>;
             using Result32 = std::unique_ptr<SpqrResult, decltype(&spqr_result_free)>;
             Graph32 graph(spqr_graph_from_arrays(
                 static_cast<std::uint32_t>(nodeCount), sources32.data(),
                 targets32.data(), static_cast<std::uint32_t>(edgeCount)),
                 spqr_graph_free);
-            live.add_phase_time("graph_materialization",
-                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - graphStarted).count()));
+            const auto graphNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - graphStarted).count();
+            if (graphNs < 0) throw std::runtime_error("SPQR graph conversion clock moved backwards");
+            live.add_phase_time("graph_materialization", static_cast<std::uint64_t>(graphNs));
+            if (measureConversion)
+                spqr_stats_io::add(conversionNs, static_cast<std::uint64_t>(graphNs), "SPQR graph conversion time");
             if (!graph) throw std::runtime_error("SPQR-Rust cannot build stats graph");
+            std::vector<std::uint64_t>().swap(sources);
+            std::vector<std::uint64_t>().swap(targets);
             // The Rust graph has its own copy of the edges, so free the input columns now
             std::vector<std::uint32_t>().swap(sources32);
             std::vector<std::uint32_t>().swap(targets32);
@@ -2283,9 +2305,12 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             using Result64 = std::unique_ptr<SpqrResult64, decltype(&spqr_result_free_u64)>;
             Graph64 graph(spqr_graph_from_arrays_u64(
                 nodeCount, sources.data(), targets.data(), edgeCount), spqr_graph_free_u64);
-            live.add_phase_time("graph_materialization",
-                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - graphStarted).count()));
+            const auto graphNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - graphStarted).count();
+            if (graphNs < 0) throw std::runtime_error("SPQR graph conversion clock moved backwards");
+            live.add_phase_time("graph_materialization", static_cast<std::uint64_t>(graphNs));
+            if (measureConversion)
+                spqr_stats_io::add(conversionNs, static_cast<std::uint64_t>(graphNs), "SPQR graph conversion time");
             if (!graph) throw std::runtime_error("SPQR-Rust cannot build wide stats graph");
             std::vector<std::uint64_t>().swap(sources);
             std::vector<std::uint64_t>().swap(targets);
@@ -2351,7 +2376,7 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
     out.seekp(0);
     spqr_stats_io::write_result_header(
         out, {meter.elapsed_ns(), meter.peak_rss_bytes(),
-              meter.peak_rss_delta_bytes(), resultCount});
+              meter.peak_rss_delta_bytes(), resultCount, conversionNs, measureConversion});
     out.close();
     if (!out) throw std::runtime_error("cannot finish SPQR-Rust stats result");
     live.finish();
@@ -2575,7 +2600,24 @@ static void writeSpqrBackendJson(std::ostream &out,
                                  const SpqrBackendResult &backend,
                                  bool fastStrings = false)
 {
-    out << "    \"" << spqrStatsBackendName(backend.backend) << "\": {\n"
+    out << "    \"" << spqrStatsBackendName(backend.backend) << "\": {\n";
+    if (backend.header.conversion_measured) {
+        const char* name = backend.backend == SpqrStatsBackend::Rust ? "rust"
+            : backend.backend == SpqrStatsBackend::Ogdf ? "ogdf" : "sagemath";
+        out << "      \"measurement_scope\": \"backend_preparation_plus_spqr_solve\",\n"
+            << "      \"solve_calls\": " << backend.header.blocks << ",\n"
+            << "      \"backend_conversion_ns\": " << backend.header.backend_conversion_ns << ",\n"
+            << "      \"backend_conversion_time_s\": " << std::fixed << std::setprecision(9)
+            << backend.header.backend_conversion_ns / 1.0e9 << ",\n"
+            << "      \"spqr_backend_time_s\": " << backend.header.decomposition_ns / 1.0e9 << ",\n"
+            << "      \"conversion_timer_contract\": \"eligible_block_u64_columns_to_" << name << "_graph_v1\",\n"
+            << "      \"u32_narrowing_included\": " << (backend.backend == SpqrStatsBackend::Rust ? "true" : "false") << ",\n"
+            << "      \"block_input_io_included\": false,\n"
+            << "      \"graph_destruction_included\": false,\n"
+            << "      \"postcondition_checks_included\": false,\n"
+            << "      \"publication_included\": false,\n";
+    }
+    out
         << "      \"time_seconds\": " << std::fixed << std::setprecision(9)
         << backend.header.decomposition_ns / 1.0e9 << ",\n"
         << "      \"decomposition_ns\": " << backend.header.decomposition_ns << ",\n"
@@ -3139,8 +3181,22 @@ static void finishSpqrStats()
 // Stats for a saved block file. Runs on its own and does not call prepareSpqrStats()
 static void runStandaloneBlockStats(const std::string& blocksPath,
                                     const std::string& outputPath,
-                                    std::uint32_t threads)
+                                    std::uint32_t threads,
+                                    const std::string& backendName,
+                                    bool measureConversion)
 {
+    const auto selectedBackend = backendName == "rust" ? SpqrStatsBackend::Rust
+        : backendName == "ogdf" ? SpqrStatsBackend::Ogdf : SpqrStatsBackend::Sage;
+    if (backendName != "rust" && backendName != "ogdf" && backendName != "sagemath")
+        throw std::invalid_argument("unsupported standalone SPQR backend");
+#if !defined(BF_ENABLE_SPQR_STATS_OGDF) || !BF_ENABLE_SPQR_STATS_OGDF
+    if (selectedBackend == SpqrStatsBackend::Ogdf)
+        throw std::runtime_error("OGDF SPQR statistics are not enabled in this build");
+#endif
+#if !defined(BF_ENABLE_SPQR_STATS_SAGEMATH) || !BF_ENABLE_SPQR_STATS_SAGEMATH
+    if (selectedBackend == SpqrStatsBackend::Sage)
+        throw std::runtime_error("SageMath SPQR statistics are not enabled in this build");
+#endif
     auto& C = ctx();
     C.threads = threads;
     C.spqrProgressSidecarPath = outputPath + ".progress.json";
@@ -3148,12 +3204,17 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
     C.spqrWatchdogCeilingSeconds = 259200;
     g_spqr_stats_output_path = outputPath;
     SpqrStatsInput input;
+    std::uint64_t externalNodes = 0, externalEdges = 0;
     {
         bubblefinder::stats::BlockReader in(blocksPath);
         input.blocks = in.header();
         for (std::uint64_t block = 0; block < input.blocks; ++block) {
             const auto [nodes, edges] = in.block_header();
             if (spqr_stats_io::eligible(nodes, edges)) ++input.eligible_blocks;
+            if (selectedBackend != SpqrStatsBackend::Rust) {
+                spqr_stats_io::add(externalNodes, nodes, "external stats block node occurrences");
+                spqr_stats_io::add(externalEdges, edges, "external stats block edges");
+            }
             // The worker checks the endpoints in its one full pass, so just skip them here
             in.skip_edges(edges);
         }
@@ -3161,7 +3222,7 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
     }
     g_spqr_command_live_progress = std::make_unique<bfcore::spqr_live::Writer>(
         C.spqrProgressSidecarPath,
-        bfcore::spqr_live::Metadata{"spqr-rust-stats", g_process_argv, "pilot",
+        bfcore::spqr_live::Metadata{"spqr-" + backendName + "-stats", g_process_argv, "pilot",
             C.spqrWatchdogCeilingSeconds, "", "", "", std::nullopt,
             "stats_parent_watchdog"}, input.blocks);
     const auto resultPath = makeSpqrStatsTemp(false);
@@ -3169,14 +3230,20 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
         std::string path;
         ~RemoveResult() { std::remove(path.c_str()); }
     } removeResult{resultPath};
-    auto progress = runSpqrStatsBackend(SpqrStatsBackend::Rust, blocksPath, resultPath, true);
-    auto backend = readSpqrBackendResult(input, SpqrStatsBackend::Rust, blocksPath, resultPath, true);
+    auto progress = runSpqrStatsBackend(selectedBackend, blocksPath, resultPath, true, measureConversion);
+    auto backend = readSpqrBackendResult(input, selectedBackend, blocksPath, resultPath, true);
+    if (backend.header.conversion_measured != measureConversion ||
+        (backend.header.blocks == 0 && backend.header.backend_conversion_ns != 0))
+        throw std::runtime_error("SPQR backend conversion receipt disagrees with requested mode");
     backend.live_progress = progress;
     validateSpqrStatsLiveResult(input, backend);
+    if (selectedBackend != SpqrStatsBackend::Rust)
+        g_spqr_command_live_progress->advance(input.blocks, externalNodes, externalEdges);
     atomic_output::write_stream(outputPath, "standalone SPQR stats", [&](std::ostream& out) {
         out << "{\n  \"schema\": \"bubblefinder-stats-spqr-v1\",\n"
             << "  \"status\": \"PASS\",\n  \"threads\": " << threads << ",\n"
-            << "  \"measurement_scope\": \"precomputed-blocks-rust-solve\",\n"
+            << "  \"measurement_scope\": \"precomputed-blocks-" << backendName
+            << (measureConversion ? "-prepare-and-solve\",\n" : "-solve\",\n")
             << "  \"biconnected_blocks\": " << input.blocks << ",\n"
             << "  \"eligible_blocks\": " << input.eligible_blocks << ",\n"
             << "  \"backends\": {\n";
@@ -11059,9 +11126,42 @@ namespace solver
                 return true;
             }
 
-            inline void addSnarlTaggedEndpoints(const char *tag,
-                                                const std::vector<SnarlEndpoint> &endpoints)
+            inline void notifyStatsNativePair(const char *tag,
+                                               const SnarlEndpoint &a,
+                                               const SnarlEndpoint &b,
+                                               const bubblefinder::stats::provenance::RegionAtomEvidence *evidence)
             {
+                auto &C = ctx();
+                if (!C.statsProvenanceExport || !a.node || !b.node ||
+                    a.sign == EdgePartType::NONE || b.sign == EdgePartType::NONE) return;
+                namespace prov = bubblefinder::stats::provenance;
+                const std::string_view label(tag);
+                std::string branch;
+                for (const std::string_view allowed : {"CUT", "RR", "S", "P", "E"}) {
+                    if (label.substr(0, allowed.size()) == allowed &&
+                        (label.size() == allowed.size() || label[allowed.size()] == ':')) {
+                        branch = std::string(allowed);
+                        break;
+                    }
+                }
+                if (branch.empty())
+                    throw std::runtime_error("stats provenance: unsupported native branch");
+                const auto fallback = evidence ? prov::RegionAtomEvidence{} :
+                    prov::incomplete_region_evidence(branch, {}, "branch_region_atoms_not_proven");
+                prov::notify_native_region(tag, GraphIO::contextGraphNodeName(C, a.node),
+                    a.sign == EdgePartType::MINUS, GraphIO::contextGraphNodeName(C, b.node),
+                    b.sign == EdgePartType::MINUS, evidence ? *evidence : fallback);
+            }
+
+            inline void addSnarlTaggedEndpoints(const char *tag,
+                                                const std::vector<SnarlEndpoint> &endpoints,
+                                                const bubblefinder::stats::provenance::RegionAtomEvidence *evidence = nullptr)
+            {
+                if (ctx().statsProvenanceExport) {
+                    for (std::size_t i = 0; i < endpoints.size(); ++i)
+                        for (std::size_t j = i + 1; j < endpoints.size(); ++j)
+                            notifyStatsNativePair(tag, endpoints[i], endpoints[j], evidence);
+                }
                 if (tryCommitFastSnarlEndpoints(tag, endpoints))
                     return;
                 if (strictTwoSepOnlyOutputActive()) return;
@@ -11088,8 +11188,12 @@ namespace solver
                                                 spqr_compat::node a,
                                                 EdgePartType aSign,
                                                 spqr_compat::node b,
-                                                EdgePartType bSign)
+                                                EdgePartType bSign,
+                                                const bubblefinder::stats::provenance::RegionAtomEvidence *evidence = nullptr,
+                                                bool provenance_already_observed = false)
             {
+                if (ctx().statsProvenanceExport && !provenance_already_observed)
+                    notifyStatsNativePair(tag, {a, aSign}, {b, bSign}, evidence);
                 if (strictTwoSepOnlyOutputActive() &&
                     !strictOffSnarlTopologyPassActive()) {
                     return;
@@ -11874,6 +11978,7 @@ namespace solver
             spqr_compat::EdgeArray<spqr_compat::edge> edgeToOrig;
             std::vector<uint32_t> cutAdjOffsets;
             std::vector<CutAdjEntry> cutAdj;
+            std::vector<std::uint32_t> statsProvenanceCutEdgeIds;
 
             struct BorrowedCutAdjCsr
             {
@@ -16766,6 +16871,24 @@ namespace solver
             void solveSPQR(BlockData &blk, const CcData &cc, IntraPlan &plan)
             {
                 PROFILE_FUNCTION();
+                namespace prov = bubblefinder::stats::provenance;
+                const bool collect_provenance = ctx().statsProvenanceExport;
+                std::vector<std::string> provenance_all_atoms;
+                if (collect_provenance) {
+                    forEachBlockEdge(blk, [&](spqr_compat::edge edge) {
+                        provenance_all_atoms.push_back(prov::stable_graph_edge_atom(
+                            blockEdgeToOrig(blk, edge).idx));
+                    });
+                    std::sort(provenance_all_atoms.begin(), provenance_all_atoms.end());
+                    provenance_all_atoms.erase(std::unique(provenance_all_atoms.begin(),
+                        provenance_all_atoms.end()), provenance_all_atoms.end());
+                }
+                const auto edge_provenance = [&](spqr_compat::edge edge, bool flipped) {
+                    std::vector<std::string> atoms{prov::stable_graph_edge_atom(
+                        blockEdgeToOrig(blk, edge).idx)};
+                    if (flipped) atoms = prov::atom_difference(provenance_all_atoms, atoms);
+                    return prov::complete_region_evidence("E", std::move(atoms));
+                };
 
                 // A block with 2 nodes and 2 edges is a cycle, so apply the S node rule directly without a skeleton
                 if (blockNodeCount(blk) == 2u && blockEdgeCount(blk) == 2u) {
@@ -17403,12 +17526,17 @@ namespace solver
                                 if (isFlipCase && shareSnode_md(uB, vB)) return;
 
                                 if (!count_only) {
+                                    std::optional<prov::RegionAtomEvidence> evidence;
+                                    if (collect_provenance) evidence = edge_provenance(eB, isFlipCase);
                                     if (local_snarls) {
+                                        if (collect_provenance)
+                                            notifyStatsNativePair("E", {uG, signU}, {vG, signV}, &*evidence);
                                         local_snarls->push_back(
                                             {SnarlEndpoint{uG, signU},
                                              SnarlEndpoint{vG, signV}});
                                     } else {
-                                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV);
+                                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV,
+                                            evidence ? &*evidence : nullptr);
                                     }
                                 }
                                 ++local_emitted;
@@ -17474,7 +17602,8 @@ namespace solver
                                             p.first.node,
                                             p.first.sign,
                                             p.second.node,
-                                            p.second.sign);
+                                            p.second.sign,
+                                            nullptr, collect_provenance);
                                     }
                                 }
                             }
@@ -17485,6 +17614,9 @@ namespace solver
                     return;
                 }
 
+                // Two node blocks have no SPQR work, so buildBlockSpqr only runs for 3+ nodes
+                if (collect_provenance && blockNodeCount(blk) >= 3u)
+                    throw std::runtime_error("stats provenance refuses a non-MacroDirect native block");
                 if (!blk.spqr)
                     return;
                 if ((!blk.Gblk && !blk.flatEdges) || blockNodeCount(blk) < 3)
@@ -17798,7 +17930,10 @@ namespace solver
                             return;
                         if (isFlipCase && shareSnode(uB, vB))
                             return;
-                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV);
+                        std::optional<prov::RegionAtomEvidence> evidence;
+                        if (collect_provenance) evidence = edge_provenance(eB, isFlipCase);
+                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV,
+                            evidence ? &*evidence : nullptr);
                     };
 
                     testCandidate(edgeSignU, edgeSignV, false);
@@ -18078,6 +18213,7 @@ namespace solver
             };
 
             std::vector<SnarlEndpoint> goodNodes;
+            std::vector<std::string> stats_region_atoms;
             std::vector<Frame> st;
             goodNodes.reserve(16);
             st.reserve(1024);
@@ -18092,7 +18228,10 @@ namespace solver
                 directSpqrGraphEdgeRecordCount(C) == directSpqrGraphEdgeTypePairCount(C);
             const bool useCutAdj =
                 !useBorrowedCutAdj &&
-                cc.cutAdjOffsets.size() == static_cast<size_t>(nodeCount) + 1u;
+                cc.cutAdjOffsets.size() == static_cast<size_t>(nodeCount) + 1u &&
+                (!C.statsProvenanceExport || cc.statsProvenanceCutEdgeIds.size() == cc.cutAdj.size());
+            if (C.statsProvenanceExport && useBorrowedCutAdj)
+                throw std::runtime_error("stats provenance requires source-owned CUT evidence");
 
             for (spqr_compat::node start : cc.Gcc->nodes)
             {
@@ -18103,6 +18242,7 @@ namespace solver
                         continue;
 
                     goodNodes.clear();
+                    stats_region_atoms.clear();
                     st.clear();
                     st.push_back({startId, startBit});
 
@@ -18152,13 +18292,17 @@ namespace solver
 
                         auto pushIfReachable = [&](uint32_t toId,
                                                    uint8_t outBit,
-                                                   uint8_t inBit) {
+                                                   uint8_t inBit,
+                                                   std::uint64_t original_edge) {
                             if (outBit == 0u || inBit == 0u)
                                 return;
                             if (outBit != edgeBit &&
                                 (!canGoOther || outBit != otherBit)) {
                                 return;
                             }
+                            if (C.statsProvenanceExport)
+                                stats_region_atoms.push_back(
+                                    bubblefinder::stats::provenance::stable_graph_edge_atom(original_edge));
                             if ((state[toId] & inBit) == 0) {
                                 st.push_back({toId, inBit});
                             }
@@ -18236,7 +18380,7 @@ namespace solver
 
                                 pushIfReachable(
                                     arc.neighbor - cc.borrowedCutAdj.graphNodeBegin,
-                                    outBit, inBit);
+                                    outBit, inBit, arc.edge);
                             }
                         }
                         else if (useCutAdj)
@@ -18246,7 +18390,8 @@ namespace solver
                             for (uint32_t i = begin; i < end; ++i)
                             {
                                 const auto &adj = cc.cutAdj[i];
-                                pushIfReachable(adj.to, adj.outBit, adj.inBit);
+                                pushIfReachable(adj.to, adj.outBit, adj.inBit,
+                                    C.statsProvenanceExport ? cc.statsProvenanceCutEdgeIds[i] : 0u);
                             }
                         }
                         else
@@ -18259,18 +18404,18 @@ namespace solver
                                 if (cc.Gcc->source(eCc) == v && cc.Gcc->target(eCc) == v) {
                                     pushIfReachable(v.idx,
                                                     endpoint_visit_bit(edgeTypes.first),
-                                                    endpoint_visit_bit(edgeTypes.second));
+                                                    endpoint_visit_bit(edgeTypes.second), eOrig.idx);
                                     pushIfReachable(v.idx,
                                                     endpoint_visit_bit(edgeTypes.second),
-                                                    endpoint_visit_bit(edgeTypes.first));
+                                                    endpoint_visit_bit(edgeTypes.first), eOrig.idx);
                                 } else if (cc.Gcc->source(eCc) == v) {
                                     pushIfReachable(otherNode.idx,
                                                     endpoint_visit_bit(edgeTypes.first),
-                                                    endpoint_visit_bit(edgeTypes.second));
+                                                    endpoint_visit_bit(edgeTypes.second), eOrig.idx);
                                 } else {
                                     pushIfReachable(otherNode.idx,
                                                     endpoint_visit_bit(edgeTypes.second),
-                                                    endpoint_visit_bit(edgeTypes.first));
+                                                    endpoint_visit_bit(edgeTypes.first), eOrig.idx);
                                 }
                             });
                         }
@@ -18278,7 +18423,17 @@ namespace solver
 
                     if (goodNodes.size() >= 2)
                     {
-                        addSnarlTaggedEndpoints("CUT", goodNodes);
+                        namespace prov = bubblefinder::stats::provenance;
+                        std::optional<prov::RegionAtomEvidence> evidence;
+                        if (C.statsProvenanceExport) {
+                            if (goodNodes.size() == 2u && !stats_region_atoms.empty())
+                                evidence = prov::complete_region_evidence("CUT", stats_region_atoms);
+                            else
+                                evidence = prov::incomplete_region_evidence("CUT", {},
+                                    goodNodes.size() == 2u ? "cut_region_edge_support_empty" :
+                                        "cut_clique_pair_support_not_proven");
+                        }
+                        addSnarlTaggedEndpoints("CUT", goodNodes, evidence ? &*evidence : nullptr);
                     }
                 }
             }
@@ -19121,9 +19276,16 @@ namespace solver
             std::vector<std::uint8_t> &cachedEdgeReversed)
         {
             MARK_SCOPE_MEM("sn/macro_cache/edge_permutation");
-            if (!blk.flatEdges ||
-                blk.flatEdgeSrc.size() != blockEdgeCount(blk) ||
-                blk.flatEdgeDst.size() != blockEdgeCount(blk)) {
+            // Stats blocks keep graph edge ids, so match their saved edges without rebuilding
+            const bool nativeStatsBlock = !blk.flatEdges && ctx().statsProvenanceExport;
+            if ((!blk.flatEdges && !nativeStatsBlock) ||
+                (blk.flatEdges &&
+                 (blk.flatEdgeSrc.size() != blockEdgeCount(blk) ||
+                  blk.flatEdgeDst.size() != blockEdgeCount(blk)))) {
+                if (ctx().statsProvenanceExport)
+                    throw std::runtime_error("stats macro-cache input storage mismatch: flat=" +
+                        std::to_string(blk.flatEdges) + "; src=" + std::to_string(blk.flatEdgeSrc.size()) +
+                        "; dst=" + std::to_string(blk.flatEdgeDst.size()) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const std::uint64_t edgeCount =
@@ -19143,7 +19305,7 @@ namespace solver
                 return false;
             }
             const bool useTypes =
-                blk.flatEdgeTypes.size() == blockEdgeCount(blk) &&
+                (nativeStatsBlock || blk.flatEdgeTypes.size() == blockEdgeCount(blk)) &&
                 !index.graph_edge_type_pairs.empty();
 
             struct RuntimeEdgeRecord {
@@ -19169,11 +19331,17 @@ namespace solver
             for (std::uint32_t i = 0;
                  i < static_cast<std::uint32_t>(edgeCount);
                  ++i) {
+                const spqr_compat::edge edge{i};
+                std::uint8_t type = 0u;
+                if (useTypes) {
+                    const auto parts = blockEdgePartTypes(blk, edge);
+                    type = static_cast<std::uint8_t>(
+                        (static_cast<std::uint8_t>(parts.first) << 2u) |
+                        static_cast<std::uint8_t>(parts.second));
+                }
                 runtimeEdges.push_back(RuntimeEdgeRecord{
-                    blk.flatEdgeSrc[i],
-                    blk.flatEdgeDst[i],
-                    useTypes ? blk.flatEdgeTypes[i] : std::uint8_t{0u},
-                    i});
+                    blockEdgeSource(blk, edge).idx,
+                    blockEdgeTarget(blk, edge).idx, type, i});
             }
             std::sort(runtimeEdges.begin(), runtimeEdges.end(), less_record);
 
@@ -19220,9 +19388,15 @@ namespace solver
                     static_cast<std::size_t>(orig) >= index.graph_edge_type_pairs.size()) {
                     return false;
                 }
-                const std::uint8_t packed = useTypes
-                    ? index.graph_edge_type_pairs[static_cast<std::size_t>(orig)]
-                    : std::uint8_t{0u};
+                // Stored types are 4 bit with their own enum, and runtime columns use 2 bit values
+                std::uint8_t packed = 0u;
+                if (useTypes) {
+                    const auto parts = storedEndpointTypesToParts(
+                        index.graph_edge_type_pairs[static_cast<std::size_t>(orig)]);
+                    packed = static_cast<std::uint8_t>(
+                        (static_cast<std::uint8_t>(parts.first) << 2u) |
+                        static_cast<std::uint8_t>(parts.second));
+                }
 
                 std::uint32_t runtime = spqr_index::invalid_id;
                 if (consume_runtime_edge(u, v, packed, runtime)) {
@@ -19235,6 +19409,18 @@ namespace solver
                     cachedEdgeToRuntimeEdge[cached] = runtime;
                     cachedEdgeReversed[cached] = 1u;
                 } else {
+                    if (ctx().statsProvenanceExport) {
+                        std::ostringstream why;
+                        why << "stats macro-cache incidence mismatch: cached=" << cached
+                            << "; original=" << orig << "; local=" << oldU << ',' << oldV
+                            << "; runtime=" << u << ',' << v << "; type=" << unsigned(packed)
+                            << "; flat=" << blk.flatEdges << "; candidates=";
+                        for (std::size_t j = 0; j < std::min<std::size_t>(runtimeEdges.size(), 8u); ++j) {
+                            const auto &e = runtimeEdges[j];
+                            why << '(' << e.src << ',' << e.dst << ',' << unsigned(e.type) << ',' << e.runtime << ')';
+                        }
+                        throw std::runtime_error(why.str());
+                    }
                     return false;
                 }
             }
@@ -19345,30 +19531,40 @@ namespace solver
             if (C.spCompressMode != Context::SpCompressMode::On &&
                 C.spCompressMode != Context::SpCompressMode::MacroDirect) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
-                BF_INSTR(profiling_patch::spqri_macro_cache_wrong_mode.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_wrong_mode.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: wrong_mode; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             if (!C.spqrIndex) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
-                BF_INSTR(profiling_patch::spqri_macro_cache_missing_index.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_missing_index.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: missing_index; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(
                     C.spqrIndex->graph_view)) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
-                BF_INSTR(profiling_patch::spqri_macro_cache_bad_profile.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_bad_profile.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: bad_profile; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             if (C.spqrIndex->macro_cache_blocks.empty()) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
-                BF_INSTR(profiling_patch::spqri_macro_cache_empty_cache.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_empty_cache.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: empty_cache; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const auto &index = *C.spqrIndex;
             const std::uint32_t indexBlock =
                 findLoadedIndexBlockForBlockData(index, C, blk);
             if (indexBlock == spqr_index::invalid_id) {
-                BF_INSTR(profiling_patch::spqri_macro_cache_no_index_block.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_no_index_block.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: no_index_block; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
 
@@ -19379,13 +19575,17 @@ namespace solver
                                              &inputEdgeIdBegin,
                                              &inputEdgeIdCount);
             if (!rec) {
-                BF_INSTR(profiling_patch::spqri_macro_cache_no_record.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_no_record.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: no_record; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             std::vector<std::uint32_t> macroCacheNodeRemap;
             if (!buildMacroCacheNodeRemap(
                     index, C, blk, indexBlock, macroCacheNodeRemap)) {
-                BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const bool remapMacroCacheNodes =
@@ -19432,7 +19632,9 @@ namespace solver
                           index.macro_cache_input_endpoints.size()) ||
                 !range_ok(rec->core_node_inv_begin, rec->core_node_inv_end,
                           index.macro_cache_core_node_inv.size())) {
-                BF_INSTR(profiling_patch::spqri_macro_cache_range_bad.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_range_bad.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: range_bad; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const std::uint64_t inputEndpointLen =
@@ -19443,8 +19645,11 @@ namespace solver
                 return false;
             }
             const std::uint64_t macroLen = rec->macro_end - rec->macro_begin;
-            if (macroLen == 0) {
-                BF_INSTR(profiling_patch::spqri_macro_cache_empty_macro.fetch_add(1, std::memory_order_relaxed);)
+            if (macroLen == 0 &&
+                !(C.statsProvenanceExport && rec->core_tree_node_count != 0)) {
+BF_INSTR(profiling_patch::spqri_macro_cache_empty_macro.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: empty_macro; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
 
@@ -19462,7 +19667,7 @@ namespace solver
             std::vector<std::uint32_t> remappedCoreNodeInv;
             std::vector<std::uint32_t> remappedCoreTreeMapping;
             const bool borrowMacroCacheByReorderingFlatBlock =
-                blk.flatEdges && blk.flatNodes &&
+                !C.statsProvenanceExport && blk.flatEdges && blk.flatNodes &&
                 (remapMacroCacheNodes || !macroCacheEdgeToRuntimeEdge.empty()) &&
                 (!remapMacroCacheNodes ||
                  macroCacheEdgeToRuntimeEdge.size() == blockEdgeCount(blk));
@@ -19472,7 +19677,9 @@ namespace solver
                     auto out = index.macro_cache_nodes[static_cast<std::size_t>(i)];
                     if (!remap_node(out.left, out.left) ||
                         !remap_node(out.right, out.right)) {
-                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                        if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                            throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                         return false;
                     }
                     remappedMacroNodes.push_back(out);
@@ -19484,8 +19691,10 @@ namespace solver
                     auto out = index.macro_cache_core_edges[static_cast<std::size_t>(i)];
                     if (!remap_node(out.u, out.u) ||
                         !remap_node(out.v, out.v)) {
-                        BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
-                        return false;
+BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                            if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                                throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
+                            return false;
                     }
                     remappedCoreEdges.push_back(out);
                 }
@@ -19522,6 +19731,17 @@ namespace solver
                         BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
                         return false;
                     }
+                    if (C.statsProvenanceExport) {
+                        // Maps node ids of the reduced block (after SP compression) to ids in the full block.
+                        // Keep the slots and only change the values
+                        remappedCoreNodeInv.reserve(static_cast<std::size_t>(coreInvLen));
+                        for (std::uint64_t i = 0; i < coreInvLen; ++i) {
+                            std::uint32_t mapped = spqr_index::invalid_id;
+                            if (!remap_node(index.macro_cache_core_node_inv[rec->core_node_inv_begin + i], mapped))
+                                throw std::runtime_error("stats macro-cache core vertex outside block");
+                            remappedCoreNodeInv.push_back(mapped);
+                        }
+                    } else {
                     remappedCoreNodeInv.assign(macroCacheNodeRemap.size(),
                                                 spqr_index::invalid_id);
                     for (std::uint64_t oldLocal = 0; oldLocal < coreInvLen;
@@ -19537,11 +19757,20 @@ namespace solver
                                 static_cast<std::size_t>(
                                     rec->core_node_inv_begin + oldLocal)];
                     }
+                    }
                 }
                 remappedCoreTreeMapping.reserve(static_cast<std::size_t>(
                     rec->core_tree_mapping_end - rec->core_tree_mapping_begin));
                 for (std::uint64_t i = rec->core_tree_mapping_begin;
                      i < rec->core_tree_mapping_end; ++i) {
+                    if (C.statsProvenanceExport) {
+                        // Skeletons store node ids of the reduced block. core_node_inv turns them into block node ids
+                        const auto core = index.macro_cache_core_tree_mapping[static_cast<std::size_t>(i)];
+                        if (core >= coreInvLen)
+                            throw std::runtime_error("stats macro-cache skeleton vertex outside core");
+                        remappedCoreTreeMapping.push_back(core);
+                        continue;
+                    }
                     std::uint32_t mapped = spqr_index::invalid_id;
                     if (!remap_node(
                             index.macro_cache_core_tree_mapping[
@@ -19585,7 +19814,9 @@ namespace solver
                     !range_ok(rec->core_tree_skeleton_num_nodes_begin,
                               rec->core_tree_skeleton_num_nodes_end,
                               index.macro_cache_core_tree_skeleton_num_nodes.size())) {
-                    BF_INSTR(profiling_patch::spqri_macro_cache_core_range_bad.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_core_range_bad.fetch_add(1, std::memory_order_relaxed);)
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: core_range_bad; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 if (rec->core_tree_node_type_end -
@@ -19600,7 +19831,9 @@ namespace solver
                     rec->core_tree_skeleton_num_nodes_end -
                         rec->core_tree_skeleton_num_nodes_begin != n ||
                     rec->core_root >= rec->core_tree_node_count) {
-                    BF_INSTR(profiling_patch::spqri_macro_cache_core_shape_bad.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_core_shape_bad.fetch_add(1, std::memory_order_relaxed);)
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: core_shape_bad; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 coreSnapshot.root = rec->core_root;
@@ -19693,18 +19926,23 @@ namespace solver
 
             const bool canBorrowDirectMacroCache =
                 !remapMacroCacheNodes && macroCacheEdgeToRuntimeEdge.empty();
-            if (canBorrowDirectMacroCache || borrowMacroCacheByReorderingFlatBlock) {
+            if (!C.statsProvenanceExport &&
+                (canBorrowDirectMacroCache || borrowMacroCacheByReorderingFlatBlock)) {
                 if (!macroCacheEdgeToRuntimeEdge.empty() &&
                     !reorderFlatEdgeColumnsToMacroCacheOrder(
                         blk, macroCacheEdgeToRuntimeEdge,
                         macroCacheEdgeReversed)) {
-                    BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: edge_order_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 if (remapMacroCacheNodes &&
                     !reorderFlatNodeColumnsToMacroCacheOrder(
                         blk, macroCacheNodeRemap)) {
-                    BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 blk.spCompressHandle.reset();
@@ -19770,12 +20008,43 @@ namespace solver
                     blk.macroTreeView = SpCompressTreeView{};
                     blk.coreNodeInv = nullptr;
                     blk.coreNodeInvLen = 0;
-                    BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: no_direct_core; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 preferMacroCacheInputEndpoints(blk);
                 BF_INSTR(profiling_patch::spqri_macro_cache_hits.fetch_add(1, std::memory_order_relaxed);)
                 return true;
+            }
+
+            // In stats mode, map real edge ids back to graph edge ids in the saved data.
+            // Skeleton ids of the reduced block point into core_edges, so leave those alone
+            const bool remapNativeStatsEdges = C.statsProvenanceExport &&
+                !blk.flatEdges && !macroCacheEdgeToRuntimeEdge.empty();
+            std::vector<SpCompressChildRef> remappedChildren;
+            if (remapNativeStatsEdges) {
+                const auto remap_child = [&](SpCompressChildRef child) {
+                    if (SP_COMPRESS_CHILD_IS_MACRO(child)) return child;
+                    if (child >= macroCacheEdgeToRuntimeEdge.size())
+                        throw std::runtime_error("stats macro-cache real-edge reference out of range");
+                    return static_cast<SpCompressChildRef>(macroCacheEdgeToRuntimeEdge[child]);
+                };
+                remappedChildren.reserve(static_cast<std::size_t>(rec->child_end - rec->child_begin));
+                for (std::uint64_t i = rec->child_begin; i < rec->child_end; ++i)
+                    remappedChildren.push_back(remap_child(index.macro_cache_children[i]));
+                if (!remapMacroCacheNodes) {
+                    remappedCoreEdges.assign(
+                        index.macro_cache_core_edges.begin() + rec->core_edge_begin,
+                        index.macro_cache_core_edges.begin() + rec->core_edge_end);
+                }
+                for (auto &edge : remappedCoreEdges) edge.child = remap_child(edge.child);
+                remappedInputEndpoints.resize(static_cast<std::size_t>(inputEndpointLen));
+                for (std::uint32_t i = 0; i < blockEdgeCount(blk); ++i) {
+                    const spqr_compat::edge edge{i};
+                    remappedInputEndpoints[2ull * i] = blockEdgeSource(blk, edge).idx;
+                    remappedInputEndpoints[2ull * i + 1u] = blockEdgeTarget(blk, edge).idx;
+                }
             }
 
             SpCompressSnapshotView snapshot{};
@@ -19787,12 +20056,12 @@ namespace solver
                                         rec->macro_begin,
                                         rec->macro_end));
             snapshot.macros_len = rec->macro_end - rec->macro_begin;
-            snapshot.children_ptr = macroCacheDataPtr(index.macro_cache_children,
-                                                      rec->child_begin,
-                                                      rec->child_end);
+            snapshot.children_ptr = remapNativeStatsEdges
+                ? (remappedChildren.empty() ? nullptr : remappedChildren.data())
+                : macroCacheDataPtr(index.macro_cache_children, rec->child_begin, rec->child_end);
             snapshot.children_len = rec->child_end - rec->child_begin;
             snapshot.core_edges_ptr = reinterpret_cast<const SpCompressCoreEdge*>(
-                remapMacroCacheNodes
+                (remapMacroCacheNodes || remapNativeStatsEdges)
                     ? (remappedCoreEdges.empty() ? nullptr
                                                  : remappedCoreEdges.data())
                     : macroCacheDataPtr(index.macro_cache_core_edges,
@@ -19805,7 +20074,7 @@ namespace solver
                                     rec->core_node_begin,
                                     rec->core_node_end);
             snapshot.core_nodes_len = rec->core_node_end - rec->core_node_begin;
-            snapshot.input_endpoints_ptr = remapMacroCacheNodes
+            snapshot.input_endpoints_ptr = (remapMacroCacheNodes || remapNativeStatsEdges)
                 ? (remappedInputEndpoints.empty() ? nullptr
                                                   : remappedInputEndpoints.data())
                 : macroCacheDataPtr(index.macro_cache_input_endpoints,
@@ -19828,7 +20097,9 @@ namespace solver
             SpCompressHandle *raw_handle = sp_compress_from_snapshot_ffi(&snapshot);
             if (!raw_handle || sp_compress_success(raw_handle) == 0) {
                 if (raw_handle) sp_compress_free(raw_handle);
-                BF_INSTR(profiling_patch::spqri_macro_cache_snapshot_reject.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_snapshot_reject.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: snapshot_reject; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             blk.spCompressHandle.reset(raw_handle);
@@ -19836,7 +20107,7 @@ namespace solver
             blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
             blk.coreNodeInv = sp_compress_core_node_inv(raw_handle,
                                                         &blk.coreNodeInvLen);
-            if (!macroCacheEdgeToRuntimeEdge.empty() &&
+            if (!remapNativeStatsEdges && !macroCacheEdgeToRuntimeEdge.empty() &&
                 !reorderFlatEdgeColumnsToMacroCacheOrder(
                     blk, macroCacheEdgeToRuntimeEdge,
                     macroCacheEdgeReversed)) {
@@ -19847,14 +20118,25 @@ namespace solver
                 blk.coreNodeInvLen = 0;
                 blk.directMacroTreeView = false;
                 blk.directCoreLen = 0;
-                BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: edge_order_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const bool fullySpReducible =
                 blk.macroTreeView.stats.fully_sp_reducible != 0;
             const bool directCoreAvailable =
                 blk.coreSpqrTree && blk.coreNodeInv && blk.coreNodeInvLen != 0;
-            if (!fullySpReducible && !directCoreAvailable) {
+            // A cycle can reduce to a single self loop, so an empty SPQR tree is fine here
+            bool loopOnlyStatsCore = C.statsProvenanceExport &&
+                rec->core_tree_node_count == 0 && blk.macroTreeView.macros_len != 0 &&
+                blk.macroTreeView.core_edges_len != 0 &&
+                blk.macroTreeView.core_edges_ptr != nullptr;
+            for (std::uint64_t i = 0; loopOnlyStatsCore && i < blk.macroTreeView.core_edges_len; ++i) {
+                const auto &edge = blk.macroTreeView.core_edges_ptr[i];
+                loopOnlyStatsCore = edge.u == edge.v && edge.u < nBlk;
+            }
+            if (!fullySpReducible && !directCoreAvailable && !loopOnlyStatsCore) {
                 blk.spCompressHandle.reset();
                 blk.macroTreeView = SpCompressTreeView{};
                 blk.coreSpqrTree = nullptr;
@@ -19862,7 +20144,9 @@ namespace solver
                 blk.coreNodeInvLen = 0;
                 blk.directMacroTreeView = false;
                 blk.directCoreLen = 0;
-                BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: no_direct_core; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             preferMacroCacheInputEndpoints(blk);
@@ -19935,8 +20219,12 @@ namespace solver
             if (mode != Context::SpCompressMode::On &&
                 mode != Context::SpCompressMode::MacroDirect)
             {
+                const bool stats_blocks = bfcore::native_metrics::query_blocks_active();
+                bfcore::native_metrics::QueryBackendProbe stats_probe;
                 const bool built = buildBlockSpqrPlain(blk);
-                if (built && bfcore::native_metrics::active()) {
+                if (stats_blocks && built)
+                    stats_probe.finish();
+                if (built && (bfcore::native_metrics::active() || stats_blocks)) {
                     bfcore::native_metrics::BlockMetrics metrics;
                     metrics.input_nodes = blockNodeCount(blk);
                     metrics.input_edges = blockEdgeCount(blk);
@@ -19983,6 +20271,13 @@ namespace solver
                  mode == Context::SpCompressMode::MacroDirect) &&
                 tryLoadBlockMacroTreeFromLoadedIndex(blk, n_blk))
             {
+                if (ctx().statsProvenanceExport) {
+                    if (!blk.spCompressHandle)
+                        throw std::runtime_error("stats classes lost the loaded macro snapshot");
+                    appendStatsHistoricalSeparatorFactors(blk, blk.spCompressHandle.get());
+                    std::lock_guard<std::mutex> lock(g_snarls_mtx);
+                    ++ctx().statsProvenanceLoadedBlocks;
+                }
                 if (bfcore::native_metrics::active())
                 {
                     const SpCompressStats &stats = blk.macroTreeView.stats;
@@ -20016,6 +20311,13 @@ namespace solver
                 }
                 return false;
             }
+            if (ctx().statsProvenanceExport && ctx().spqrIndexInputLoaded)
+                throw std::runtime_error(
+                    "stats classes index lacks an exact reusable macro/core snapshot for a block; "
+                    "SPQR reconstruction during the index route is forbidden (nodes=" +
+                    std::to_string(blockNodeCount(blk)) + ", edges=" +
+                    std::to_string(blockEdgeCount(blk)) + ", indexed_block=" +
+                    std::to_string(findLoadedIndexBlockForBlockData(*ctx().spqrIndex, ctx(), blk)) + ")");
             // One per thread, reused across millions of tiny blocks, so no new vector each time
             static thread_local std::vector<uint8_t> contractible;
             buildContractibleMask(blk, contractible);
@@ -20074,6 +20376,8 @@ namespace solver
                             "the input before running isobubble, allobubble or all");
                     }
                 }
+                const bool stats_blocks = bfcore::native_metrics::query_blocks_active();
+                bfcore::native_metrics::QueryBackendProbe stats_probe;
                 SpCompressHandle *raw_handle = nullptr;
                 if (mode == Context::SpCompressMode::On && !blk.flatEdges)
                 {
@@ -20103,6 +20407,8 @@ namespace solver
                         1);
                 }
 
+                if (stats_blocks)
+                    stats_probe.finish();
                 if (!raw_handle || sp_compress_success(raw_handle) == 0)
                 {
                     if (raw_handle) sp_compress_free(raw_handle);
@@ -20135,7 +20441,7 @@ namespace solver
                     mode != Context::SpCompressMode::On ||
                     fullySpReducible || directCoreAvailable;
                 if (directOnAccepted && mode == Context::SpCompressMode::On &&
-                    bfcore::native_metrics::active())
+                    (bfcore::native_metrics::active() || stats_blocks))
                 {
                     const SpCompressStats &stats = blk.macroTreeView.stats;
                     bfcore::native_metrics::BlockMetrics metrics;
@@ -22448,6 +22754,8 @@ namespace solver
                             }
 
                             cc.cutAdj.assign(static_cast<size_t>(totalAdj), {});
+                            if (ctx().statsProvenanceExport)
+                                cc.statsProvenanceCutEdgeIds.resize(static_cast<size_t>(totalAdj));
                             cutAdjWrite = cc.cutAdjOffsets;
                         };
 
@@ -22486,6 +22794,8 @@ namespace solver
                                     cutAdj[pos] = {to.idx,
                                                    endpoint_visit_bit(outType),
                                                    endpoint_visit_bit(inType)};
+                                    if (ctx().statsProvenanceExport)
+                                        (*components)[cid]->statsProvenanceCutEdgeIds[pos] = e.idx;
                                 };
                                 addCutAdj(uC, vC, srcType, dstType);
                                 addCutAdj(vC, uC, dstType, srcType);
@@ -24501,7 +24811,23 @@ namespace solver
                 directBinaryIndex &&
                 C.spqriMacroTreeCache &&
                 spqr_index::graph_profile_is_raw_or_parallel_subdivided(C.spqrTreeView);
-            static constexpr uint64_t macroTreeCacheMinEdges = 64;
+            const uint64_t macroTreeCacheMinEdges = C.statsBuildCompleteMacroCache ? 0 : 64;
+            std::uint64_t macroCacheAttempts = 0;
+            std::uint64_t macroCacheWritten = 0;
+            std::uint64_t macroCacheSkippedSmall = 0;
+            std::uint64_t macroCacheBadShape = 0;
+            std::uint64_t macroCacheInputMismatch = 0;
+            std::uint64_t macroCacheFfiFail = 0;
+            std::uint64_t macroCacheEmptyMacro = 0;
+            std::uint64_t macroCacheEndpointMismatch = 0;
+            if (C.spqriMacroTreeCache)
+            {
+                std::cerr << "[spqri] direct macro-tree cache requested: "
+                          << "direct_binary=" << static_cast<unsigned>(directBinaryIndex)
+                          << " profile=" << spqr_index::canonical_graph_profile(C.spqrTreeView)
+                          << " enabled=" << static_cast<unsigned>(writeMacroTreeCache)
+                          << '\n';
+            }
             std::string line;
             line.reserve(256);
 
@@ -25000,7 +25326,7 @@ namespace solver
                     std::unique_ptr<SpCompressHandle, SpCompressHandleDeleter>
                         handle(raw_handle);
                     SpCompressTreeView view = sp_compress_get_tree(raw_handle);
-                    if (view.macros_len == 0)
+                    if (view.macros_len == 0 && !C.statsBuildCompleteMacroCache)
                     {
                         ++macroCacheEmptyMacro;
                         return false;
@@ -31411,6 +31737,9 @@ std::uint64_t solveIndexedDirectShardSnarlsToFile(
     }
     const auto& names = *prepared.global_names;
 
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        output_path, "direct-indexed-standard-snarls",
+        "final-tsv-endpoint-rendering-and-close");
     std::ofstream out(output_path, std::ios::binary);
     if (!out) throw std::runtime_error("cannot create direct indexed SPQRI output");
     out << pairs.size() << '\n';
@@ -31534,6 +31863,9 @@ bool tryRunDirectIndexedStandardSpqriSnarls()
 
     std::ofstream output_file;
     std::ostream* output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        C.outputPath, "direct-indexed-standard-snarls",
+        "final-tsv-endpoint-rendering-and-close");
     if (!C.outputPath.empty()) {
         output_file.open(C.outputPath, std::ios::binary);
         if (!output_file) throw std::runtime_error("cannot create direct indexed .spqri snarl output");
@@ -31548,6 +31880,7 @@ bool tryRunDirectIndexedStandardSpqriSnarls()
         output_file.close();
         if (!output_file) throw std::runtime_error("cannot finish direct indexed .spqri snarl output");
     }
+    endpoint_output.finish();
     std::cerr << "[spqri-direct] solved standard indexed snarls without graph/BC-tree rebuild\n";
     std::cout << "Snarls found: " << pairs.size() << std::endl;
     return true;
@@ -32125,6 +32458,9 @@ bool tryRunDirectIndexedPartitionedSnarlsFromRegions(
 
     std::ofstream output_file;
     std::ostream* output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        C.outputPath, "region-partitioned-snarls",
+        "final-tsv-endpoint-rendering-and-close");
     if (!C.outputPath.empty()) {
         output_file.open(C.outputPath, std::ios::binary);
         if (!output_file) throw std::runtime_error("cannot create direct indexed SPQRI region output");
@@ -32139,6 +32475,7 @@ bool tryRunDirectIndexedPartitionedSnarlsFromRegions(
         output_file.close();
         if (!output_file) throw std::runtime_error("cannot finish direct indexed SPQRI region output");
     }
+    endpoint_output.finish();
     std::cerr << "[spqri-direct] solved partitioned indexed snarls from embedded regions without shard extraction or graph reconstruction\n";
     return true;
 }
@@ -32198,6 +32535,9 @@ bool tryRunDirectIndexedPartitionedSnarls(
         total += counts[shard_index];
     }
 
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        C.outputPath, "extracted-partitioned-snarls",
+        "final-tsv-merge-including-temporary-shard-reads-and-close");
     std::ofstream output_file(C.outputPath, std::ios::binary);
     if (!output_file) throw std::runtime_error("cannot create direct indexed SPQRI output");
     output_file << total << '\n';
@@ -32207,6 +32547,7 @@ bool tryRunDirectIndexedPartitionedSnarls(
     }
     output_file.close();
     if (!output_file) throw std::runtime_error("cannot finish direct indexed SPQRI output");
+    endpoint_output.finish();
     std::cerr << "[spqri-direct] solved partitioned indexed snarls without graph/BC-tree rebuild\n";
     std::cout << "Snarls found: " << total << std::endl;
     return true;
@@ -32786,6 +33127,9 @@ bool tryRunMappedPartitionedSpqrViewSnarls(
 
     std::ofstream output_file;
     std::ostream* output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        parent.outputPath, "mapped-sharded-snarls",
+        "final-tsv-merge-including-temporary-shard-reads-and-close");
     if (!parent.outputPath.empty()) {
         output_file.open(parent.outputPath, std::ios::binary);
         if (!output_file) {
@@ -32806,6 +33150,7 @@ bool tryRunMappedPartitionedSpqrViewSnarls(
         output_file.close();
         if (!output_file) throw std::runtime_error("cannot finish mapped in-process output");
     }
+    endpoint_output.finish();
     std::cerr << "[spqri-mmap] solved partitioned snarls through TOPOLOGY+SPQRVIEW without shard payload extraction\n";
     std::cout << "Snarls found: " << total << std::endl;
     return true;
@@ -33464,7 +33809,7 @@ static bfcore::ready_state::ReadyState buildNativeReadyState(
     return bfcore::ready_state::finish_native(std::move(retained_index), std::move(window));
 }
 
-static std::string runStatsReady(const bubblefinder::stats::ReadyRequest& options)
+static bfcore::ready_state::ReadyState buildStatsReady(const bubblefinder::stats::ReadyRequest& options)
 {
     std::string extension;
     const auto compression = detectCompressionAndCoreExt(options.input, extension);
@@ -33481,15 +33826,19 @@ static std::string runStatsReady(const bubblefinder::stats::ReadyRequest& option
         if (spqr_partition_index::is_partitioned(options.input))
             throw std::runtime_error("stats ready: this retained object is monolithic; use stats index for partitioned .spqri");
         request.input_format = bfcore::ready_state::InputFormat::Spqri;
-        auto state = bfcore::ready_state::load_spqri(std::move(request));
-        return bfcore::ready_state::receipt_json(state);
+        return bfcore::ready_state::load_spqri(std::move(request));
     }
     if (extension == "gfa" || extension == "gfa1" || extension == "gfa2")
         request.input_format = bfcore::ready_state::InputFormat::Gfa;
     else if (extension == "gbz")
         request.input_format = bfcore::ready_state::InputFormat::Gbz;
     else throw std::runtime_error("stats ready: input must be GFA, GBZ or uncompressed SPQRI");
-    auto state = buildNativeReadyState(std::move(request), compression);
+    return buildNativeReadyState(std::move(request), compression);
+}
+
+static std::string runStatsReady(const bubblefinder::stats::ReadyRequest& options)
+{
+    auto state = buildStatsReady(options);
     return bfcore::ready_state::receipt_json(state);
 }
 
@@ -33833,14 +34182,27 @@ int main(int argc, char **argv)
         g_process_argv.emplace_back(argv[index] == nullptr ? "" : argv[index]);
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
     g_program_path = (argc > 0 && argv[0] != nullptr) ? argv[0] : "";
-    if ((argc == 8 || (argc == 9 && std::strcmp(argv[8], "--bulk-stats-io") == 0)) &&
-        std::strcmp(argv[1], "--internal-spqr-stats-rust") == 0) {
+    if (argc >= 2 && std::strcmp(argv[1], "--internal-spqr-stats-rust") == 0) {
+        if (argc < 8 || argc > 10) throw std::runtime_error("invalid internal SPQR stats arguments");
+        bool bulk = false, conversion = false;
+        for (int i = 8; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--bulk-stats-io") == 0 && !bulk) bulk = true;
+            else if (std::strcmp(argv[i], "--measure-conversion") == 0 && !conversion) conversion = true;
+            else throw std::runtime_error("invalid or repeated internal SPQR stats option");
+        }
         ::spqr_set_thread_count(1);
         return runRustSpqrStatsRunner(
-            argv[2], argv[3], argv[4], argv[5], std::stoull(argv[6]), argv[7], argc == 9);
+            argv[2], argv[3], argv[4], argv[5], std::stoull(argv[6]), argv[7], bulk, conversion);
     }
 #endif
 
+    auto stats_build = bubblefinder::stats::ProductionBuildRequest::parse(argc, argv);
+    if (stats_build) {
+        argc = static_cast<int>(stats_build->argv().size() - 1);
+        argv = stats_build->argv().data();
+    }
+    if (const auto status = bubblefinder::stats::maybe_run_provenance_cli(argc, argv, [] { solveCurrentGraph(); }); status)
+        return *status;
     if (const int status = bubblefinder::stats::maybe_run_backend_preparation_cli(argc, argv); status >= 0)
         return status;
     if (const int status = bubblefinder::stats::maybe_run_index_cli(argc, argv); status >= 0)
@@ -33848,6 +34210,8 @@ int main(int argc, char **argv)
     if (const int status = bubblefinder::stats::maybe_run_retained_cli(argc, argv); status >= 0)
         return status;
     if (const int status = bubblefinder::stats::maybe_run_ready_cli(argc, argv, runStatsReady); status >= 0)
+        return status;
+    if (const int status = bubblefinder::stats::maybe_run_native_artifact_cli(argc, argv, buildStatsReady, [] { solveCurrentGraph(); }); status >= 0)
         return status;
     auto stats_query = bubblefinder::stats::QueryRequest::parse(argc, argv);
     if (stats_query) {
@@ -33986,6 +34350,12 @@ int main(int argc, char **argv)
 #endif
         if (g_spqr_command_live_progress)
             g_spqr_command_live_progress->finish();
+        if (stats_build) {
+            // Stop all background writes before checking and publishing the final file
+            g_spqr_command_live_progress.reset();
+            stats_build->finish();
+            stats_build.reset();
+        }
         if (!g_report_json_path.empty()) {
             mark::report_to_json(g_report_json_path);
         }
@@ -34054,7 +34424,13 @@ int main(int argc, char **argv)
         successful_exit();
     }
 
+    if (stats_query && ctx().inputFormat != Context::InputFormat::SpqrIndex &&
+        !ctx().spqrIndex) {
+        bfcore::native_metrics::query_blocks_graph_ready(
+            ctx().G.numberOfNodes(), ctx().G.numberOfEdges());
+    }
     solveCurrentGraph();
+    bfcore::native_metrics::query_blocks_solve_finished();
     if (bfcore::native_metrics::active()) {
         bfcore::native_metrics::finish_solve();
     }
@@ -34100,6 +34476,9 @@ int main(int argc, char **argv)
         MARK_SCOPE_MEM("io/write_output");
         PROFILE_BLOCK("Writing output");
         TIME_BLOCK("Writing output");
+        bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+            ctx().outputPath, "ordinary-dispatch-snarls",
+            "final-GraphIO-tsv-materialization-and-close", false);
         if (ctx().bubbleType == Context::BubbleType::SPQR_TREE_ONLY)
         {
         }

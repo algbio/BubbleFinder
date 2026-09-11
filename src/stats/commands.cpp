@@ -36,6 +36,7 @@
 #include "stats/commands.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/index_haplotypes.hpp"
+#include "stats/haplotype_commands.hpp"
 #include "stats/current_rss_monitor.hpp"
 #include "util/mem_time.hpp"
 #include "util/top_view.hpp"
@@ -612,6 +613,9 @@ namespace bubblefinder::stats
 
     int maybe_run_retained_cli(int argc, char **argv)
     {
+        // Requests on a partitioned index are handled first, on their own, never through `stats session`
+        if (const int status = maybe_run_partitioned_native_cli(argc, argv); status >= 0)
+            return status;
         if (argc < 3 || std::string(argv[1]) != "stats" || std::string(argv[2]) != "session")
             return -1;
         bool retained = false;
