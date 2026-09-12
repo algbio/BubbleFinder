@@ -218,6 +218,16 @@ namespace haplobubble::spqr_topology
         return result;
     }
 
+    // One side of a cut. local_node is per section, raw_node is global, sign 0 is '+' and 1 is '-'.
+    // unique_neighbor is invalid when the side has zero or several real neighbours
+    struct SignedRawSnarlSide
+    {
+        std::uint64_t raw_node = 0;
+        std::uint32_t local_node = std::numeric_limits<std::uint32_t>::max();
+        std::uint32_t unique_neighbor = std::numeric_limits<std::uint32_t>::max();
+        std::uint8_t sign = 0;
+    };
+
     // Gets signed snarl results when snarls run alone. Never saved. Each worker has its own one
     class SignedRawSnarlSink
     {
@@ -225,6 +235,12 @@ namespace haplobubble::spqr_topology
         virtual ~SignedRawSnarlSink() = default;
         // Only for the standalone pair format. It must not change the unsigned masks of the `all` output
         virtual bool legacy_loop_triviality() const noexcept { return false; }
+        // Opt in. The callback borrows the sides, so don't keep the pointer or change state
+        virtual bool wants_clique_occurrences() const noexcept { return false; }
+        virtual void push_snarl_clique(const SignedRawSnarlSide *, std::uint64_t)
+        {
+            throw std::logic_error("signed native clique callback was not implemented");
+        }
         virtual void push_snarl(std::uint64_t first, std::uint8_t first_sign, std::uint64_t second,
                                 std::uint8_t second_sign, bool nontrivial,
                                 std::uint32_t first_local,

@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
@@ -17,6 +18,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <type_traits>
 #include <unistd.h>
@@ -30,6 +32,10 @@
 #include "util/top_view.hpp"
 
 // Builds and stores the haplotype postings, the lists that say which haplotypes visit each node.
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
 namespace spqr_partition_index
 {
     namespace haplotype_postings
@@ -99,8 +105,11 @@ namespace spqr_partition_index
               public:
                 ScratchMapping() = default;
 
-                ScratchMapping(int fd, std::uint64_t bytes, int advice)
-                    : bytes_(as_size(bytes, "scratch mapping is too large"))
+                ScratchMapping(int fd, std::uint64_t bytes, int advice, bool anonymous_memory,
+                               bfcore::temporary_space::Owner temporary_owner)
+                    : bytes_(as_size(bytes, "scratch mapping is too large")),
+                      anonymous_memory_(anonymous_memory),
+                      temporary_owner_(std::move(temporary_owner))
                 {
                     if (bytes_ == 0)
                         return;
@@ -109,7 +118,7 @@ namespace spqr_partition_index
                     if (mapped == MAP_FAILED)
                         system_fail("mmap scratch");
                     data_ = mapped;
-                    if (advice != 0 && ::madvise(data_, bytes_, advice) != 0)
+                    if (!anonymous_memory_ && advice != 0 && ::madvise(data_, bytes_, advice) != 0)
                     {
                         const int saved = errno;
                         ::munmap(data_, bytes_);
@@ -131,7 +140,9 @@ namespace spqr_partition_index
 
                 ScratchMapping(ScratchMapping &&other) noexcept
                     : data_(std::exchange(other.data_, nullptr)),
-                      bytes_(std::exchange(other.bytes_, 0))
+                      bytes_(std::exchange(other.bytes_, 0)),
+                      anonymous_memory_(std::exchange(other.anonymous_memory_, false)),
+                      temporary_owner_(std::move(other.temporary_owner_))
                 {
                 }
 
@@ -142,7 +153,9 @@ namespace spqr_partition_index
                     if (data_ != nullptr)
                         ::munmap(data_, bytes_);
                     data_ = std::exchange(other.data_, nullptr);
+                    temporary_owner_ = std::move(other.temporary_owner_);
                     bytes_ = std::exchange(other.bytes_, 0);
+                    anonymous_memory_ = std::exchange(other.anonymous_memory_, false);
                     return *this;
                 }
 
@@ -152,6 +165,8 @@ namespace spqr_partition_index
 
                 void sync(int flags = MS_SYNC) const
                 {
+                    if (anonymous_memory_)
+                        return;
                     if (data_ != nullptr && ::msync(data_, bytes_, flags) != 0)
                     {
                         system_fail("sync scratch mapping");
@@ -161,7 +176,7 @@ namespace spqr_partition_index
                 void sync_range(std::uint64_t offset, std::uint64_t bytes,
                                 int flags = MS_SYNC) const
                 {
-                    if (data_ == nullptr || bytes == 0)
+                    if (data_ == nullptr || bytes == 0 || anonymous_memory_)
                         return;
                     if (offset > bytes_ || bytes > bytes_ - offset)
                     {
@@ -177,6 +192,8 @@ namespace spqr_partition_index
 
                 void discard_clean() const
                 {
+                    if (anonymous_memory_)
+                        return;
                     if (data_ != nullptr && ::madvise(data_, bytes_, MADV_DONTNEED) != 0)
                     {
                         system_fail("discard clean scratch mapping");
@@ -185,7 +202,7 @@ namespace spqr_partition_index
 
                 void periodic_cold_advice() const noexcept
                 {
-                    if (data_ == nullptr)
+                    if (data_ == nullptr || anonymous_memory_)
                         return;
 #if defined(MADV_COLD)
                     (void)::madvise(data_, bytes_, MADV_COLD);
@@ -197,6 +214,8 @@ namespace spqr_partition_index
               private:
                 void *data_ = nullptr;
                 std::size_t bytes_ = 0;
+                bool anonymous_memory_ = false;
+                bfcore::temporary_space::Owner temporary_owner_;
             };
 
             class ScratchFile
@@ -204,23 +223,61 @@ namespace spqr_partition_index
               public:
                 ScratchFile() = default;
 
+                static std::uint64_t anonymous_memory_threshold()
+                {
+                    const char *const env = std::getenv("BUBBLEFINDER_HAPPOSTS_MEMFD_MAX_BYTES");
+                    if (env == nullptr || *env == '\0')
+                    {
+                        return std::uint64_t{4} * 1024u * 1024u * 1024u;
+                    }
+                    char *end = nullptr;
+                    errno = 0;
+                    const unsigned long long value = std::strtoull(env, &end, 10);
+                    if (errno != 0 || end == env || *end != '\0')
+                    {
+                        fail("invalid BUBBLEFINDER_HAPPOSTS_MEMFD_MAX_BYTES");
+                    }
+                    return static_cast<std::uint64_t>(value);
+                }
+
                 ScratchFile(const secure_temp::PrivateDirectory &directory,
                             const std::string &label, std::uint64_t bytes)
                 {
-                    const auto created =
-                        directory.create_temp("bubblefinder-happosts-" + label + "-", ".scratch");
-                    fd_ = created.fd;
-                    if (::unlinkat(directory.fd(), created.name.c_str(), 0) != 0)
+                    const std::uint64_t memfd_limit = anonymous_memory_threshold();
+#if defined(SYS_memfd_create)
+                    if (bytes != 0 && bytes <= memfd_limit)
                     {
-                        const int saved = errno;
-                        ::close(fd_);
-                        fd_ = -1;
-                        errno = saved;
-                        system_fail("unlink private scratch");
+                        const std::string name = "bubblefinder-happosts-" + label;
+                        fd_ = static_cast<int>(
+                            ::syscall(SYS_memfd_create, name.c_str(), MFD_CLOEXEC));
+                        if (fd_ >= 0)
+                        {
+                            anonymous_memory_ = true;
+                        }
+                        else if (errno != ENOSYS && errno != EINVAL && errno != EPERM)
+                        {
+                            system_fail("create anonymous scratch");
+                        }
+                    }
+#endif
+                    if (fd_ < 0)
+                    {
+                        const auto created = directory.create_temp(
+                            "bubblefinder-happosts-" + label + "-", ".scratch");
+                        fd_ = created.fd;
+                        if (::unlinkat(directory.fd(), created.name.c_str(), 0) != 0)
+                        {
+                            const int saved = errno;
+                            ::close(fd_);
+                            fd_ = -1;
+                            errno = saved;
+                            system_fail("unlink private scratch");
+                        }
                     }
                     try
                     {
                         resize(bytes);
+                        temporary_owner_ = bfcore::temporary_space::track(bytes, anonymous_memory_);
                     }
                     catch (...)
                     {
@@ -242,7 +299,9 @@ namespace spqr_partition_index
                 ScratchFile &operator=(const ScratchFile &) = delete;
 
                 ScratchFile(ScratchFile &&other) noexcept
-                    : fd_(std::exchange(other.fd_, -1)), bytes_(std::exchange(other.bytes_, 0))
+                    : fd_(std::exchange(other.fd_, -1)), bytes_(std::exchange(other.bytes_, 0)),
+                      anonymous_memory_(std::exchange(other.anonymous_memory_, false)),
+                      temporary_owner_(std::move(other.temporary_owner_))
                 {
                 }
 
@@ -253,7 +312,9 @@ namespace spqr_partition_index
                     if (fd_ >= 0)
                         ::close(fd_);
                     fd_ = std::exchange(other.fd_, -1);
+                    temporary_owner_ = std::move(other.temporary_owner_);
                     bytes_ = std::exchange(other.bytes_, 0);
+                    anonymous_memory_ = std::exchange(other.anonymous_memory_, false);
                     return *this;
                 }
 
@@ -268,7 +329,7 @@ namespace spqr_partition_index
                     {
                         fail("scratch file is too large");
                     }
-                    if (bytes > bytes_)
+                    if (!anonymous_memory_ && bytes > bytes_)
                     {
                         int error = 0;
                         do
@@ -287,13 +348,15 @@ namespace spqr_partition_index
                         system_fail("resize scratch");
                     }
                     bytes_ = bytes;
+                    if (temporary_owner_)
+                        temporary_owner_->resize(bytes);
                 }
 
                 ScratchMapping map(int advice = 0) const
                 {
                     if (fd_ < 0)
                         fail("map moved-from scratch");
-                    return ScratchMapping(fd_, bytes_, advice);
+                    return ScratchMapping(fd_, bytes_, advice, anonymous_memory_, temporary_owner_);
                 }
 
                 void write_prefix(std::ostream &out, std::uint64_t bytes) const
@@ -331,6 +394,8 @@ namespace spqr_partition_index
               private:
                 int fd_ = -1;
                 std::uint64_t bytes_ = 0;
+                bool anonymous_memory_ = false;
+                bfcore::temporary_space::Owner temporary_owner_;
             };
 
             std::uint64_t checked_sum(std::initializer_list<std::uint64_t> values, const char *what)
@@ -674,37 +739,86 @@ namespace spqr_partition_index
                 result.aliased_ordinals = aliases.aliased_ordinals();
                 std::vector<std::uint64_t> representatives;
                 representatives.reserve(static_cast<std::size_t>(canonical_names));
-                for (std::uint64_t raw = 0; raw != nodes; ++raw)
-                {
-                    const std::uint64_t representative = aliases.representative(raw);
-                    if (representative >= nodes || representative > raw ||
-                        aliases.representative(representative) != representative)
-                    {
-                        fail("canonical namespace representative");
-                    }
-                    if (representative == raw)
-                        representatives.push_back(raw);
-                }
-                if (representatives.size() != static_cast<std::size_t>(canonical_names))
-                {
-                    fail("canonical namespace representative count");
-                }
 
-                std::sort(representatives.begin(), representatives.end(),
-                          [&](std::uint64_t left, std::uint64_t right)
-                          {
-                              if (rendered_graph_name_less(graph, left, right))
-                                  return true;
-                              if (rendered_graph_name_less(graph, right, left))
-                                  return false;
-                              return left < right;
-                          });
-                for (std::size_t rank = 1; rank != representatives.size(); ++rank)
+                const bool dense_numeric_identity_namespace =
+                    aliases.identity() && graph.has_dense_numeric_names() &&
+                    canonical_names == nodes &&
+                    (graph.node_name_mode == gfa_wide::NodeNameMode::dense_zero_based ||
+                     graph.node_name_mode == gfa_wide::NodeNameMode::dense_one_based);
+
+                if (dense_numeric_identity_namespace)
                 {
-                    if (rendered_graph_name_equal(graph, representatives[rank - 1u],
-                                                  representatives[rank]))
+                    // Names are consecutive numbers, so build their order directly instead of sorting N strings
+                    const std::uint64_t base = graph.numeric_name_base();
+                    if (nodes != 0u &&
+                        base > std::numeric_limits<std::uint64_t>::max() - (nodes - 1u))
                     {
-                        fail("canonical namespace retained duplicate names");
+                        fail("canonical namespace dense numeric range");
+                    }
+                    const std::uint64_t last = nodes == 0u ? base : base + nodes - 1u;
+                    if (nodes != 0u && base == 0u)
+                    {
+                        representatives.push_back(0u);
+                    }
+                    const auto emit_prefix = [&](const auto &self, std::uint64_t value) -> void
+                    {
+                        if (value > last)
+                            return;
+                        if (value >= base)
+                            representatives.push_back(value - base);
+                        if (value > last / 10u)
+                            return;
+                        for (std::uint64_t digit = 0u; digit != 10u; ++digit)
+                        {
+                            const std::uint64_t child = value * 10u + digit;
+                            if (child > last)
+                                break;
+                            self(self, child);
+                        }
+                    };
+                    for (std::uint64_t prefix = 1u; prefix != 10u; ++prefix)
+                    {
+                        emit_prefix(emit_prefix, prefix);
+                    }
+                    if (representatives.size() != static_cast<std::size_t>(canonical_names))
+                    {
+                        fail("canonical namespace dense numeric representative count");
+                    }
+                }
+                else
+                {
+                    for (std::uint64_t raw = 0; raw != nodes; ++raw)
+                    {
+                        const std::uint64_t representative = aliases.representative(raw);
+                        if (representative >= nodes || representative > raw ||
+                            aliases.representative(representative) != representative)
+                        {
+                            fail("canonical namespace representative");
+                        }
+                        if (representative == raw)
+                            representatives.push_back(raw);
+                    }
+                    if (representatives.size() != static_cast<std::size_t>(canonical_names))
+                    {
+                        fail("canonical namespace representative count");
+                    }
+
+                    std::sort(representatives.begin(), representatives.end(),
+                              [&](std::uint64_t left, std::uint64_t right)
+                              {
+                                  if (rendered_graph_name_less(graph, left, right))
+                                      return true;
+                                  if (rendered_graph_name_less(graph, right, left))
+                                      return false;
+                                  return left < right;
+                              });
+                    for (std::size_t rank = 1; rank != representatives.size(); ++rank)
+                    {
+                        if (rendered_graph_name_equal(graph, representatives[rank - 1u],
+                                                      representatives[rank]))
+                        {
+                            fail("canonical namespace retained duplicate names");
+                        }
                     }
                 }
 
@@ -1129,6 +1243,27 @@ namespace spqr_partition_index
                 std::uint64_t checked_transitions = 0;
             };
 
+            TopologyValidationResult summarize_haplotype_topology(const gfa_wide::Graph &graph)
+            {
+                TopologyValidationResult result;
+                result.graph_edges = graph.edge_count();
+                for (const auto &path : graph.haplotype_paths)
+                {
+                    if (path.step_end < path.step_begin)
+                    {
+                        fail("haplotype path interval");
+                    }
+                    const std::uint64_t length = path.step_end - path.step_begin;
+                    if (length > 1u)
+                    {
+                        result.checked_transitions =
+                            checked_add(result.checked_transitions, length - 1u,
+                                        "topology transition count overflow");
+                    }
+                }
+                return result;
+            }
+
             TopologyValidationResult
             validate_haplotype_topology(const gfa_wide::Graph &graph,
                                         const secure_temp::PrivateDirectory *directory,
@@ -1529,9 +1664,10 @@ namespace spqr_partition_index
 
         GlobalHaplotypesReceipt::GlobalHaplotypesReceipt(
             Sha256Digest digest, std::uint64_t graph_nodes, std::uint64_t physical_records,
-            std::uint64_t source_steps, const gfa_wide::Graph *source_identity) noexcept
+            std::uint64_t source_steps, std::uint32_t version,
+            const gfa_wide::Graph *source_identity) noexcept
             : digest_(digest), graph_nodes_(graph_nodes), physical_records_(physical_records),
-              source_steps_(source_steps),
+              source_steps_(source_steps), version_(version),
               eligibility_provenance_(logical_haplotypes::EligibilityProvenance::ExplicitSource),
               source_identity_(source_identity)
         {
@@ -1551,10 +1687,11 @@ namespace spqr_partition_index
         TopologyReceipt::TopologyReceipt(const gfa_wide::Graph *source_identity,
                                          std::uint64_t graph_nodes, std::uint64_t graph_edges,
                                          std::uint64_t physical_records, std::uint64_t source_steps,
-                                         std::uint64_t checked_transitions) noexcept
+                                         std::uint64_t checked_transitions, bool validated) noexcept
             : source_identity_(source_identity), graph_nodes_(graph_nodes),
               graph_edges_(graph_edges), physical_records_(physical_records),
-              source_steps_(source_steps), checked_transitions_(checked_transitions)
+              source_steps_(source_steps), checked_transitions_(checked_transitions),
+              validated_(validated)
         {
         }
 
@@ -1594,7 +1731,7 @@ namespace spqr_partition_index
             }
             return TopologyReceipt(&graph, receipt.graph_nodes(), receipt.graph_edges(),
                                    receipt.physical_records(), receipt.forward_steps(),
-                                   receipt.checked_transitions());
+                                   receipt.checked_transitions(), true);
         }
 
         struct ScientificNameLayout::Impl
@@ -2125,7 +2262,92 @@ namespace spqr_partition_index
             ScratchFile node_ids;
             ScratchFile cardinalities;
             ScratchFile profiles;
+            std::uint32_t profile_order_policy = profile_order_hash_bitmap_lex_v1;
         };
+
+        struct PreparedProfileView::Impl
+        {
+            Encoding encoding = Encoding::empty_implicit_zero;
+            Counts counts;
+            ScratchMapping node_ids;
+            ScratchMapping profiles;
+        };
+
+        PreparedProfileView::PreparedProfileView() = default;
+        PreparedProfileView::~PreparedProfileView() = default;
+        PreparedProfileView::PreparedProfileView(std::unique_ptr<Impl> impl)
+            : impl_(std::move(impl))
+        {
+        }
+        PreparedProfileView::PreparedProfileView(PreparedProfileView &&) noexcept = default;
+        PreparedProfileView &
+        PreparedProfileView::operator=(PreparedProfileView &&) noexcept = default;
+
+        bool PreparedProfileView::valid() const noexcept
+        {
+            return impl_ != nullptr;
+        }
+
+        Encoding PreparedProfileView::encoding() const noexcept
+        {
+            return impl_ == nullptr ? Encoding::empty_implicit_zero : impl_->encoding;
+        }
+
+        const Counts &PreparedProfileView::counts() const noexcept
+        {
+            static const Counts empty{};
+            return impl_ == nullptr ? empty : impl_->counts;
+        }
+
+        std::uint64_t PreparedProfileWords::at(std::uint64_t index) const
+        {
+            if (data == nullptr || index >= size)
+            {
+                throw std::out_of_range("prepared haplotype postings profile word");
+            }
+            return data[as_size(index, "prepared profile word index")];
+        }
+
+        std::uint32_t PreparedProfileView::profile_id(std::uint64_t graph_node) const
+        {
+            if (impl_ == nullptr || graph_node >= impl_->counts.graph_nodes)
+            {
+                throw std::out_of_range("prepared haplotype postings graph node");
+            }
+            if (impl_->encoding == Encoding::empty_implicit_zero)
+                return 0u;
+            if (impl_->encoding != Encoding::profile_dict64 || impl_->node_ids.data() == nullptr)
+            {
+                fail("invalid prepared profile view encoding");
+            }
+            const auto *ids = static_cast<const std::uint32_t *>(impl_->node_ids.data());
+            const std::uint32_t id = ids[as_size(graph_node, "prepared profile node index")];
+            if (id >= impl_->counts.profile_count)
+            {
+                fail("prepared profile ID is out of range");
+            }
+            return id;
+        }
+
+        PreparedProfileWords PreparedProfileView::profile_words(std::uint32_t profile_id) const
+        {
+            if (impl_ == nullptr || profile_id >= impl_->counts.profile_count)
+            {
+                throw std::out_of_range("prepared haplotype postings profile ID");
+            }
+            if (impl_->encoding == Encoding::empty_implicit_zero)
+                return {};
+            if (impl_->encoding != Encoding::profile_dict64 || impl_->profiles.data() == nullptr)
+            {
+                fail("invalid prepared profile view encoding");
+            }
+            const std::uint64_t word_offset =
+                checked_mul(profile_id, impl_->counts.words_per_profile,
+                            "prepared profile word offset overflow");
+            const auto *words = static_cast<const std::uint64_t *>(impl_->profiles.data());
+            return {words + as_size(word_offset, "prepared profile word offset"),
+                    impl_->counts.words_per_profile};
+        }
 
         Prepared::Prepared() = default;
         Prepared::~Prepared() = default;
@@ -2146,7 +2368,7 @@ namespace spqr_partition_index
 
         bool Prepared::topology_validated() const noexcept
         {
-            return impl_ != nullptr && impl_->topology != nullptr;
+            return impl_ != nullptr && impl_->topology != nullptr && impl_->topology->validated_;
         }
 
         const TopologyReceipt &Prepared::topology_receipt() const
@@ -2156,6 +2378,55 @@ namespace spqr_partition_index
                 throw std::logic_error("haplotype postings topology receipt is unavailable");
             }
             return *impl_->topology;
+        }
+
+        PreparedProfileView Prepared::profile_view() const
+        {
+            if (impl_ == nullptr)
+                fail("profile view from moved-from prepared section");
+
+            auto view = std::make_unique<PreparedProfileView::Impl>();
+            view->encoding = impl_->encoding;
+            view->counts = impl_->counts;
+            if (view->encoding == Encoding::empty_implicit_zero)
+            {
+                if (view->counts.words_per_profile != 0u || view->counts.profile_count != 1u ||
+                    impl_->node_ids.valid() || impl_->profiles.valid())
+                {
+                    fail("invalid empty prepared profile table");
+                }
+                return PreparedProfileView(std::move(view));
+            }
+            if (view->encoding != Encoding::profile_dict64 ||
+                view->counts.words_per_profile == 0u || view->counts.profile_count == 0u ||
+                !impl_->node_ids.valid() || !impl_->profiles.valid())
+            {
+                fail("invalid prepared profile table");
+            }
+
+            const std::uint64_t expected_node_ids =
+                checked_mul(view->counts.graph_nodes, sizeof(std::uint32_t),
+                            "prepared profile ID byte size overflow");
+            const std::uint64_t expected_profile_words =
+                checked_mul(view->counts.profile_count, view->counts.words_per_profile,
+                            "prepared profile word count overflow");
+            const std::uint64_t expected_profiles =
+                checked_mul(expected_profile_words, sizeof(std::uint64_t),
+                            "prepared profile byte size overflow");
+            if (impl_->node_ids.size() != expected_node_ids ||
+                impl_->profiles.size() != expected_profiles)
+            {
+                fail("prepared profile scratch size mismatch");
+            }
+
+            view->node_ids = impl_->node_ids.map(MADV_RANDOM);
+            view->profiles = impl_->profiles.map(MADV_RANDOM);
+            if ((expected_node_ids != 0u && view->node_ids.data() == nullptr) ||
+                (expected_profiles != 0u && view->profiles.data() == nullptr))
+            {
+                fail("prepared profile mapping failed");
+            }
+            return PreparedProfileView(std::move(view));
         }
 
         CanonicalNameNamespaceAuthority
@@ -2214,13 +2485,16 @@ namespace spqr_partition_index
             }
 
             const TopologyValidationResult topology =
-                validate_haplotype_topology(graph, directory.get(), options);
+                options.validate_haplotype_topology
+                    ? validate_haplotype_topology(graph, directory.get(), options)
+                    : summarize_haplotype_topology(graph);
             auto impl = std::make_unique<Prepared::Impl>();
             impl->counts = validated.counts;
             impl->source_identity = &graph;
             impl->topology.reset(new TopologyReceipt(
                 &graph, graph.node_count(), topology.graph_edges, impl->counts.physical_records,
-                impl->counts.source_steps, topology.checked_transitions));
+                impl->counts.source_steps, topology.checked_transitions,
+                options.validate_haplotype_topology));
 
             if (impl->counts.eligible_groups == 0)
             {
@@ -2388,6 +2662,25 @@ namespace spqr_partition_index
             id_mapping.sync();
             cardinality_mapping.sync();
             profile_mapping.sync();
+            if (!options.canonicalize_profile_order)
+            {
+                id_mapping = ScratchMapping{};
+                cardinality_mapping = ScratchMapping{};
+                profile_mapping = ScratchMapping{};
+                table_mapping = ScratchMapping{};
+                matrix_mapping = ScratchMapping{};
+                table_file = ScratchFile{};
+                matrix_file = ScratchFile{};
+                impl->cardinalities.resize(checked_mul(profile_count, sizeof(std::uint32_t),
+                                                       "interned cardinality final size overflow"));
+                impl->profiles.resize(
+                    checked_mul(checked_mul(profile_count, impl->counts.words_per_profile,
+                                            "interned profile final size overflow"),
+                                sizeof(std::uint64_t), "interned profile final size overflow"));
+                aliases.set_identity(0);
+                impl->profile_order_policy = profile_order_interned_v1;
+                return Prepared(std::move(impl));
+            }
             table_mapping = ScratchMapping{};
             matrix_mapping = ScratchMapping{};
             table_file = ScratchFile{};
@@ -2682,7 +2975,8 @@ namespace spqr_partition_index
             impl->source_identity = names.impl_->source_identity;
             impl->topology.reset(new TopologyReceipt(
                 topology.source_identity_, topology.graph_nodes_, topology.graph_edges_,
-                topology.physical_records_, topology.source_steps_, topology.checked_transitions_));
+                topology.physical_records_, topology.source_steps_, topology.checked_transitions_,
+                topology.validated()));
 
             if (authority.eligible_groups == 0)
             {
@@ -2799,6 +3093,24 @@ namespace spqr_partition_index
             id_mapping.sync();
             cardinality_mapping.sync();
             profile_mapping.sync();
+            if (!options.canonicalize_profile_order)
+            {
+                id_mapping = ScratchMapping{};
+                cardinality_mapping = ScratchMapping{};
+                profile_mapping = ScratchMapping{};
+                table_mapping = ScratchMapping{};
+                matrix_mapping = ScratchMapping{};
+                table_file = ScratchFile{};
+                matrix_file = ScratchFile{};
+                impl->cardinalities.resize(checked_mul(profile_count, sizeof(std::uint32_t),
+                                                       "interned cardinality final size overflow"));
+                impl->profiles.resize(
+                    checked_mul(checked_mul(profile_count, impl->counts.words_per_profile,
+                                            "interned profile final size overflow"),
+                                sizeof(std::uint64_t), "interned profile final size overflow"));
+                impl->profile_order_policy = profile_order_interned_v1;
+                return Prepared(std::move(impl));
+            }
             table_mapping = ScratchMapping{};
             matrix_mapping = ScratchMapping{};
             table_file = ScratchFile{};
@@ -3001,7 +3313,7 @@ namespace spqr_partition_index
             binding.graph_nodes_ = haplotypes->graph_nodes_;
             binding.physical_records_ = haplotypes->physical_records_;
             binding.source_steps_ = haplotypes->source_steps_;
-            binding.version_ = explicit_globhaps_v2_version;
+            binding.version_ = haplotypes->version_;
             binding.grouping_policy_ = grouping_sample_haplotype_first_v1;
             binding.eligibility_policy_ = eligibility_fragment_and_v1;
             binding.eligibility_provenance_ = haplotypes->eligibility_provenance_;
@@ -3052,16 +3364,17 @@ namespace spqr_partition_index
             }
             if (haplotypes != nullptr)
             {
-                const bool inline_v2 = haplotypes->version_ == explicit_globhaps_v2_version;
+                const bool inline_gfa = haplotypes->version_ == explicit_globhaps_v2_version ||
+                                        haplotypes->version_ == explicit_globhaps_v4_version;
                 const bool embedded_v3 = haplotypes->version_ == embedded_globhaps_v3_version;
-                if ((!inline_v2 && !embedded_v3) ||
+                if ((!inline_gfa && !embedded_v3) ||
                     haplotypes->source_identity_ != impl_->source_identity ||
                     haplotypes->graph_nodes_ != impl_->counts.graph_nodes ||
                     haplotypes->physical_records_ != impl_->counts.physical_records ||
                     haplotypes->source_steps_ != impl_->counts.source_steps ||
                     haplotypes->grouping_policy_ != impl_->grouping_policy ||
                     haplotypes->eligibility_policy_ != impl_->eligibility_policy ||
-                    (inline_v2 &&
+                    (inline_gfa &&
                      (impl_->evidence_kind != EvidenceKind::inline_v2 ||
                       haplotypes->eligibility_provenance_ !=
                           logical_haplotypes::EligibilityProvenance::ExplicitSource)) ||
@@ -3132,6 +3445,8 @@ namespace spqr_partition_index
             put_u32(header, 8, format_version);
             put_u32(header, 12, disk_header_bytes);
             put_u32(header, 16, static_cast<std::uint32_t>(impl_->encoding));
+            // Only set once names and haplotypes are known to come from the same graph
+            // Readers that map the file trust this flag and skip the slow edge and path check
             std::uint32_t flags = exact_payload_fingerprints_flag | canonical_name_union_flag |
                                   topology_validated_flag;
             if (haplotypes != nullptr)
@@ -3161,7 +3476,7 @@ namespace spqr_partition_index
             put_u32(header, 176, 4);
             put_u32(header, 180, 4);
             put_u32(header, 184, 8);
-            put_u32(header, 188, profile_order_hash_bitmap_lex_v1);
+            put_u32(header, 188, impl_->profile_order_policy);
             Sha256Digest globhaps_digest{};
             if (haplotypes != nullptr)
                 globhaps_digest = haplotypes->digest_;
@@ -3261,8 +3576,10 @@ namespace spqr_partition_index
             return receipt;
         }
 
-        GlobalHaplotypesReceipt write_global_haplotypes_v2_with_receipt(
-            std::ostream &destination, const gfa_wide::Graph &graph, const Prepared &prepared)
+        GlobalHaplotypesReceipt
+        write_global_haplotypes_v2_with_receipt(std::ostream &destination,
+                                                const gfa_wide::Graph &graph,
+                                                const Prepared &prepared, std::uint32_t workers)
         {
             if (prepared.impl_ == nullptr || prepared.impl_->source_identity != &graph ||
                 prepared.impl_->topology == nullptr ||
@@ -3273,11 +3590,51 @@ namespace spqr_partition_index
             {
                 fail("GLOBHAPS v2 serializer source binding");
             }
+            if (workers == 0u)
+                fail("GLOBHAPS v2 serializer workers");
+            (void)workers;
             const Sha256Digest digest = write_and_sha256_impl(
                 destination, [&](std::ostream &out)
                 { spqr_partition_index::write_global_haplotypes(out, graph); });
             return GlobalHaplotypesReceipt(digest, graph.node_count(), graph.haplotype_paths.size(),
-                                           graph.haplotype_steps.size(), &graph);
+                                           graph.haplotype_steps.size(),
+                                           explicit_globhaps_v2_version, &graph);
+        }
+
+        GlobalHaplotypesReceipt write_global_haplotypes_with_receipt(std::ostream &destination,
+                                                                     const gfa_wide::Graph &graph,
+                                                                     const Prepared &prepared,
+                                                                     std::uint32_t workers)
+        {
+            if (prepared.impl_ == nullptr || prepared.impl_->source_identity != &graph ||
+                prepared.impl_->topology == nullptr ||
+                prepared.impl_->counts.graph_nodes != graph.node_count() ||
+                prepared.impl_->counts.physical_records != graph.haplotype_paths.size() ||
+                prepared.impl_->counts.source_steps != graph.haplotype_steps.size() ||
+                prepared.impl_->counts.physical_records == 0)
+            {
+                fail("GLOBHAPS serializer source binding");
+            }
+            if (workers == 0u)
+                fail("GLOBHAPS serializer workers");
+            const bool packed = spqr_partition_index::can_write_global_haplotypes_v4(graph);
+            const Sha256Digest digest = write_and_sha256_impl(
+                destination,
+                [&](std::ostream &out)
+                {
+                    if (packed)
+                    {
+                        spqr_partition_index::write_global_haplotypes_v4(out, graph, workers);
+                    }
+                    else
+                    {
+                        spqr_partition_index::write_global_haplotypes(out, graph, workers);
+                    }
+                });
+            return GlobalHaplotypesReceipt(
+                digest, graph.node_count(), graph.haplotype_paths.size(),
+                graph.haplotype_steps.size(),
+                packed ? explicit_globhaps_v4_version : explicit_globhaps_v2_version, &graph);
         }
 
         GlobalHaplotypesV3Receipt write_global_haplotypes_v3_with_receipt(

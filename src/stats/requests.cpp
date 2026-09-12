@@ -2,8 +2,8 @@
 #include "stats/requests.hpp"
 #include "stats/commands.hpp"
 #include "util/mem_time.hpp"
-#include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
+#include "util/run_reports.hpp"
 #include "util/spqr_partition_views.hpp"
 #include <algorithm>
 #include <iterator>
@@ -439,7 +439,6 @@ namespace bubblefinder::stats
                 auto mode = value(i, argc, argv);
                 if (mode != "on" && mode != "off" && mode != "macro-direct")
                     throw std::runtime_error("stats query: invalid compression mode");
-                q->compression_mode_ = mode;
                 extra.insert(extra.end(), {key, mode});
             }
             else
@@ -473,12 +472,6 @@ namespace bubblefinder::stats
         for (auto &s : q->arguments_)
             q->argv_.push_back(s.data());
         q->argv_.push_back(nullptr);
-        if (q->analysis_ == "snarls" &&
-            (q->compression_mode_ == "on" || q->compression_mode_ == "off"))
-        {
-            bfcore::native_metrics::prepare_query_blocks(q->compression_mode_);
-            q->compression_collection_ = true;
-        }
         q->start_ = Clock::now();
         // CLI checks may call std::exit() and skip destructors, so clean up at exit
         if (std::atexit(
@@ -489,20 +482,66 @@ namespace bubblefinder::stats
                 }) != 0)
             throw std::runtime_error("stats query: cannot register output cleanup");
         active_query = q.get();
+        if (q->analysis_ == "snarls")
+        {
+            query_endpoint_hooks = {&QueryRequest::endpoint_read_ready,
+                                    &QueryRequest::endpoint_output_begin,
+                                    &QueryRequest::endpoint_output_end};
+        }
         return q;
     }
 
     QueryRequest::~QueryRequest()
     {
-        if (compression_collection_)
-            bfcore::native_metrics::cancel_query_blocks();
         if (active_query == this)
+        {
+            query_endpoint_hooks = {};
             active_query = nullptr;
+        }
         if (!result_tmp_.empty())
             ::unlink(result_tmp_.c_str());
         if (!report_tmp_.empty())
             ::unlink(report_tmp_.c_str());
         cleanup(locks_);
+    }
+
+    void QueryRequest::endpoint_read_ready(const char *scope)
+    {
+        if (!active_query || active_query->analysis_ != "snarls")
+            return;
+        auto &q = *active_query;
+        if (q.endpoint_output_started_)
+            throw std::runtime_error("stats query: endpoint preparation after output");
+        q.endpoint_read_scope_ = scope;
+        q.read_ready_ = Clock::now();
+        q.endpoint_read_ready_ = true;
+    }
+
+    bool QueryRequest::endpoint_output_begin(const std::string &output_path, const char *route,
+                                             const char *scope, bool combined, bool recomposition)
+    {
+        // Only for the TSV the user asked for, not for temporary files of each index part or child run
+        if (!active_query || active_query->analysis_ != "snarls" ||
+            output_path != active_query->result_tmp_)
+            return false;
+        auto &q = *active_query;
+        if (q.endpoint_output_started_ || (!combined && !q.endpoint_read_ready_))
+            throw std::runtime_error("stats query: invalid endpoint phase transition");
+        q.endpoint_route_ = route;
+        q.endpoint_output_scope_ = scope;
+        q.endpoint_combined_ = combined;
+        q.endpoint_recomposition_ = recomposition;
+        q.output_begin_ = Clock::now();
+        q.endpoint_output_started_ = true;
+        return true;
+    }
+
+    void QueryRequest::endpoint_output_end() noexcept
+    {
+        if (!active_query)
+            return;
+        active_query->output_end_ = Clock::now();
+        active_query->endpoint_output_finished_ = true;
     }
 
     void QueryRequest::finish()
@@ -518,19 +557,56 @@ namespace bubblefinder::stats
         const bool has_phases = !content.str().empty();
         const auto bytes = fs::file_size(result_tmp_);
         std::ostringstream json;
+        json << std::setprecision(17)
+             << "{\"schema\":\"bubblefinder-stats-query/2\",\"completed\":true,\"analysis\":"
+             << quote(analysis_) << ",\"input\":" << quote(input_)
+             << ",\"output\":" << quote(output_) << ",\"threads\":" << threads_
+             << ",\"metrics\":{\"query_time_s\":"
+             << std::chrono::duration<double>(stop - start_).count()
+             << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes;
+        if (endpoint_output_finished_)
+        {
+            const auto seconds = [](auto begin, auto end)
+            { return std::chrono::duration<double>(end - begin).count(); };
+            json << ",\"read_prep_plus_analysis_s\":" << seconds(start_, output_begin_);
+            if (!endpoint_combined_)
+            {
+                json << ",\"read_prep_time_s\":" << seconds(start_, read_ready_)
+                     << ",\"analysis_time_s\":" << seconds(read_ready_, output_begin_);
+            }
+            json << (endpoint_recomposition_ ? ",\"recomposition_plus_write_s\":"
+                                             : ",\"write_time_s\":")
+                 << seconds(output_begin_, output_end_)
+                 << ",\"post_output_before_report_s\":" << seconds(output_end_, stop);
+        }
         json
-            << std::setprecision(17)
-            << "{\"schema\":\"bubblefinder-stats-query/2\",\"completed\":true,\"analysis\":"
-            << quote(analysis_) << ",\"input\":" << quote(input_)
-            << ",\"output\":" << quote(output_) << ",\"threads\":" << threads_
-            << ",\"metrics\":{\"query_time_s\":"
-            << std::chrono::duration<double>(stop - start_).count()
-            << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes
+            << "},\"endpoint_phases\":{\"schema\":\"bubblefinder-endpoint-phases/1\",\"available\":"
+            << (endpoint_output_finished_ ? "true" : "false");
+        if (endpoint_output_finished_)
+        {
+            json
+                << ",\"route\":" << quote(endpoint_route_) << ",\"layout\":"
+                << quote(endpoint_combined_ ? "combined-preparation-analysis"
+                                            : "split-preparation-analysis")
+                << ",\"output_scope\":" << quote(endpoint_output_scope_)
+                << ",\"output_contains_recomposition\":"
+                << (endpoint_recomposition_ ? "true" : "false")
+                << ",\"pre_output_scope\":\"normal-dispatch-including-cli-validation-route-probes-and-any-command-local-spools\""
+                   ",\"combined_is_aggregate_not_additional_phase\":true,\"publication_included\":false"
+                   ",\"read_ready_is_eager_materialization_claim\":false"
+                   ",\"analysis_may_include_lazy_mmap_faults_and_backend_preparation\":true";
+            if (!endpoint_combined_)
+                json << ",\"read_preparation_scope\":" << quote(endpoint_read_scope_);
+        }
+        else
+        {
+            json << ",\"reason\":\"analysis-or-route-without-qualified-endpoint-boundaries\"";
+        }
+        json
             << "},\"contract\":{\"normal_application_dispatch\":true,\"preparation_included\":true,\"tsv_write_included\":true,"
                "\"publication_in_query_timer\":false,\"bubble_answers_persisted_in_index\":false,\"retained_session\":false},\"phase_metrics_available\":"
             << (has_phases ? "true" : "false")
-            << ",\"phases\":" << (has_phases ? content.str() : "null")
-            << ",\"compression\":" << bfcore::native_metrics::query_blocks_json() << "}\n";
+            << ",\"phases\":" << (has_phases ? content.str() : "null") << "}\n";
         // Don't overwrite a file another writer put there meanwhile
         std::ofstream report(report_tmp_, std::ios::binary | std::ios::trunc);
         report << json.str();

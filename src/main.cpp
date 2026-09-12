@@ -74,6 +74,8 @@
 #include "util/index_haplotypes.hpp"
 #include "util/ready_state.hpp"
 #include "stats/requests.hpp"
+#include "stats/haplotype_commands.hpp"
+#include "stats/provenance/region_provenance.hpp"
 #include "util/run_reports.hpp"
 #include "util/haplobubble.hpp"
 #include "util/haplobubble_pairs.hpp"
@@ -904,6 +906,11 @@ void readArgs(int argc, char **argv)
         return value.size() == 64u && std::all_of(value.begin(), value.end(),
             [](unsigned char ch) { return std::isdigit(ch) || (ch >= 'a' && ch <= 'f'); });
     };
+    if (g_spqri_progress_work && !C.explicitBinarySpqriOutput)
+    {
+        std::cerr << "Error: --progress-work requires spqri-create.\n";
+        std::exit(1);
+    }
     if (C.explicitBinarySpqriOutput)
     {
         if (C.spqrProgressSidecarPath.empty() || !C.spqrWatchdogModeExplicit ||
@@ -15432,19 +15439,25 @@ namespace solver
         inline constexpr std::uint64_t strict_sp_compress_compact_payload_max =
             graph_index::packed_endpoint_id_max;
 
-        inline void appendRaw2SeparatorFactors(BlockData &blk,
+        inline void appendStatsHistoricalSeparatorFactors(BlockData &blk,
                                                const SpCompressHandle *handle)
         {
             auto &C = ctx();
-            if (!C.fastTwoSepPairsEnabled)
+            if (!C.statsProvenanceExport)
                 return;
 
             const auto raw_factor_t0 = std::chrono::high_resolution_clock::now();
             SpCompressSeparatorFactors *rawFactors = nullptr;
-            if (blk.flatEdges &&
-                blk.flatEdgeSrc.size() == blk.flatEdgeCount &&
-                blk.flatEdgeDst.size() == blk.flatEdgeCount)
+            if (C.spqrIndexInputLoaded) {
+                // Endpoints already follow the cached tree order. Renumbering them again breaks remapped blocks
+                rawFactors = sp_compress_build_separator_factors(
+                    const_cast<SpCompressHandle*>(handle));
+            }
+            else if (blk.flatEdges)
             {
+                if (blk.flatEdgeSrc.size() != blk.flatEdgeCount ||
+                    blk.flatEdgeDst.size() != blk.flatEdgeCount)
+                    throw std::runtime_error("stats raw factors lack source-bound flat endpoints");
                 const uint32_t edges_len = graph_index::require_spqr_count_size(
                     blk.flatEdgeCount, "flat SP-compress separator edge count");
                 rawFactors = sp_compress_build_separator_factors_indexed(
@@ -15453,14 +15466,10 @@ namespace solver
                     blk.flatEdgeDst.empty() ? nullptr : blk.flatEdgeDst.data(),
                     edges_len);
             }
-            if (!rawFactors && blk.Gblk)
+            else if (blk.Gblk)
             {
                 rawFactors = sp_compress_build_separator_factors_graph(
                     const_cast<SpCompressHandle *>(handle), blk.Gblk->raw().raw());
-            }
-            if (!rawFactors)
-            {
-                rawFactors = sp_compress_build_separator_factors(handle);
             }
             std::unique_ptr<SpCompressSeparatorFactors,
                             SpCompressSeparatorFactorsDeleter>
@@ -15468,7 +15477,7 @@ namespace solver
             if (!factors)
             {
                 throw std::runtime_error(
-                    "strict BubbleFinder all/allobubble/isobubble SP-compression could not expose "
+                    "stats historical-universe SP-compression could not expose "
                     "normalized raw 2-separator factors");
             }
             const SpCompressSeparatorFactorView view =
@@ -15476,28 +15485,38 @@ namespace solver
             if (view.factors_len != 0u && view.factors_ptr == nullptr)
             {
                 throw std::runtime_error(
-                    "strict BubbleFinder raw 2-separator factor view is invalid");
+                    "stats historical-universe raw separator view is invalid");
             }
 
             const std::size_t block_nodes = blockNodeCount(blk);
-            reserveFastTwoSepPairsBulk(static_cast<std::size_t>(view.factors_len));
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> local;
+            local.reserve(static_cast<std::size_t>(view.factors_len));
             std::uint64_t kept = 0u;
             for (std::uint64_t i = 0; i < view.factors_len; ++i)
             {
                 const SpCompressSeparatorFactor &factor = view.factors_ptr[i];
+                // This filter is for the exporter only, not for the all command
+                if (factor.child_has_internal_alt == 0u &&
+                    factor.parent_has_internal_alt == 0u) continue;
                 if (factor.first >= block_nodes || factor.second >= block_nodes ||
                     factor.first == factor.second)
                 {
                     throw std::runtime_error(
-                        "strict BubbleFinder raw 2-separator has invalid block poles");
+                        "stats historical-universe raw separator has invalid block poles");
                 }
-                if (addFastTwoSepPairOriginalNodesBulk(
-                        blockNodeToOrig(blk, spqr_compat::node{factor.first}),
-                        blockNodeToOrig(blk, spqr_compat::node{factor.second}))) {
-                    ++kept;
-                }
+                const auto first = blockNodeToOrig(blk, spqr_compat::node{factor.first});
+                const auto second = blockNodeToOrig(blk, spqr_compat::node{factor.second});
+                if (!first || !second || first == second)
+                    throw std::runtime_error("stats separator lost an original pole");
+                if (isTrashOriginalNode(first) || isTrashOriginalNode(second)) continue;
+                local.emplace_back(std::min(first.idx, second.idx), std::max(first.idx, second.idx));
+                ++kept;
             }
-            blk.fastTwoSepRawFactorsAuthoritative = false;
+            if (!local.empty()) {
+                std::lock_guard<std::mutex> lock(g_snarls_mtx);
+                C.statsProvenanceRawPairs.insert(C.statsProvenanceRawPairs.end(),
+                    local.begin(), local.end());
+            }
             if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr &&
                 (kept != 0u || view.factors_len != 0u))
             {
@@ -15523,7 +15542,7 @@ namespace solver
             const bool strictMacroDirect =
                 mode == Context::SpCompressMode::MacroDirect &&
                 (ctx().strictBubbleMode != Context::StrictBubbleMode::None ||
-                 ctx().haplobubbleCandidateSink);
+                 ctx().haplobubbleCandidateSink || ctx().statsProvenanceExport);
             if (mode != Context::SpCompressMode::On &&
                 mode != Context::SpCompressMode::MacroDirect)
             {
@@ -15577,6 +15596,11 @@ namespace solver
                 blk.macroTreeView = sp_compress_get_tree(raw_handle);
                 blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
                 blk.coreNodeInv = sp_compress_core_node_inv(raw_handle, &blk.coreNodeInvLen);
+                if (ctx().statsProvenanceExport) {
+                    appendStatsHistoricalSeparatorFactors(blk, raw_handle);
+                    // The call above may reset the tree storage, so fetch the tree again before the DP
+                    blk.macroTreeView = sp_compress_get_tree(raw_handle);
+                }
                 // Don't build the all, allobubble and isobubble results from separation pair factors only.
                 // That would miss valid pairs
 
@@ -17746,6 +17770,17 @@ namespace solver
             auto &C = ctx();
 
             ::spqr_set_canonicalize_root_enabled(C.skipCanonicalizeRoot ? 0 : 1);
+            if (C.statsProvenanceExport) {
+                if (C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                    (C.spCompressMode != Context::SpCompressMode::MacroDirect &&
+                     C.spCompressMode != Context::SpCompressMode::On) ||
+                    !C.includeTrivial || !C.spqrHaplotypes ||
+                    !bubblefinder::stats::provenance::native_region_observer_enabled())
+                    throw std::runtime_error("stats provenance solver contract is not active");
+                C.statsProvenanceRawPairs.clear();
+                C.statsProvenanceLoadedBlocks = 0;
+                C.statsProvenanceSolverEntered = true;
+            }
 
             const uint64_t maxPackedEndpointIdx =
                 C.G.numberOfNodes() == 0
@@ -18755,22 +18790,6 @@ namespace solver
                 directBinaryIndex &&
                 spqr_index::graph_profile_is_parallel_subdivided(C.spqrTreeView);
             static constexpr uint64_t macroTreeCacheMinEdges = 64;
-            std::uint64_t macroCacheAttempts = 0;
-            std::uint64_t macroCacheWritten = 0;
-            std::uint64_t macroCacheSkippedSmall = 0;
-            std::uint64_t macroCacheBadShape = 0;
-            std::uint64_t macroCacheInputMismatch = 0;
-            std::uint64_t macroCacheFfiFail = 0;
-            std::uint64_t macroCacheEmptyMacro = 0;
-            std::uint64_t macroCacheEndpointMismatch = 0;
-            if (C.spqriMacroTreeCache)
-            {
-                std::cerr << "[spqri] direct macro-tree cache requested: "
-                          << "direct_binary=" << static_cast<unsigned>(directBinaryIndex)
-                          << " profile=" << spqr_index::canonical_graph_profile(C.spqrTreeView)
-                          << " enabled=" << static_cast<unsigned>(writeMacroTreeCache)
-                          << '\n';
-            }
             std::string line;
             line.reserve(256);
 
@@ -24200,6 +24219,9 @@ bool tryRunNodesOnlyIndexedPartitionedSnarls(
 
     std::ofstream output_file;
     std::ostream* output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        parent.outputPath, "nodes-only-partitioned-snarls",
+        "final-tsv-merge-including-temporary-shard-reads-and-close");
     if (!parent.outputPath.empty()) {
         output_file.open(parent.outputPath, std::ios::binary);
         if (!output_file) throw std::runtime_error("cannot create direct partitioned output");
@@ -24218,6 +24240,7 @@ bool tryRunNodesOnlyIndexedPartitionedSnarls(
         output_file.close();
         if (!output_file) throw std::runtime_error("cannot finish direct partitioned output");
     }
+    endpoint_output.finish();
     std::cerr << "[spqri-direct] solved partitioned indexed snarls with nodes-only graph context\n";
     std::cout << "Snarls found: " << total << std::endl;
     return true;
@@ -24807,11 +24830,16 @@ bool tryRunMappedMixedPartitionedSnarls(
             throw std::runtime_error("cannot write mixed mapped snarl output");
         }
     };
-    if (parent.outputPath.empty()) {
-        write_output(std::cout);
-    } else {
-        atomic_output::write_stream(
-            parent.outputPath, "mixed mapped snarl output", write_output);
+    {
+        bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+            parent.outputPath, "mixed-mapped-partitioned-snarls",
+            "final-recomposition-deduplication-and-tsv-atomic-private-output-close", true, true);
+        if (parent.outputPath.empty()) {
+            write_output(std::cout);
+        } else {
+            atomic_output::write_stream(
+                parent.outputPath, "mixed mapped snarl output", write_output);
+        }
     }
     std::cerr << "[spqri-mmap] solved block/cut partition directly through "
                  "BFWSPQR and/or TOPOLOGY+SPQRVIEW\n";
@@ -25683,6 +25711,9 @@ static void runPartitionedSpqrInput(int argc,
 
     std::ofstream output_file;
     std::ostream *output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        C.outputPath, "legacy-partitioned-snarls",
+        "final-recomposition-deduplication-shard-reads-and-tsv-close", true, true);
     if (!C.outputPath.empty()) {
         output_file.open(C.outputPath, std::ios::binary);
         if (!output_file) throw std::runtime_error("cannot create partitioned output");
@@ -26443,6 +26474,9 @@ static void runWideGraphInMemory(
     }
     std::ofstream output_file;
     std::ostream* output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        C.outputPath, "wide-native-snarls",
+        "final-tsv-materialization-optional-chain-compaction-and-close");
     if (!C.outputPath.empty()) {
         output_file.open(C.outputPath, std::ios::binary);
         if (!output_file) throw std::runtime_error("cannot create wide in-memory output");
@@ -26549,16 +26583,24 @@ static bool runWideGfaInput(int argc, char **argv)
     const bool build_dir_spqr =
         persistent_index ? C.buildDirectedSpqrView : build_top_view;
     const auto build_partitioned = [&](const std::string& output_path) {
+        auto* const progress = g_spqri_progress_work
+            ? g_spqr_command_live_progress.get() : nullptr;
         if (is_gbz) {
             spqr_index::build_partitioned_gbz_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
                 C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
-                nullptr, build_top_view);
+                nullptr, build_top_view, progress);
+        } else if (persistent_index &&
+                   bubblefinder::stats::ProductionBuildRequest::source_carriers_requested()) {
+            spqr_index::build_partitioned_spqri_with_source_carriers(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
+                nullptr, build_top_view, progress);
         } else if (persistent_index) {
             spqr_index::build_partitioned_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
                 C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
-                build_dir_spqr, nullptr, build_top_view);
+                build_dir_spqr, nullptr, build_top_view, progress);
         } else {
             spqr_index::build_transient_top_view_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
@@ -26844,6 +26886,8 @@ int main(int argc, char **argv)
         }
         wide_graph = ::GraphIO::readGraphDynamic();
     }
+    bubblefinder::stats::query_endpoint_read_ready(
+        "dispatch-route-probes-optional-index-loading-and-GraphIO-readGraphDynamic");
     if (wide_graph) {
         if (bfcore::native_metrics::active()) {
             bfcore::native_metrics::begin_solve();

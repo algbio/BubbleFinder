@@ -715,6 +715,54 @@ namespace spqr_partition_index
     void write_global_haplotypes_v4(std::ostream &out, const gfa_wide::Graph &graph,
                                     std::uint32_t workers);
 
+    // Optional section with sample and haplotype names for each path. It holds path data only
+    inline constexpr SectionType source_carrier_metadata_section_type = {'C', 'A', 'R', 'R',
+                                                                         'M', 'E', 'T', 'A'};
+    using SourceCarrierDigest = std::array<std::uint8_t, 32>;
+    struct SourceCarrierIdentity
+    {
+        std::string sample, haplotype;
+    };
+    struct SourceCarrierBindings
+    {
+        SourceCarrierDigest source_sha256{}, globname_sha256{}, globhaps_sha256{};
+        std::uint64_t graph_nodes = 0, physical_records = 0, source_steps = 0;
+        std::uint64_t excluded_records = 0; // checked against the global haplotype flags
+    };
+    class SourceCarrierMetadata
+    {
+      public:
+        const std::vector<SourceCarrierIdentity> &carriers() const noexcept { return carriers_; }
+        const std::vector<std::uint64_t> &record_carrier_ids() const noexcept { return records_; }
+        std::uint64_t excluded_records() const noexcept { return excluded_; }
+        const SourceCarrierBindings &bindings() const noexcept { return bindings_; }
+
+      private:
+        SourceCarrierBindings bindings_{};
+        std::vector<SourceCarrierIdentity> carriers_;
+        std::vector<std::uint64_t> records_;
+        std::uint64_t excluded_ = 0;
+        friend SourceCarrierMetadata prepare_source_carrier_metadata(const std::filesystem::path &,
+                                                                     const gfa_wide::Graph &);
+        friend void write_source_carrier_metadata(std::ostream &, const SourceCarrierMetadata &,
+                                                  const SourceCarrierDigest &,
+                                                  const SourceCarrierDigest &);
+        friend SourceCarrierMetadata read_source_carrier_metadata(std::istream &, std::uint64_t,
+                                                                  const SourceCarrierBindings &);
+    };
+
+    // Optional. Reads the whole input file again, and needs the graph paths still loaded
+    // Path ids do not change, so normal results stay the same
+    SourceCarrierMetadata prepare_source_carrier_metadata(const std::filesystem::path &source,
+                                                          const gfa_wide::Graph &graph);
+    // Reuses the digests the name and haplotype writers already made
+    void write_source_carrier_metadata(std::ostream &, const SourceCarrierMetadata &,
+                                       const SourceCarrierDigest &globname_sha256,
+                                       const SourceCarrierDigest &globhaps_sha256);
+    // A missing section means not supported. Never guess the path identities
+    SourceCarrierMetadata read_source_carrier_metadata(std::istream &, std::uint64_t section_bytes,
+                                                       const SourceCarrierBindings &);
+
 }
 
 // Groups paths into haplotypes (by sample and haplotype number) and picks those that can be used.

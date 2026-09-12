@@ -6735,6 +6735,141 @@ namespace haplobubble
         return result;
     }
 
+    namespace
+    {
+        // Groups and visits paths the same way for single file and split index files
+        template <class PathAt, class StepAt>
+        CompactEvidence finish_native_compact_evidence(CompactEvidence result,
+                                                       const std::vector<NameId> &node_name_ids,
+                                                       const std::vector<std::uint8_t> &generated,
+                                                       std::uint32_t node_count,
+                                                       std::size_t path_count,
+                                                       std::uint64_t source_step_count,
+                                                       const PathAt &path_at, const StepAt &step_at)
+        {
+            struct LogicalPathKey
+            {
+                std::uint32_t sample = spqr_index::invalid_id;
+                std::uint64_t haplotype = spqr_index::invalid_u64;
+
+                bool operator==(const LogicalPathKey &other) const noexcept
+                {
+                    return sample == other.sample && haplotype == other.haplotype;
+                }
+            };
+            struct LogicalPathKeyHash
+            {
+                std::size_t operator()(const LogicalPathKey &key) const noexcept
+                {
+                    std::uint64_t hash = 1469598103934665603ull;
+                    hash ^= static_cast<std::uint64_t>(key.sample);
+                    hash *= 1099511628211ull;
+                    hash ^= key.haplotype + 0x9e3779b97f4a7c15ull;
+                    hash *= 1099511628211ull;
+                    return static_cast<std::size_t>(hash);
+                }
+            };
+            struct LogicalPathGroup
+            {
+                std::vector<std::size_t> records;
+                std::size_t output_step_count = 0u;
+                bool eligible = true;
+            };
+
+            std::unordered_map<LogicalPathKey, std::size_t, LogicalPathKeyHash>
+                logical_groups_by_key;
+            logical_groups_by_key.reserve(path_count);
+            std::vector<LogicalPathGroup> logical_groups;
+            logical_groups.reserve(path_count);
+
+            std::size_t output_step_count = 0u;
+            for (std::size_t path_index = 0u; path_index < path_count; ++path_index)
+            {
+                const std::uint64_t path_ordinal = static_cast<std::uint64_t>(path_index) + 1u;
+                const auto &path = path_at(path_index);
+                validate_haplotype_path_record(path, path_ordinal, source_step_count);
+                const std::size_t begin = static_cast<std::size_t>(path.step_begin);
+                const std::size_t end = static_cast<std::size_t>(path.step_end);
+                const std::size_t record_step_count = end - begin;
+                if (output_step_count > std::numeric_limits<std::size_t>::max() - record_step_count)
+                {
+                    throw std::length_error("too many SPQRI haplotype steps");
+                }
+                output_step_count += record_step_count;
+
+                std::size_t group_id = logical_groups.size();
+                if (path.sample != spqr_index::invalid_id &&
+                    path.haplotype != spqr_index::invalid_u64)
+                {
+                    const LogicalPathKey key{path.sample, path.haplotype};
+                    const auto inserted = logical_groups_by_key.emplace(key, group_id);
+                    if (!inserted.second)
+                    {
+                        group_id = inserted.first->second;
+                    }
+                    else
+                    {
+                        logical_groups.push_back({});
+                    }
+                }
+                else
+                {
+                    logical_groups.push_back({});
+                }
+
+                LogicalPathGroup &group = logical_groups[group_id];
+                group.records.push_back(path_index);
+                if (group.output_step_count >
+                    std::numeric_limits<std::size_t>::max() - record_step_count)
+                {
+                    throw std::length_error("too many SPQRI haplotype steps in a logical path");
+                }
+                group.output_step_count += record_step_count;
+                group.eligible = group.eligible &&
+                                 ((path.flags & spqr_index::haplotype_path_ineligible_flag) == 0u);
+            }
+
+            result.paths.reserve(logical_groups.size());
+            result.steps.reserve(output_step_count);
+            for (const LogicalPathGroup &group : logical_groups)
+            {
+                const std::uint64_t output_begin = static_cast<std::uint64_t>(result.steps.size());
+                for (const std::size_t path_index : group.records)
+                {
+                    const auto &path = path_at(path_index);
+                    const std::uint64_t path_ordinal = static_cast<std::uint64_t>(path_index) + 1u;
+                    const std::size_t begin = static_cast<std::size_t>(path.step_begin);
+                    const std::size_t end = static_cast<std::size_t>(path.step_end);
+                    for (std::size_t step_index = begin; step_index < end; ++step_index)
+                    {
+                        const auto &step = step_at(step_index);
+                        if (step.node >= node_count || step.is_reverse > 1u)
+                        {
+                            std::ostringstream message;
+                            message << "invalid SPQRI haplotype step at record " << path_ordinal
+                                    << " step " << (step_index - begin + 1u);
+                            throw std::runtime_error(message.str());
+                        }
+                        if (generated[step.node] != 0u)
+                        {
+                            std::ostringstream message;
+                            message << "SPQRI haplotype record " << path_ordinal << " step "
+                                    << (step_index - begin + 1u)
+                                    << " references a generated graph node";
+                            throw std::runtime_error(message.str());
+                        }
+                        result.steps.push_back(node_name_ids[step.node]);
+                    }
+                }
+                result.paths.push_back({output_begin,
+                                        static_cast<std::uint64_t>(result.steps.size()),
+                                        group.eligible});
+            }
+            return result;
+        }
+
+    }
+
     CompactEvidence compact_evidence_from_spqri(const spqr_index::IndexedSpqrTree &index)
     {
         const std::string profile = spqr_index::canonical_graph_profile(index.graph_view);
@@ -6808,125 +6943,27 @@ namespace haplobubble
             }
         }
 
-        const std::uint64_t source_step_count =
-            static_cast<std::uint64_t>(index.haplotype_steps.size());
+        return finish_native_compact_evidence(
+            std::move(result), node_name_ids, generated, node_count, index.haplotype_paths.size(),
+            static_cast<std::uint64_t>(index.haplotype_steps.size()),
+            [&](std::size_t i) -> const auto & { return index.haplotype_paths[i]; },
+            [&](std::size_t i) -> const auto & { return index.haplotype_steps[i]; });
+    }
 
-        struct LogicalPathKey
-        {
-            std::uint32_t sample = spqr_index::invalid_id;
-            std::uint64_t haplotype = spqr_index::invalid_u64;
-
-            bool operator==(const LogicalPathKey &other) const noexcept
-            {
-                return sample == other.sample && haplotype == other.haplotype;
-            }
-        };
-        struct LogicalPathKeyHash
-        {
-            std::size_t operator()(const LogicalPathKey &key) const noexcept
-            {
-                std::uint64_t hash = 1469598103934665603ull;
-                hash ^= static_cast<std::uint64_t>(key.sample);
-                hash *= 1099511628211ull;
-                hash ^= key.haplotype + 0x9e3779b97f4a7c15ull;
-                hash *= 1099511628211ull;
-                return static_cast<std::size_t>(hash);
-            }
-        };
-        struct LogicalPathGroup
-        {
-            std::vector<std::size_t> records;
-            std::size_t output_step_count = 0u;
-            bool eligible = true;
-        };
-
-        std::unordered_map<LogicalPathKey, std::size_t, LogicalPathKeyHash> logical_groups_by_key;
-        logical_groups_by_key.reserve(index.haplotype_paths.size());
-        std::vector<LogicalPathGroup> logical_groups;
-        logical_groups.reserve(index.haplotype_paths.size());
-
-        std::size_t output_step_count = 0u;
-        for (std::size_t path_index = 0u; path_index < index.haplotype_paths.size(); ++path_index)
-        {
-            const std::uint64_t path_ordinal = static_cast<std::uint64_t>(path_index) + 1u;
-            const auto &path = index.haplotype_paths[path_index];
-            validate_haplotype_path_record(path, path_ordinal, source_step_count);
-            const std::size_t begin = static_cast<std::size_t>(path.step_begin);
-            const std::size_t end = static_cast<std::size_t>(path.step_end);
-            const std::size_t record_step_count = end - begin;
-            if (output_step_count > std::numeric_limits<std::size_t>::max() - record_step_count)
-            {
-                throw std::length_error("too many SPQRI haplotype steps");
-            }
-            output_step_count += record_step_count;
-
-            std::size_t group_id = logical_groups.size();
-            if (path.sample != spqr_index::invalid_id && path.haplotype != spqr_index::invalid_u64)
-            {
-                const LogicalPathKey key{path.sample, path.haplotype};
-                const auto inserted = logical_groups_by_key.emplace(key, group_id);
-                if (!inserted.second)
-                {
-                    group_id = inserted.first->second;
-                }
-                else
-                {
-                    logical_groups.push_back({});
-                }
-            }
-            else
-            {
-                logical_groups.push_back({});
-            }
-
-            LogicalPathGroup &group = logical_groups[group_id];
-            group.records.push_back(path_index);
-            if (group.output_step_count >
-                std::numeric_limits<std::size_t>::max() - record_step_count)
-            {
-                throw std::length_error("too many SPQRI haplotype steps in a logical path");
-            }
-            group.output_step_count += record_step_count;
-            group.eligible =
-                group.eligible && ((path.flags & spqr_index::haplotype_path_ineligible_flag) == 0u);
-        }
-
-        result.paths.reserve(logical_groups.size());
-        result.steps.reserve(output_step_count);
-        for (const LogicalPathGroup &group : logical_groups)
-        {
-            const std::uint64_t output_begin = static_cast<std::uint64_t>(result.steps.size());
-            for (const std::size_t path_index : group.records)
-            {
-                const auto &path = index.haplotype_paths[path_index];
-                const std::uint64_t path_ordinal = static_cast<std::uint64_t>(path_index) + 1u;
-                const std::size_t begin = static_cast<std::size_t>(path.step_begin);
-                const std::size_t end = static_cast<std::size_t>(path.step_end);
-                for (std::size_t step_index = begin; step_index < end; ++step_index)
-                {
-                    const auto &step = index.haplotype_steps[step_index];
-                    if (step.node >= node_count || step.is_reverse > 1u)
-                    {
-                        std::ostringstream message;
-                        message << "invalid SPQRI haplotype step at record " << path_ordinal
-                                << " step " << (step_index - begin + 1u);
-                        throw std::runtime_error(message.str());
-                    }
-                    if (generated[step.node] != 0u)
-                    {
-                        std::ostringstream message;
-                        message << "SPQRI haplotype record " << path_ordinal << " step "
-                                << (step_index - begin + 1u)
-                                << " references a generated graph node";
-                        throw std::runtime_error(message.str());
-                    }
-                    result.steps.push_back(node_name_ids[step.node]);
-                }
-            }
-            result.paths.push_back(
-                {output_begin, static_cast<std::uint64_t>(result.steps.size()), group.eligible});
-        }
-        return result;
+    CompactEvidence compact_evidence_from_native_records(
+        CompactEvidence names, const std::vector<NameId> &node_name_ids,
+        const std::vector<std::uint8_t> &generated,
+        const std::vector<spqr_index::HaplotypePathRecord> &records,
+        std::uint64_t source_step_count,
+        const std::function<spqr_index::HaplotypeStepRecord(std::size_t)> &step_at)
+    {
+        if (node_name_ids.size() != generated.size() ||
+            node_name_ids.size() > std::numeric_limits<std::uint32_t>::max() || !step_at)
+            throw std::invalid_argument("native evidence record adapter domain");
+        return finish_native_compact_evidence(
+            std::move(names), node_name_ids, generated,
+            static_cast<std::uint32_t>(node_name_ids.size()), records.size(), source_step_count,
+            [&](std::size_t i) -> const auto & { return records[i]; }, step_at);
     }
 
 }

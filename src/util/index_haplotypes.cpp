@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <fstream>
 #include <functional>
 #include <gbwt/gbwt.h>
 #include <gbwt/support.h>
@@ -26,21 +27,25 @@
 #include <openssl/evp.h>
 #include <ostream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "util/index_haplotypes.hpp"
+#include "stats/provenance/provenance.hpp"
+#include "util/safe_files.hpp"
 #include "util/spqr_partition_embedded_gbwt.hpp"
 #include "util/spqr_partition_index.hpp"
-#include "util/safe_files.hpp"
 #include "io/partitioned_input.hpp"
 
 // Writes the global haplotype list of a partitioned index and reads it back.
@@ -668,6 +673,306 @@ namespace spqr_partition_index
         write_parallel_packed_steps(out, graph.haplotype_steps, workers);
         if (!out)
             throw std::runtime_error("cannot write global haplotypes");
+    }
+
+    namespace
+    {
+        constexpr std::array<char, 8> carrier_magic = {'B', 'F', 'C', 'A', 'R', 'R', '0', '1'};
+        constexpr std::uint64_t carrier_header_bytes = 160;
+        [[noreturn]] void carrier_fail(const char *what)
+        {
+            throw std::runtime_error(std::string("source carrier metadata: ") + what);
+        }
+        bool nonzero_digest(const SourceCarrierDigest &value)
+        {
+            return std::any_of(value.begin(), value.end(), [](auto b) { return b != 0; });
+        }
+        SourceCarrierDigest digest_bytes(const std::string &hex)
+        {
+            if (hex.size() != 64)
+                carrier_fail("invalid SHA-256 length");
+            SourceCarrierDigest result{};
+            const auto nibble = [](char c) -> unsigned
+            {
+                if (c >= '0' && c <= '9')
+                    return unsigned(c - '0');
+                if (c >= 'a' && c <= 'f')
+                    return unsigned(c - 'a' + 10);
+                carrier_fail("invalid SHA-256 encoding");
+            };
+            for (std::size_t i = 0; i != result.size(); ++i)
+                result[i] =
+                    static_cast<std::uint8_t>((nibble(hex[2 * i]) << 4) | nibble(hex[2 * i + 1]));
+            return result;
+        }
+        bool carrier_less(const SourceCarrierIdentity &a, const SourceCarrierIdentity &b)
+        {
+            return std::tie(a.sample, a.haplotype) < std::tie(b.sample, b.haplotype);
+        }
+        bool carrier_equal(const SourceCarrierIdentity &a, const SourceCarrierIdentity &b)
+        {
+            return a.sample == b.sample && a.haplotype == b.haplotype;
+        }
+        void validate_carrier_identity(const SourceCarrierIdentity &carrier)
+        {
+            if (carrier.sample.empty() || carrier.sample == "." || carrier.sample == "*" ||
+                carrier.sample.find_first_of("\t\r\n") != std::string::npos ||
+                carrier.sample.find('\0') != std::string::npos || carrier.haplotype.empty())
+                carrier_fail("invalid biological carrier");
+            std::uint64_t parsed = 0;
+            const auto &hap = carrier.haplotype;
+            const auto result = std::from_chars(hap.data(), hap.data() + hap.size(), parsed);
+            if (result.ec != std::errc{} || result.ptr != hap.data() + hap.size() ||
+                std::to_string(parsed) != hap)
+                carrier_fail("haplotype is not canonical decimal uint64");
+        }
+        void validate_carrier_metadata(const SourceCarrierMetadata &metadata)
+        {
+            const auto &binding = metadata.bindings();
+            const auto &carriers = metadata.carriers();
+            const auto &records = metadata.record_carrier_ids();
+            if (!nonzero_digest(binding.source_sha256) || !binding.graph_nodes ||
+                !binding.physical_records || !binding.source_steps ||
+                binding.physical_records != records.size() || carriers.empty() ||
+                carriers.size() > records.size() || metadata.excluded_records() > records.size() ||
+                binding.excluded_records != metadata.excluded_records())
+                carrier_fail("incomplete biological capability");
+            std::vector<std::uint8_t> seen(carriers.size(), 0);
+            for (std::size_t i = 0; i != carriers.size(); ++i)
+            {
+                validate_carrier_identity(carriers[i]);
+                if (i && !carrier_less(carriers[i - 1], carriers[i]))
+                    carrier_fail("carrier table is not sorted unique");
+            }
+            for (auto id : records)
+            {
+                if (id >= carriers.size())
+                    carrier_fail("physical carrier ID out of range");
+                seen[static_cast<std::size_t>(id)] = 1;
+            }
+            if (std::find(seen.begin(), seen.end(), std::uint8_t{0}) != seen.end())
+                carrier_fail("carrier table contains an unreferenced carrier");
+        }
+
+        // Hash the source bytes while the reader parses, so the file is read only once
+        class CarrierHashInput final : public std::streambuf
+        {
+          public:
+            explicit CarrierHashInput(std::istream &input) : input_(input) {}
+            SourceCarrierDigest finish()
+            {
+                if (!eof_)
+                    carrier_fail("strict source parser did not consume the complete source");
+                return digest_bytes(hash_.finish_hex());
+            }
+
+          protected:
+            int_type underflow() override
+            {
+                if (gptr() && gptr() != egptr())
+                    return traits_type::to_int_type(*gptr());
+                if (eof_)
+                    return traits_type::eof();
+                input_.read(buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+                const auto count = input_.gcount();
+                if (input_.bad() || (input_.fail() && !input_.eof()))
+                    carrier_fail("source read failed");
+                if (count == 0)
+                {
+                    eof_ = true;
+                    return traits_type::eof();
+                }
+                hash_.update(std::string_view(buffer_.data(), static_cast<std::size_t>(count)));
+                setg(buffer_.data(), buffer_.data(), buffer_.data() + count);
+                return traits_type::to_int_type(*gptr());
+            }
+
+          private:
+            std::istream &input_;
+            bfcore::Sha256 hash_;
+            std::array<char, 65536> buffer_{};
+            bool eof_ = false;
+        };
+        bool same_carrier_source_file(const struct stat &a, const struct stat &b)
+        {
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+                   a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+                   a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+        }
+    }
+
+    SourceCarrierMetadata prepare_source_carrier_metadata(const std::filesystem::path &source,
+                                                          const gfa_wide::Graph &graph)
+    {
+        namespace reference = bubblefinder::stats::provenance::source;
+        struct stat before
+        {
+        }, after{};
+        if (::stat(source.c_str(), &before) != 0 || !S_ISREG(before.st_mode))
+            carrier_fail("source must be a regular file");
+        std::ifstream file(source, std::ios::binary);
+        if (!file)
+            carrier_fail("cannot open strict source");
+        CarrierHashInput buffer(file);
+        std::istream input(&buffer);
+        // Behave like the reference parser and pass on I/O errors
+        input.exceptions(std::ios::badbit);
+        const auto strict = reference::parse_gfa_paths(input, source.string());
+        SourceCarrierMetadata result;
+        result.bindings_.source_sha256 = buffer.finish();
+        if (::stat(source.c_str(), &after) != 0 || !same_carrier_source_file(before, after))
+            carrier_fail("source changed during strict preparation");
+        if (strict.empty() || strict.size() != graph.haplotype_paths.size() ||
+            graph.haplotype_steps.nodes.size() != graph.haplotype_steps.reverse.size())
+            carrier_fail("strict/wide physical path coverage differs");
+        result.bindings_.graph_nodes = graph.node_count();
+        result.bindings_.physical_records = strict.size();
+        result.bindings_.source_steps = graph.haplotype_steps.size();
+        result.carriers_.reserve(strict.size());
+        std::uint64_t expected_step = 0;
+        for (std::size_t i = 0; i != strict.size(); ++i)
+        {
+            const auto &path = strict[i];
+            const auto &wide = graph.haplotype_paths[i];
+            if (path.source_record_ordinal != i + 1u || wide.input_ordinal != i ||
+                path.record_type != wide.kind || path.eligible != wide.eligible ||
+                wide.step_begin != expected_step || wide.step_begin >= wide.step_end ||
+                wide.step_end > graph.haplotype_steps.size() ||
+                wide.step_end - wide.step_begin != path.endpoints.size())
+                carrier_fail("strict/wide physical ordinal, eligibility or step span differs");
+            if (wide.kind == 'P')
+            {
+                if (path.name != wide.name)
+                    carrier_fail("P physical name differs");
+            }
+            else if (wide.kind == 'W')
+            {
+                if (path.sample != wide.sample ||
+                    path.haplotype != std::to_string(wide.haplotype) || path.contig != wide.locus)
+                    carrier_fail("W structured identity differs");
+            }
+            else
+                carrier_fail("unknown physical record kind");
+            for (std::size_t j = 0; j != path.endpoints.size(); ++j)
+            {
+                const auto step = static_cast<std::size_t>(wide.step_begin) + j;
+                const auto node = graph.haplotype_steps.nodes[step];
+                if (node >= graph.node_count() || graph.haplotype_steps.reverse[step] > 1 ||
+                    path.endpoints[j].name != graph.node_name_string(node) ||
+                    path.endpoints[j].reverse != (graph.haplotype_steps.reverse[step] != 0))
+                    carrier_fail("strict/wide path endpoint or orientation differs");
+            }
+            expected_step = wide.step_end;
+            if (!path.eligible)
+                ++result.excluded_;
+            result.carriers_.push_back({path.sample, path.haplotype});
+        }
+        if (expected_step != graph.haplotype_steps.size())
+            carrier_fail("physical paths leave uncovered source steps");
+        std::sort(result.carriers_.begin(), result.carriers_.end(), carrier_less);
+        result.carriers_.erase(
+            std::unique(result.carriers_.begin(), result.carriers_.end(), carrier_equal),
+            result.carriers_.end());
+        result.records_.reserve(strict.size());
+        for (const auto &path : strict)
+        {
+            const SourceCarrierIdentity key{path.sample, path.haplotype};
+            const auto found = std::lower_bound(result.carriers_.begin(), result.carriers_.end(),
+                                                key, carrier_less);
+            if (found == result.carriers_.end() || !carrier_equal(*found, key))
+                carrier_fail("carrier disappeared during canonicalization");
+            result.records_.push_back(static_cast<std::uint64_t>(found - result.carriers_.begin()));
+        }
+        result.bindings_.excluded_records = result.excluded_;
+        validate_carrier_metadata(result);
+        return result;
+    }
+
+    void write_source_carrier_metadata(std::ostream &out, const SourceCarrierMetadata &metadata,
+                                       const SourceCarrierDigest &globname,
+                                       const SourceCarrierDigest &globhaps)
+    {
+        validate_carrier_metadata(metadata);
+        if (!nonzero_digest(globname) || !nonzero_digest(globhaps))
+            carrier_fail("exact GLOBNAME/GLOBHAPS payload bindings required");
+        write_bytes(out, carrier_magic.data(), carrier_magic.size());
+        write_number<std::uint32_t>(out, 1); // format version
+        write_number<std::uint32_t>(out, 0); // reserved flags
+        const auto &binding = metadata.bindings_;
+        write_number<std::uint64_t>(out, binding.graph_nodes);
+        write_number<std::uint64_t>(out, binding.physical_records);
+        write_number<std::uint64_t>(out, binding.source_steps);
+        write_number<std::uint64_t>(out, metadata.carriers_.size());
+        write_number<std::uint64_t>(out, metadata.excluded_);
+        for (const auto *digest : {&binding.source_sha256, &globname, &globhaps})
+            write_bytes(out, reinterpret_cast<const char *>(digest->data()), digest->size());
+        write_number<std::uint32_t>(out,
+                                    1); // rule 1, group path pieces by source haplotype and OR them
+        write_number<std::uint32_t>(out, 0);
+        for (const auto &carrier : metadata.carriers_)
+        {
+            write_string(out, carrier.sample);
+            write_string(out, carrier.haplotype);
+        }
+        for (auto id : metadata.records_)
+            write_number<std::uint64_t>(out, id);
+        if (!out)
+            carrier_fail("CARRMETA write failed");
+    }
+
+    SourceCarrierMetadata read_source_carrier_metadata(std::istream &in, std::uint64_t bytes,
+                                                       const SourceCarrierBindings &expected)
+    {
+        if (bytes < carrier_header_bytes)
+            carrier_fail("missing/truncated CARRMETA evidence");
+        if (!nonzero_digest(expected.source_sha256) || !nonzero_digest(expected.globname_sha256) ||
+            !nonzero_digest(expected.globhaps_sha256))
+            carrier_fail("external source/section binding required");
+        std::array<char, 8> magic_read{};
+        read_bytes(in, magic_read.data(), magic_read.size());
+        if (magic_read != carrier_magic || read_number<std::uint32_t>(in) != 1 ||
+            read_number<std::uint32_t>(in) != 0)
+            carrier_fail("unsupported CARRMETA header");
+        SourceCarrierMetadata result;
+        auto &binding = result.bindings_;
+        binding.graph_nodes = read_number<std::uint64_t>(in);
+        binding.physical_records = read_number<std::uint64_t>(in);
+        binding.source_steps = read_number<std::uint64_t>(in);
+        const auto carrier_count = read_number<std::uint64_t>(in);
+        result.excluded_ = read_number<std::uint64_t>(in);
+        binding.excluded_records = result.excluded_;
+        for (auto *digest :
+             {&binding.source_sha256, &binding.globname_sha256, &binding.globhaps_sha256})
+            read_bytes(in, reinterpret_cast<char *>(digest->data()), digest->size());
+        if (read_number<std::uint32_t>(in) != 1 || read_number<std::uint32_t>(in) != 0)
+            carrier_fail("unsupported carrier semantics");
+        if (binding.source_sha256 != expected.source_sha256 ||
+            binding.globname_sha256 != expected.globname_sha256 ||
+            binding.globhaps_sha256 != expected.globhaps_sha256 ||
+            binding.graph_nodes != expected.graph_nodes ||
+            binding.physical_records != expected.physical_records ||
+            binding.source_steps != expected.source_steps ||
+            binding.excluded_records != expected.excluded_records)
+            carrier_fail("source/GLOBNAME/GLOBHAPS binding mismatch");
+        std::uint64_t remaining = bytes - carrier_header_bytes;
+        if (binding.physical_records > remaining / 8 || carrier_count > binding.physical_records)
+            carrier_fail("invalid carrier column sizes");
+        const auto record_bytes = binding.physical_records * 8;
+        std::uint64_t table_bytes = remaining - record_bytes;
+        if (carrier_count >
+            table_bytes / 18) // each entry has two non empty strings with length prefixes
+            carrier_fail("truncated carrier dictionary");
+        result.carriers_.reserve(as_size(carrier_count));
+        for (std::uint64_t i = 0; i != carrier_count; ++i)
+            result.carriers_.push_back(
+                {read_string(in, table_bytes), read_string(in, table_bytes)});
+        if (table_bytes != 0)
+            carrier_fail("carrier table has trailing bytes");
+        result.records_.resize(as_size(binding.physical_records));
+        for (auto &id : result.records_)
+            id = read_number<std::uint64_t>(in);
+        validate_carrier_metadata(result);
+        return result;
     }
 
 }
@@ -3025,6 +3330,7 @@ namespace gbz_presence_profiles
                 result.data_ = static_cast<std::uint64_t *>(mapping);
                 result.bytes_ = bytes;
                 statistics.admitted_disk_bytes = bytes;
+                result.temporary_owner_ = bfcore::temporary_space::track(bytes);
                 return result;
             }
 
@@ -3039,6 +3345,7 @@ namespace gbz_presence_profiles
                     ::munmap(mapping_, static_cast<std::size_t>(bytes_));
                 }
                 mapping_ = MAP_FAILED;
+                temporary_owner_.reset();
                 data_ = nullptr;
                 bytes_ = 0;
                 std::vector<std::uint64_t>().swap(memory_);
@@ -3047,6 +3354,7 @@ namespace gbz_presence_profiles
             void move_from(PlaneStorage &&other) noexcept
             {
                 memory_ = std::move(other.memory_);
+                temporary_owner_ = std::move(other.temporary_owner_);
                 mapping_ = other.mapping_;
                 bytes_ = other.bytes_;
                 if (mapping_ != MAP_FAILED)
@@ -3064,6 +3372,7 @@ namespace gbz_presence_profiles
 
             std::vector<std::uint64_t> memory_;
             void *mapping_ = MAP_FAILED;
+            bfcore::temporary_space::Owner temporary_owner_;
             std::uint64_t *data_ = nullptr;
             std::uint64_t bytes_ = 0;
         };
