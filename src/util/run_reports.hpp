@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <limits>
 #include <map>
 #include <memory>
@@ -74,6 +75,9 @@ namespace bfcore::spqr_live
         Writer &operator=(const Writer &) = delete;
 
         void set_phase(const std::string &phase);
+        bool records_work_intervals() const noexcept;
+        // Called by any worker when it starts or stops reducing. Overlapping times are merged, not summed
+        void reduction_activity(bool entering);
         // Sets the phase for the heartbeat thread without doing I/O here
         void set_phase_deferred(const std::string &phase);
         // Optional work counters kept in memory. The periodic progress writer saves them
@@ -315,6 +319,11 @@ namespace gfa_wide
 
 namespace bfcore::metrics_topology
 {
+
+    // Write only the unitigs, with no SPQR, haplotype or bubble work
+    // One edge unitigs are included. Keep rows with unitig_edges > 1 to see real merges
+    void write_unitigs(const gfa_wide::Graph &graph, std::ostream &out, bool include_paths = false);
+    void write_unitigs(const BiGraph &graph, std::ostream &out, bool include_paths = false);
 
     // One GBZ path. Each handle is node * 2 + reverse
     // Paths are sent after the U and E records, so the GBZ index and work buffers never use memory together

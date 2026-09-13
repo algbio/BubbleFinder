@@ -21,6 +21,7 @@
 #include <mutex>
 #include <numeric>
 #include <openssl/evp.h>
+#include <ostream>
 #include <queue>
 #include <regex>
 #include <sstream>
@@ -3709,8 +3710,9 @@ namespace bfcore::metrics_topology
 
         // Unitigs use oriented handles, and parallel links count once for the degree
         template <class View>
-        void observe_oriented_unitigs(const View &graph,
-                                      const StreamedHaplotypeProducer *streamed_paths)
+        void
+        observe_oriented_unitigs(const View &graph, const StreamedHaplotypeProducer *streamed_paths,
+                                 std::ostream *unitig_output = nullptr, bool include_paths = false)
         {
             struct ArcKey
             {
@@ -4204,6 +4206,13 @@ namespace bfcore::metrics_topology
             bfcore::Sha256 unitig_digest;
             unitig_digest.update("bubblefinder-metrics-oriented-unitigs/1\n");
             std::uint64_t unique_transitions = 0;
+            if (unitig_output)
+            {
+                *unitig_output << "unitig_id\tunitig_sha256\tcyclic\tunitig_nodes\tunitig_edges";
+                if (include_paths)
+                    *unitig_output << "\tordered_nodes_json";
+                *unitig_output << '\n';
+            }
             for (std::uint64_t unitig_id = 0; unitig_id < unitigs.size(); ++unitig_id)
             {
                 const Unitig &unitig =
@@ -4274,7 +4283,48 @@ namespace bfcore::metrics_topology
                 }
                 number_field(record, transitions);
                 unitig_digest.update_framed(record);
-                native_metrics::append_source_record(record);
+                if (unitig_output)
+                {
+                    *unitig_output << unitig_id << '\t'
+                                   << std::string_view(identity_hex.data(), identity_hex.size())
+                                   << '\t' << (unitig.cyclic ? 1 : 0) << '\t' << occurrences << '\t'
+                                   << transitions;
+                    if (include_paths)
+                    {
+                        *unitig_output << "\t[";
+                        bool first = true;
+                        for (auto iter = handles_begin; iter != handles_end; ++iter)
+                        {
+                            if (!first)
+                                *unitig_output << ',';
+                            first = false;
+                            const auto name = graph.node_name_ref(*iter >> 1u);
+                            *unitig_output << "{\"name\":\"";
+                            const std::string number =
+                                name.numeric ? std::to_string(name.number) : std::string{};
+                            const std::string_view text =
+                                name.numeric ? std::string_view(number) : name.text;
+                            static constexpr char hex[] = "0123456789abcdef";
+                            for (unsigned char c : text)
+                            {
+                                if (c == '"' || c == '\\')
+                                    *unitig_output << '\\' << char(c);
+                                else if (c < 32)
+                                    *unitig_output << "\\u00" << hex[c >> 4] << hex[c & 15];
+                                else
+                                    *unitig_output << char(c);
+                            }
+                            *unitig_output << "\",\"reverse\":" << ((*iter & 1u) ? "true" : "false")
+                                           << '}';
+                        }
+                        *unitig_output << ']';
+                    }
+                    *unitig_output << '\n';
+                }
+                else
+                {
+                    native_metrics::append_source_record(record);
+                }
                 ++summary.source_record_count;
             }
             summary.unitig_multiset_sha256 = unitig_digest.finish_hex();
@@ -4294,6 +4344,13 @@ namespace bfcore::metrics_topology
             {
                 throw std::runtime_error(
                     "compression-statistics oriented unitigs do not cover every source node");
+            }
+
+            if (unitig_output)
+            {
+                if (!*unitig_output)
+                    throw std::runtime_error("unitig table output failed");
+                return; // only the unitig table in this mode, no haplotype path walk
             }
 
             // Unitig records are written, so free their memory before opening the GBZ paths
@@ -4607,6 +4664,14 @@ namespace bfcore::metrics_topology
     void record(const BiGraph &graph)
     {
         observe_oriented_unitigs(BiView(graph), nullptr);
+    }
+    void write_unitigs(const gfa_wide::Graph &graph, std::ostream &out, bool include_paths)
+    {
+        observe_oriented_unitigs(WideView(graph), nullptr, &out, include_paths);
+    }
+    void write_unitigs(const BiGraph &graph, std::ostream &out, bool include_paths)
+    {
+        observe_oriented_unitigs(BiView(graph), nullptr, &out, include_paths);
     }
     void record(const gfa_wide::Graph &graph)
     {
