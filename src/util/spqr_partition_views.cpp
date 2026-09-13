@@ -2257,6 +2257,8 @@ namespace spqr_partition_index::spqr_view
 
         constexpr std::uint64_t kAlignment = 8;
         constexpr std::size_t kIoChunk = 1u << 20;
+        // Caps memory when there are millions of tiny blocks. Most sections are written once, at finish()
+        constexpr std::size_t kCatalogueBatchRecords = 4096;
 
         bool is_little_endian() noexcept
         {
@@ -2373,78 +2375,147 @@ namespace spqr_partition_index::spqr_view
                     count(values.size(), "column count"), sizeof(T)};
         }
 
+        template <class T>
+        Column external_column(SpqrBlockArray array, const std::vector<T> &values, bool external)
+        {
+            return external ? Column{array, nullptr, 0u, sizeof(T)} : column(array, values);
+        }
+
         using BlockColumns = std::array<Column, spqr_block_array_count>;
+
+        bool pack_static_edges(const SpqrTreeBlockData &tree) noexcept
+        {
+            // Pack edges only when ids fit in 31 bits (plus a tag bit). Other blocks keep the larger form
+            return !tree.prefer_wide_static_edges && !tree.skeleton_edges.empty() &&
+                   tree.node_types.size() <= 0x80000000ull &&
+                   tree.input_edge_count <= 0x80000000ull;
+        }
+
+        Column static_edge_column(const SpqrTreeBlockData &tree)
+        {
+            auto value = column(SpqrBlockArray::skeleton_edges, tree.skeleton_edges);
+            if (pack_static_edges(tree))
+                value.stride = sizeof(PackedSpqrSkeletonEdgeRecord);
+            return value;
+        }
+
+        void write_column(std::ostream &out, const Column &column)
+        {
+            if (column.array != SpqrBlockArray::skeleton_edges ||
+                column.stride != sizeof(PackedSpqrSkeletonEdgeRecord))
+            {
+                write_bytes(out, column.data,
+                            multiply(column.values, column.stride, "column bytes"));
+                return;
+            }
+            const auto *edges = static_cast<const SpqrSkeletonEdgeRecord *>(column.data);
+            std::array<PackedSpqrSkeletonEdgeRecord, 3276u> buffer;
+            for (std::uint64_t begin = 0u; begin != column.values;)
+            {
+                const auto count = std::min<std::uint64_t>(buffer.size(), column.values - begin);
+                for (std::uint64_t i = 0u; i != count; ++i)
+                {
+                    const auto &e = edges[begin + i];
+                    const bool is_virtual = e.real_edge == invalid_id;
+                    const auto payload = is_virtual ? e.twin_tree_node : e.real_edge;
+                    if (payload >= 0x80000000u || (!is_virtual && e.twin_tree_node != invalid_id))
+                        fail("static edge packed domain");
+                    buffer[i] = {e.source, e.target, payload | (is_virtual ? 0x80000000u : 0u),
+                                 e.virtual_id, e.twin_edge_index};
+                }
+                write_bytes(out, buffer.data(), count * sizeof(buffer[0]));
+                begin += count;
+            }
+        }
 
         BlockColumns columns(const SpqrTreeBlockData &data)
         {
-            return {{column(SpqrBlockArray::node_types, data.node_types),
-                     column(SpqrBlockArray::node_parents, data.node_parents),
-                     column(SpqrBlockArray::skeleton_node_counts, data.skeleton_node_counts),
-                     column(SpqrBlockArray::child_offsets, data.child_offsets),
-                     column(SpqrBlockArray::children, data.children),
-                     column(SpqrBlockArray::skeleton_offsets, data.skeleton_offsets),
-                     column(SpqrBlockArray::skeleton_edges, data.skeleton_edges),
-                     column(SpqrBlockArray::mapping_offsets, data.mapping_offsets),
-                     column(SpqrBlockArray::mappings, data.mappings),
-                     column(SpqrBlockArray::skeleton_csr_ranges, data.skeleton_csr_ranges),
-                     column(SpqrBlockArray::skeleton_csr_offsets, data.skeleton_csr_offsets),
-                     column(SpqrBlockArray::skeleton_csr_incidences, data.skeleton_csr_incidences),
-                     column(SpqrBlockArray::edge_to_tree_node, data.edge_to_tree_node),
-                     column(SpqrBlockArray::sp_reduction_nodes, data.sp_reduction_nodes),
-                     column(SpqrBlockArray::sp_reduction_children, data.sp_reduction_children),
-                     column(SpqrBlockArray::sp_reduction_core_edges, data.sp_reduction_core_edges),
-                     column(SpqrBlockArray::sp_reduction_core_nodes, data.sp_reduction_core_nodes),
-                     column(SpqrBlockArray::sp_reduction_input_endpoints,
-                            data.sp_reduction_input_endpoints),
-                     column(SpqrBlockArray::sp_reduction_input_edge_ids,
-                            data.sp_reduction_input_edge_ids),
-                     column(SpqrBlockArray::sp_reduction_core_node_inv,
-                            data.sp_reduction_core_node_inv),
-                     column(SpqrBlockArray::sp_reduction_stats, data.sp_reduction_stats),
-                     column(SpqrBlockArray::sp_reduction_core_tree_header,
-                            data.sp_reduction_core_tree_header),
-                     column(SpqrBlockArray::sp_reduction_core_tree_node_types,
-                            data.sp_reduction_core_tree_node_types),
-                     column(SpqrBlockArray::sp_reduction_core_tree_node_parents,
-                            data.sp_reduction_core_tree_node_parents),
-                     column(SpqrBlockArray::sp_reduction_core_tree_child_offsets,
-                            data.sp_reduction_core_tree_child_offsets),
-                     column(SpqrBlockArray::sp_reduction_core_tree_children,
-                            data.sp_reduction_core_tree_children),
-                     column(SpqrBlockArray::sp_reduction_core_tree_skeleton_offsets,
-                            data.sp_reduction_core_tree_skeleton_offsets),
-                     column(SpqrBlockArray::sp_reduction_core_tree_skeleton_edges,
-                            data.sp_reduction_core_tree_skeleton_edges),
-                     column(SpqrBlockArray::sp_reduction_core_tree_mapping_offsets,
-                            data.sp_reduction_core_tree_mapping_offsets),
-                     column(SpqrBlockArray::sp_reduction_core_tree_mappings,
-                            data.sp_reduction_core_tree_mappings),
-                     column(SpqrBlockArray::sp_reduction_core_tree_skeleton_node_counts,
-                            data.sp_reduction_core_tree_skeleton_node_counts)}};
+            return {
+                {column(SpqrBlockArray::node_types, data.node_types),
+                 column(SpqrBlockArray::node_parents, data.node_parents),
+                 column(SpqrBlockArray::skeleton_node_counts, data.skeleton_node_counts),
+                 column(SpqrBlockArray::child_offsets, data.child_offsets),
+                 column(SpqrBlockArray::children, data.children),
+                 column(SpqrBlockArray::skeleton_offsets, data.skeleton_offsets),
+                 static_edge_column(data),
+                 column(SpqrBlockArray::mapping_offsets, data.mapping_offsets),
+                 column(SpqrBlockArray::mappings, data.mappings),
+                 column(SpqrBlockArray::skeleton_csr_ranges, data.skeleton_csr_ranges),
+                 column(SpqrBlockArray::skeleton_csr_offsets, data.skeleton_csr_offsets),
+                 column(SpqrBlockArray::skeleton_csr_incidences, data.skeleton_csr_incidences),
+                 column(SpqrBlockArray::edge_to_tree_node, data.edge_to_tree_node),
+                 data.packed_sp_reduction_u31
+                     ? (data.packed_sp_reduction_node_kind_bit
+                            ? column(SpqrBlockArray::sp_reduction_nodes,
+                                     data.packed_sp_reduction_nodes16)
+                            : column(SpqrBlockArray::sp_reduction_nodes,
+                                     data.packed_sp_reduction_nodes))
+                     : column(SpqrBlockArray::sp_reduction_nodes, data.sp_reduction_nodes),
+                 data.packed_sp_reduction_u31
+                     ? column(SpqrBlockArray::sp_reduction_children,
+                              data.packed_sp_reduction_children)
+                     : column(SpqrBlockArray::sp_reduction_children, data.sp_reduction_children),
+                 data.packed_sp_reduction_u31 ? column(SpqrBlockArray::sp_reduction_core_edges,
+                                                       data.packed_sp_reduction_core_edges)
+                                              : column(SpqrBlockArray::sp_reduction_core_edges,
+                                                       data.sp_reduction_core_edges),
+                 column(SpqrBlockArray::sp_reduction_core_nodes, data.sp_reduction_core_nodes),
+                 external_column(SpqrBlockArray::sp_reduction_input_endpoints,
+                                 data.sp_reduction_input_endpoints, data.external_input_endpoints),
+                 external_column(SpqrBlockArray::sp_reduction_input_edge_ids,
+                                 data.sp_reduction_input_edge_ids, data.external_input_edge_ids),
+                 column(SpqrBlockArray::sp_reduction_core_node_inv,
+                        data.sp_reduction_core_node_inv),
+                 column(SpqrBlockArray::sp_reduction_stats, data.sp_reduction_stats),
+                 column(SpqrBlockArray::sp_reduction_core_tree_header,
+                        data.sp_reduction_core_tree_header),
+                 column(SpqrBlockArray::sp_reduction_core_tree_node_types,
+                        data.sp_reduction_core_tree_node_types),
+                 column(SpqrBlockArray::sp_reduction_core_tree_node_parents,
+                        data.sp_reduction_core_tree_node_parents),
+                 column(SpqrBlockArray::sp_reduction_core_tree_child_offsets,
+                        data.sp_reduction_core_tree_child_offsets),
+                 column(SpqrBlockArray::sp_reduction_core_tree_children,
+                        data.sp_reduction_core_tree_children),
+                 column(SpqrBlockArray::sp_reduction_core_tree_skeleton_offsets,
+                        data.sp_reduction_core_tree_skeleton_offsets),
+                 data.packed_core_spqr_edges_u31
+                     ? (data.packed_core_spqr_edges_u22_26
+                            ? column(SpqrBlockArray::sp_reduction_core_tree_skeleton_edges,
+                                     data.packed16_sp_reduction_core_tree_skeleton_edges)
+                            : column(SpqrBlockArray::sp_reduction_core_tree_skeleton_edges,
+                                     data.packed_sp_reduction_core_tree_skeleton_edges))
+                     : column(SpqrBlockArray::sp_reduction_core_tree_skeleton_edges,
+                              data.sp_reduction_core_tree_skeleton_edges),
+                 column(SpqrBlockArray::sp_reduction_core_tree_mapping_offsets,
+                        data.sp_reduction_core_tree_mapping_offsets),
+                 column(SpqrBlockArray::sp_reduction_core_tree_mappings,
+                        data.sp_reduction_core_tree_mappings),
+                 column(SpqrBlockArray::sp_reduction_core_tree_skeleton_node_counts,
+                        data.sp_reduction_core_tree_skeleton_node_counts),
+                 column(SpqrBlockArray::traversal_preorder, data.traversal_preorder),
+                 column(SpqrBlockArray::traversal_postorder, data.traversal_postorder),
+                 column(SpqrBlockArray::parent_edge, data.transient_parent_edge),
+                 column(SpqrBlockArray::parent_twin_edge, data.transient_parent_twin_edge),
+                 column(SpqrBlockArray::s_membership_offsets, data.s_membership_offsets),
+                 column(SpqrBlockArray::s_membership_nodes, data.s_membership_nodes),
+                 column(SpqrBlockArray::microtree_slots, data.microtree_slots),
+                 column(SpqrBlockArray::microtree_roots, data.microtree_roots),
+                 column(SpqrBlockArray::microtree_preorder, data.microtree_preorder),
+                 column(SpqrBlockArray::microtree_postorder, data.microtree_postorder)}};
         }
 
         bool has_sp_reduction_snapshot(const SpqrTreeBlockData &tree)
         {
-            return !tree.sp_reduction_nodes.empty() || !tree.sp_reduction_children.empty() ||
-                   !tree.sp_reduction_core_edges.empty() || !tree.sp_reduction_core_nodes.empty() ||
-                   !tree.sp_reduction_input_endpoints.empty() ||
-                   !tree.sp_reduction_input_edge_ids.empty() ||
-                   !tree.sp_reduction_core_node_inv.empty() || !tree.sp_reduction_stats.empty() ||
-                   !tree.sp_reduction_core_tree_header.empty() ||
-                   !tree.sp_reduction_core_tree_node_types.empty() ||
-                   !tree.sp_reduction_core_tree_node_parents.empty() ||
-                   !tree.sp_reduction_core_tree_child_offsets.empty() ||
-                   !tree.sp_reduction_core_tree_children.empty() ||
-                   !tree.sp_reduction_core_tree_skeleton_offsets.empty() ||
-                   !tree.sp_reduction_core_tree_skeleton_edges.empty() ||
-                   !tree.sp_reduction_core_tree_mapping_offsets.empty() ||
-                   !tree.sp_reduction_core_tree_mappings.empty() ||
-                   !tree.sp_reduction_core_tree_skeleton_node_counts.empty();
+            return !tree.sp_reduction_stats.empty();
         }
 
         bool is_empty_tree(const SpqrTreeBlockData &tree)
         {
             return tree.root == invalid_id && tree.input_edge_count == 0 &&
+                   !tree.external_input_endpoints && !tree.external_input_edge_ids &&
+                   !tree.packed_sp_reduction_u31 && !tree.packed_core_spqr_edges_u31 &&
+                   !tree.packed_sp_reduction_node_kind_bit && !tree.packed_core_spqr_edges_u22_26 &&
                    tree.node_types.empty() && tree.node_parents.empty() &&
                    tree.skeleton_node_counts.empty() && tree.child_offsets.empty() &&
                    tree.children.empty() && tree.skeleton_offsets.empty() &&
@@ -2486,14 +2557,14 @@ namespace spqr_partition_index::spqr_view
             }
             validate_prefix(tree.skeleton_csr_ranges, csr_offsets, "skeleton csr ranges");
 
-            if (csr_offsets == 0)
+            if (csr_offsets == 0 && (!tree.implicit_sp_csr || csr_incidences != 0u))
                 fail("skeleton csr offsets");
-            if (tree.skeleton_csr_offsets.front() != 0 ||
-                tree.skeleton_csr_offsets.back() != csr_incidences)
+            if (csr_offsets != 0u && (tree.skeleton_csr_offsets.front() != 0 ||
+                                      tree.skeleton_csr_offsets.back() != csr_incidences))
             {
                 fail("skeleton csr offsets");
             }
-            for (std::size_t i = 1; i != tree.skeleton_csr_offsets.size(); ++i)
+            for (std::size_t i = 1; i < tree.skeleton_csr_offsets.size(); ++i)
             {
                 if (tree.skeleton_csr_offsets[i - 1u] > tree.skeleton_csr_offsets[i] ||
                     tree.skeleton_csr_offsets[i] > csr_incidences)
@@ -2510,6 +2581,26 @@ namespace spqr_partition_index::spqr_view
                     tree.skeleton_csr_ranges[static_cast<std::size_t>(local_node + 1u)];
                 const std::uint64_t skeleton_node_count =
                     tree.skeleton_node_counts[static_cast<std::size_t>(local_node)];
+                if (tree.implicit_sp_csr && tree.node_types.at(local_node) <= 1u)
+                {
+                    if (range_begin != range_end)
+                        fail("implicit SP has explicit CSR");
+                    const auto begin = tree.skeleton_offsets.at(local_node);
+                    const auto end = tree.skeleton_offsets.at(local_node + 1u);
+                    const bool cycle = tree.node_types.at(local_node) == 0u;
+                    if (cycle ? skeleton_node_count < 2u || end - begin != skeleton_node_count
+                              : skeleton_node_count != 2u || begin == end)
+                        fail("implicit SP shape");
+                    for (auto i = begin; i < end; ++i)
+                    {
+                        const auto &e = tree.skeleton_edges.at(i);
+                        const auto a = cycle ? i - begin : 0u;
+                        const auto b = cycle ? (a + 1u) % skeleton_node_count : 1u;
+                        if (!((e.source == a && e.target == b) || (e.source == b && e.target == a)))
+                            fail("implicit SP endpoints");
+                    }
+                    continue;
+                }
                 if (range_end - range_begin !=
                     add(skeleton_node_count, 1, "skeleton csr node range"))
                 {
@@ -2564,13 +2655,52 @@ namespace spqr_partition_index::spqr_view
         void validate_sp_reduction_snapshot(const SpqrTreeBlockData &tree)
         {
             if (!has_sp_reduction_snapshot(tree))
+            {
+                if (tree.external_input_endpoints || tree.external_input_edge_ids)
+                {
+                    fail("external input catalogue without SP-reduction snapshot");
+                }
                 return;
+            }
 
-            const std::uint64_t nodes = count(tree.sp_reduction_nodes.size(), "compression nodes");
-            const std::uint64_t children =
-                count(tree.sp_reduction_children.size(), "compression children");
+            const bool packed = tree.packed_sp_reduction_u31;
+            const bool packed16 = tree.packed_sp_reduction_node_kind_bit;
+            if (packed16 && !packed)
+            {
+                fail("16-byte SP-reduction nodes without packed-u31 flag");
+            }
+            if (packed &&
+                (!tree.sp_reduction_nodes.empty() || !tree.sp_reduction_children.empty() ||
+                 !tree.sp_reduction_core_edges.empty()))
+            {
+                fail("mixed packed and wide SP-reduction columns");
+            }
+            if (packed16 && !tree.packed_sp_reduction_nodes.empty())
+            {
+                fail("mixed 16-byte and 20-byte packed SP-reduction nodes");
+            }
+            if (!packed16 && !tree.packed_sp_reduction_nodes16.empty())
+            {
+                fail("16-byte SP-reduction nodes without flag");
+            }
+            if (!packed && (!tree.packed_sp_reduction_nodes.empty() ||
+                            !tree.packed_sp_reduction_children.empty() ||
+                            !tree.packed_sp_reduction_core_edges.empty()))
+            {
+                fail("packed SP-reduction columns without flag");
+            }
+            const std::uint64_t nodes =
+                count(packed ? (packed16 ? tree.packed_sp_reduction_nodes16.size()
+                                         : tree.packed_sp_reduction_nodes.size())
+                             : tree.sp_reduction_nodes.size(),
+                      "compression nodes");
+            const std::uint64_t children = count(packed ? tree.packed_sp_reduction_children.size()
+                                                        : tree.sp_reduction_children.size(),
+                                                 "compression children");
             const std::uint64_t core_edges =
-                count(tree.sp_reduction_core_edges.size(), "compression core edges");
+                count(packed ? tree.packed_sp_reduction_core_edges.size()
+                             : tree.sp_reduction_core_edges.size(),
+                      "compression core edges");
             const std::uint64_t core_nodes =
                 count(tree.sp_reduction_core_nodes.size(), "compression core nodes");
             const std::uint64_t input_endpoints =
@@ -2593,11 +2723,17 @@ namespace spqr_partition_index::spqr_view
             {
                 fail("SP-reduction stats input edge count");
             }
-            if (input_edge_ids != tree.input_edge_count)
+            const std::uint64_t expected_edge_ids = tree.input_edge_count;
+            const std::uint64_t expected_endpoints = 2u * tree.input_edge_count;
+            if ((!tree.external_input_edge_ids && input_edge_ids != expected_edge_ids) ||
+                (tree.external_input_edge_ids && input_edge_ids != 0u &&
+                 input_edge_ids != expected_edge_ids))
             {
                 fail("SP-reduction input edge id width");
             }
-            if (input_endpoints != 2u * tree.input_edge_count)
+            if ((!tree.external_input_endpoints && input_endpoints != expected_endpoints) ||
+                (tree.external_input_endpoints && input_endpoints != 0u &&
+                 input_endpoints != expected_endpoints))
             {
                 fail("SP-reduction input endpoint width");
             }
@@ -2619,12 +2755,14 @@ namespace spqr_partition_index::spqr_view
             {
                 fail("SP-reduction stats consistency");
             }
-            if (tree.sp_reduction_core_node_inv.size() != snapshot_stats.input_nodes)
+            const bool has_dense_core_node_inv =
+                tree.sp_reduction_core_node_inv.size() == snapshot_stats.input_nodes;
+            if (!tree.sp_reduction_core_node_inv.empty() && !has_dense_core_node_inv)
             {
                 fail("SP-reduction core-node inverse width");
             }
 
-            for (const auto &node : tree.sp_reduction_nodes)
+            const auto check_node = [&](const auto &node)
             {
                 if (node.kind != 1u && node.kind != 2u)
                     fail("SP-reduction node kind");
@@ -2639,21 +2777,78 @@ namespace spqr_partition_index::spqr_view
                 {
                     fail("SP-reduction node children");
                 }
+            };
+            if (packed16)
+            {
+                for (const auto &node : tree.packed_sp_reduction_nodes16)
+                {
+                    const std::uint8_t kind = (node.kind_left & 0x80000000u) != 0u ? 2u : 1u;
+                    const std::uint32_t left = node.kind_left & 0x7fffffffu;
+                    if ((kind != 1u && kind != 2u) || left >= snapshot_stats.input_nodes ||
+                        node.right >= snapshot_stats.input_nodes ||
+                        node.children_offset > children ||
+                        node.children_count > children - node.children_offset)
+                    {
+                        fail("SP-reduction node endpoints");
+                    }
+                }
             }
-            for (const std::uint64_t child : tree.sp_reduction_children)
+            else if (packed)
+            {
+                for (const auto &node : tree.packed_sp_reduction_nodes)
+                    check_node(node);
+            }
+            else
+            {
+                for (const auto &node : tree.sp_reduction_nodes)
+                    check_node(node);
+            }
+            const auto decode_packed_child = [](std::uint32_t child)
+            {
+                return (child & 0x80000000u) != 0u
+                           ? 0x8000000000000000ull | static_cast<std::uint64_t>(child & 0x7fffffffu)
+                           : static_cast<std::uint64_t>(child);
+            };
+            const auto check_child = [&](std::uint64_t child)
             {
                 if (!sp_reduction_child_ref_ok(child, tree.input_edge_count, nodes))
                 {
                     fail("SP-reduction child ref");
                 }
+            };
+            if (packed)
+            {
+                for (const auto child : tree.packed_sp_reduction_children)
+                {
+                    check_child(decode_packed_child(child));
+                }
             }
-            for (const auto &edge : tree.sp_reduction_core_edges)
+            else
+            {
+                for (const auto child : tree.sp_reduction_children)
+                    check_child(child);
+            }
+            const auto check_core_edge = [&](const auto &edge, std::uint64_t child)
             {
                 if (edge.source >= snapshot_stats.input_nodes ||
                     edge.target >= snapshot_stats.input_nodes ||
-                    !sp_reduction_child_ref_ok(edge.child, tree.input_edge_count, nodes))
+                    !sp_reduction_child_ref_ok(child, tree.input_edge_count, nodes))
                 {
                     fail("SP-reduction core edge");
+                }
+            };
+            if (packed)
+            {
+                for (const auto &edge : tree.packed_sp_reduction_core_edges)
+                {
+                    check_core_edge(edge, decode_packed_child(edge.child));
+                }
+            }
+            else
+            {
+                for (const auto &edge : tree.sp_reduction_core_edges)
+                {
+                    check_core_edge(edge, edge.child);
                 }
             }
             for (const std::uint32_t edge_id : tree.sp_reduction_input_edge_ids)
@@ -2673,19 +2868,23 @@ namespace spqr_partition_index::spqr_view
                 const std::uint32_t node = tree.sp_reduction_core_nodes[i];
                 if (node >= snapshot_stats.input_nodes)
                     fail("SP-reduction core node");
-                if (tree.sp_reduction_core_node_inv[static_cast<std::size_t>(node)] != i)
+                if (has_dense_core_node_inv &&
+                    tree.sp_reduction_core_node_inv[static_cast<std::size_t>(node)] != i)
                 {
                     fail("SP-reduction core-node inverse");
                 }
             }
-            for (std::size_t i = 0; i != tree.sp_reduction_core_node_inv.size(); ++i)
+            if (has_dense_core_node_inv)
             {
-                const std::uint32_t inv = tree.sp_reduction_core_node_inv[i];
-                if (inv == invalid_id)
-                    continue;
-                if (inv >= core_nodes || tree.sp_reduction_core_nodes[inv] != i)
+                for (std::size_t i = 0; i != tree.sp_reduction_core_node_inv.size(); ++i)
                 {
-                    fail("SP-reduction core-node inverse");
+                    const std::uint32_t inv = tree.sp_reduction_core_node_inv[i];
+                    if (inv == invalid_id)
+                        continue;
+                    if (inv >= core_nodes || tree.sp_reduction_core_nodes[inv] != i)
+                    {
+                        fail("SP-reduction core-node inverse");
+                    }
                 }
             }
 
@@ -2716,11 +2915,31 @@ namespace spqr_partition_index::spqr_view
             {
                 fail("SP-reduction core tree column widths");
             }
+            const std::uint64_t core_skeleton_edge_count =
+                tree.packed_core_spqr_edges_u31
+                    ? (tree.packed_core_spqr_edges_u22_26
+                           ? tree.packed16_sp_reduction_core_tree_skeleton_edges.size()
+                           : tree.packed_sp_reduction_core_tree_skeleton_edges.size())
+                    : tree.sp_reduction_core_tree_skeleton_edges.size();
+            if (tree.packed_core_spqr_edges_u22_26 && !tree.packed_core_spqr_edges_u31)
+            {
+                fail("16-byte core edges without packed-u31 flag");
+            }
+            if ((tree.packed_core_spqr_edges_u31 &&
+                 !tree.sp_reduction_core_tree_skeleton_edges.empty()) ||
+                (tree.packed_core_spqr_edges_u22_26 &&
+                 !tree.packed_sp_reduction_core_tree_skeleton_edges.empty()) ||
+                (!tree.packed_core_spqr_edges_u22_26 &&
+                 !tree.packed16_sp_reduction_core_tree_skeleton_edges.empty()) ||
+                (!tree.packed_core_spqr_edges_u31 &&
+                 !tree.packed_sp_reduction_core_tree_skeleton_edges.empty()))
+            {
+                fail("SP-reduction core tree mixed skeleton-edge representation");
+            }
             validate_prefix(tree.sp_reduction_core_tree_child_offsets,
                             tree.sp_reduction_core_tree_children.size(),
                             "SP-reduction core tree child offsets");
-            validate_prefix(tree.sp_reduction_core_tree_skeleton_offsets,
-                            tree.sp_reduction_core_tree_skeleton_edges.size(),
+            validate_prefix(tree.sp_reduction_core_tree_skeleton_offsets, core_skeleton_edge_count,
                             "SP-reduction core tree skeleton offsets");
             validate_prefix(tree.sp_reduction_core_tree_mapping_offsets,
                             tree.sp_reduction_core_tree_mappings.size(),
@@ -2747,6 +2966,61 @@ namespace spqr_partition_index::spqr_view
                 }
             }
 
+            const auto core_edge_at = [&](std::uint64_t edge_index, std::uint32_t owner)
+            {
+                if (!tree.packed_core_spqr_edges_u31)
+                {
+                    return tree.sp_reduction_core_tree_skeleton_edges[static_cast<std::size_t>(
+                        edge_index)];
+                }
+                const auto at = static_cast<std::size_t>(edge_index);
+                SpqrSkeletonEdgeRecord edge{};
+                std::uint32_t payload = 0, virtual_id = invalid_id, aux = invalid_id;
+                if (tree.packed_core_spqr_edges_u22_26)
+                {
+                    const auto &packed = tree.packed16_sp_reduction_core_tree_skeleton_edges[at];
+                    if (!packed.reserved_zero())
+                        fail("SP-reduction packed16 reserved bits");
+                    edge.source = packed.source();
+                    edge.target = packed.target();
+                    payload = packed.payload();
+                    virtual_id = packed.virtual_id();
+                    aux = packed.aux();
+                }
+                else
+                {
+                    const auto &packed = tree.packed_sp_reduction_core_tree_skeleton_edges[at];
+                    edge.source = packed.source;
+                    edge.target = packed.target;
+                    payload = packed.payload;
+                    virtual_id = packed.virtual_id;
+                    aux = packed.aux;
+                }
+                if ((payload & 0x80000000u) == 0u)
+                {
+                    edge.real_edge = payload;
+                    if (virtual_id != invalid_id || aux != invalid_id)
+                    {
+                        fail("SP-reduction packed real-edge auxiliary value");
+                    }
+                    return edge;
+                }
+                edge.real_edge = invalid_id;
+                edge.virtual_id = virtual_id;
+                edge.twin_tree_node = payload & 0x7fffffffu;
+                edge.twin_edge_index = aux;
+                if (edge.virtual_id == invalid_id || edge.twin_tree_node >= n)
+                {
+                    fail("SP-reduction packed virtual twin node");
+                }
+                const auto &parents = tree.sp_reduction_core_tree_node_parents;
+                if (parents[owner] != edge.twin_tree_node && parents[edge.twin_tree_node] != owner)
+                {
+                    fail("SP-reduction packed virtual edge is not a tree arc");
+                }
+                return edge;
+            };
+
             for (std::uint64_t local_node = 0; local_node != n; ++local_node)
             {
                 const std::uint64_t skeleton_begin =
@@ -2758,7 +3032,7 @@ namespace spqr_partition_index::spqr_view
                 const std::uint64_t skeleton_node_count =
                     tree.sp_reduction_core_tree_skeleton_node_counts[static_cast<std::size_t>(
                         local_node)];
-                if (skeleton_end > tree.sp_reduction_core_tree_skeleton_edges.size())
+                if (skeleton_end > core_skeleton_edge_count)
                 {
                     fail("SP-reduction core tree skeleton range");
                 }
@@ -2766,9 +3040,8 @@ namespace spqr_partition_index::spqr_view
                      ++edge_index)
                 {
                     const std::uint64_t local_edge_index = edge_index - skeleton_begin;
-                    const SpqrSkeletonEdgeRecord &edge =
-                        tree.sp_reduction_core_tree_skeleton_edges[static_cast<std::size_t>(
-                            edge_index)];
+                    const SpqrSkeletonEdgeRecord edge =
+                        core_edge_at(edge_index, static_cast<std::uint32_t>(local_node));
                     if (edge.source >= skeleton_node_count || edge.target >= skeleton_node_count)
                     {
                         fail("SP-reduction core tree skeleton endpoint");
@@ -2802,9 +3075,8 @@ namespace spqr_partition_index::spqr_view
                     {
                         fail("SP-reduction core tree virtual twin index");
                     }
-                    const SpqrSkeletonEdgeRecord &twin =
-                        tree.sp_reduction_core_tree_skeleton_edges[static_cast<std::size_t>(
-                            twin_begin + edge.twin_edge_index)];
+                    const SpqrSkeletonEdgeRecord twin = core_edge_at(
+                        twin_begin + edge.twin_edge_index, static_cast<std::uint32_t>(twin_node));
                     if (twin.twin_tree_node != static_cast<std::uint32_t>(local_node) ||
                         twin.twin_edge_index != static_cast<std::uint32_t>(local_edge_index))
                     {
@@ -2821,6 +3093,10 @@ namespace spqr_partition_index::spqr_view
                 fail("tree block id");
             if (has_previous && tree.block <= previous_block)
                 fail("block catalogue order");
+            if (tree.node_types.empty() &&
+                (!tree.microtree_slots.empty() || !tree.microtree_roots.empty() ||
+                 !tree.microtree_preorder.empty() || !tree.microtree_postorder.empty()))
+                fail("microtree index without static tree");
 
             if (is_empty_tree(tree))
                 return;
@@ -2862,6 +3138,12 @@ namespace spqr_partition_index::spqr_view
             {
                 fail("tree node columns");
             }
+            if (!tree.traversal_preorder.empty() &&
+                (tree.traversal_preorder.size() != tree_nodes ||
+                 tree.traversal_postorder.size() != tree_nodes ||
+                 tree.transient_parent_edge.size() != tree_nodes ||
+                 tree.transient_parent_twin_edge.size() != tree_nodes))
+                fail("generic navigation widths");
             if (tree_nodes > std::numeric_limits<std::uint32_t>::max())
             {
                 fail("tree too large for u32 local references");
@@ -2887,6 +3169,40 @@ namespace spqr_partition_index::spqr_view
             validate_prefix(tree.skeleton_offsets, skeleton_edges, "skeleton offset prefix");
             validate_prefix(tree.mapping_offsets, mappings, "mapping offset prefix");
             validate_csr(tree, tree_nodes, skeleton_edges);
+            validate_spqr_microtrees(
+                tree.root, {tree.node_types.data(), tree.node_types.size()},
+                {tree.node_parents.data(), tree.node_parents.size()},
+                {tree.child_offsets.data(), tree.child_offsets.size()},
+                {tree.children.data(), tree.children.size()},
+                {tree.skeleton_node_counts.data(), tree.skeleton_node_counts.size()},
+                {tree.skeleton_offsets.data(), tree.skeleton_offsets.size()},
+                {tree.traversal_preorder.data(), tree.traversal_preorder.size()},
+                {tree.traversal_postorder.data(), tree.traversal_postorder.size()},
+                {tree.microtree_slots.data(), tree.microtree_slots.size()},
+                {tree.microtree_roots.data(), tree.microtree_roots.size()},
+                {tree.microtree_preorder.data(), tree.microtree_preorder.size()},
+                {tree.microtree_postorder.data(), tree.microtree_postorder.size()});
+            if (!tree.s_membership_offsets.empty())
+            {
+                validate_prefix(tree.s_membership_offsets, tree.s_membership_nodes.size(),
+                                "S membership offsets");
+                for (std::size_t v = 0u; v + 1u < tree.s_membership_offsets.size(); ++v)
+                {
+                    const auto begin = tree.s_membership_offsets[v];
+                    const auto end = tree.s_membership_offsets[v + 1u];
+                    for (auto i = begin; i < end; ++i)
+                    {
+                        const auto owner = tree.s_membership_nodes[i];
+                        if (owner >= tree_nodes || tree.node_types[owner] != 0u ||
+                            (i != begin && tree.s_membership_nodes[i - 1u] >= owner))
+                            fail("S membership owner/order");
+                    }
+                }
+            }
+            else if (!tree.s_membership_nodes.empty())
+            {
+                fail("S memberships without offsets");
+            }
             validate_sp_reduction_snapshot(tree);
 
             if (tree.node_parents[static_cast<std::size_t>(tree.root)] != invalid_id)
@@ -2979,7 +3295,7 @@ namespace spqr_partition_index::spqr_view
         struct LayoutBlock
         {
             SpqrTreeBlockRecord record{};
-            SpqrTreeBlockBlobHeaderV2Disk blob{};
+            SpqrTreeBlockBlobHeaderV8Disk blob{};
             BlockColumns columns{};
             bool empty = true;
         };
@@ -2992,7 +3308,7 @@ namespace spqr_partition_index::spqr_view
             block.record.blob_offset = cursor;
 
             std::uint64_t blob_cursor =
-                align(sizeof(SpqrTreeBlockBlobHeaderV2Disk), "block header size");
+                align(sizeof(SpqrTreeBlockBlobHeaderV8Disk), "block header size");
             for (const Column &column : block.columns)
             {
                 blob_cursor = align(blob_cursor, "block column alignment");
@@ -3005,6 +3321,470 @@ namespace spqr_partition_index::spqr_view
             return add(cursor, block.record.blob_size, "block blob end");
         }
 
+        // for each vertex, the S nodes that hold it (inverse of the mapping)
+        void prepare_s_memberships(SpqrTreeBlockData &data)
+        {
+            std::size_t offset_count = 1u;
+            data.s_membership_nodes.clear();
+            const auto n = data.node_types.size();
+            for (std::uint32_t node = 0u; node < n; ++node)
+            {
+                if (data.node_types[node] != 0u)
+                    continue;
+                const auto begin = data.mapping_offsets.at(node);
+                const auto end = data.mapping_offsets.at(static_cast<std::size_t>(node) + 1u);
+                if (begin > end || end > data.mappings.size())
+                    fail("S mapping range");
+                for (auto i = begin; i < end; ++i)
+                {
+                    const auto v = data.mappings[i];
+                    if (v == invalid_id)
+                        fail("S mapping invalid vertex");
+                    offset_count = std::max(offset_count, static_cast<std::size_t>(v) + 2u);
+                }
+            }
+            std::vector<std::uint32_t>(offset_count, 0u).swap(data.s_membership_offsets);
+            const auto vertices = data.s_membership_offsets.size() - 1u;
+            std::vector<std::uint32_t> seen(vertices, invalid_id);
+            const auto visit = [&](auto &&emit)
+            {
+                for (std::uint32_t node = 0u; node < n; ++node)
+                {
+                    if (data.node_types[node] != 0u)
+                        continue;
+                    const auto begin = data.mapping_offsets.at(node);
+                    const auto end = data.mapping_offsets.at(static_cast<std::size_t>(node) + 1u);
+                    for (auto i = begin; i < end; ++i)
+                    {
+                        const auto v = data.mappings.at(i);
+                        if (seen.at(v) == node)
+                            continue;
+                        seen[v] = node;
+                        emit(v, node);
+                    }
+                }
+            };
+            visit(
+                [&](std::uint32_t v, std::uint32_t)
+                {
+                    auto &count = data.s_membership_offsets[static_cast<std::size_t>(v) + 1u];
+                    if (count == invalid_id)
+                        fail("S membership degree overflow");
+                    ++count;
+                });
+            std::uint64_t total = 0u;
+            for (std::size_t v = 1u; v < data.s_membership_offsets.size(); ++v)
+            {
+                total += data.s_membership_offsets[v];
+                if (total > invalid_id)
+                    fail("S membership offset overflow");
+                data.s_membership_offsets[v] = static_cast<std::uint32_t>(total);
+            }
+            data.s_membership_nodes.resize(static_cast<std::size_t>(total));
+            std::fill(seen.begin(), seen.end(), invalid_id);
+            visit([&](std::uint32_t v, std::uint32_t node)
+                  { data.s_membership_nodes.at(data.s_membership_offsets[v]++) = node; });
+            // reuse the prefix sums as write cursors, then shift them back
+            for (std::size_t v = data.s_membership_offsets.size() - 1u; v != 0u; --v)
+                data.s_membership_offsets[v] = data.s_membership_offsets[v - 1u];
+            data.s_membership_offsets[0] = 0u;
+        }
+
+    }
+
+    void canonicalize_spqr_s_cycles(SpqrTreeBlockData &d)
+    {
+        if (d.node_types.empty() || d.implicit_sp_csr)
+            return;
+        std::vector<std::uint32_t> edge_permutation(d.skeleton_edges.size());
+        for (std::uint32_t n = 0; n < d.node_types.size(); ++n)
+            for (auto e = d.skeleton_offsets.at(n); e < d.skeleton_offsets.at(n + 1u); ++e)
+                edge_permutation[e] = e - d.skeleton_offsets[n];
+        std::vector<std::uint32_t> inverse, order, mapping;
+        std::vector<std::array<std::uint32_t, 2>> incidence;
+        std::vector<SpqrSkeletonEdgeRecord> edges;
+        for (std::uint32_t n = 0; n < d.node_types.size(); ++n)
+        {
+            if (d.node_types[n] != 0u)
+                continue;
+            const auto count = d.skeleton_node_counts.at(n), begin = d.skeleton_offsets.at(n);
+            if (count < 2u || d.skeleton_offsets.at(n + 1u) - begin != count)
+                fail("canonical S is not a cycle");
+            inverse.assign(count, invalid_id);
+            order.clear();
+            edges.clear();
+            mapping.clear();
+            // small scratch for this one cycle, not a full tree CSR thrown away later
+            incidence.assign(count, {invalid_id, invalid_id});
+            for (std::uint32_t e = 0; e < count; ++e)
+            {
+                const auto &value = d.skeleton_edges.at(begin + e);
+                const auto add_incidence = [&](std::uint32_t vertex)
+                {
+                    auto &pair = incidence.at(vertex);
+                    if (pair[0] == invalid_id)
+                        pair[0] = e;
+                    else if (pair[1] == invalid_id)
+                        pair[1] = e;
+                    else
+                        fail("canonical S degree");
+                };
+                add_incidence(value.source);
+                add_incidence(value.target);
+            }
+            std::uint32_t current = 0u, previous = invalid_id;
+            for (std::uint32_t step = 0; step < count; ++step)
+            {
+                if (current >= count || inverse[current] != invalid_id)
+                    fail("canonical S repeats vertex");
+                inverse[current] = step;
+                order.push_back(current);
+                const auto &pair = incidence.at(current);
+                if (pair[1] == invalid_id)
+                    fail("canonical S degree");
+                auto e = pair[0];
+                if (e == previous)
+                    e = pair[1];
+                if (e == previous || e >= count)
+                    fail("canonical S edge");
+                const auto value = d.skeleton_edges.at(begin + e);
+                if (value.source != current && value.target != current)
+                    fail("canonical S incidence");
+                edge_permutation[begin + e] = step;
+                edges.push_back(value);
+                previous = e;
+                current = value.source == current ? value.target : value.source;
+            }
+            if (current != 0u)
+                fail("canonical S is not closed");
+            const auto map_begin = d.mapping_offsets.at(n);
+            if (d.mapping_offsets.at(n + 1u) - map_begin != count)
+                fail("canonical S mapping");
+            for (const auto old : order)
+                mapping.push_back(d.mappings.at(map_begin + old));
+            for (auto &e : edges)
+            {
+                e.source = inverse.at(e.source);
+                e.target = inverse.at(e.target);
+            }
+            std::copy(mapping.begin(), mapping.end(), d.mappings.begin() + map_begin);
+            std::copy(edges.begin(), edges.end(), d.skeleton_edges.begin() + begin);
+        }
+        for (auto &e : d.skeleton_edges)
+            if (e.real_edge == invalid_id)
+            {
+                const auto begin = d.skeleton_offsets.at(e.twin_tree_node);
+                const auto end =
+                    d.skeleton_offsets.at(static_cast<std::size_t>(e.twin_tree_node) + 1u);
+                if (e.twin_edge_index >= end - begin)
+                    fail("canonical S twin");
+                e.twin_edge_index = edge_permutation.at(begin + e.twin_edge_index);
+            }
+        d.transient_parent_edge.clear();
+        d.transient_parent_twin_edge.clear();
+    }
+
+    void compact_spqr_sp_csr(SpqrTreeBlockData &d)
+    {
+        if (d.node_types.empty() || d.implicit_sp_csr)
+            return;
+        std::vector<std::uint32_t> ranges, offsets, incidences;
+        ranges.reserve(d.node_types.size() + 1u);
+        ranges.push_back(0u);
+        for (std::uint32_t n = 0; n < d.node_types.size(); ++n)
+        {
+            if (d.node_types[n] > 1u)
+            {
+                const auto b = d.skeleton_csr_ranges.at(n), e = d.skeleton_csr_ranges.at(n + 1u);
+                if (e - b != static_cast<std::uint64_t>(d.skeleton_node_counts.at(n)) + 1u)
+                    fail("compact R CSR shape");
+                const auto ib = d.skeleton_csr_offsets.at(b),
+                           ie = d.skeleton_csr_offsets.at(e - 1u);
+                const auto new_begin = incidences.size();
+                if (ie < ib || ie > d.skeleton_csr_incidences.size() ||
+                    new_begin + ie - ib > invalid_id || offsets.size() + e - b > invalid_id)
+                    fail("compact R CSR bounds");
+                for (auto i = b; i < e; ++i)
+                    offsets.push_back(
+                        static_cast<std::uint32_t>(new_begin + d.skeleton_csr_offsets.at(i) - ib));
+                incidences.insert(incidences.end(), d.skeleton_csr_incidences.begin() + ib,
+                                  d.skeleton_csr_incidences.begin() + ie);
+            }
+            ranges.push_back(static_cast<std::uint32_t>(offsets.size()));
+        }
+        d.skeleton_csr_ranges.swap(ranges);
+        d.skeleton_csr_offsets.swap(offsets);
+        d.skeleton_csr_incidences.swap(incidences);
+        d.implicit_sp_csr = true;
+        validate_csr(d, d.node_types.size(), d.skeleton_edges.size());
+    }
+
+    void reorder_spqr_dfs_layout(SpqrTreeBlockData &d)
+    {
+        if (d.node_types.empty())
+            return;
+        const auto n = d.node_types.size();
+        std::vector<std::uint32_t> order, stack{d.root}, inverse(n, invalid_id);
+        order.reserve(n);
+        while (!stack.empty())
+        {
+            const auto v = stack.back();
+            stack.pop_back();
+            if (v >= n || inverse[v] != invalid_id)
+                fail("DFS layout tree");
+            inverse[v] = static_cast<std::uint32_t>(order.size());
+            order.push_back(v);
+            for (auto i = d.child_offsets.at(v + 1u); i > d.child_offsets.at(v);)
+                stack.push_back(d.children.at(--i));
+        }
+        if (order.size() != n)
+            fail("DFS layout disconnected");
+        bool identity = true;
+        for (std::uint32_t i = 0; i < n; ++i)
+            identity &= order[i] == i;
+        if (identity)
+            return;
+        const auto fixed = [&](auto &values)
+        {
+            using Vector = std::decay_t<decltype(values)>;
+            if (values.empty())
+                return;
+            if (values.size() != n)
+                fail("DFS layout node column");
+            Vector next;
+            next.reserve(n);
+            for (auto old : order)
+                next.push_back(values[old]);
+            values.swap(next);
+        };
+        const auto variable = [&](auto &prefix, auto &values)
+        {
+            using Vector = std::decay_t<decltype(values)>;
+            std::vector<std::uint32_t> next_prefix;
+            next_prefix.reserve(n + 1u);
+            Vector next;
+            next.reserve(values.size());
+            next_prefix.push_back(0u);
+            for (auto old : order)
+            {
+                const auto b = prefix.at(old), e = prefix.at(old + 1u);
+                if (b > e || e > values.size())
+                    fail("DFS layout prefix");
+                next.insert(next.end(), values.begin() + b, values.begin() + e);
+                if (next.size() > invalid_id)
+                    fail("DFS layout offset overflow");
+                next_prefix.push_back(static_cast<std::uint32_t>(next.size()));
+            }
+            prefix.swap(next_prefix);
+            values.swap(next);
+        };
+        // replace one column at a time instead of copying the whole tree
+        fixed(d.node_types);
+        fixed(d.node_parents);
+        fixed(d.skeleton_node_counts);
+        variable(d.child_offsets, d.children);
+        variable(d.skeleton_offsets, d.skeleton_edges);
+        variable(d.mapping_offsets, d.mappings);
+        // Two level CSR. Remap the lower level first, then the ranges
+        std::vector<std::uint32_t> ranges{0u}, offsets, incidences;
+        ranges.reserve(n + 1u);
+        offsets.reserve(d.skeleton_csr_offsets.size());
+        incidences.reserve(d.skeleton_csr_incidences.size());
+        for (auto old : order)
+        {
+            const auto b = d.skeleton_csr_ranges.at(old), e = d.skeleton_csr_ranges.at(old + 1u);
+            if (b != e)
+            {
+                const auto ib = d.skeleton_csr_offsets.at(b),
+                           ie = d.skeleton_csr_offsets.at(e - 1u);
+                if (ie < ib || ie > d.skeleton_csr_incidences.size())
+                    fail("DFS CSR bounds");
+                const auto start = incidences.size();
+                for (auto i = b; i < e; ++i)
+                    offsets.push_back(
+                        static_cast<std::uint32_t>(start + d.skeleton_csr_offsets.at(i) - ib));
+                incidences.insert(incidences.end(), d.skeleton_csr_incidences.begin() + ib,
+                                  d.skeleton_csr_incidences.begin() + ie);
+            }
+            ranges.push_back(static_cast<std::uint32_t>(offsets.size()));
+        }
+        d.skeleton_csr_ranges.swap(ranges);
+        d.skeleton_csr_offsets.swap(offsets);
+        d.skeleton_csr_incidences.swap(incidences);
+        for (auto &p : d.node_parents)
+            if (p != invalid_id)
+                p = inverse.at(p);
+        for (auto &c : d.children)
+            c = inverse.at(c);
+        for (auto &e : d.skeleton_edges)
+            if (e.real_edge == invalid_id)
+                e.twin_tree_node = inverse.at(e.twin_tree_node);
+        for (auto &o : d.edge_to_tree_node)
+            if (o != invalid_id)
+                o = inverse.at(o);
+        d.root = inverse.at(d.root);
+        d.traversal_preorder.clear();
+        d.traversal_postorder.clear();
+        d.transient_parent_edge.clear();
+        d.transient_parent_twin_edge.clear();
+        d.s_membership_offsets.clear();
+        d.s_membership_nodes.clear();
+        d.microtree_slots.clear();
+        d.microtree_roots.clear();
+        d.microtree_preorder.clear();
+        d.microtree_postorder.clear();
+    }
+
+    void prepare_spqr_navigation(SpqrTreeBlockData &data, bool index_s_memberships,
+                                 bool index_microtrees)
+    {
+        const auto n = data.node_types.size();
+        if (n == 0u)
+            return;
+        if (data.root >= n || data.node_parents.size() != n ||
+            data.child_offsets.size() != n + 1u || data.children.size() + 1u != n)
+            fail("navigation tree shape");
+        data.traversal_preorder.clear();
+        data.traversal_postorder.clear();
+        data.traversal_preorder.reserve(n);
+        data.traversal_postorder.reserve(n);
+        struct Frame
+        {
+            std::uint32_t node, next;
+        };
+        std::vector<Frame> stack;
+        std::vector<std::uint8_t> seen(n, 0u);
+        seen[data.root] = 1u;
+        data.traversal_preorder.push_back(data.root);
+        stack.push_back({data.root, data.child_offsets[data.root]});
+        while (!stack.empty())
+        {
+            auto &f = stack.back();
+            const auto end = data.child_offsets[static_cast<std::size_t>(f.node) + 1u];
+            if (f.next > end || end > data.children.size())
+                fail("navigation child range");
+            if (f.next != end)
+            {
+                const auto child = data.children[f.next++];
+                if (child >= n || seen[child] || data.node_parents[child] != f.node)
+                    fail("navigation cycle/parent");
+                seen[child] = 1u;
+                data.traversal_preorder.push_back(child);
+                stack.push_back({child, data.child_offsets[child]});
+            }
+            else
+            {
+                data.traversal_postorder.push_back(f.node);
+                stack.pop_back();
+            }
+        }
+        if (data.traversal_preorder.size() != n)
+            fail("navigation disconnected tree");
+        if (data.transient_parent_edge.size() != n || data.transient_parent_twin_edge.size() != n)
+        {
+            data.transient_parent_edge.assign(n, invalid_id);
+            data.transient_parent_twin_edge.assign(n, invalid_id);
+            for (std::uint32_t node = 0u; node != n; ++node)
+            {
+                const auto begin = data.skeleton_offsets.at(node);
+                const auto end = data.skeleton_offsets.at(static_cast<std::size_t>(node) + 1u);
+                for (auto i = begin; i != end; ++i)
+                {
+                    const auto &edge = data.skeleton_edges.at(i);
+                    if (edge.real_edge == invalid_id && node != data.root &&
+                        edge.twin_tree_node == data.node_parents[node])
+                    {
+                        if (data.transient_parent_edge[node] != invalid_id)
+                            fail("navigation duplicate parent edge");
+                        data.transient_parent_edge[node] = i - begin;
+                        data.transient_parent_twin_edge[node] = edge.twin_edge_index;
+                    }
+                }
+            }
+        }
+        for (std::uint32_t node = 0u; node != n; ++node)
+        {
+            if (node == data.root)
+            {
+                if (data.node_parents[node] != invalid_id ||
+                    data.transient_parent_edge[node] != invalid_id ||
+                    data.transient_parent_twin_edge[node] != invalid_id)
+                    fail("navigation root");
+                continue;
+            }
+            const auto local = data.transient_parent_edge[node];
+            const auto parent = data.node_parents[node];
+            if (local >= data.skeleton_offsets.at(node + 1u) - data.skeleton_offsets.at(node))
+                fail("navigation missing parent edge");
+            const auto &edge = data.skeleton_edges.at(data.skeleton_offsets[node] + local);
+            if (edge.real_edge != invalid_id || edge.twin_tree_node != parent ||
+                edge.twin_edge_index != data.transient_parent_twin_edge[node])
+                fail("navigation parent twin");
+        }
+        if (index_s_memberships)
+            prepare_s_memberships(data);
+        else
+        {
+            data.s_membership_offsets.clear();
+            data.s_membership_nodes.clear();
+        }
+        data.microtree_slots.clear();
+        data.microtree_roots.clear();
+        data.microtree_preorder.clear();
+        data.microtree_postorder.clear();
+        if (!index_microtrees || std::getenv("BF_DISABLE_SPQR_MICROTREE_INDEX"))
+            return;
+        const bool force_microtrees = std::getenv("BF_SPQR_MICROTREE_INDEX") != nullptr;
+        if (!force_microtrees && n < 100000u)
+            return;
+        data.microtree_slots.assign(n, 0u);
+        data.microtree_roots.assign(n, 0u);
+        std::uint64_t leaves = 0u;
+        for (std::uint32_t node = 0u; node < n; ++node)
+        {
+            if (data.node_types[node] != 1u)
+                continue;
+            const auto first = data.child_offsets[node], last = data.child_offsets[node + 1u];
+            if (last == first || last - first > 4u)
+                continue;
+            bool eligible = true;
+            for (auto i = first; i < last; ++i)
+            {
+                const auto child = data.children[i];
+                if (data.node_types[child] != 0u ||
+                    data.child_offsets[child] != data.child_offsets[child + 1u] ||
+                    data.skeleton_node_counts[child] != 3u ||
+                    data.skeleton_offsets[child + 1u] - data.skeleton_offsets[child] != 3u)
+                {
+                    eligible = false;
+                    break;
+                }
+            }
+            if (!eligible)
+                continue;
+            data.microtree_roots[node] = 1u;
+            for (auto i = first; i < last; ++i)
+                data.microtree_slots[data.children[i]] = invalid_id;
+            leaves += last - first;
+        }
+        if (leaves == 0u || (!force_microtrees && leaves * 4u < n))
+        {
+            std::vector<std::uint32_t>().swap(data.microtree_slots);
+            std::vector<std::uint8_t>().swap(data.microtree_roots);
+            return;
+        }
+        std::uint32_t next_slot = 0u;
+        for (auto &slot : data.microtree_slots)
+            if (slot != invalid_id)
+                slot = next_slot++;
+        data.microtree_preorder.reserve(next_slot);
+        data.microtree_postorder.reserve(next_slot);
+        for (auto node : data.traversal_preorder)
+            if (data.microtree_slots[node] != invalid_id)
+                data.microtree_preorder.push_back(node);
+        for (auto node : data.traversal_postorder)
+            if (data.microtree_slots[node] != invalid_id)
+                data.microtree_postorder.push_back(node);
     }
 
     void validate_spqr_tree_block(const SpqrTreeBlockData &tree, bool has_previous,
@@ -3083,6 +3863,8 @@ namespace spqr_partition_index::spqr_view
                       multiply(expected_tree_blocks_, sizeof(SpqrTreeBlockRecord),
                                "stream block catalog bytes"),
                       "stream block catalog end");
+        pending_catalogue_.reserve(static_cast<std::size_t>(
+            std::min<std::uint64_t>(expected_tree_blocks_, kCatalogueBatchRecords)));
 
         write_bytes(out, &preamble, sizeof(preamble));
         write_zeroes(out, header_offset - sizeof(preamble));
@@ -3121,6 +3903,16 @@ namespace spqr_partition_index::spqr_view
         if (!block.empty)
         {
             block.blob.root = tree.root;
+            block.blob.reserved =
+                (tree.implicit_sp_csr ? implicit_sp_csr_flag : 0u) |
+                (pack_static_edges(tree) ? packed_static_edges_u31_flag : 0u) |
+                (tree.external_input_endpoints ? external_input_endpoints_flag : 0u) |
+                (tree.external_input_edge_ids ? external_input_edge_ids_flag : 0u) |
+                (tree.packed_sp_reduction_u31 ? packed_sp_reduction_u31_flag : 0u) |
+                (tree.packed_core_spqr_edges_u31 ? packed_core_spqr_edges_u31_flag : 0u) |
+                (tree.packed_sp_reduction_node_kind_bit ? packed_sp_reduction_node_kind_bit_flag
+                                                        : 0u) |
+                (tree.packed_core_spqr_edges_u22_26 ? packed_core_spqr_edges_u22_26_flag : 0u);
             block.blob.tree_node_count = count(tree.node_types.size(), "tree nodes");
             block.blob.input_edge_count = tree.input_edge_count;
             block.columns = columns(tree);
@@ -3134,7 +3926,7 @@ namespace spqr_partition_index::spqr_view
                 fail("stream block blob order");
             write_zeroes(*out_, block.record.blob_offset - before);
             write_bytes(*out_, &block.blob, sizeof(block.blob));
-            std::uint64_t blob_written = sizeof(SpqrTreeBlockBlobHeaderV2Disk);
+            std::uint64_t blob_written = sizeof(block.blob);
             for (const Column &column : block.columns)
             {
                 const SpqrViewArrayRefDisk &ref = block.blob.arrays[array_index(column.array)];
@@ -3144,7 +3936,7 @@ namespace spqr_partition_index::spqr_view
                 const std::uint64_t column_bytes =
                     multiply(column.values, column.stride, "stream block column write size");
                 if (column.values != 0)
-                    write_bytes(*out_, column.data, column_bytes);
+                    write_column(*out_, column);
                 blob_written = add(ref.offset, column_bytes, "stream block column write end");
             }
             if (block.record.blob_size < blob_written)
@@ -3152,20 +3944,35 @@ namespace spqr_partition_index::spqr_view
             write_zeroes(*out_, block.record.blob_size - blob_written);
         }
 
+        pending_catalogue_.push_back(block.record);
+        previous_block_ = tree.block;
+        has_previous_block_ = true;
+        ++appended_tree_blocks_;
+        if (pending_catalogue_.size() == kCatalogueBatchRecords)
+            flush_catalogue();
+    }
+
+    void SpqrViewStreamWriter::flush_catalogue()
+    {
+        if (pending_catalogue_.empty())
+            return;
+        const std::uint64_t pending_count =
+            count(pending_catalogue_.size(), "stream pending catalog count");
+        if (pending_count > appended_tree_blocks_)
+            fail("stream pending catalog range");
         const std::uint64_t record_offset =
             add(header_.block_catalog.offset,
-                multiply(appended_tree_blocks_, sizeof(SpqrTreeBlockRecord),
+                multiply(appended_tree_blocks_ - pending_count, sizeof(SpqrTreeBlockRecord),
                          "stream block record offset"),
                 "stream block record end");
         const std::uint64_t end_offset = add(header_file_offset_, cursor_, "stream end offset");
         seek_output(*out_,
                     add(header_file_offset_, record_offset, "stream record absolute offset"));
-        write_bytes(*out_, &block.record, sizeof(block.record));
+        write_bytes(
+            *out_, pending_catalogue_.data(),
+            multiply(pending_count, sizeof(SpqrTreeBlockRecord), "stream pending catalog bytes"));
         seek_output(*out_, end_offset);
-
-        previous_block_ = tree.block;
-        has_previous_block_ = true;
-        ++appended_tree_blocks_;
+        pending_catalogue_.clear();
     }
 
     void SpqrViewStreamWriter::finish()
@@ -3174,6 +3981,7 @@ namespace spqr_partition_index::spqr_view
             fail("stream already finished");
         if (appended_tree_blocks_ != expected_tree_blocks_)
             fail("stream block count");
+        flush_catalogue();
         header_.total_bytes = cursor_;
         const std::uint64_t end_offset = add(header_file_offset_, cursor_, "stream finish offset");
         seek_output(*out_, header_file_offset_);
@@ -3229,6 +4037,16 @@ namespace spqr_partition_index::spqr_view
             if (!block.empty)
             {
                 block.blob.root = tree.root;
+                block.blob.reserved =
+                    (tree.implicit_sp_csr ? implicit_sp_csr_flag : 0u) |
+                    (pack_static_edges(tree) ? packed_static_edges_u31_flag : 0u) |
+                    (tree.external_input_endpoints ? external_input_endpoints_flag : 0u) |
+                    (tree.external_input_edge_ids ? external_input_edge_ids_flag : 0u) |
+                    (tree.packed_sp_reduction_u31 ? packed_sp_reduction_u31_flag : 0u) |
+                    (tree.packed_core_spqr_edges_u31 ? packed_core_spqr_edges_u31_flag : 0u) |
+                    (tree.packed_sp_reduction_node_kind_bit ? packed_sp_reduction_node_kind_bit_flag
+                                                            : 0u) |
+                    (tree.packed_core_spqr_edges_u22_26 ? packed_core_spqr_edges_u22_26_flag : 0u);
                 block.blob.tree_node_count = count(tree.node_types.size(), "tree nodes");
                 block.blob.input_edge_count = tree.input_edge_count;
                 block.columns = columns(tree);
@@ -3273,7 +4091,7 @@ namespace spqr_partition_index::spqr_view
                 fail("block blob order");
             write_zeroes(out, block.record.blob_offset - written);
             write_bytes(out, &block.blob, sizeof(block.blob));
-            std::uint64_t blob_written = sizeof(SpqrTreeBlockBlobHeaderV2Disk);
+            std::uint64_t blob_written = sizeof(block.blob);
             for (const Column &column : block.columns)
             {
                 const SpqrViewArrayRefDisk &ref = block.blob.arrays[array_index(column.array)];
@@ -3284,7 +4102,7 @@ namespace spqr_partition_index::spqr_view
                     multiply(column.values, column.stride, "block column write size");
                 if (column.values != 0)
                 {
-                    write_bytes(out, column.data, column_bytes);
+                    write_column(out, column);
                 }
                 blob_written = add(ref.offset, column_bytes, "block column write end");
             }

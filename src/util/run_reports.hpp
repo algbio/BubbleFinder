@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <limits>
 #include <map>
 #include <memory>
@@ -74,6 +75,9 @@ namespace bfcore::spqr_live
         Writer &operator=(const Writer &) = delete;
 
         void set_phase(const std::string &phase);
+        bool records_work_intervals() const noexcept;
+        // Called by any worker when it starts or stops reducing. Overlapping times are merged, not summed
+        void reduction_activity(bool entering);
         // Sets the phase for the heartbeat thread without doing I/O here
         void set_phase_deferred(const std::string &phase);
         // Optional work counters kept in memory. The periodic progress writer saves them
@@ -305,39 +309,9 @@ namespace gfa_wide
 namespace bfcore::metrics_topology
 {
 
-    // One GBZ path. Each handle is node * 2 + reverse
-    // Paths are sent after the U and E records, so the GBZ index and work buffers never use memory together
-    struct StreamedHaplotypePath
-    {
-        char kind = 'G';
-        std::uint64_t input_ordinal = 0;
-        std::string name;
-        std::string sample;
-        std::string locus;
-        std::string metadata;
-        std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
-        std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
-        std::uint8_t sense = 0;
-        std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
-        std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
-        std::vector<std::uint64_t> handles;
-    };
-
-    // Speed counters only. They are not written to the output
-    struct StreamedHaplotypeStats
-    {
-        std::uint64_t lf_cache_hits = 0;
-        std::uint64_t lf_cache_misses = 0;
-        std::uint64_t lf_cache_bytes = 0;
-        std::uint64_t lf_cache_slot_bytes = 0;
-        std::uint64_t lf_run_window_hits = 0;
-        std::uint64_t lf_run_window_misses = 0;
-        bool second_gbwt_load_elided = false;
-    };
-
-    using StreamedHaplotypeConsumer = std::function<void(const StreamedHaplotypePath &)>;
-    using StreamedHaplotypeProducer =
-        std::function<StreamedHaplotypeStats(const StreamedHaplotypeConsumer &)>;
+    // Include unitigs with one edge so the table covers the graph.
+    void write_unitigs(const gfa_wide::Graph &graph, std::ostream &out, bool include_paths = false);
+    void write_unitigs(const BiGraph &graph, std::ostream &out, bool include_paths = false);
 
     // Call on the input graph before any change, and call only one of these per run
     void record(const BiGraph &graph);

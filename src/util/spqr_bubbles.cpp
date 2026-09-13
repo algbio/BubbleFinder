@@ -2931,6 +2931,11 @@ namespace haplobubble::spqr_topology
         SpqrRerootWorkspace<TreeNodeState> reroot;
         std::vector<std::uint32_t> block_to_skeleton;
         std::vector<std::uint32_t> mapped_block_vertices;
+        // Map only the current skeleton. Once the flat array mapping is chosen,
+        // it stays until the block ends
+        bool bounded_block_mapping = false;
+        std::uint64_t mapping_block_count = 0u;
+        std::vector<std::uint64_t> sparse_block_mapping;
         std::vector<std::uint64_t> local_in;
         std::vector<std::uint64_t> local_out;
         std::vector<std::uint8_t> local_source_sink;
@@ -3131,30 +3136,32 @@ namespace haplobubble::spqr_topology
             {
                 fail("candidate raw projection");
             }
-            if (((raw_projection.node_flags(source_raw.raw_ordinal) |
-                  raw_projection.node_flags(target_raw.raw_ordinal)) &
-                 topology_view::node_trash_flag) != 0u)
+            const bool trash = ((raw_projection.node_flags(source_raw.raw_ordinal) |
+                                 raw_projection.node_flags(target_raw.raw_ordinal)) &
+                                topology_view::node_trash_flag) != 0u;
+            // Trash nodes are helper nodes the program added. They have no global id, so skip the lookup
+            const std::uint64_t source_global =
+                trash ? 0u : raw_projection.global_node(source_raw.raw_ordinal);
+            const std::uint64_t target_global =
+                trash ? 0u : raw_projection.global_node(target_raw.raw_ordinal);
+            using CommitOutcome = superbubble_commit::Outcome;
+            switch (superbubble_commit::commit(trash, source_global == target_global,
+                                               entry_used[source_index], exit_used[target_index]))
             {
+            case CommitOutcome::trash:
                 probe_commit_rejection(probe_reject_commit_trash);
                 return false;
-            }
-            const std::uint64_t source_global = raw_projection.global_node(source_raw.raw_ordinal);
-            const std::uint64_t target_global = raw_projection.global_node(target_raw.raw_ordinal);
-            if (entry_used[source_index] != 0u || exit_used[target_index] != 0u)
-            {
+            case CommitOutcome::entry_exit_used:
                 checked_add(certificate.rejected_entry_exit, 1u,
                             "entry/exit rejection counter overflow");
                 probe_commit_rejection(probe_reject_commit_entry_exit);
                 return false;
-            }
-            entry_used[source_index] = 1u;
-            exit_used[target_index] = 1u;
-
-            if (source_global == target_global)
-            {
+            case CommitOutcome::self_collapsed:
                 checked_add(certificate.self_collapsed, 1u, "raw self-collapse counter overflow");
                 probe_commit_rejection(probe_reject_commit_self_collapsed);
                 return false;
+            case CommitOutcome::accepted:
+                break;
             }
 
             if (directed_sink != nullptr)
@@ -3456,6 +3463,16 @@ namespace haplobubble::spqr_topology
                 candidate_probe->push(record);
         }
 
+        static std::size_t mapping_slot(std::uint32_t key, std::size_t mask)
+        {
+            key ^= key >> 16u;
+            key *= 0x7feb352du;
+            key ^= key >> 15u;
+            key *= 0x846ca68bu;
+            key ^= key >> 16u;
+            return static_cast<std::size_t>(key) & mask;
+        }
+
         template <class Skeleton>
         void prepare_skeleton(const split_view::SplitBlockView &block, const Skeleton &skeleton)
         {
@@ -3465,7 +3482,37 @@ namespace haplobubble::spqr_topology
             const auto mapping = skeleton.mapping();
             if (mapping.size() != nodes)
                 fail("SPQR skeleton mapping width");
-            if (block_to_skeleton.size() != block.vertices().size)
+            mapping_block_count = block.vertices().size;
+            if (bounded_block_mapping && block_to_skeleton.empty())
+            {
+                if (static_cast<std::uint64_t>(nodes) * 8u < mapping_block_count)
+                {
+                    std::size_t slots = 1u;
+                    while (slots < static_cast<std::uint64_t>(nodes) * 2u)
+                        slots *= 2u;
+                    // Free first, then grow, so two big arrays are never alive at once
+                    if (sparse_block_mapping.capacity() < slots)
+                        std::vector<std::uint64_t>().swap(sparse_block_mapping);
+                    sparse_block_mapping.resize(slots);
+                    if (sparse_block_mapping.capacity() <= mapping_block_count / 2u)
+                    {
+                        std::fill(sparse_block_mapping.begin(), sparse_block_mapping.end(),
+                                  ~std::uint64_t{0});
+                    }
+                    else
+                    {
+                        std::vector<std::uint64_t>().swap(sparse_block_mapping);
+                        block_to_skeleton.assign(mapping_block_count, invalid_id);
+                    }
+                }
+                else
+                {
+                    std::vector<std::uint64_t>().swap(sparse_block_mapping);
+                    block_to_skeleton.assign(mapping_block_count, invalid_id);
+                }
+            }
+            const bool sparse = !sparse_block_mapping.empty();
+            if (!sparse && block_to_skeleton.size() != mapping_block_count)
             {
                 fail("SPQR block mapping workspace");
             }
@@ -3478,7 +3525,8 @@ namespace haplobubble::spqr_topology
                 block_to_skeleton[block_local] = invalid_id;
             }
             mapped_block_vertices.clear();
-            mapped_block_vertices.reserve(nodes);
+            if (!sparse)
+                mapped_block_vertices.reserve(nodes);
             local_in.assign(nodes, 0u);
             local_out.assign(nodes, 0u);
             local_source_sink.assign(nodes, 0u);
@@ -3489,9 +3537,30 @@ namespace haplobubble::spqr_topology
             for (std::uint32_t local = 0; local < nodes; ++local)
             {
                 const std::uint32_t block_local = skeleton.original(local);
-                if (block_local >= block_to_skeleton.size())
+                if (block_local >= mapping_block_count)
                 {
                     fail("SPQR skeleton references missing block vertex");
+                }
+                if (sparse)
+                {
+                    const auto mask = sparse_block_mapping.size() - 1u;
+                    auto slot = mapping_slot(block_local, mask);
+                    std::size_t probes = 0u;
+                    for (; probes != sparse_block_mapping.size(); ++probes)
+                    {
+                        const auto key =
+                            static_cast<std::uint32_t>(sparse_block_mapping[slot] >> 32u);
+                        if (key == block_local)
+                            fail("duplicate SPQR skeleton mapping");
+                        if (key == invalid_id)
+                            break;
+                        slot = (slot + 1u) & mask;
+                    }
+                    if (probes == sparse_block_mapping.size())
+                        fail("full SPQR skeleton mapping table");
+                    sparse_block_mapping[slot] =
+                        (static_cast<std::uint64_t>(block_local) << 32u) | local;
+                    continue;
                 }
                 if (block_to_skeleton[block_local] != invalid_id)
                 {
@@ -3504,6 +3573,24 @@ namespace haplobubble::spqr_topology
 
         std::uint32_t skeleton_vertex(std::uint32_t block_local) const
         {
+            if (!sparse_block_mapping.empty())
+            {
+                if (block_local >= mapping_block_count)
+                    fail("SPQR pole is absent from owning skeleton");
+                const auto mask = sparse_block_mapping.size() - 1u;
+                auto slot = mapping_slot(block_local, mask);
+                for (std::size_t probes = 0u; probes != sparse_block_mapping.size(); ++probes)
+                {
+                    const auto value = sparse_block_mapping[slot];
+                    const auto key = static_cast<std::uint32_t>(value >> 32u);
+                    if (key == block_local)
+                        return static_cast<std::uint32_t>(value);
+                    if (key == invalid_id)
+                        break;
+                    slot = (slot + 1u) & mask;
+                }
+                fail("SPQR pole is absent from owning skeleton");
+            }
             if (block_local >= block_to_skeleton.size() ||
                 block_to_skeleton[block_local] == invalid_id)
             {
@@ -3546,13 +3633,39 @@ namespace haplobubble::spqr_topology
             return {arc.source, arc.target, source, target};
         }
 
-        bool prepare_small_skeleton(const split_view::SplitView &split,
-                                    const split_view::SplitBlockView &block,
-                                    const spqr_view::BorrowedSpqrTree &tree,
-                                    const spqr_view::BorrowedSpqrSkeleton &skeleton,
-                                    std::uint32_t node)
+        template <class Tree> static bool has_compact_skeletons(const Tree &tree)
         {
-            if (!small_kernel_enabled || candidate_probe != nullptr || tree.compact_backed())
+            if constexpr (std::is_same_v<Tree, spqr_view::CompactSpqrTree>)
+            {
+                return true;
+            }
+            else
+            {
+                return tree.compact_backed();
+            }
+        }
+
+        template <class Tree, class Skeleton>
+        static bool supports_small_cycle(const Tree &tree, const Skeleton &skeleton)
+        {
+            // Compact skeletons keep edge ids but not their cycle order, so only triangles are allowed
+            if (has_compact_skeletons(tree))
+            {
+                return skeleton.node_count() == 3u && skeleton.edges().size() == 3u;
+            }
+            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree>)
+            {
+                return skeleton.has_cyclic_order();
+            }
+            return false;
+        }
+
+        template <class Tree, class Skeleton>
+        bool prepare_small_skeleton(const split_view::SplitView &split,
+                                    const split_view::SplitBlockView &block, const Tree &tree,
+                                    const Skeleton &skeleton, std::uint32_t node)
+        {
+            if (!small_kernel_enabled || candidate_probe != nullptr)
             {
                 return false;
             }
@@ -3566,7 +3679,7 @@ namespace haplobubble::spqr_topology
             if (type == s_node_type)
             {
                 // edge i joins nodes i and (i+1)%n, and other S nodes use the general path
-                if (!skeleton.has_cyclic_order() || nodes < 3u || edge_count != nodes)
+                if (!supports_small_cycle(tree, skeleton) || nodes < 3u || edge_count != nodes)
                 {
                     return false;
                 }
@@ -3627,6 +3740,8 @@ namespace haplobubble::spqr_topology
                 }
             }
 
+            const bool unordered_triangle = type == s_node_type && has_compact_skeletons(tree);
+            std::uint32_t triangle_pairs = 0u;
             const auto arcs = block.arcs();
             for (std::uint32_t edge_id = 0u; edge_id != small_sp.edge_count; ++edge_id)
             {
@@ -3636,8 +3751,17 @@ namespace haplobubble::spqr_topology
                 const std::uint32_t expected_first = type == s_node_type ? edge_id : 0u;
                 const std::uint32_t expected_second =
                     type == s_node_type ? (edge_id + 1u == nodes ? 0u : edge_id + 1u) : 1u;
-                if (!((record.source == expected_first && record.target == expected_second) ||
-                      (record.source == expected_second && record.target == expected_first)))
+                if (unordered_triangle)
+                {
+                    if (record.source == record.target)
+                        return false;
+                    const std::uint32_t pair = 1u << (record.source + record.target);
+                    if ((triangle_pairs & pair) != 0u)
+                        return false;
+                    triangle_pairs |= pair;
+                }
+                else if (!((record.source == expected_first && record.target == expected_second) ||
+                           (record.source == expected_second && record.target == expected_first)))
                 {
                     return false;
                 }
@@ -3691,6 +3815,8 @@ namespace haplobubble::spqr_topology
                     }
                 }
             }
+            if (unordered_triangle && triangle_pairs != 0x0eu)
+                return false;
             small_sp.p_summary_ready = type == p_node_type;
             return true;
         }
@@ -3721,17 +3847,16 @@ namespace haplobubble::spqr_topology
 
         // A non root triangle S leaf is the parent edge plus two real edges, so it has no cycle.
         // Only the third (non pole) node needs its global degree
+        template <class Tree, class Skeleton>
         bool try_process_down_s3_leaf(const split_view::SplitView &split,
-                                      const split_view::SplitBlockView &block,
-                                      const spqr_view::BorrowedSpqrTree &tree,
-                                      const SpqrTraversalPlan &plan,
-                                      const spqr_view::BorrowedSpqrSkeleton &skeleton,
+                                      const split_view::SplitBlockView &block, const Tree &tree,
+                                      const SpqrTraversalPlan &plan, const Skeleton &skeleton,
                                       std::uint32_t node,
                                       SpqrRerootWorkspace<TreeNodeState> &states)
         {
             // No need to read child offsets. The triangle check below already shows this is a leaf
             if (node == plan.root() || tree.node_type(node) != s_node_type ||
-                !skeleton.has_cyclic_order() || skeleton.node_count() != 3u ||
+                !supports_small_cycle(tree, skeleton) || skeleton.node_count() != 3u ||
                 skeleton.edges().size() != 3u || skeleton.mapping().size() != 3u)
             {
                 return false;
@@ -3767,13 +3892,26 @@ namespace haplobubble::spqr_topology
             std::uint32_t parent_source = invalid_id;
             std::uint32_t parent_target = invalid_id;
             const std::uint32_t parent = plan.parent(node);
+            const bool unordered_triangle = has_compact_skeletons(tree);
+            std::uint32_t triangle_pairs = 0u;
             const auto arcs = block.arcs();
             for (std::uint32_t edge_id = 0u; edge_id != 3u; ++edge_id)
             {
                 const auto edge = skeleton.edge(edge_id);
+                if (edge.source >= 3u || edge.target >= 3u)
+                    return false;
                 const std::uint32_t next = edge_id + 1u == 3u ? 0u : edge_id + 1u;
-                if (!((edge.source == edge_id && edge.target == next) ||
-                      (edge.source == next && edge.target == edge_id)))
+                if (unordered_triangle)
+                {
+                    if (edge.source == edge.target)
+                        return false;
+                    const std::uint32_t pair = 1u << (edge.source + edge.target);
+                    if ((triangle_pairs & pair) != 0u)
+                        return false;
+                    triangle_pairs |= pair;
+                }
+                else if (!((edge.source == edge_id && edge.target == next) ||
+                           (edge.source == next && edge.target == edge_id)))
                 {
                     return false;
                 }
@@ -3805,7 +3943,7 @@ namespace haplobubble::spqr_topology
                 ++local_out[source];
                 ++local_in[target];
             }
-            if (parent_edge == invalid_id)
+            if (parent_edge == invalid_id || (unordered_triangle && triangle_pairs != 0x0eu))
                 return false;
 
             const std::uint32_t s = parent_target;
@@ -3844,11 +3982,10 @@ namespace haplobubble::spqr_topology
             return true;
         }
 
+        template <class Tree, class Skeleton>
         bool try_process_down_small(const split_view::SplitView &split,
-                                    const split_view::SplitBlockView &block,
-                                    const spqr_view::BorrowedSpqrTree &tree,
-                                    const SpqrTraversalPlan &plan,
-                                    const spqr_view::BorrowedSpqrSkeleton &skeleton,
+                                    const split_view::SplitBlockView &block, const Tree &tree,
+                                    const SpqrTraversalPlan &plan, const Skeleton &skeleton,
                                     std::uint32_t node, SpqrRerootWorkspace<TreeNodeState> &states)
         {
             if (!prepare_small_skeleton(split, block, tree, skeleton, node))
@@ -4110,9 +4247,10 @@ namespace haplobubble::spqr_topology
         {
             if (node == plan.root())
                 return;
-            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree>)
+            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree> ||
+                          std::is_same_v<Tree, spqr_view::CompactSpqrTree>)
             {
-                if (small_kernel_enabled && candidate_probe == nullptr && !tree.compact_backed())
+                if (small_kernel_enabled && candidate_probe == nullptr)
                 {
                     const auto skeleton = tree.skeleton(node);
                     if (try_process_down_s3_leaf(split, block, tree, plan, skeleton, node, states))
@@ -4159,11 +4297,10 @@ namespace haplobubble::spqr_topology
             return checked_local_degree(total - removed);
         }
 
+        template <class Tree, class Skeleton>
         bool try_process_node_small(const split_view::SplitView &split,
-                                    const split_view::SplitBlockView &block,
-                                    const spqr_view::BorrowedSpqrTree &tree,
-                                    const SpqrTraversalPlan &plan,
-                                    const spqr_view::BorrowedSpqrSkeleton &skeleton,
+                                    const split_view::SplitBlockView &block, const Tree &tree,
+                                    const SpqrTraversalPlan &plan, const Skeleton &skeleton,
                                     std::uint32_t node, SpqrRerootWorkspace<TreeNodeState> &states)
         {
             if (!prepare_small_skeleton(split, block, tree, skeleton, node))
@@ -4615,9 +4752,10 @@ namespace haplobubble::spqr_topology
                           SpqrRerootWorkspace<TreeNodeState> &states)
         {
             small_candidate_node = invalid_id;
-            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree>)
+            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree> ||
+                          std::is_same_v<Tree, spqr_view::CompactSpqrTree>)
             {
-                if (small_kernel_enabled && candidate_probe == nullptr && !tree.compact_backed())
+                if (small_kernel_enabled && candidate_probe == nullptr)
                 {
                     const auto skeleton = tree.skeleton(node);
                     if (try_process_node_small(split, block, tree, plan, skeleton, node, states))
@@ -5556,17 +5694,31 @@ namespace haplobubble::spqr_topology
             }
         };
 
-        bool try_run_parallel_spqr_block_tree(
-            const split_view::SplitView &split, const SuperbubbleRawProjection &raw_projection,
-            const split_view::SplitBlockView &block, const spqr_view::BorrowedSpqrTree &tree,
-            const SpqrTraversalPlan &plan, std::uint32_t requested_workers,
-            SuperbubbleKernelCertificate &certificate, RawTopologySink &sink)
+        template <class Tree>
+        bool try_run_parallel_spqr_block_tree(const split_view::SplitView &split,
+                                              const SuperbubbleRawProjection &raw_projection,
+                                              const split_view::SplitBlockView &block,
+                                              const Tree &tree, const SpqrTraversalPlan &plan,
+                                              std::uint32_t requested_workers,
+                                              SuperbubbleKernelCertificate &certificate,
+                                              RawTopologySink &sink)
         {
-            // probe runs need their callbacks in order, so they stay on one thread
-            if (requested_workers <= 1u || tree.compact_backed() || candidate_probe != nullptr ||
+            // Diagnostic probes need their callbacks in order, so they stay serial
+            if (requested_workers <= 1u || candidate_probe != nullptr ||
                 tree.tree_node_count() < 16384u)
             {
                 return false;
+            }
+            constexpr bool compact = std::is_same_v<Tree, spqr_view::CompactSpqrTree>;
+            if constexpr (compact)
+            {
+                if (environment_switch_enabled("BF_DISABLE_PARALLEL_COMPACT_SUPERBUBBLES"))
+                    return false;
+            }
+            else
+            {
+                if (tree.compact_backed())
+                    return false;
             }
             const std::uint32_t workers = std::min(requested_workers, tree.tree_node_count());
             if (workers <= 1u)
@@ -5576,11 +5728,41 @@ namespace haplobubble::spqr_topology
             const bool profile = std::getenv("BF_PROFILE_TOPVIEW_RELOAD") != nullptr ||
                                  std::getenv("BF_PROFILE_SUPERBUBBLE_REROOT") != nullptr;
             const auto schedule_begin = profile ? ProfileClock::now() : ProfileClock::time_point{};
-            SpqrSubtreeSchedule schedule(tree, plan, workers);
+            const auto schedule = [&]()
+            {
+                if constexpr (compact)
+                {
+                    return SpqrSubtreeSchedule(plan, workers,
+                                               [&](std::uint32_t node) -> std::uint64_t
+                                               { return 1u + plan.children(node).size(); });
+                }
+                else
+                {
+                    return SpqrSubtreeSchedule(tree, plan, workers);
+                }
+            }();
             const auto schedule_end = profile ? ProfileClock::now() : ProfileClock::time_point{};
             // With one task there is nothing to run in parallel (e.g. a long chain)
             if (schedule.task_count() < 2u)
                 return false;
+
+            std::vector<spqr_view::CompactSpqrTree> compact_readers;
+            if constexpr (compact)
+            {
+                // Build the twin edge links before the workers read the tree.
+                // Each worker gets its own reader
+                tree.prepare_readers();
+                compact_readers.reserve(workers);
+                for (std::uint32_t lane = 0u; lane != workers; ++lane)
+                    compact_readers.push_back(tree.make_reader());
+            }
+            const auto lane_tree = [&](std::uint32_t lane) -> const Tree &
+            {
+                if constexpr (compact)
+                    return compact_readers.at(lane);
+                else
+                    return tree;
+            };
 
             reroot.reset(plan);
             std::vector<std::unique_ptr<Impl>> lanes;
@@ -5596,8 +5778,14 @@ namespace haplobubble::spqr_topology
                 scratch->borrowed_global_degrees =
                     probe_global_degrees.empty() ? nullptr : &probe_global_degrees;
                 scratch->borrowed_global_degrees_begin = probe_global_degrees_begin;
-                // Only this map is copied per worker. Everything else is shared
-                scratch->block_to_skeleton.assign(block.vertices().size, invalid_id);
+                if constexpr (compact)
+                {
+                    scratch->bounded_block_mapping = true;
+                }
+                else
+                {
+                    scratch->block_to_skeleton.assign(block.vertices().size, invalid_id);
+                }
                 lanes.push_back(std::move(scratch));
             }
             const auto prepare_end = profile ? ProfileClock::now() : ProfileClock::time_point{};
@@ -5607,7 +5795,7 @@ namespace haplobubble::spqr_topology
             schedule.postorder(
                 [&](std::uint32_t lane, std::uint32_t node)
                 {
-                    lanes.at(lane)->process_down(split, block, tree, plan, node, reroot);
+                    lanes.at(lane)->process_down(split, block, lane_tree(lane), plan, node, reroot);
                     ++post_visits.at(lane);
                 });
             const auto postorder_end = profile ? ProfileClock::now() : ProfileClock::time_point{};
@@ -5615,6 +5803,7 @@ namespace haplobubble::spqr_topology
                 [&](std::uint32_t lane, std::uint32_t node)
                 {
                     Impl &scratch = *lanes.at(lane);
+                    const Tree &tree = lane_tree(lane);
                     if (node == plan.root())
                     {
                         scratch.process_node(split, block, tree, plan, node, reroot);
@@ -5633,6 +5822,7 @@ namespace haplobubble::spqr_topology
                     ++pre_visits.at(lane);
                 });
             const auto preorder_end = profile ? ProfileClock::now() : ProfileClock::time_point{};
+            compact_readers.clear();
             // Free the big state array before allocating the candidate buffers
             if (plan.tree_node_count() >= 100000u)
             {
@@ -5647,8 +5837,14 @@ namespace haplobubble::spqr_topology
             std::size_t deferred_total = 0u;
             std::size_t deferred_edge_total = 0u;
             std::size_t deferred_p_total = 0u;
+            std::uint64_t mapping_bytes = 0u;
+            std::uint32_t sparse_mapping_lanes = 0u;
             for (std::uint32_t lane = 0u; lane != workers; ++lane)
             {
+                mapping_bytes += lanes[lane]->block_to_skeleton.capacity() * sizeof(std::uint32_t);
+                mapping_bytes +=
+                    lanes[lane]->sparse_block_mapping.capacity() * sizeof(std::uint64_t);
+                sparse_mapping_lanes += !lanes[lane]->sparse_block_mapping.empty();
                 checked_add(post_total, post_visits.at(lane),
                             "parallel postorder counter overflow");
                 checked_add(pre_total, pre_visits.at(lane), "parallel preorder counter overflow");
@@ -5788,8 +5984,11 @@ namespace haplobubble::spqr_topology
                     [](ProfileClock::time_point first, ProfileClock::time_point last)
                 { return std::chrono::duration<double>(last - first).count(); };
                 std::cerr << "[superbubbles-spqr-parallel] tree_nodes=" << tree.tree_node_count()
-                          << " workers=" << workers << " tasks=" << schedule.task_count()
+                          << " compact=" << compact << " workers=" << workers
+                          << " tasks=" << schedule.task_count()
                           << " trunk=" << schedule.trunk_count()
+                          << " mapping_bytes=" << mapping_bytes
+                          << " sparse_mapping_lanes=" << sparse_mapping_lanes
                           << " schedule_seconds=" << seconds(schedule_begin, schedule_end)
                           << " prepare_seconds=" << seconds(schedule_end, prepare_end)
                           << " postorder_seconds=" << seconds(prepare_end, postorder_end)
@@ -5835,7 +6034,8 @@ namespace haplobubble::spqr_topology
                     return build_spqr_traversal_plan(tree);
                 }
             }();
-            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree>)
+            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree> ||
+                          std::is_same_v<Tree, spqr_view::CompactSpqrTree>)
             {
                 if (try_run_parallel_spqr_block_tree(split, raw_projection, block, tree, plan,
                                                      requested_workers, certificate, sink))
@@ -5887,12 +6087,14 @@ namespace haplobubble::spqr_topology
             {
                 throw std::logic_error("incomplete or miscounted fused SPQR candidate commit");
             }
-            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree>)
+            if constexpr (std::is_same_v<Tree, spqr_view::BorrowedSpqrTree> ||
+                          std::is_same_v<Tree, spqr_view::CompactSpqrTree>)
             {
                 if (small_kernel_verify && tree.tree_node_count() >= 16384u)
                 {
                     std::cerr << "[superbubbles-sp-small-verify] tree_nodes="
                               << tree.tree_node_count()
+                              << " compact=" << has_compact_skeletons(tree)
                               << " down=" << small_verified_down - verified_down_before
                               << " node=" << small_verified_node - verified_node_before
                               << " s3_leaf_skip_eligible="
@@ -6026,83 +6228,6 @@ namespace haplobubble::spqr_topology
     SuperbubbleWorkspace &
     SuperbubbleWorkspace::operator=(SuperbubbleWorkspace &&) noexcept = default;
 
-    std::size_t SuperbubbleWorkspace::scratch_bytes() const noexcept
-    {
-        if (!impl_)
-            return 0u;
-        std::size_t total = sizeof(Impl);
-        const auto add_bytes = [&total](std::size_t bytes) noexcept
-        {
-            if (bytes > std::numeric_limits<std::size_t>::max() - total)
-            {
-                total = std::numeric_limits<std::size_t>::max();
-            }
-            else
-            {
-                total += bytes;
-            }
-        };
-        const auto add = [&add_bytes](const auto &values) noexcept
-        {
-            using Vector = std::decay_t<decltype(values)>;
-            constexpr std::size_t width = sizeof(typename Vector::value_type);
-            if (values.capacity() > std::numeric_limits<std::size_t>::max() / width)
-            {
-                add_bytes(std::numeric_limits<std::size_t>::max());
-            }
-            else
-            {
-                add_bytes(values.capacity() * width);
-            }
-        };
-        add(impl_->entry_used);
-        add(impl_->exit_used);
-        add(impl_->mini_pending);
-        if (impl_->reroot.capacity() >
-            std::numeric_limits<std::size_t>::max() / sizeof(TreeNodeState))
-        {
-            add_bytes(std::numeric_limits<std::size_t>::max());
-        }
-        else
-        {
-            add_bytes(impl_->reroot.capacity() * sizeof(TreeNodeState));
-        }
-        add(impl_->block_to_skeleton);
-        add(impl_->local_in);
-        add(impl_->mapped_block_vertices);
-        add(impl_->local_out);
-        add(impl_->local_source_sink);
-        add(impl_->local_leakage);
-        add(impl_->feedback_mark);
-        add(impl_->branches);
-        add(impl_->candidate_heads);
-        add(impl_->candidate_tails);
-        add(impl_->candidate_counts);
-        add(impl_->candidate_records);
-        add(impl_->deferred_candidates);
-        add(impl_->good_s);
-        add(impl_->good_t);
-        add(impl_->edge_slot_ready);
-        add(impl_->p_slot_ready);
-        add(impl_->graph.sources);
-        add(impl_->graph.targets_by_edge);
-        add(impl_->graph.offsets);
-        add(impl_->graph.cursor);
-        add(impl_->graph.csr_targets);
-        add(impl_->graph.csr_edge_ids);
-        add(impl_->graph.indegree);
-        add(impl_->graph.queue);
-        add(impl_->block_offsets);
-        add(impl_->block_cursor);
-        add(impl_->block_adjacency);
-        add(impl_->component_arc_sources);
-        add(impl_->block_indegree);
-        add(impl_->block_queue);
-        add(impl_->block_seen);
-        add_bytes(impl_->feedback_workspace.scratch_bytes());
-        return total;
-    }
-
     struct OwnedSplitSuperbubbleComponentStream::Impl
     {
         const split_view::SplitGraphData *graph = nullptr;
@@ -6221,7 +6346,8 @@ namespace haplobubble::spqr_topology
     OwnedSplitSuperbubbleComponentStream::~OwnedSplitSuperbubbleComponentStream() = default;
 
     void OwnedSplitSuperbubbleComponentStream::consume_block(std::uint64_t block_index,
-                                                             const spqr_view::CompactSpqrTree *tree)
+                                                             const spqr_view::CompactSpqrTree *tree,
+                                                             std::uint32_t requested_workers)
     {
         if (!impl_ || impl_->finished || impl_->component == nullptr || impl_->workspace == nullptr)
         {
@@ -6254,7 +6380,8 @@ namespace haplobubble::spqr_topology
         if (tree_required)
         {
             stream.workspace->run_spqr_block_tree(stream.split, stream.raw_projection, block, *tree,
-                                                  stream.certificate, stream.discard);
+                                                  stream.certificate, stream.discard,
+                                                  requested_workers);
         }
         stream.workspace->run_whole_block(stream.split, stream.raw_projection, block,
                                           stream.certificate, stream.discard);
@@ -8844,6 +8971,14 @@ namespace haplobubble::spqr_topology
 
         void enumerate_trivial(RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink)
         {
+            DirectedRawSuperbubbleSink *const directed_mini_sink =
+                signed_sink == nullptr ? nullptr : signed_sink->experimental_directed_mini_sink();
+            if (directed_mini_sink != nullptr &&
+                (!four_port_predict || topology == nullptr || !global_side_degree_overrides_ready))
+            {
+                throw std::logic_error(
+                    "experimental directed mini channel requires four-port details and global degree overrides");
+            }
             side_profiles.assign(raw_nodes.size(), {k_no_side, k_no_side});
             for (std::uint64_t edge_id = 0u; edge_id < block_edges.size(); ++edge_id)
             {
@@ -8868,15 +9003,66 @@ namespace haplobubble::spqr_topology
                     {
                         continue;
                     }
+                    const std::uint64_t this_side = 2u * static_cast<std::uint64_t>(local) + sign;
+                    if (this_side >= partner)
+                        continue;
+                    if (directed_mini_sink != nullptr)
+                    {
+                        // Never use block degrees here. Parallel edges count as one directed neighbour
+                        const auto source_override =
+                            global_side_degree_overrides.find(topology_nodes.at(local));
+                        const auto target_override =
+                            global_side_degree_overrides.find(topology_nodes.at(other));
+                        const bool source_unique =
+                            source_override == global_side_degree_overrides.end() ||
+                            source_override->second[sign] == 1u;
+                        const bool target_unique =
+                            target_override == global_side_degree_overrides.end() ||
+                            target_override->second[other_sign] == 1u;
+                        if (source_unique && target_unique &&
+                            topology_nodes.at(local) != topology_nodes.at(other) &&
+                            raw_nodes.at(local) != raw_nodes.at(other) &&
+                            !global_directed_arc(other, static_cast<std::uint8_t>(other_sign ^ 1u),
+                                                 local, sign))
+                        {
+                            const auto first_raw = raw_nodes.at(local);
+                            const auto second_raw = raw_nodes.at(other);
+                            constexpr auto max_global =
+                                std::numeric_limits<std::uint64_t>::max() / 2u;
+                            if (first_raw > max_global || second_raw > max_global)
+                            {
+                                throw std::overflow_error(
+                                    "experimental directed mini global endpoint width");
+                            }
+                            const auto orientation =
+                                ::haplobubble::partition_ultrabubble_sides_to_handle_orientation(
+                                    sign, other_sign);
+                            DirectedRawSuperbubbleEvent event{};
+                            event.source_raw_ordinal = topology_nodes.at(local);
+                            event.target_raw_ordinal = topology_nodes.at(other);
+                            event.source_global_raw_ordinal = first_raw;
+                            event.target_global_raw_ordinal = second_raw;
+                            event.source_reverse = orientation.first_reverse;
+                            event.target_reverse = orientation.second_reverse;
+                            event.nontrivial = false;
+                            event.origin = DirectedRawSuperbubbleOrigin::mini;
+                            event.kind = DirectedRawSuperbubbleKind::mini;
+                            directed_mini_sink->push(event);
+                            // Both directions are sent here. Readers must not add the reverse again
+                            std::swap(event.source_raw_ordinal, event.target_raw_ordinal);
+                            std::swap(event.source_global_raw_ordinal,
+                                      event.target_global_raw_ordinal);
+                            event.source_reverse = !orientation.second_reverse;
+                            event.target_reverse = !orientation.first_reverse;
+                            directed_mini_sink->push(event);
+                        }
+                    }
                     if (reference_side_degree_at(local)[sign] != block_degree_at(local)[sign] ||
                         reference_side_degree_at(other)[other_sign] !=
                             block_degree_at(other)[other_sign])
                     {
                         continue;
                     }
-                    const std::uint64_t this_side = 2u * static_cast<std::uint64_t>(local) + sign;
-                    if (this_side >= partner)
-                        continue;
                     std::uint8_t detail0 = 0u;
                     std::uint8_t detail1 = 0u;
                     std::uint8_t detail2 = 0u;

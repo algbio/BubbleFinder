@@ -55,6 +55,8 @@ namespace bubblefinder::stats
         struct Options
         {
             std::string command, input, output, profile = "topology", records;
+            std::uint64_t shard = 0, block = 0;
+            bool example = false;
         };
 
         void help(const std::string &command)
@@ -70,11 +72,9 @@ namespace bubblefinder::stats
             {
                 std::cout
                     << "Usage: BubbleFinder stats export -g INPUT.spqri -o RECORDS.jsonl "
-                       "--records nodes|profiles\n"
-                       "nodes exports raw global ordinals, names, and optional haplotype postings profile IDs.\n"
-                       "profiles exports the haplotype postings dictionary with eligible-haplotype ordinal IDs.\n"
-                       "IDs are local to this index, not sample names or physical path IDs.\n"
-                       "This is not a regions, variants, sequences, or traversal export.\n";
+                       "--records nodes|structure\n"
+                       "nodes writes the names and numbers of nodes in the index.\n"
+                       "structure writes a block and its SPQR tree. Choose --shard N --block N or --select example.\n";
             }
             std::cout << "Use a partitioned index and a path that does not exist.\n";
         }
@@ -94,7 +94,8 @@ namespace bubblefinder::stats
                 if (key == "--output")
                     key = "-o";
                 if (key != "-g" && key != "-o" && !(key == "--profile" && o.command == "index") &&
-                    !(key == "--records" && o.command == "export"))
+                    !(o.command == "export" && (key == "--records" || key == "--shard" ||
+                                                key == "--block" || key == "--select")))
                     throw std::runtime_error("stats " + o.command + ": unknown option " + key);
                 if (!seen.insert(key).second)
                     throw std::runtime_error("stats: repeated option " + key);
@@ -107,15 +108,42 @@ namespace bubblefinder::stats
                     o.output = argv[i];
                 else if (key == "--profile")
                     o.profile = argv[i];
-                else
+                else if (key == "--records")
                     o.records = argv[i];
+                else if (key == "--select")
+                {
+                    if (std::string_view(argv[i]) != "example")
+                        throw std::runtime_error("stats export: --select expects example");
+                    o.example = true;
+                }
+                else
+                {
+                    const std::string value = argv[i];
+                    if (value.find_first_not_of("0123456789") != std::string::npos)
+                        throw std::runtime_error("stats export: invalid ordinal");
+                    const auto ordinal = std::stoull(value);
+                    if (key == "--shard")
+                        o.shard = ordinal;
+                    else
+                        o.block = ordinal;
+                }
             }
             if (o.input.empty() || o.output.empty())
                 throw std::runtime_error("stats: -g INPUT and -o OUTPUT are required");
-            if (o.command == "index" && o.profile != "topology" && o.profile != "haplotypes")
-                throw std::runtime_error("stats index: --profile must be topology or haplotypes");
-            if (o.command == "export" && o.records != "nodes" && o.records != "profiles")
-                throw std::runtime_error("stats export: --records nodes or profiles is required");
+            if (o.command == "index" && o.profile != "topology")
+                throw std::runtime_error("stats index accepts only the topology profile");
+            if (o.command == "export" && o.records != "nodes" && o.records != "structure")
+                throw std::runtime_error("stats export requires --records nodes or --records structure");
+            if (o.records == "structure")
+            {
+                if (o.example ? (seen.count("--shard") || seen.count("--block"))
+                              : !(seen.count("--shard") && seen.count("--block")))
+                    throw std::runtime_error(
+                        "stats export structure: choose explicit --shard/--block OR --select example");
+            }
+            else if (o.example || seen.count("--shard") || seen.count("--block"))
+                throw std::runtime_error(
+                    "stats export: block selection requires --records structure");
             return o;
         }
 
@@ -293,6 +321,67 @@ namespace bubblefinder::stats
                    "\"spqr_recomputed\":false,\"topview_constructed\":false}";
         }
 
+        // Prints what each section type of the .spqri file means. It reads no data,
+        // so unknown types stay unknown
+        void section_contract(std::ostream &out, std::string_view type)
+        {
+            struct Description
+            {
+                std::string_view type, content, requirement, dependencies, layout;
+            };
+            static constexpr Description descriptions[] = {
+                {"GLOBNAME", "global raw ordinal to source node name",
+                 "required by named structural queries", "[]", "versioned direct name columns"},
+                {"SPQRVIEW", "complete raw SPQR trees, skeletons, twins and mappings",
+                 "required by raw structural queries", "[\"shard envelope\",\"TOPOLOGY\"]",
+                 "versioned block catalogue; static, snapshot or indexed compact representation"},
+                {"TOPOLOGY", "raw block input graph, incidence and source mappings",
+                 "required by structural queries", "[\"shard envelope\",\"GLOBNAME\"]",
+                 "versioned fixed-width columns; packed local fields in v3"},
+                {"DIRSPQR", "directed split graph block catalogue and complete directed SPQR trees",
+                 "required by the directed-tree superbubble route",
+                 "[\"shard envelope\",\"TOPOLOGY\"]",
+                 "versioned split catalogue with embedded SPQRVIEW; tree-only mode supported"},
+                {"GRAPHVIE", "raw or oriented graph profile",
+                 "optional profile marker checked when present", "[]", "profile string"},
+                {"ORIENTED", "legacy oriented shard metadata",
+                 "legacy profile; rejected by generic raw query route", "[\"shard envelope\"]",
+                 "oriented shard metadata"},
+                {"RESEDGES", "residual input graph edges", "optional residual graph support",
+                 "[\"shard envelope\"]", "residual edge records"},
+                {"WIDECOMP", "wide graph component support", "optional wide graph support",
+                 "[\"shard envelope\"]", "wide component records"},
+                {"BLOCKCUT", "block-cut structure", "optional structural manifest",
+                 "[\"shard envelope\"]", "block-cut records"},
+                {"CUTDEGRE", "articulation incidence degrees", "optional structural manifest",
+                 "[\"BLOCKCUT\"]", "degree records"},
+                {"TOPVIEW", "legacy precomputed topology answer catalogue",
+                 "legacy only; forbidden in newly produced generic indexes", "[\"GLOBNAME\"]",
+                 "legacy answer columns; not used by current structural computation"},
+            };
+            const Description *found = nullptr;
+            for (const auto &d : descriptions)
+                if (d.type == type)
+                {
+                    found = &d;
+                    break;
+                }
+            out << ",\"outer_codec\":\"none\",\"outer_chunked\":false,\"contract\":";
+            if (!found)
+            {
+                out << "null";
+                return;
+            }
+            out << "{\"content\":";
+            quoted(out, found->content);
+            out << ",\"requirement\":";
+            quoted(out, found->requirement);
+            out << ",\"dependencies\":" << found->dependencies;
+            out << ",\"layout\":";
+            quoted(out, found->layout);
+            out << '}';
+        }
+
         void report(std::ostream &out, const Options &o, const spi::MappedOuterV4Index &index,
                     const Bindings &b, double open_s, double bind_s)
         {
@@ -334,7 +423,9 @@ namespace bubblefinder::stats
                 while (!type.empty() && type.back() == '\0')
                     type.remove_suffix(1);
                 quoted(out, type);
-                out << ",\"offset\":" << section.offset << ",\"bytes\":" << section.size << '}';
+                out << ",\"offset\":" << section.offset << ",\"bytes\":" << section.size;
+                section_contract(out, type);
+                out << '}';
             }
             out << "],\"names\":";
             if (!b.names)
@@ -343,30 +434,289 @@ namespace bubblefinder::stats
                 out << "{\"count\":" << b.names->count()
                     << ",\"source_version\":" << b.names->source_version()
                     << ",\"raw_ordinals_preserved\":true}";
-            out << ",\"haplotypes\":";
-            if (!b.haplotypes)
-                out << "null";
-            else
+            out << ",\"storage_contract\":{\"schema\":\"partitioned-section-description/1\","
+                   "\"source\":\"native section headers and structural reader bindings\","
+                   "\"outer_directory\":\"type[8], offset[u64], size[u64]\","
+                   "\"outer_compression_allowed\":false,\"outer_chunking_supported\":false,"
+                   "\"internal_encoding\":\"section-version specific; write buffer chunks are not storage chunks\","
+                   "\"mapping_is_not_loading\":true,\"physical_page_reads_measured\":false,"
+                   "\"dependency_meaning\":\"semantic binding; does not imply reading every payload\","
+                   "\"inventory_views_bound\":[\"outer directory and shard envelopes\"";
+            if (b.names)
+                out << ",\"GLOBNAME\"";
+            out << "]},\"analysis_section_contracts\":{"
+                   "\"scope\":\"current default raw outer-v4 query routes; excludes legacy/environment overrides and alternate algorithms\","
+                   "\"basis\":\"native reader bindings, not page-fault measurements\","
+                   "\"snarls\":{\"required\":[\"GLOBNAME\",\"SPQRVIEW\",\"TOPOLOGY\"]},"
+                   "\"ultrabubbles_spqr\":{\"required\":[\"GLOBNAME\",\"SPQRVIEW\",\"TOPOLOGY\"]},"
+                   "\"superbubbles\":{\"required\":[\"GLOBNAME\",\"DIRSPQR\",\"TOPOLOGY\"]},"
+                   "\"not_consumed_by_these_queries\":[\"TOPVIEW\"],"
+                   "\"outer_directory_and_shard_envelopes\":\"read for every route\","
+                   "\"mapped_file_is_not_fully_loaded\":true}}\n";
+        }
+
+        // Optional export of one whole block. Queries never use it
+        void structure_records(std::ostream &out, const Options &o)
+        {
+            namespace sv = spi::spqr_view;
+            spi::MappedPartitionViews mapped(o.input);
+            std::uint64_t shard_id = o.shard, block_id = o.block;
+            if (o.example)
             {
-                const auto &c = b.haplotypes->counts();
-                const auto &h = b.haplotypes->header();
-                out << "{\"counts_source\":\"stored_happosts_header\",\"graph_nodes\":"
-                    << c.graph_nodes << ",\"physical_records\":" << c.physical_records
-                    << ",\"source_steps\":" << c.source_steps
-                    << ",\"logical_groups\":" << c.logical_groups
-                    << ",\"eligible_groups\":" << c.eligible_groups
-                    << ",\"excluded_groups\":" << c.excluded_groups
-                    << ",\"profile_count\":" << c.profile_count
-                    << ",\"words_per_profile\":" << c.words_per_profile
-                    << ",\"canonical_names\":" << c.canonical_names
-                    << ",\"aliased_ordinals\":" << c.aliased_ordinals
-                    << ",\"grouping_policy\":" << h.grouping_policy
-                    << ",\"eligibility_policy\":" << h.eligibility_policy
-                    << ",\"name_policy\":" << h.name_policy
-                    << ",\"globhaps_version\":" << h.globhaps_version
-                    << ",\"stored_flags\":" << h.flags << '}';
+                std::uint64_t best = std::numeric_limits<std::uint64_t>::max();
+                for (std::uint64_t s = 0; s < mapped.shard_count(); ++s)
+                {
+                    const auto views = mapped.bind_shard(s);
+                    for (std::uint64_t b = 0; b < views.topology.blocks().size; ++b)
+                    {
+                        const auto rec = views.topology.blocks().at(b);
+                        const auto tree = views.spqr.find_block(rec.block);
+                        const auto edges = rec.input_edge_end - rec.input_edge_begin;
+                        // pick a small example block
+                        if (!tree.empty() && tree.tree_node_count() > 1 && edges >= 3 &&
+                            edges < best)
+                        {
+                            best = edges;
+                            shard_id = s;
+                            block_id = b;
+                        }
+                    }
+                }
+                if (best == std::numeric_limits<std::uint64_t>::max())
+                {
+                    out << "{\"schema\":\"bubblefinder.stats.structure/v1\",\"record_type\":\"metadata\","
+                           "\"status\":\"NOT_AVAILABLE\",\"reason\":\"no directly indexed multi-node SPQR block; legacy snapshot blocks require explicit selection\"}\n";
+                    return;
+                }
             }
+            const auto views = mapped.bind_shard(shard_id);
+            const auto &topology = views.topology;
+            const auto rec = topology.blocks().at(block_id);
+            const auto block = views.spqr.find_block(rec.block);
+            const auto nodes = rec.node_end - rec.node_begin;
+            const auto edges = rec.input_edge_end - rec.input_edge_begin;
+            if (nodes >= sv::invalid_id || edges >= sv::invalid_id)
+                throw std::runtime_error("structure export block exceeds local u32 domain");
+            const auto *ns = mapped.index().find_unique_section(names_type);
+            if (!ns)
+                throw std::runtime_error("structure export requires GLOBNAME");
+            spi::MappedGlobalNodeNamesView names(mapped.index().section_payload(*ns));
+            auto global = [&](std::uint32_t local)
+            {
+                if (local >= nodes)
+                    throw std::runtime_error("structure block node out of bounds");
+                return topology.global_node(topology.block_nodes().at(rec.node_begin + local));
+            };
+            auto input = [&](std::uint32_t edge)
+            {
+                if (edge >= edges)
+                    throw std::runtime_error("structure input edge out of bounds");
+                return topology.block_input_endpoints().at(rec.input_edge_begin + edge);
+            };
+            out << "{\"schema\":\"bubblefinder.stats.structure/v1\",\"record_type\":\"metadata\",\"status\":\"PASS\",\"input\":";
+            quoted(out, o.input);
+            out << ",\"shard_id\":" << shard_id << ",\"block_ordinal\":" << block_id
+                << ",\"block_id\":" << rec.block << ",\"component_id\":" << rec.component
+                << ",\"tree_id\":\"raw/" << shard_id << '/' << rec.block
+                << "\",\"input_nodes\":" << nodes << ",\"input_edges\":" << edges
+                << ",\"bubble_membership_verified\":false,"
+                   "\"source_edge_id_scope\":\"owning shard source edge\","
+                   "\"selection\":";
+            quoted(out, o.example
+                            ? "smallest directly indexed multi-node SPQR block; illustrative only"
+                            : "explicit shard and block");
+            out << ",\"reduction_snapshot_available\":"
+                << (block.has_sp_reduction_snapshot() ? "true" : "false");
             out << "}\n";
+            for (std::uint32_t n = 0; n < nodes; ++n)
+            {
+                const auto raw = global(n);
+                auto name = names.name(raw);
+                out << "{\"record_type\":\"node\",\"local\":" << n << ",\"global_raw\":" << raw
+                    << ",\"name\":";
+                if (name.is_numeric())
+                    quoted(out, std::to_string(name.numeric_value()));
+                else
+                    quoted(out, name.string_view_value());
+                out << "}\n";
+            }
+            std::vector<std::uint32_t> endpoints;
+            const bool snapshot_catalog = block.has_sp_reduction_snapshot();
+            if (snapshot_catalog)
+                endpoints.reserve(std::uint64_t(edges) * 2);
+            for (std::uint32_t e = 0; e < edges; ++e)
+            {
+                auto p = input(e);
+                global(p.source);
+                global(p.target);
+                if (snapshot_catalog)
+                {
+                    endpoints.push_back(p.source);
+                    endpoints.push_back(p.target);
+                }
+                out << "{\"record_type\":\"input_edge\",\"id\":" << e << ",\"source\":" << p.source
+                    << ",\"target\":" << p.target << ",\"source_edge_id\":"
+                    << topology.block_input_edge_ids().at(rec.input_edge_begin + e)
+                    << ",\"orientation_code\":"
+                    << unsigned(topology.block_input_orientations().at(rec.input_edge_begin + e))
+                    << "}\n";
+            }
+            sv::SpReductionInputCatalogView catalog;
+            catalog.endpoints = endpoints.data();
+            catalog.endpoints_len = endpoints.size();
+            catalog.edge_ids =
+                edges ? topology.block_input_edge_ids().data + rec.input_edge_begin : nullptr;
+            catalog.edge_ids_len = edges;
+            sv::CompactSpqrTree compact;
+            sv::BorrowedSpqrTree tree;
+            if (!block.empty())
+            {
+                if (block.node_types().empty() && block.has_sp_reduction_snapshot())
+                {
+                    compact = sv::CompactSpqrTree::bind_mapped(block, catalog);
+                    tree = sv::BorrowedSpqrTree::bind_compact(compact);
+                }
+                else
+                    tree = sv::BorrowedSpqrTree::bind(block);
+            }
+            std::vector<std::uint8_t> owners(edges, 0);
+            std::uint64_t virtual_count = 0;
+            struct TwinCheck
+            {
+                std::uint64_t key, back;
+                std::uint32_t first, second;
+            };
+            std::vector<TwinCheck> twins;
+            const bool borrowed_scratch = block.node_types().empty() && snapshot_catalog;
+            for (std::uint32_t n = 0; n < tree.tree_node_count(); ++n)
+            {
+                out << "{\"record_type\":\"tree_node\",\"id\":" << n
+                    << ",\"type_code\":" << unsigned(tree.node_type(n))
+                    << ",\"parent\":" << tree.raw_parent(n) << ",\"children\":[";
+                bool first = true;
+                for (auto c : tree.children(n))
+                {
+                    if (!first)
+                        out << ',';
+                    first = false;
+                    out << c;
+                }
+                out << "]}\n";
+                // Get each skeleton once. Twin edge checks use this copy, so big skeletons are not rebuilt
+                const auto sk = tree.skeleton(n);
+                const auto count = sk.edge_count();
+                for (std::uint32_t i = 0; i < count; ++i)
+                {
+                    const auto e = sk.edge(i);
+                    const auto u = sk.original(e.source), v = sk.original(e.target);
+                    global(u);
+                    global(v);
+                    out << "{\"record_type\":\"skeleton_edge\",\"tree_node\":" << n
+                        << ",\"edge\":" << i << ",\"source_local\":" << e.source
+                        << ",\"target_local\":" << e.target << ",\"source_block\":" << u
+                        << ",\"target_block\":" << v;
+                    if (e.real_edge != sv::invalid_id)
+                    {
+                        const auto p = input(e.real_edge);
+                        if (!((p.source == u && p.target == v) ||
+                              (p.source == v && p.target == u)) ||
+                            owners[e.real_edge]++)
+                            throw std::runtime_error(
+                                "structure real edge endpoints/ownership mismatch");
+                        out << ",\"real_edge\":" << e.real_edge;
+                    }
+                    else
+                    {
+                        ++virtual_count;
+                        if (borrowed_scratch)
+                        {
+                            twins.push_back(
+                                {(std::uint64_t(n) << 32) | i,
+                                 (std::uint64_t(e.twin_tree_node) << 32) | e.twin_edge_index,
+                                 std::min(u, v), std::max(u, v)});
+                        }
+                        else
+                        {
+                            // Each skeleton has its own storage, so jumping to the twin edge keeps sk valid
+                            if (e.twin_tree_node >= tree.tree_node_count() ||
+                                (e.twin_tree_node == n && e.twin_edge_index == i))
+                                throw std::runtime_error(
+                                    "structure reciprocal virtual twin mismatch");
+                            const auto other = tree.skeleton(e.twin_tree_node);
+                            if (e.twin_edge_index >= other.edge_count())
+                                throw std::runtime_error(
+                                    "structure reciprocal virtual twin mismatch");
+                            const auto back = other.edge(e.twin_edge_index);
+                            const auto a = other.original(back.source),
+                                       b = other.original(back.target);
+                            if (back.real_edge != sv::invalid_id || back.twin_tree_node != n ||
+                                back.twin_edge_index != i || std::min(a, b) != std::min(u, v) ||
+                                std::max(a, b) != std::max(u, v))
+                                throw std::runtime_error(
+                                    "structure reciprocal virtual twin mismatch");
+                        }
+                        out << ",\"virtual_id\":" << e.virtual_id
+                            << ",\"twin_tree_node\":" << e.twin_tree_node
+                            << ",\"twin_edge\":" << e.twin_edge_index;
+                    }
+                    out << "}\n";
+                }
+            }
+            // records are sorted by (node, edge), so binary search works. No match is an error
+            for (const auto &current : twins)
+            {
+                const auto it = std::lower_bound(twins.begin(), twins.end(), current.back,
+                                                 [](const TwinCheck &t, std::uint64_t key)
+                                                 { return t.key < key; });
+                if (it == twins.end() || it->key != current.back || it->back != current.key ||
+                    it->first != current.first || it->second != current.second ||
+                    it->key == current.key)
+                    throw std::runtime_error("structure reciprocal virtual twin mismatch");
+            }
+            if (tree.valid() && (std::find(owners.begin(), owners.end(), 0) != owners.end() ||
+                                 virtual_count != 2ull * (tree.tree_node_count() - 1)))
+                throw std::runtime_error("structure incomplete tree coverage");
+            if (block.has_sp_reduction_snapshot())
+            {
+                sv::MappedSpReductionSnapshot snapshot;
+                std::string error;
+                if (!sv::bind_mapped_sp_reduction_snapshot(block, catalog, snapshot, &error))
+                    throw std::runtime_error("structure snapshot: " + error);
+                const auto &t = snapshot.tree;
+                for (std::uint64_t n = 0; n < t.core_nodes_len; ++n)
+                    out << "{\"record_type\":\"core_node\",\"id\":" << n
+                        << ",\"block_node\":" << t.core_nodes_ptr[n] << "}\n";
+                auto ref = [&](SpCompressChildRef value)
+                {
+                    out << "{\"kind\":\"" << (SP_COMPRESS_CHILD_IS_MACRO(value) ? "macro" : "edge")
+                        << "\",\"id\":" << (value & SP_COMPRESS_PAYLOAD_MASK) << '}';
+                };
+                for (std::uint64_t m = 0; m < t.macros_len; ++m)
+                {
+                    const auto &macro = t.macros_ptr[m];
+                    out << "{\"record_type\":\"macro\",\"id\":" << m
+                        << ",\"kind\":" << unsigned(macro.kind) << ",\"left\":" << macro.left
+                        << ",\"right\":" << macro.right << ",\"children\":[";
+                    for (std::uint64_t i = 0; i < macro.children_count; ++i)
+                    {
+                        if (i)
+                            out << ',';
+                        ref(t.children_ptr[macro.children_offset + i]);
+                    }
+                    out << "]}\n";
+                }
+                for (std::uint64_t e = 0; e < t.core_edges_len; ++e)
+                {
+                    const auto &core = t.core_edges_ptr[e];
+                    out << "{\"record_type\":\"core_edge\",\"id\":" << e << ",\"source\":" << core.u
+                        << ",\"target\":" << core.v << ",\"expansion\":";
+                    ref(core.child);
+                    out << "}\n";
+                }
+            }
+            out << "{\"record_type\":\"complete\",\"tree_nodes\":" << tree.tree_node_count()
+                << ",\"virtual_incidences\":" << virtual_count << ",\"real_edges\":" << edges
+                << "}\n";
         }
 
         void records(std::ostream &out, const Options &o, const spi::MappedOuterV4Index &index,
@@ -405,6 +755,11 @@ namespace bubblefinder::stats
         }
         const auto options = parse(argc, argv);
         Output output(options);
+        if (options.records == "structure")
+        {
+            output.publish([&](std::ostream &out) { structure_records(out, options); });
+            return 0;
+        }
         const auto t0 = Clock::now();
         spi::MappedOuterV4Index index(options.input);
         const auto t1 = Clock::now();

@@ -6,6 +6,7 @@
 #include "io/gbz_parser.hpp"
 #include "util/safe_files.hpp"
 #include "util/logger.hpp"
+#include "util/run_reports.hpp"
 #include "util/spqr_stats_io.hpp"
 #include "util/spqr64_bubbles.hpp"
 
@@ -30,7 +31,7 @@ namespace bubblefinder::stats
 
         struct Options
         {
-            std::string command, input, output, blocks;
+            std::string command, input, output, blocks, unitigs;
             std::string backend = "rust", mode = "solve-only";
             std::string select = "all";
             std::uint32_t threads = 1;
@@ -43,6 +44,7 @@ namespace bubblefinder::stats
                    "  graph   Raw undirected topology of GFA/GFA.gz/GBZ; connected and biconnected components.\n"
                    "          --blocks-out FILE also exports BFSPQRB v1 in the same BC-tree pass.\n"
                    "          --select all|largest selects exported blocks (default all).\n"
+                   "          --unitigs-out FILE exports source oriented unitigs as TSV (no SPQR solve).\n"
                    "  blocks  Validate and summarize an existing BFSPQRB v1 stream without solving it.\n"
                    "          --select largest --blocks-out FILE extracts one already-built block.\n"
                    "  spqr    Run --backend rust|ogdf|sagemath on a BFSPQRB v1 stream.\n"
@@ -88,7 +90,8 @@ namespace bubblefinder::stats
                 if (key == "--threads")
                     key = "-j";
                 if (key != "-g" && key != "-o" && key != "-j" && key != "--blocks-out" &&
-                    key != "--backend" && key != "--mode" && key != "--select")
+                    key != "--backend" && key != "--mode" && key != "--select" &&
+                    key != "--unitigs-out")
                     throw std::runtime_error("stats: unknown option '" + key + "'");
                 if (!seen.insert(key).second)
                     throw std::runtime_error("stats: repeated option " + key);
@@ -106,11 +109,15 @@ namespace bubblefinder::stats
                     o.mode = argv[i];
                 else if (key == "--select")
                     o.select = argv[i];
+                else if (key == "--unitigs-out")
+                    o.unitigs = argv[i];
                 else
                     o.blocks = argv[i];
             }
             if (o.input.empty() || o.output.empty())
                 throw std::runtime_error("stats: -g INPUT and -o REPORT.json are required");
+            if (!o.unitigs.empty() && o.command != "graph")
+                throw std::runtime_error("stats: --unitigs-out requires stats graph");
             if ((seen.count("--select") || !o.blocks.empty()) && o.command == "spqr")
                 throw std::runtime_error(
                     "stats: --select/--blocks-out require stats graph or blocks");
@@ -147,6 +154,8 @@ namespace bubblefinder::stats
                 std::vector<fs::path> paths{fs::absolute(o.output).lexically_normal()};
                 if (!o.blocks.empty())
                     paths.push_back(fs::absolute(o.blocks).lexically_normal());
+                if (!o.unitigs.empty())
+                    paths.push_back(fs::absolute(o.unitigs).lexically_normal());
                 if (o.command == "spqr")
                 {
                     paths.emplace_back(paths[0].string() + ".progress.json");
@@ -260,7 +269,7 @@ namespace bubblefinder::stats
             }
         };
 
-        gfa_wide::Graph read_graph(const Options &o)
+        gfa_wide::Graph read_graph(const Options &o, double &unitig_s, bool &unitigs_written)
         {
             const auto ext = fs::path(o.input).extension().string();
             if (ext == ".gfa")
@@ -275,6 +284,15 @@ namespace bubblefinder::stats
             if (auto *wide = std::get_if<gfa_wide::Graph>(&parsed))
                 return std::move(*wide);
             auto &legacy = std::get<BiGraph>(parsed);
+            if (!o.unitigs.empty())
+            {
+                const auto begin = Clock::now();
+                atomic_output::write_stream(
+                    o.unitigs, "stats unitigs", [&](std::ostream &out)
+                    { bfcore::metrics_topology::write_unitigs(legacy, out); });
+                unitig_s = std::chrono::duration<double>(Clock::now() - begin).count();
+                unitigs_written = true;
+            }
             gfa_wide::Graph graph;
             graph.nodes = legacy.n_nodes;
             graph.edges.source.resize(legacy.links.size(), legacy.n_nodes);
@@ -288,7 +306,7 @@ namespace bubblefinder::stats
         }
 
         void write_report(const Options &o, const Summary &s, double read_s, double bc_s,
-                          double write_s)
+                          double write_s, double unitig_s = 0.0)
         {
             atomic_output::write_stream(
                 o.output, "stats report",
@@ -342,6 +360,15 @@ namespace bubblefinder::stats
                             out << ",\n  \"block_local_vertex_order_preserved\": true";
                         }
                     }
+                    if (!o.unitigs.empty())
+                    {
+                        out << ",\n  \"unitigs_file\": ";
+                        json_string(out, o.unitigs);
+                        out << ",\n  \"unitig_scope\": \"source-maximal-oriented-nonbranching-paths-rc-canonical\""
+                            << ",\n  \"unitig_parallel_transition_policy\": \"set-degree-physical-links-preserved-in-graph-count\""
+                            << ",\n  \"unitig_export_included_in_command_wall\": true"
+                            << ",\n  \"unitig_export_time_s\": " << unitig_s;
+                    }
                     out << "\n}\n";
                 });
         }
@@ -354,7 +381,18 @@ namespace bubblefinder::stats
         void graph_stats(const Options &o)
         {
             const auto started = Clock::now();
-            auto graph = read_graph(o);
+            double unitig_s = 0.0;
+            bool unitigs_written = false;
+            auto graph = read_graph(o, unitig_s, unitigs_written);
+            if (!o.unitigs.empty() && !unitigs_written)
+            {
+                const auto begin = Clock::now();
+                atomic_output::write_stream(o.unitigs, "stats unitigs",
+                                            [&](std::ostream &out) {
+                                                bfcore::metrics_topology::write_unitigs(graph, out);
+                                            });
+                unitig_s = seconds(begin, Clock::now());
+            }
             // Only the topology is needed below. Free names and the rest before the BC tree
             std::vector<std::uint64_t>().swap(graph.node_name_offsets);
             std::vector<char>().swap(graph.node_name_bytes);
@@ -430,8 +468,9 @@ namespace bubblefinder::stats
                         writer.flush();
                     });
             }
-            write_report(o, s, seconds(started, read_done), seconds(read_done, bc_done),
-                         seconds(bc_done, Clock::now()));
+            const auto blocks_written = Clock::now();
+            write_report(o, s, seconds(started, read_done) - unitig_s, seconds(read_done, bc_done),
+                         seconds(bc_done, blocks_written), unitig_s);
         }
 
         void block_stats(const Options &o)

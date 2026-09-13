@@ -25,6 +25,7 @@ namespace bubblefinder::stats
     {
       public:
         static std::unique_ptr<ProductionBuildRequest> parse(int argc, char **argv);
+        static bool source_carriers_requested() noexcept;
         ~ProductionBuildRequest();
         std::vector<char *> &argv() { return argv_; }
         void finish();
@@ -49,6 +50,10 @@ namespace bubblefinder::stats
         void (*output_end)() noexcept = nullptr;
     };
     inline QueryEndpointHooks query_endpoint_hooks{};
+
+    // Optional export of all pairs expanded from cliques. An output path does not filter them
+    inline bool query_expanded_pairs = false;
+    inline bool query_expanded_pair_output_completed = false;
 
     inline void query_endpoint_read_ready(const char *scope)
     {
@@ -97,6 +102,9 @@ namespace bubblefinder::stats
         static void endpoint_output_end() noexcept;
         QueryRequest() = default;
         std::string input_, output_, report_, analysis_, result_tmp_, report_tmp_;
+        std::string compression_mode_;
+        bool compression_collection_ = false;
+        bool expanded_pairs_ = false;
         std::vector<std::string> locks_, arguments_;
         std::vector<char *> argv_;
         std::uint32_t threads_ = 1;
