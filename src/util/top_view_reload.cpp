@@ -2278,6 +2278,7 @@ namespace haplobubble
             std::vector<NameId> seconds_;
         };
 
+        template <bool Expanded = false>
         void stream_final_rows(BaseStream &base, OrientedStream &oriented, TopViewNamespace &names,
                                PartitionAllStreamWriter &writer,
                                PartitionTopViewMergeCertificate &certificate,
@@ -2332,7 +2333,19 @@ namespace haplobubble
                     fail("TOPVIEW final topology masks");
                 }
                 const StrengthClass strength = names.classify(row.key.first, row.key.second);
-                pair_runs.push(row, strength, writer, certificate);
+                if constexpr (Expanded)
+                {
+                    writer.push({row.key.first, row.key.second, strength, row.topology_mask,
+                                 row.nontrivial_mask, invalid_partition_profile_id,
+                                 invalid_partition_profile_id, row.key.first_reverse,
+                                 row.key.second_reverse});
+                    add(certificate.final_rows, 1u, "expanded final row count overflow");
+                    add_strength(certificate, strength);
+                }
+                else
+                {
+                    pair_runs.push(row, strength, writer, certificate);
+                }
                 previous = row.key;
                 have_previous = true;
             }
@@ -2454,6 +2467,15 @@ namespace haplobubble
                                     std::uint32_t workers)
         {
             ReloadPhaseTimer timer;
+            if (bubblefinder::stats::query_expanded_pairs)
+            {
+                BaseStream base(views, certificate, true, true);
+                OrientedStream oriented(views, certificate);
+                stream_final_rows<true>(base, oriented, names, writer, certificate);
+                bubblefinder::stats::query_expanded_pair_output_completed = true;
+                timer.mark("explicit_pair_rows");
+                return;
+            }
             emit_partitioned_pair_rows(views, names, writer, certificate, workers);
             timer.mark("pair_and_oriented_rows");
             emit_plain_clique_factors(views, names, writer, certificate, workers);
@@ -2491,6 +2513,8 @@ namespace haplobubble
                     [](NameId, std::string &) { fail("empty graph requested an endpoint"); },
                     include_trivial, [](PartitionAllStreamWriter &) {});
                 validate_partition_top_view_merge_certificate(result.merge, result.writer);
+                if (bubblefinder::stats::query_expanded_pairs)
+                    bubblefinder::stats::query_expanded_pair_output_completed = true;
                 return result;
             }
             result.merge.shards = views.size();
@@ -2944,7 +2968,8 @@ namespace haplobubble
                                 }
                                 known_p->masks.resize(known_p->raw_poles.size());
                                 if (namespace_view.canonical_names() == node_count &&
-                                    !std::getenv("BF_DISABLE_QUERY_S3"))
+                                    !std::getenv("BF_DISABLE_QUERY_S3") &&
+                                    !bubblefinder::stats::query_expanded_pairs)
                                 {
                                     known_p->eligible_s3.resize(tree->tree_node_count());
                                     const auto offsets = topology.csr_offsets();

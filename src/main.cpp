@@ -75,7 +75,7 @@
 #include "util/ready_state.hpp"
 #include "stats/requests.hpp"
 #include "stats/haplotype_commands.hpp"
-#include "stats/provenance/region_provenance.hpp"
+#include "stats/provenance/provenance.hpp"
 #include "util/run_reports.hpp"
 #include "util/haplobubble.hpp"
 #include "util/haplobubble_pairs.hpp"

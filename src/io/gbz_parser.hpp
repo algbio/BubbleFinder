@@ -68,6 +68,15 @@ public:
         return std::get<BiGraph>(std::move(parsed));
     }
 
+    // Loads the whole graph into memory with every path step,
+    // unlike the streaming GBZ reader
+    static gfa_wide::Graph parse_owned_wide_file(const std::string& path,
+                                               int threads, bool haplotypes) {
+        auto gbz = load_topology_file(path, threads, haplotypes);
+        auto parsed = parse_loaded_gbz(gbz, threads, haplotypes, false, true);
+        return std::get<gfa_wide::Graph>(std::move(parsed));
+    }
+
     static ParsedGraph parse_dynamic_file(const std::string& path,
                                            int threads = 1,
                                            bool load_haplotypes = false,

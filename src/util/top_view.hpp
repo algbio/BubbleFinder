@@ -5,11 +5,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <iosfwd>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -568,18 +571,6 @@ namespace spqr_partition_index::top_view::writer
 }
 
 // Runs queries on saved SPQR trees and writes the bubbles from memory
-namespace spqr_partition_index
-{
-    namespace haplotype_postings
-    {
-        class PreparedProfileView;
-    }
-    namespace top_view
-    {
-        struct TopViewData;
-    }
-}
-
 namespace haplobubble
 {
 
@@ -590,6 +581,13 @@ namespace haplobubble
                                                                const std::string &,
                                                                CompactSelection, bool,
                                                                std::uint32_t);
+
+    // Same query on an index that is already open. Keep it open and unchanged until done
+    // Each call does the work again and keeps nothing after
+    PartitionTopViewStreamResult
+    compute_partition_spqr_to_tsv(const spqr_partition_index::MappedPartitionViews &mapped,
+                                  const std::string &output_path, CompactSelection selection,
+                                  bool include_trivial, std::uint32_t workers);
 
     struct PartitionTopViewMergeCertificate
     {
@@ -633,15 +631,42 @@ namespace haplobubble
         const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
         const gfa_wide::Graph &names,
         const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
-        const std::string &output_path, CompactSelection selection, bool include_trivial);
+        const std::string &output_path, CompactSelection selection, bool include_trivial,
+        std::uint32_t workers = 1u);
 
     void validate_partition_top_view_merge_certificate(
         const PartitionTopViewMergeCertificate &certificate,
         const PartitionAllStreamCertificate &writer);
 
+    // Visits each non trivial pair from memory, one at a time (no fast count)
+    // Names are only valid during the callback
+    using PreparedPairConsumer =
+        std::function<void(const PartitionAllRow &, std::string_view, std::string_view)>;
+    void visit_prepared_top_view_pairs(
+        const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
+        const gfa_wide::Graph &names,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        const PreparedPairConsumer &consume);
+
+    // stats only, writes factors without listing each clique's pairs
+    void export_prepared_top_view_query_factors(
+        const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
+        const gfa_wide::Graph &names,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        std::FILE *output);
+
+    // stats only, with one JSONL line per site, sorted by name pair
+    // topology bits are snarl=1, superbubble=2, ultrabubble=4, 2 separation=8
+    void export_prepared_top_view_query_sites(
+        const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
+        const gfa_wide::Graph &names,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        std::FILE *output);
+
     std::optional<std::uint64_t> compute_gfa_superbubbles_to_tsv(const std::string &path,
                                                                  std::uint32_t threads,
-                                                                 const std::string &output_path);
+                                                                 const std::string &output_path,
+                                                                 bool include_trivial);
 
     std::optional<std::uint64_t> compute_gfa_ultrabubbles_to_tsv(const std::string &path,
                                                                  std::uint32_t threads,
@@ -649,12 +674,46 @@ namespace haplobubble
                                                                  bool include_trivial);
     std::optional<std::uint64_t> try_reload_spqr_superbubbles(const std::string &path,
                                                               const std::string &output_path,
-                                                              std::uint32_t threads = 1u);
+                                                              std::uint32_t threads,
+                                                              bool include_trivial);
     std::optional<std::uint64_t> try_reload_spqr_snarls(const std::string &path,
                                                         const std::string &output_path,
                                                         bool include_trivial,
                                                         std::uint32_t threads);
     std::uint64_t reload_spqr_ultrabubbles_to_tsv(const std::string &path,
+                                                  const std::string &output_path,
+                                                  bool include_trivial, std::uint32_t threads = 1u);
+
+    // Queries for one bubble type on an open index. Same rules as above
+    // nullopt means not supported, so fail and do not fall back to the path API
+    std::optional<std::uint64_t>
+    try_reload_spqr_superbubbles(const spqr_partition_index::MappedPartitionViews &mapped,
+                                 const std::string &output_path, std::uint32_t threads,
+                                 bool include_trivial);
+    std::optional<std::uint64_t>
+    try_reload_spqr_snarls(const spqr_partition_index::MappedPartitionViews &mapped,
+                           const std::string &output_path, bool include_trivial,
+                           std::uint32_t threads);
+    std::uint64_t
+    reload_spqr_ultrabubbles_to_tsv(const spqr_partition_index::MappedPartitionViews &mapped,
+                                    const std::string &output_path, bool include_trivial,
+                                    std::uint32_t threads = 1u);
+
+    // Same queries on a structure just built in memory, which must outlive the call
+    // all, isobubbles and allobubbles need include_haplotypes. Superbubbles need include_directed
+    PartitionTopViewStreamResult
+    compute_partition_spqr_to_tsv(const spqr_index::NativeStructuralReady &ready,
+                                  const std::string &output_path, CompactSelection selection,
+                                  bool include_trivial, std::uint32_t workers);
+    std::optional<std::uint64_t>
+    try_reload_spqr_superbubbles(const spqr_index::NativeStructuralReady &ready,
+                                 const std::string &output_path, std::uint32_t threads,
+                                 bool include_trivial);
+    std::optional<std::uint64_t>
+    try_reload_spqr_snarls(const spqr_index::NativeStructuralReady &ready,
+                           const std::string &output_path, bool include_trivial,
+                           std::uint32_t threads);
+    std::uint64_t reload_spqr_ultrabubbles_to_tsv(const spqr_index::NativeStructuralReady &ready,
                                                   const std::string &output_path,
                                                   bool include_trivial, std::uint32_t threads = 1u);
 

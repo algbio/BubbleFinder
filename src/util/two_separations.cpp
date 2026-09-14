@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -766,15 +767,6 @@ namespace haplobubble
                                      detail);
         }
 
-        GenericSpqrEdge live_edge_at(const void *state, std::uint64_t index)
-        {
-            const auto *const edges = static_cast<const SkeletonEdge *>(state);
-            const SkeletonEdge &edge = edges[index];
-            return {
-                edge.src,          edge.dst, edge.real_edge, edge.virtual_id, edge.twin_tree_node,
-                edge.twin_edge_idx};
-        }
-
         CanonicalTwoSepKey project_key(const TwoSepNodeProjection &projection,
                                        const spqr_rust::SpqrTreeFlatView::TreeEdgeTwinPoles &pair)
         {
@@ -836,6 +828,15 @@ namespace haplobubble
         {
             if (values.size() < 2)
                 return;
+            // Most skeletons are tiny, so a stable sort is cheaper than eight radix passes there.
+            // Order is by second_index, then first_index, so the sort must be stable
+            constexpr std::size_t comparison_sort_cutoff = 64u;
+            if (values.size() <= comparison_sort_cutoff)
+            {
+                std::stable_sort(values.begin(), values.end(), [&](const T &left, const T &right)
+                                 { return key_of(left) < key_of(right); });
+                return;
+            }
             scratch.resize(values.size());
             std::array<std::size_t, 256> counts{};
             std::array<std::size_t, 256> offsets{};
@@ -913,24 +914,6 @@ namespace haplobubble
         count(exclusions_.capacity(), sizeof(spqr_topology::RawTopologyCliqueException));
         count(exclusion_scratch_.capacity(), sizeof(spqr_topology::RawTopologyCliqueException));
         return total;
-    }
-
-    GenericSpqrTreeView borrow_live_generic_spqr_tree(const spqr_rust::SpqrTreeFlatView &tree)
-    {
-        GenericSpqrTreeView result;
-        result.tree_nodes = tree.numNodes;
-        result.root = tree.root;
-        result.parents = tree.nodeParents;
-        result.skeleton_node_counts = tree.skeletonNumNodes;
-        result.skeleton_offsets = tree.skeletonOffsets;
-        result.mapping_offsets = tree.nodeMappingOffsets;
-        result.mappings = tree.nodeMapping;
-        result.skeleton_edges = tree.numSkeletonEdges;
-        result.mapping_values = tree.numNodeMapping;
-        result.edge_state = tree.skeletonEdges;
-        result.edge_at = live_edge_at;
-        result.node_types = tree.nodeTypes;
-        return result;
     }
 
     TwoSepInternalFactorCertificate
@@ -1075,6 +1058,238 @@ namespace haplobubble
         if (scratch.exclusions_.size() > local_count)
         {
             factor_fail("S skeleton full exclusions exceed endpoints");
+        }
+
+        CanonicalTwoSepCliqueView clique;
+        clique.endpoints = scratch.endpoints_.data();
+        clique.endpoint_count = scratch.endpoints_.size();
+        clique.full_exclusions = scratch.exclusions_.data();
+        clique.full_exclusion_count = scratch.exclusions_.size();
+        clique.block = block;
+        clique.tree_node = tree_node;
+        sink.push_clique(clique);
+        ++result.s_clique_factors;
+        result.s_clique_endpoints = clique.endpoint_count;
+        result.s_clique_exception_count = clique.full_exclusion_count;
+        result.s_clique_full_exclusion_count = clique.full_exclusion_count;
+        return result;
+    }
+
+    TwoSepInternalFactorCertificate emit_internal_two_sep_factor(
+        std::uint8_t node_type,
+        const spqr_partition_index::spqr_view::BorrowedSpqrSkeleton &skeleton,
+        std::uint32_t tree_node, const TwoSepNodeProjection &projection, std::uint64_t block,
+        CanonicalTwoSepSink &sink, TwoSepInternalFactorScratch &scratch)
+    {
+        using spqr_partition_index::spqr_view::invalid_id;
+        if (!skeleton.valid() || projection.to_raw_global == nullptr ||
+            projection.invalid_raw == nullptr)
+        {
+            factor_fail("internal compact factor input");
+        }
+
+        TwoSepInternalFactorCertificate result;
+        if (node_type == SPQR_NODE_TYPE_R)
+        {
+            ++result.r_nodes;
+            return result;
+        }
+        if (node_type != SPQR_NODE_TYPE_S && node_type != SPQR_NODE_TYPE_P)
+        {
+            factor_fail("internal compact factor node type");
+        }
+
+        const std::uint32_t local_count = skeleton.node_count();
+        if (skeleton.mapping().size() != local_count)
+        {
+            factor_fail("internal compact factor mapping range");
+        }
+        static const bool small_sp = []
+        {
+            const char *value = std::getenv("BF_DISABLE_SMALL_SP_FACTORS");
+            return !(value && value[0] == '1');
+        }();
+        if (small_sp && ((node_type == SPQR_NODE_TYPE_P && local_count == 2u) ||
+                         (node_type == SPQR_NODE_TYPE_S && local_count == 3u)))
+        {
+            // Fast path for tiny P skeletons and triangle S skeletons, which are most of them after compression.
+            // Gives the same output as the general code
+            std::array<std::pair<std::uint64_t, std::uint32_t>, 3> projected{};
+            for (std::uint32_t local = 0; local != local_count; ++local)
+            {
+                const auto mapped = skeleton.original(local);
+                if (mapped >= projection.block_nodes)
+                    factor_fail("internal compact factor block mapping");
+                const auto raw = projection.to_raw_global(projection.state, mapped);
+                if (raw >= projection.raw_nodes || projection.invalid_raw(projection.state, raw))
+                    factor_fail("internal compact factor raw mapping");
+                projected[local] = {raw, local};
+            }
+            const auto compare_swap = [&](unsigned a, unsigned b)
+            {
+                if (projected[b].first < projected[a].first)
+                    std::swap(projected[a], projected[b]);
+            };
+            compare_swap(0, 1);
+            if (local_count == 3u)
+            {
+                compare_swap(1, 2);
+                compare_swap(0, 1);
+            }
+            std::array<std::uint64_t, 3> endpoints{};
+            std::array<std::uint32_t, 3> local_to_sorted{};
+            for (std::uint32_t i = 0; i != local_count; ++i)
+            {
+                if (i && projected[i - 1].first == projected[i].first)
+                    factor_fail("internal compact factor raw endpoints are not unique");
+                endpoints[i] = projected[i].first;
+                local_to_sorted[projected[i].second] = i;
+            }
+            if (node_type == SPQR_NODE_TYPE_P)
+            {
+                CanonicalTwoSepOccurrence occurrence;
+                occurrence.key = {endpoints[0], endpoints[1]};
+                occurrence.block = block;
+                occurrence.child_tree_node = occurrence.parent_tree_node = tree_node;
+                sink.push(occurrence);
+                result.p_nodes = result.p_pair_factors = 1u;
+                return result;
+            }
+            if (skeleton.edge_count() != 3u)
+                factor_fail("compact S skeleton is not a cycle");
+            unsigned excluded = 0u;
+            for (std::uint32_t i = 0; i != 3u; ++i)
+            {
+                const auto edge = skeleton.edge(i);
+                if (edge.source >= 3u || edge.target >= 3u || edge.source == edge.target)
+                    factor_fail("compact S skeleton edge endpoint");
+                if (edge.real_edge == invalid_id)
+                    continue;
+                auto a = local_to_sorted[edge.source], b = local_to_sorted[edge.target];
+                if (b < a)
+                    std::swap(a, b);
+                excluded |= 1u << (a == 0u ? b - 1u : 2u);
+            }
+            std::array<spqr_topology::RawTopologyCliqueException, 3> exclusions{};
+            std::uint32_t count = 0u;
+            for (unsigned pair = 0; pair != 3u; ++pair)
+                if (excluded & (1u << pair))
+                {
+                    auto &exception = exclusions[count++];
+                    exception.first_index = pair == 2u ? 1u : 0u;
+                    exception.second_index = pair == 0u ? 1u : 2u;
+                    exception.topology_mask_override = 0u;
+                }
+            CanonicalTwoSepCliqueView clique;
+            clique.endpoints = endpoints.data();
+            clique.endpoint_count = 3u;
+            clique.full_exclusions = exclusions.data();
+            clique.full_exclusion_count = count;
+            clique.block = block;
+            clique.tree_node = tree_node;
+            sink.push_clique(clique);
+            result.s_nodes = result.s_clique_factors = 1u;
+            result.s_clique_endpoints = 3u;
+            result.s_clique_exception_count = result.s_clique_full_exclusion_count = count;
+            return result;
+        }
+        scratch.projected_.clear();
+        scratch.projected_.reserve(local_count);
+        for (std::uint32_t local = 0u; local != local_count; ++local)
+        {
+            const std::uint32_t block_local = skeleton.mapping().at(local);
+            if (block_local >= projection.block_nodes)
+            {
+                factor_fail("internal compact factor block mapping");
+            }
+            const std::uint64_t raw = projection.to_raw_global(projection.state, block_local);
+            if (raw >= projection.raw_nodes || projection.invalid_raw(projection.state, raw))
+            {
+                factor_fail("internal compact factor raw mapping");
+            }
+            scratch.projected_.push_back({raw, local});
+        }
+        stable_radix_values(scratch.projected_, scratch.projected_scratch_,
+                            [](const TwoSepInternalFactorScratch::ProjectedEndpoint &value)
+                            { return value.raw; });
+
+        scratch.endpoints_.resize(local_count);
+        scratch.local_to_sorted_.resize(local_count);
+        for (std::size_t i = 0u; i != scratch.projected_.size(); ++i)
+        {
+            if (i != 0u && scratch.projected_[i - 1u].raw == scratch.projected_[i].raw)
+            {
+                factor_fail("internal compact factor raw endpoints are not unique");
+            }
+            scratch.endpoints_[i] = scratch.projected_[i].raw;
+            scratch.local_to_sorted_[scratch.projected_[i].local] = static_cast<std::uint32_t>(i);
+        }
+
+        if (node_type == SPQR_NODE_TYPE_P)
+        {
+            ++result.p_nodes;
+            if (local_count != 2u)
+            {
+                factor_fail("compact P skeleton does not have two poles");
+            }
+            CanonicalTwoSepOccurrence occurrence;
+            occurrence.key = {scratch.endpoints_[0], scratch.endpoints_[1]};
+            occurrence.block = block;
+            occurrence.child_tree_node = tree_node;
+            occurrence.parent_tree_node = tree_node;
+            sink.push(occurrence);
+            ++result.p_pair_factors;
+            return result;
+        }
+
+        ++result.s_nodes;
+        if (local_count < 3u || skeleton.edge_count() != local_count)
+        {
+            factor_fail("compact S skeleton is not a cycle");
+        }
+        scratch.exclusions_.clear();
+        scratch.exclusions_.reserve(local_count);
+        for (std::uint32_t local_edge = 0u; local_edge != skeleton.edge_count(); ++local_edge)
+        {
+            const auto &edge = skeleton.edges().at(local_edge);
+            if (edge.source >= local_count || edge.target >= local_count ||
+                edge.source == edge.target)
+            {
+                factor_fail("compact S skeleton edge endpoint");
+            }
+            if (edge.real_edge == invalid_id)
+                continue;
+            if (scratch.exclusions_.size() >= local_count)
+            {
+                factor_fail("compact S skeleton has too many real-edge exclusions");
+            }
+            std::uint64_t first = scratch.local_to_sorted_[edge.source];
+            std::uint64_t second = scratch.local_to_sorted_[edge.target];
+            if (second < first)
+                std::swap(first, second);
+            spqr_topology::RawTopologyCliqueException exception;
+            exception.first_index = first;
+            exception.second_index = second;
+            exception.nontrivial_topology_mask = 0u;
+            exception.topology_mask_override = 0u;
+            scratch.exclusions_.push_back(exception);
+        }
+        stable_radix_values(scratch.exclusions_, scratch.exclusion_scratch_,
+                            [](const spqr_topology::RawTopologyCliqueException &value)
+                            { return value.second_index; });
+        stable_radix_values(scratch.exclusions_, scratch.exclusion_scratch_,
+                            [](const spqr_topology::RawTopologyCliqueException &value)
+                            { return value.first_index; });
+        scratch.exclusions_.erase(std::unique(scratch.exclusions_.begin(),
+                                              scratch.exclusions_.end(),
+                                              [](const auto &left, const auto &right) {
+                                                  return left.first_index == right.first_index &&
+                                                         left.second_index == right.second_index;
+                                              }),
+                                  scratch.exclusions_.end());
+        if (scratch.exclusions_.size() > local_count)
+        {
+            factor_fail("compact S skeleton full exclusions exceed endpoints");
         }
 
         CanonicalTwoSepCliqueView clique;

@@ -1,3 +1,30 @@
+// Fills the top view, the table of bubble results of one query, from the SPQR trees of an index.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <new>
+#include <numeric>
+#include <ostream>
+#include <queue>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+
+#include "util/top_view.hpp"
+#include "util/haplobubble.hpp"
+
+// Reads and checks the in memory table of bubble results built from the SPQR trees.
+// It holds single nodes, node pairs and cliques of bubble ends.
 namespace spqr_partition_index::top_view
 {
     namespace
@@ -1054,6 +1081,16 @@ namespace spqr_partition_index::top_view::writer
             return left + right;
         }
 
+        bool profile_topview_finalize() noexcept
+        {
+            return std::getenv("BF_PROFILE_TOPVIEW_FINALIZE") != nullptr;
+        }
+
+        double seconds_since(std::chrono::steady_clock::time_point begin)
+        {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        }
+
         std::uint64_t checked_mul(std::uint64_t left, std::uint64_t right, const char *message)
         {
             if (left != 0u && right > invalid_u64 / left)
@@ -1094,6 +1131,276 @@ namespace spqr_partition_index::top_view::writer
             return reverse < value ? reverse : value;
         }
 
+        struct RawSignedKey
+        {
+            std::uint64_t first = 0u;
+            std::uint64_t second = 0u;
+            std::uint8_t first_reverse = 0u;
+            std::uint8_t second_reverse = 0u;
+        };
+
+        bool operator<(const RawSignedKey &left, const RawSignedKey &right) noexcept
+        {
+            return std::tie(left.first, left.first_reverse, left.second, left.second_reverse) <
+                   std::tie(right.first, right.first_reverse, right.second, right.second_reverse);
+        }
+
+        bool operator==(const RawSignedKey &left, const RawSignedKey &right) noexcept
+        {
+            return left.first == right.first && left.second == right.second &&
+                   left.first_reverse == right.first_reverse &&
+                   left.second_reverse == right.second_reverse;
+        }
+
+        RawSignedKey reverse_complement(RawSignedKey value) noexcept
+        {
+            return {value.second, value.first, static_cast<std::uint8_t>(value.second_reverse ^ 1u),
+                    static_cast<std::uint8_t>(value.first_reverse ^ 1u)};
+        }
+
+        RawSignedKey canonical_rc(RawSignedKey value) noexcept
+        {
+            const RawSignedKey reverse = reverse_complement(value);
+            return reverse < value ? reverse : value;
+        }
+
+        constexpr std::size_t pending_ultrabubble = 0u;
+        constexpr std::size_t pending_canonical_directed = 1u;
+        constexpr std::size_t pending_reverse_directed = 2u;
+
+        bool four_port_directed_production_enabled() noexcept
+        {
+            if (std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr ||
+                std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr ||
+                std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr ||
+                std::getenv("BF_SHADOW_FOUR_PORT_DETAIL_HIST") != nullptr ||
+                std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr)
+            {
+                return false;
+            }
+            return std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") == nullptr &&
+                   std::getenv("BF_TOPVIEW_FORCE_DIRSPQR_DIRECTED_HOOK") == nullptr;
+        }
+
+        std::uint32_t four_port_rejection_mask(
+            const haplobubble::spqr_topology::SignedRawUltrabubbleEvent &event) noexcept
+        {
+            return static_cast<std::uint32_t>(event.origin_detail0) |
+                   (static_cast<std::uint32_t>(event.origin_detail1) << 8u) |
+                   (static_cast<std::uint32_t>(event.origin_detail2) << 16u);
+        }
+
+        bool four_port_predicts_directed(
+            const haplobubble::spqr_topology::SignedRawUltrabubbleEvent &event) noexcept
+        {
+            switch (event.origin)
+            {
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::whole_block:
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::trivial:
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::p_node:
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::r_expansion:
+                return four_port_rejection_mask(event) == 0u;
+            }
+            return false;
+        }
+
+        haplobubble::spqr_topology::DirectedRawSuperbubbleKind
+        four_port_directed_kind(haplobubble::spqr_topology::SignedRawUltrabubbleOrigin origin)
+        {
+            switch (origin)
+            {
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::trivial:
+                return haplobubble::spqr_topology::DirectedRawSuperbubbleKind::mini;
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::whole_block:
+                return haplobubble::spqr_topology::DirectedRawSuperbubbleKind::whole_block;
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::p_node:
+                return haplobubble::spqr_topology::DirectedRawSuperbubbleKind::spqr_p_node;
+            case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::r_expansion:
+                return haplobubble::spqr_topology::DirectedRawSuperbubbleKind::spqr_edge;
+            }
+            fail("unknown four-port directed origin");
+        }
+
+        std::uint8_t
+        four_port_directed_kind_mask(haplobubble::spqr_topology::SignedRawUltrabubbleOrigin origin)
+        {
+            return static_cast<std::uint8_t>(
+                1u << static_cast<unsigned>(four_port_directed_kind(origin)));
+        }
+
+        std::uint8_t pack_pending_masks(std::uint8_t topology, std::uint8_t nontrivial)
+        {
+            if (topology == 0u || !valid_topology_masks(topology, nontrivial) ||
+                (topology & static_cast<std::uint8_t>(~known_predicates)) != 0u)
+            {
+                fail("invalid pending oriented relation masks");
+            }
+            return static_cast<std::uint8_t>(topology | (nontrivial << 4u));
+        }
+
+        std::uint8_t pending_topology(std::uint8_t packed) noexcept
+        {
+            return static_cast<std::uint8_t>(packed & known_predicates);
+        }
+
+        std::uint8_t pending_nontrivial(std::uint8_t packed) noexcept
+        {
+            return static_cast<std::uint8_t>((packed >> 4u) & known_predicates);
+        }
+
+        SignedKey pending_group_key(const PendingOrientedRelationGroup &group) noexcept
+        {
+            return {group.first_rank, group.second_rank, group.first_reverse, group.second_reverse};
+        }
+
+        bool pending_group_less(const PendingOrientedRelationGroup &left,
+                                const PendingOrientedRelationGroup &right) noexcept
+        {
+            return pending_group_key(left) < pending_group_key(right);
+        }
+
+        void add_pending_relation(PendingOrientedRelationGroup &group, const SignedKey &exact_key,
+                                  OrientedRelationKind kind, std::uint8_t topology,
+                                  std::uint8_t nontrivial, std::uint8_t origin_mask = 0u)
+        {
+            const SignedKey canonical = canonical_rc(exact_key);
+            if (group.first_rank == invalid_id)
+            {
+                group.first_rank = canonical.first;
+                group.second_rank = canonical.second;
+                group.first_reverse = canonical.first_reverse;
+                group.second_reverse = canonical.second_reverse;
+            }
+            else if (!(pending_group_key(group) == canonical))
+            {
+                fail("mixed pending oriented relation group");
+            }
+
+            std::size_t category = pending_ultrabubble;
+            if (kind == OrientedRelationKind::signed_ultrabubble)
+            {
+                if (!(exact_key == canonical))
+                {
+                    fail("pending signed ultrabubble is not RC-canonical");
+                }
+                group.ub_origin_mask =
+                    static_cast<std::uint8_t>(group.ub_origin_mask | origin_mask);
+            }
+            else if (kind == OrientedRelationKind::directed_superbubble)
+            {
+                group.directed_kind_mask =
+                    static_cast<std::uint8_t>(group.directed_kind_mask | origin_mask);
+                std::uint8_t directed_origin_mask = 0u;
+                if ((origin_mask &
+                     static_cast<std::uint8_t>(
+                         1u << static_cast<unsigned>(
+                             haplobubble::spqr_topology::DirectedRawSuperbubbleKind::mini))) != 0u)
+                {
+                    directed_origin_mask = static_cast<std::uint8_t>(
+                        directed_origin_mask |
+                        (1u << static_cast<unsigned>(
+                             haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::mini)));
+                }
+                if ((origin_mask &
+                     static_cast<std::uint8_t>(
+                         (1u << static_cast<unsigned>(
+                              haplobubble::spqr_topology::DirectedRawSuperbubbleKind::spqr_edge)) |
+                         (1u << static_cast<unsigned>(
+                              haplobubble::spqr_topology::DirectedRawSuperbubbleKind::
+                                  spqr_p_node)))) != 0u)
+                {
+                    directed_origin_mask = static_cast<std::uint8_t>(
+                        directed_origin_mask |
+                        (1u << static_cast<unsigned>(
+                             haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::spqr)));
+                }
+                if ((origin_mask & static_cast<std::uint8_t>(
+                                       1u << static_cast<unsigned>(
+                                           haplobubble::spqr_topology::DirectedRawSuperbubbleKind::
+                                               whole_block))) != 0u)
+                {
+                    directed_origin_mask = static_cast<std::uint8_t>(
+                        directed_origin_mask |
+                        (1u << static_cast<unsigned>(
+                             haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::
+                                 whole_block)));
+                }
+                group.directed_origin_mask =
+                    static_cast<std::uint8_t>(group.directed_origin_mask | directed_origin_mask);
+                category =
+                    exact_key == canonical ? pending_canonical_directed : pending_reverse_directed;
+                if (category == pending_reverse_directed &&
+                    !(exact_key == reverse_complement(canonical)))
+                {
+                    fail("pending directed relation is outside its RC group");
+                }
+            }
+            else
+            {
+                fail("unknown pending oriented relation kind");
+            }
+            group.packed_masks[category] = static_cast<std::uint8_t>(
+                group.packed_masks[category] | pack_pending_masks(topology, nontrivial));
+        }
+
+        void merge_pending_group(PendingOrientedRelationGroup &target,
+                                 const PendingOrientedRelationGroup &source)
+        {
+            if (!(pending_group_key(target) == pending_group_key(source)))
+            {
+                fail("cannot merge different pending oriented relation groups");
+            }
+            for (std::size_t category = 0u; category != target.packed_masks.size(); ++category)
+            {
+                target.packed_masks[category] = static_cast<std::uint8_t>(
+                    target.packed_masks[category] | source.packed_masks[category]);
+            }
+            target.ub_origin_mask =
+                static_cast<std::uint8_t>(target.ub_origin_mask | source.ub_origin_mask);
+            target.directed_origin_mask = static_cast<std::uint8_t>(target.directed_origin_mask |
+                                                                    source.directed_origin_mask);
+            target.directed_kind_mask =
+                static_cast<std::uint8_t>(target.directed_kind_mask | source.directed_kind_mask);
+        }
+
+        void validate_pending_group(const PendingOrientedRelationGroup &group)
+        {
+            const SignedKey key = pending_group_key(group);
+            if (group.first_rank == invalid_id || group.second_rank == invalid_id ||
+                group.first_rank == group.second_rank || group.first_reverse > 1u ||
+                group.second_reverse > 1u || !(canonical_rc(key) == key))
+            {
+                fail("invalid pending oriented relation key");
+            }
+            bool populated = false;
+            for (const std::uint8_t packed : group.packed_masks)
+            {
+                if (packed == 0u)
+                    continue;
+                populated = true;
+                const std::uint8_t topology = pending_topology(packed);
+                const std::uint8_t nontrivial = pending_nontrivial(packed);
+                if (topology == 0u || !valid_topology_masks(topology, nontrivial))
+                {
+                    fail("invalid pending oriented relation group masks");
+                }
+            }
+            if ((group.ub_origin_mask & 0xf0u) != 0u)
+            {
+                fail("invalid pending ultrabubble origin mask");
+            }
+            if ((group.directed_origin_mask & 0xf8u) != 0u)
+            {
+                fail("invalid pending directed-superbubble origin mask");
+            }
+            if ((group.directed_kind_mask & 0xf0u) != 0u)
+            {
+                fail("invalid pending directed-superbubble kind mask");
+            }
+            if (!populated)
+                fail("empty pending oriented relation group");
+        }
+
         struct PendingException
         {
             std::uint32_t first = 0;
@@ -1109,25 +1416,51 @@ namespace spqr_partition_index::top_view::writer
             return std::tie(left.first, left.second) < std::tie(right.first, right.second);
         }
 
-        struct FinalClique
-        {
-            std::vector<std::uint32_t> endpoints;
-            std::vector<CliqueExceptionRecord> exceptions;
-            std::uint8_t topology = 0;
-            std::uint8_t nontrivial = 0;
-        };
-
         // One lookup per index part. Its size follows the names this part uses, not all names
         class AtomLookup
         {
           public:
-            explicit AtomLookup(const std::vector<std::uint32_t> &used)
+            AtomLookup(const std::vector<std::uint32_t> &used, std::uint64_t canonical_name_count)
             {
-                if (used.size() >= invalid_id ||
+                if (used.size() >= invalid_id || canonical_name_count >= invalid_id ||
+                    canonical_name_count > std::numeric_limits<std::size_t>::max() ||
                     used.size() > (std::numeric_limits<std::size_t>::max() - 1u) / 2u)
                 {
                     fail("atom lookup exceeds u32 or host capacity");
                 }
+                bool identity = used.size() == canonical_name_count;
+                std::uint32_t previous = 0u;
+                bool has_previous = false;
+                for (std::size_t i = 0u; i != used.size(); ++i)
+                {
+                    const std::uint32_t rank = used[i];
+                    if (rank >= canonical_name_count || (has_previous && previous >= rank))
+                    {
+                        fail("atom lookup ranks are not a sorted set");
+                    }
+                    if (identity && rank != i)
+                        identity = false;
+                    previous = rank;
+                    has_previous = true;
+                }
+                if (identity)
+                {
+                    mode_ = Mode::Identity;
+                    identity_size_ = static_cast<std::uint32_t>(used.size());
+                    return;
+                }
+                if (!used.empty() &&
+                    canonical_name_count <= static_cast<std::uint64_t>(used.size()) * 4u)
+                {
+                    mode_ = Mode::Dense;
+                    dense_.assign(native_size(canonical_name_count), invalid_id);
+                    for (std::size_t i = 0u; i != used.size(); ++i)
+                    {
+                        dense_[used[i]] = static_cast<std::uint32_t>(i);
+                    }
+                    return;
+                }
+                mode_ = Mode::Hash;
                 std::size_t capacity = 1u;
                 while (capacity < used.size() * 2u + 1u)
                 {
@@ -1150,6 +1483,20 @@ namespace spqr_partition_index::top_view::writer
 
             std::uint32_t at(std::uint32_t rank) const
             {
+                if (mode_ == Mode::Identity)
+                {
+                    if (rank >= identity_size_)
+                        fail("unbound atom rank");
+                    return rank;
+                }
+                if (mode_ == Mode::Dense)
+                {
+                    if (rank >= dense_.size() || dense_[rank] == invalid_id)
+                    {
+                        fail("unbound atom rank");
+                    }
+                    return dense_[rank];
+                }
                 std::size_t slot = hash(rank) & mask_;
                 for (;;)
                 {
@@ -1172,73 +1519,19 @@ namespace spqr_partition_index::top_view::writer
                 x ^= x >> 16u;
                 return static_cast<std::size_t>(x);
             }
+            enum class Mode : std::uint8_t
+            {
+                Identity,
+                Dense,
+                Hash
+            };
+            Mode mode_ = Mode::Hash;
+            std::uint32_t identity_size_ = 0u;
+            std::vector<std::uint32_t> dense_;
             std::vector<std::uint32_t> keys_;
             std::vector<std::uint32_t> values_;
             std::size_t mask_ = 0u;
         };
-
-        bool final_clique_less(const FinalClique &left, const FinalClique &right) noexcept
-        {
-            return std::lexicographical_compare(left.endpoints.begin(), left.endpoints.end(),
-                                                right.endpoints.begin(), right.endpoints.end());
-        }
-
-        std::uint8_t effective_topology(const FinalClique &clique, std::uint32_t first,
-                                        std::uint32_t second, std::uint8_t *nontrivial)
-        {
-            const auto found = std::lower_bound(
-                clique.exceptions.begin(), clique.exceptions.end(), std::pair{first, second},
-                [](const CliqueExceptionRecord &value,
-                   const std::pair<std::uint32_t, std::uint32_t> &key)
-                { return std::pair{value.first_index, value.second_index} < key; });
-            if (found == clique.exceptions.end() || found->first_index != first ||
-                found->second_index != second)
-            {
-                *nontrivial = clique.nontrivial;
-                return clique.topology;
-            }
-            *nontrivial = found->nontrivial_mask;
-            return found->topology_override == topology_mask_inherit ? clique.topology
-                                                                     : found->topology_override;
-        }
-
-        FinalClique merge_clique_group(std::vector<FinalClique> &cliques, std::size_t begin,
-                                       std::size_t end)
-        {
-            FinalClique merged;
-            merged.endpoints = cliques[begin].endpoints;
-            std::vector<std::pair<std::uint32_t, std::uint32_t>> keys;
-            for (std::size_t i = begin; i != end; ++i)
-            {
-                merged.topology = static_cast<std::uint8_t>(merged.topology | cliques[i].topology);
-                merged.nontrivial =
-                    static_cast<std::uint8_t>(merged.nontrivial | cliques[i].nontrivial);
-                for (const auto &exception : cliques[i].exceptions)
-                {
-                    keys.emplace_back(exception.first_index, exception.second_index);
-                }
-            }
-            std::sort(keys.begin(), keys.end());
-            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-            for (const auto &key : keys)
-            {
-                std::uint8_t topology = 0;
-                std::uint8_t nontrivial = 0;
-                for (std::size_t i = begin; i != end; ++i)
-                {
-                    std::uint8_t local_nontrivial = 0;
-                    topology = static_cast<std::uint8_t>(
-                        topology |
-                        effective_topology(cliques[i], key.first, key.second, &local_nontrivial));
-                    nontrivial = static_cast<std::uint8_t>(nontrivial | local_nontrivial);
-                }
-                if (topology != merged.topology || nontrivial != merged.nontrivial)
-                {
-                    merged.exceptions.push_back({key.first, key.second, topology, nontrivial, 0u});
-                }
-            }
-            return merged;
-        }
 
     }
 
@@ -1250,12 +1543,40 @@ namespace spqr_partition_index::top_view::writer
         std::uint8_t nontrivial = 0;
     };
 
+    template <class T> struct CliqueArenaRange
+    {
+        T *values;
+        std::size_t count;
+        T *begin() const noexcept { return values; }
+        T *end() const noexcept { return count == 0u ? values : values + count; }
+        std::size_t size() const noexcept { return count; }
+        bool operator==(CliqueArenaRange other) const noexcept
+        {
+            return count == other.count && std::equal(begin(), end(), other.begin());
+        }
+    };
+
+    // Offsets and not pointers, because the arenas may grow. Sorting moves only these headers
     struct ShardFactBuffer::RankedClique
     {
-        std::vector<std::uint32_t> endpoints;
-        std::vector<CliqueExceptionRecord> exceptions;
+        std::size_t endpoints_begin = 0u;
+        std::size_t exceptions_begin = 0u;
+        std::uint32_t endpoints_count = 0u;
+        std::uint32_t exceptions_count = 0u;
         std::uint8_t topology = 0;
         std::uint8_t nontrivial = 0;
+
+        CliqueArenaRange<std::uint32_t> endpoints(std::vector<std::uint32_t> &arena) const noexcept
+        {
+            return {endpoints_begin == 0u ? arena.data() : arena.data() + endpoints_begin,
+                    endpoints_count};
+        }
+        CliqueArenaRange<CliqueExceptionRecord>
+        exceptions(std::vector<CliqueExceptionRecord> &arena) const noexcept
+        {
+            return {exceptions_begin == 0u ? arena.data() : arena.data() + exceptions_begin,
+                    exceptions_count};
+        }
     };
 
     struct ShardFactBuffer::RankedRelation
@@ -1264,15 +1585,448 @@ namespace spqr_partition_index::top_view::writer
         OrientedRelationKind kind = OrientedRelationKind::directed_superbubble;
         std::uint8_t topology = 0;
         std::uint8_t nontrivial = 0;
+        std::uint8_t origin_mask = 0u;
+    };
+
+    // Keep small S/P cliques inline and use a vector for big ones
+    // Exceptions are packed inline only when every field fits
+    template <class T> struct TinyCliqueCodec;
+    template <> struct TinyCliqueCodec<std::uint64_t>
+    {
+        using Word = std::uint64_t;
+        static bool fits(Word) noexcept { return true; }
+        static Word encode(Word value) noexcept { return value; }
+        static Word decode(Word value) noexcept { return value; }
+    };
+    template <> struct TinyCliqueCodec<haplobubble::spqr_topology::RawTopologyCliqueException>
+    {
+        using T = haplobubble::spqr_topology::RawTopologyCliqueException;
+        using Word = std::uint32_t;
+        static bool fits(const T &value) noexcept
+        {
+            return value.first_index < 256u && value.second_index < 256u &&
+                   haplobubble::spqr_topology::has_zero_reserved_bytes(value);
+        }
+        static Word encode(const T &value) noexcept
+        {
+            return static_cast<Word>(value.first_index) |
+                   (static_cast<Word>(value.second_index) << 8u) |
+                   (static_cast<Word>(value.nontrivial_topology_mask) << 16u) |
+                   (static_cast<Word>(value.topology_mask_override) << 24u);
+        }
+        static T decode(Word word) noexcept
+        {
+            T value;
+            value.first_index = word & 255u;
+            value.second_index = (word >> 8u) & 255u;
+            value.nontrivial_topology_mask = (word >> 16u) & 255u;
+            value.topology_mask_override = word >> 24u;
+            return value;
+        }
+    };
+
+    bool inline_raw_cliques() noexcept
+    {
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("BF_DISABLE_INLINE_RAW_CLIQUES");
+            return !(value && value[0] == '1');
+        }();
+        return enabled;
+    }
+
+    template <class T> class TinyCliqueValues
+    {
+        using Codec = TinyCliqueCodec<T>;
+        union Payload
+        {
+            std::array<typename Codec::Word, 3> small;
+            std::vector<T> large;
+            Payload() : small{} {}
+            ~Payload() {}
+        } payload_;
+        std::size_t mode_ = 0u; // 0..3 means inline size, and 4 means it uses the vector
+        void promote(std::size_t capacity)
+        {
+            if (mode_ == 4u)
+            {
+                payload_.large.reserve(capacity);
+                return;
+            }
+            std::vector<T> values;
+            values.reserve(capacity);
+            for (std::size_t i = 0; i != mode_; ++i)
+                values.push_back(Codec::decode(payload_.small[i]));
+            new (&payload_.large) std::vector<T>(std::move(values));
+            mode_ = 4u;
+        }
+
+      public:
+        using value_type = T;
+        TinyCliqueValues() = default;
+        TinyCliqueValues(const TinyCliqueValues &) = delete;
+        TinyCliqueValues &operator=(const TinyCliqueValues &) = delete;
+        TinyCliqueValues(TinyCliqueValues &&other) noexcept : mode_(other.mode_)
+        {
+            if (mode_ == 4u)
+                new (&payload_.large) std::vector<T>(std::move(other.payload_.large));
+            else
+                payload_.small = other.payload_.small;
+        }
+        TinyCliqueValues &operator=(TinyCliqueValues &&other) noexcept
+        {
+            if (this != &other)
+            {
+                this->~TinyCliqueValues();
+                new (this) TinyCliqueValues(std::move(other));
+            }
+            return *this;
+        }
+        ~TinyCliqueValues()
+        {
+            if (mode_ == 4u)
+                payload_.large.~vector();
+        }
+        std::size_t size() const noexcept { return mode_ == 4u ? payload_.large.size() : mode_; }
+        bool empty() const noexcept { return size() == 0u; }
+        T operator[](std::size_t i) const
+        {
+            return mode_ == 4u ? payload_.large[i] : Codec::decode(payload_.small[i]);
+        }
+        void push_back(const T &value)
+        {
+            if (mode_ < 3u && inline_raw_cliques() && Codec::fits(value))
+            {
+                payload_.small[mode_++] = Codec::encode(value);
+                return;
+            }
+            if (mode_ != 4u)
+                promote(4u);
+            payload_.large.push_back(value);
+        }
+        template <class It> void assign(It first, It last)
+        {
+            TinyCliqueValues replacement;
+            const auto count = static_cast<std::size_t>(std::distance(first, last));
+            if (count > 3u || !inline_raw_cliques())
+                replacement.promote(count);
+            for (; first != last; ++first)
+                replacement.push_back(*first);
+            *this = std::move(replacement);
+        }
+        class const_iterator
+        {
+            const TinyCliqueValues *owner_ = nullptr;
+            std::ptrdiff_t index_ = 0;
+
+          public:
+            using iterator_category = std::random_access_iterator_tag;
+            using value_type = T;
+            using difference_type = std::ptrdiff_t;
+            using reference = T;
+            struct Arrow
+            {
+                T value;
+                const T *operator->() const { return &value; }
+            };
+            using pointer = Arrow;
+            const_iterator() = default;
+            const_iterator(const TinyCliqueValues *owner, difference_type index)
+                : owner_(owner), index_(index)
+            {
+            }
+            T operator*() const { return (*owner_)[static_cast<std::size_t>(index_)]; }
+            Arrow operator->() const { return {**this}; }
+            T operator[](difference_type i) const { return *(*this + i); }
+            const_iterator &operator++()
+            {
+                ++index_;
+                return *this;
+            }
+            const_iterator operator++(int)
+            {
+                auto old = *this;
+                ++*this;
+                return old;
+            }
+            const_iterator &operator--()
+            {
+                --index_;
+                return *this;
+            }
+            const_iterator operator--(int)
+            {
+                auto old = *this;
+                --*this;
+                return old;
+            }
+            const_iterator &operator+=(difference_type i)
+            {
+                index_ += i;
+                return *this;
+            }
+            const_iterator &operator-=(difference_type i)
+            {
+                index_ -= i;
+                return *this;
+            }
+            friend const_iterator operator+(const_iterator a, difference_type i) { return a += i; }
+            friend const_iterator operator+(difference_type i, const_iterator a) { return a += i; }
+            friend const_iterator operator-(const_iterator a, difference_type i) { return a -= i; }
+            friend difference_type operator-(const_iterator a, const_iterator b)
+            {
+                return a.index_ - b.index_;
+            }
+            friend bool operator==(const_iterator a, const_iterator b)
+            {
+                return a.owner_ == b.owner_ && a.index_ == b.index_;
+            }
+            friend bool operator!=(const_iterator a, const_iterator b) { return !(a == b); }
+            friend bool operator<(const_iterator a, const_iterator b)
+            {
+                return a.index_ < b.index_;
+            }
+            friend bool operator>(const_iterator a, const_iterator b) { return b < a; }
+            friend bool operator<=(const_iterator a, const_iterator b) { return !(b < a); }
+            friend bool operator>=(const_iterator a, const_iterator b) { return !(a < b); }
+        };
+        const_iterator begin() const { return {this, 0}; }
+        const_iterator end() const { return {this, static_cast<std::ptrdiff_t>(size())}; }
     };
 
     struct ShardFactBuffer::RawClique
     {
-        std::vector<std::uint64_t> endpoints;
-        std::vector<haplobubble::spqr_topology::RawTopologyCliqueException> exceptions;
+        TinyCliqueValues<std::uint64_t> endpoints;
+        TinyCliqueValues<haplobubble::spqr_topology::RawTopologyCliqueException> exceptions;
         std::uint8_t topology = 0;
         std::uint8_t nontrivial = 0;
         std::uint64_t factor_id = 0;
+    };
+
+    struct RawJoinedRelationGroup
+    {
+        RawSignedKey key{};
+        std::array<std::uint8_t, 3> packed_masks{};
+        std::uint8_t ub_origin_mask = 0u;
+        std::uint8_t directed_origin_mask = 0u;
+        std::uint8_t directed_kind_mask = 0u;
+    };
+    static_assert(sizeof(RawJoinedRelationGroup) == 32u,
+                  "raw joined relation group must stay compact");
+
+    struct ShardFactBuffer::DirectedJoinState
+    {
+        std::vector<RawJoinedRelationGroup> groups;
+        // 0 = empty, else group_index + 1
+        std::vector<std::uint32_t> slots;
+        std::uint64_t ub_events = 0u;
+        std::uint64_t directed_events = 0u;
+
+        static std::uint64_t mix(std::uint64_t value) noexcept
+        {
+            value ^= value >> 30u;
+            value *= 0xbf58476d1ce4e5b9ULL;
+            value ^= value >> 27u;
+            value *= 0x94d049bb133111ebULL;
+            value ^= value >> 31u;
+            return value;
+        }
+
+        static std::uint64_t hash_key(const RawSignedKey &key) noexcept
+        {
+            const std::uint64_t orientation =
+                static_cast<std::uint64_t>(key.first_reverse) |
+                (static_cast<std::uint64_t>(key.second_reverse) << 1u);
+            return mix(key.first) ^ ((mix(key.second) << 1u) | (mix(key.second) >> 63u)) ^
+                   mix(orientation + 0x9e3779b97f4a7c15ULL);
+        }
+
+        void reset(std::size_t expected)
+        {
+            groups.clear();
+            groups.reserve(expected);
+            std::size_t capacity = 16u;
+            const std::size_t required =
+                expected > (std::numeric_limits<std::size_t>::max() - 2u) / 3u
+                    ? std::numeric_limits<std::size_t>::max()
+                    : expected + expected / 2u + 2u;
+            while (capacity < required)
+            {
+                if (capacity > std::numeric_limits<std::size_t>::max() / 2u)
+                {
+                    fail("directed join hash capacity overflow");
+                }
+                capacity *= 2u;
+            }
+            slots.assign(capacity, 0u);
+            ub_events = 0u;
+            directed_events = 0u;
+        }
+
+        void rehash(std::size_t capacity)
+        {
+            if (capacity < 16u || (capacity & (capacity - 1u)) != 0u)
+            {
+                fail("directed join hash capacity is not a power of two");
+            }
+            std::vector<std::uint32_t> replacement(capacity, 0u);
+            const std::size_t mask = capacity - 1u;
+            for (std::size_t index = 0u; index != groups.size(); ++index)
+            {
+                std::size_t slot = static_cast<std::size_t>(hash_key(groups[index].key)) & mask;
+                while (replacement[slot] != 0u)
+                {
+                    slot = (slot + 1u) & mask;
+                }
+                replacement[slot] = static_cast<std::uint32_t>(index + 1u);
+            }
+            slots.swap(replacement);
+        }
+
+        RawJoinedRelationGroup &find_or_insert(const RawSignedKey &key)
+        {
+            if (slots.empty())
+                reset(0u);
+            if (groups.size() >= invalid_id - 1u)
+            {
+                fail("directed join relation group exceeds u32 index space");
+            }
+            if ((groups.size() + 1u) * 10u >= slots.size() * 7u)
+            {
+                if (slots.size() > std::numeric_limits<std::size_t>::max() / 2u)
+                {
+                    fail("directed join hash growth overflow");
+                }
+                rehash(slots.size() * 2u);
+            }
+            const std::size_t mask = slots.size() - 1u;
+            std::size_t slot = static_cast<std::size_t>(hash_key(key)) & mask;
+            while (true)
+            {
+                const std::uint32_t encoded = slots[slot];
+                if (encoded == 0u)
+                {
+                    groups.push_back({});
+                    RawJoinedRelationGroup &result = groups.back();
+                    result.key = key;
+                    slots[slot] = static_cast<std::uint32_t>(groups.size());
+                    return result;
+                }
+                RawJoinedRelationGroup &existing = groups[static_cast<std::size_t>(encoded - 1u)];
+                if (existing.key == key)
+                    return existing;
+                slot = (slot + 1u) & mask;
+            }
+        }
+
+        void add(const haplobubble::spqr_topology::SignedRawUltrabubbleEvent &event)
+        {
+            const auto orientation = haplobubble::partition_ultrabubble_sides_to_handle_orientation(
+                event.first_sign, event.second_sign);
+            RawSignedKey exact{event.first_raw_ordinal, event.second_raw_ordinal,
+                               static_cast<std::uint8_t>(orientation.first_reverse),
+                               static_cast<std::uint8_t>(orientation.second_reverse)};
+            RawJoinedRelationGroup &group = find_or_insert(canonical_rc(exact));
+            group.packed_masks[pending_ultrabubble] = static_cast<std::uint8_t>(
+                group.packed_masks[pending_ultrabubble] |
+                pack_pending_masks(static_cast<std::uint8_t>(event.topology_mask | predicate_snarl |
+                                                             predicate_ultrabubble),
+                                   event.nontrivial_topology_mask));
+            group.ub_origin_mask = static_cast<std::uint8_t>(
+                group.ub_origin_mask | (1u << static_cast<unsigned>(event.origin)));
+            ++ub_events;
+        }
+
+        void
+        add_four_port_directed(const haplobubble::spqr_topology::SignedRawUltrabubbleEvent &event)
+        {
+            if (!four_port_predicts_directed(event))
+                return;
+            const auto orientation = haplobubble::partition_ultrabubble_sides_to_handle_orientation(
+                event.first_sign, event.second_sign);
+            const RawSignedKey exact{event.first_raw_ordinal, event.second_raw_ordinal,
+                                     static_cast<std::uint8_t>(orientation.first_reverse),
+                                     static_cast<std::uint8_t>(orientation.second_reverse)};
+            const RawSignedKey canonical = canonical_rc(exact);
+            RawJoinedRelationGroup &group = find_or_insert(canonical);
+            // Use the side picked by the reverse complement rule, not the local ultrabubble direction.
+            // Otherwise one relation can show up as two rows
+            constexpr std::size_t category = pending_canonical_directed;
+            const std::uint8_t nontrivial =
+                (event.nontrivial_topology_mask & predicate_ultrabubble) != 0u
+                    ? predicate_superbubble
+                    : static_cast<std::uint8_t>(0u);
+            group.packed_masks[category] =
+                static_cast<std::uint8_t>(group.packed_masks[category] |
+                                          pack_pending_masks(predicate_superbubble, nontrivial));
+            const std::uint8_t kind_mask = four_port_directed_kind_mask(event.origin);
+            group.directed_kind_mask =
+                static_cast<std::uint8_t>(group.directed_kind_mask | kind_mask);
+            std::uint8_t directed_origin_mask = 0u;
+            if ((kind_mask &
+                 static_cast<std::uint8_t>(
+                     1u << static_cast<unsigned>(
+                         haplobubble::spqr_topology::DirectedRawSuperbubbleKind::mini))) != 0u)
+            {
+                directed_origin_mask = static_cast<std::uint8_t>(
+                    directed_origin_mask |
+                    (1u << static_cast<unsigned>(
+                         haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::mini)));
+            }
+            if ((kind_mask &
+                 static_cast<std::uint8_t>(
+                     (1u << static_cast<unsigned>(
+                          haplobubble::spqr_topology::DirectedRawSuperbubbleKind::spqr_edge)) |
+                     (1u << static_cast<unsigned>(
+                          haplobubble::spqr_topology::DirectedRawSuperbubbleKind::spqr_p_node)))) !=
+                0u)
+            {
+                directed_origin_mask = static_cast<std::uint8_t>(
+                    directed_origin_mask |
+                    (1u << static_cast<unsigned>(
+                         haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::spqr)));
+            }
+            if ((kind_mask &
+                 static_cast<std::uint8_t>(
+                     1u << static_cast<unsigned>(
+                         haplobubble::spqr_topology::DirectedRawSuperbubbleKind::whole_block))) !=
+                0u)
+            {
+                directed_origin_mask = static_cast<std::uint8_t>(
+                    directed_origin_mask |
+                    (1u << static_cast<unsigned>(
+                         haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::whole_block)));
+            }
+            group.directed_origin_mask =
+                static_cast<std::uint8_t>(group.directed_origin_mask | directed_origin_mask);
+            ++directed_events;
+        }
+
+        void add(const haplobubble::spqr_topology::DirectedRawSuperbubbleEvent &event)
+        {
+            const RawSignedKey exact{event.source_global_raw_ordinal,
+                                     event.target_global_raw_ordinal,
+                                     static_cast<std::uint8_t>(event.source_reverse),
+                                     static_cast<std::uint8_t>(event.target_reverse)};
+            const RawSignedKey canonical = canonical_rc(exact);
+            RawJoinedRelationGroup &group = find_or_insert(canonical);
+            const std::size_t category =
+                exact == canonical ? pending_canonical_directed : pending_reverse_directed;
+            if (category == pending_reverse_directed && !(exact == reverse_complement(canonical)))
+            {
+                fail("directed join event is outside its RC group");
+            }
+            group.packed_masks[category] = static_cast<std::uint8_t>(
+                group.packed_masks[category] |
+                pack_pending_masks(predicate_superbubble, event.nontrivial
+                                                              ? predicate_superbubble
+                                                              : static_cast<std::uint8_t>(0u)));
+            group.directed_origin_mask = static_cast<std::uint8_t>(
+                group.directed_origin_mask | (1u << static_cast<unsigned>(event.origin)));
+            group.directed_kind_mask = static_cast<std::uint8_t>(
+                group.directed_kind_mask | (1u << static_cast<unsigned>(event.kind)));
+            ++directed_events;
+        }
     };
 
     CanonicalNameNamespaceStorage::CanonicalNameNamespaceStorage(
@@ -1286,6 +2040,115 @@ namespace spqr_partition_index::top_view::writer
           alias_offsets_(std::move(alias_offsets)), alias_raws_(std::move(alias_raws))
     {
         validate_full();
+    }
+
+    namespace
+    {
+        struct GenericNamesHeader
+        {
+            std::array<char, 8> magic;
+            std::uint32_t version;
+            std::uint32_t flags;
+            std::uint64_t nodes;
+            std::uint64_t canonical;
+            std::array<std::uint8_t, 32> fingerprint;
+            std::uint64_t bytes;
+        };
+        static_assert(sizeof(GenericNamesHeader) == 72u);
+
+        std::uint32_t unaligned_u32(const std::uint8_t *column, std::uint64_t index)
+        {
+            std::uint32_t value;
+            std::memcpy(&value, column + index * sizeof(value), sizeof(value));
+            return value;
+        }
+    }
+
+    std::uint64_t CanonicalAliasSpan::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            fail("canonical alias index out of range");
+        if (packed_u32)
+            return unaligned_u32(packed_u32, index);
+        if (!data)
+            fail("unbound canonical alias span");
+        return data[native_size(index)];
+    }
+
+    CanonicalNameNamespaceStorage::CanonicalNameNamespaceStorage(
+        const void *payload, std::uint64_t bytes, std::uint64_t expected_nodes,
+        const std::array<std::uint8_t, 32> &expected_fingerprint)
+    {
+        if (!payload || bytes < sizeof(GenericNamesHeader))
+            fail("truncated NAMESIDX header");
+        GenericNamesHeader header;
+        std::memcpy(&header, payload, sizeof(header));
+        if (header.magic != canonical_names_section_type || header.version != 1u ||
+            (header.flags & ~1u) || header.nodes == 0u || header.nodes > invalid_id ||
+            header.nodes != expected_nodes || header.canonical == 0u ||
+            header.canonical > header.nodes || header.bytes != bytes ||
+            header.fingerprint != expected_fingerprint ||
+            !fingerprint_is_nonzero(header.fingerprint))
+            fail("invalid NAMESIDX binding");
+        mapped_singletons_ = (header.flags & 1u) != 0u;
+        if (mapped_singletons_ && header.canonical != header.nodes)
+            fail("NAMESIDX singleton coverage");
+        const auto expected_bytes = sizeof(header) + 8u * header.nodes +
+                                    (mapped_singletons_ ? 0u : 4u * (header.canonical + 1u));
+        if (bytes != expected_bytes)
+            fail("NAMESIDX column bounds");
+        global_node_count_ = header.nodes;
+        canonical_name_count_ = header.canonical;
+        node_namespace_fingerprint_ = header.fingerprint;
+        mapped_ranks_ = static_cast<const std::uint8_t *>(payload) + sizeof(header);
+        mapped_raws_ = mapped_ranks_ + 4u * header.nodes;
+        if (!mapped_singletons_)
+        {
+            mapped_offsets_ = mapped_raws_ + 4u * header.nodes;
+            if (unaligned_u32(mapped_offsets_, 0u) != 0u ||
+                unaligned_u32(mapped_offsets_, header.canonical) != header.nodes)
+                fail("NAMESIDX alias prefix bounds");
+        }
+    }
+
+    void CanonicalNameNamespaceStorage::write_generic_index(std::ostream &out) const
+    {
+        if (mapped_ranks_ || global_node_count_ > invalid_id)
+            fail("NAMESIDX writer requires a bounded owned namespace");
+        const bool singleton = global_node_count_ == canonical_name_count_;
+        GenericNamesHeader header{canonical_names_section_type,
+                                  1u,
+                                  singleton ? 1u : 0u,
+                                  global_node_count_,
+                                  canonical_name_count_,
+                                  node_namespace_fingerprint_,
+                                  sizeof(GenericNamesHeader) + 8u * global_node_count_ +
+                                      (singleton ? 0u : 4u * (canonical_name_count_ + 1u))};
+        out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+        out.write(reinterpret_cast<const char *>(canonical_rank_by_global_raw_.data()),
+                  static_cast<std::streamsize>(4u * global_node_count_));
+        const auto write_narrow = [&](const std::vector<std::uint64_t> &values)
+        {
+            std::array<std::uint32_t, 16384u> buffer{};
+            for (std::size_t begin = 0u; begin < values.size();)
+            {
+                const auto count = std::min(buffer.size(), values.size() - begin);
+                for (std::size_t i = 0u; i != count; ++i)
+                {
+                    if (values[begin + i] > invalid_id)
+                        fail("NAMESIDX u32 overflow");
+                    buffer[i] = static_cast<std::uint32_t>(values[begin + i]);
+                }
+                out.write(reinterpret_cast<const char *>(buffer.data()),
+                          static_cast<std::streamsize>(4u * count));
+                begin += count;
+            }
+        };
+        write_narrow(alias_raws_);
+        if (!singleton)
+            write_narrow(alias_offsets_);
+        if (!out)
+            fail("NAMESIDX write failed");
     }
 
     void CanonicalNameNamespaceStorage::validate_full() const
@@ -1349,7 +2212,7 @@ namespace spqr_partition_index::top_view::writer
         result.canonical_rank_by_raw = canonical_rank_by_global_raw_.data();
         result.alias_offsets = alias_offsets_.data();
         result.alias_raws = alias_raws_.data();
-        result.alias_raw_count = alias_raws_.size();
+        result.alias_raw_count = global_node_count_;
         return result;
     }
 
@@ -1361,7 +2224,7 @@ namespace spqr_partition_index::top_view::writer
             canonical_rank_by_raw != storage_->canonical_rank_by_global_raw_.data() ||
             alias_offsets != storage_->alias_offsets_.data() ||
             alias_raws != storage_->alias_raws_.data() ||
-            alias_raw_count != storage_->alias_raws_.size())
+            alias_raw_count != storage_->global_node_count_)
         {
             fail("canonical namespace view is unbound or owner changed");
         }
@@ -1384,7 +2247,9 @@ namespace spqr_partition_index::top_view::writer
         require_bound();
         if (global_raw >= global_node_count)
             fail("raw endpoint is out of range");
-        const std::uint32_t result = canonical_rank_by_raw[native_size(global_raw)];
+        const std::uint32_t result = storage_->mapped_ranks_
+                                         ? unaligned_u32(storage_->mapped_ranks_, global_raw)
+                                         : canonical_rank_by_raw[native_size(global_raw)];
         if (result == invalid_id || result >= canonical_name_count)
         {
             fail("raw endpoint has no canonical scientific name");
@@ -1400,13 +2265,25 @@ namespace spqr_partition_index::top_view::writer
         {
             fail("canonical alias rank is out of range");
         }
-        const std::uint64_t begin = alias_offsets[canonical_rank];
-        const std::uint64_t end = alias_offsets[canonical_rank + 1u];
+        const std::uint64_t begin =
+            storage_->mapped_ranks_
+                ? (storage_->mapped_singletons_
+                       ? canonical_rank
+                       : unaligned_u32(storage_->mapped_offsets_, canonical_rank))
+                : alias_offsets[canonical_rank];
+        const std::uint64_t end =
+            storage_->mapped_ranks_
+                ? (storage_->mapped_singletons_ ? std::uint64_t{canonical_rank} + 1u
+                                                : unaligned_u32(storage_->mapped_offsets_,
+                                                                std::uint64_t{canonical_rank} + 1u))
+                : alias_offsets[canonical_rank + 1u];
         if (begin >= end || end > alias_raw_count)
         {
             fail("canonical alias span is invalid");
         }
-        return {alias_raws + native_size(begin), end - begin};
+        if (storage_->mapped_ranks_)
+            return {nullptr, end - begin, storage_->mapped_raws_ + 4u * begin};
+        return {alias_raws + native_size(begin), end - begin, nullptr};
     }
 
     ShardFactBuffer::ShardFactBuffer(const ValidatedCanonicalNameNamespaceView &names)
@@ -1421,26 +2298,91 @@ namespace spqr_partition_index::top_view::writer
 
     bool ShardFactBuffer::empty() const noexcept
     {
-        return universe_pairs_.empty() && universe_cliques_.empty() && overlay_pairs_.empty() &&
-               overlay_cliques_.empty() && ultrabubble_events_.empty() &&
-               superbubble_events_.empty();
+        return query_small_s3_.empty() && known_p_pairs_.empty() && universe_pairs_.empty() &&
+               universe_cliques_.empty() && overlay_pairs_.empty() && overlay_cliques_.empty() &&
+               ultrabubble_events_.empty() && superbubble_events_.empty() &&
+               (directed_join_ == nullptr || directed_join_->groups.empty());
     }
 
     ShardWorkerBuffers::ShardWorkerBuffers(const ValidatedCanonicalNameNamespaceView &names,
-                                           std::uint32_t workers)
+                                           std::uint32_t workers, std::uint32_t lanes)
+        : lane_count_(lanes), workers_(workers)
     {
-        if (workers == 0u)
+        if (workers == 0u || lanes == 0u)
             fail("worker buffer count is zero");
-        buffers_.reserve(workers);
-        for (std::uint32_t worker = 0; worker != workers; ++worker)
-            buffers_.emplace_back(names);
+        buffers_.reserve(static_cast<std::size_t>(workers) * lane_count_);
+        for (std::uint32_t lane = 0u; lane != lane_count_; ++lane)
+        {
+            for (std::uint32_t worker = 0u; worker != workers; ++worker)
+            {
+                buffers_.emplace_back(names);
+            }
+        }
     }
 
     ShardFactBuffer &ShardWorkerBuffers::at(std::uint32_t worker_index)
     {
-        if (worker_index >= buffers_.size())
-            fail("worker index is outside its shard buffer array");
-        return buffers_[worker_index];
+        return at_lane(worker_index, 0u);
+    }
+
+    ShardFactBuffer &ShardWorkerBuffers::at_lane(std::uint32_t worker_index, std::uint32_t lane)
+    {
+        if (worker_index >= workers_ || lane >= lane_count_)
+        {
+            fail("worker/lane index is outside its shard buffer array");
+        }
+        return buffers_[static_cast<std::size_t>(lane) * workers_ + worker_index];
+    }
+
+    bool ShardWorkerBuffers::prepare_directed_join()
+    {
+        // Group ultrabubble and superbubble events in the directed pass, to avoid sorting 3 times more data
+        // The env var turns it off for tests and debugging
+        if (std::getenv("BF_TOPVIEW_DISABLE_ONLINE_DIRECTED_JOIN") != nullptr)
+        {
+            return false;
+        }
+        if (std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr ||
+            std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr ||
+            std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr)
+        {
+            fail("online directed join is incompatible with four-port shadow diagnostics");
+        }
+        if (buffers_.empty())
+            fail("online directed join has no worker buffers");
+        std::size_t total_ub = 0u;
+        for (const ShardFactBuffer &worker : buffers_)
+        {
+            if (worker.directed_join_ != nullptr || !worker.superbubble_events_.empty())
+            {
+                fail("online directed join prepared after directed events");
+            }
+            if (worker.ultrabubble_events_.size() >
+                std::numeric_limits<std::size_t>::max() - total_ub)
+            {
+                fail("online directed join UB count overflow");
+            }
+            total_ub += worker.ultrabubble_events_.size();
+        }
+
+        ShardFactBuffer &target = buffers_.front();
+        target.directed_join_ = std::make_unique<ShardFactBuffer::DirectedJoinState>();
+        target.directed_join_->reset(total_ub);
+        const bool four_port_directed = four_port_directed_production_enabled();
+        for (ShardFactBuffer &worker : buffers_)
+        {
+            for (const auto &event : worker.ultrabubble_events_)
+            {
+                target.directed_join_->add(event);
+                if (four_port_directed)
+                {
+                    target.directed_join_->add_four_port_directed(event);
+                }
+            }
+            std::vector<haplobubble::spqr_topology::SignedRawUltrabubbleEvent>().swap(
+                worker.ultrabubble_events_);
+        }
+        return true;
     }
 
     std::vector<ShardFactBuffer> ShardWorkerBuffers::release() &&
@@ -1454,8 +2396,90 @@ namespace spqr_partition_index::top_view::writer
         {
             fail("invalid canonical 2sep pair");
         }
-        universe_pairs_.push_back(occurrence.key);
+        std::uint32_t owner = invalid_id;
+        if (known_p_)
+        {
+            if (occurrence.block != known_p_->block)
+                fail("known P block binding");
+            if (known_p_->slot_by_tree_node.at(occurrence.child_tree_node) != invalid_id)
+                owner = occurrence.child_tree_node;
+            else if (known_p_->slot_by_tree_node.at(occurrence.parent_tree_node) != invalid_id)
+                owner = occurrence.parent_tree_node;
+        }
+        if (owner != invalid_id)
+            known_p_->add(owner, haplobubble::spqr_topology::make_raw_topology_pair(
+                                     occurrence.key.lo, occurrence.key.hi, predicate_two_sep,
+                                     predicate_two_sep));
+        else
+            universe_pairs_.push_back(occurrence.key);
         counts_.pair_factors = checked_add(counts_.pair_factors, 1u, "pair factor count overflow");
+    }
+
+    void QueryKnownPPairs::add(std::uint32_t owner,
+                               const haplobubble::spqr_topology::RawTopologyPair &pair)
+    {
+        haplobubble::spqr_topology::require_valid(pair);
+        const auto slot = slot_by_tree_node.at(owner);
+        if (slot == invalid_id ||
+            raw_poles.at(slot) != haplobubble::CanonicalTwoSepKey{pair.lo, pair.hi})
+            fail("known P owner/poles disagree");
+        const auto packed =
+            static_cast<std::uint8_t>(pair.topology_mask | (pair.nontrivial_topology_mask << 4u));
+        auto &target = masks.at(slot);
+        if (concurrent)
+            __atomic_fetch_or(&target, packed, __ATOMIC_RELAXED);
+        else
+            target |= packed;
+    }
+
+    void ShardFactBuffer::push_known_p_pair(std::uint32_t owner,
+                                            const haplobubble::spqr_topology::RawTopologyPair &pair)
+    {
+        if (!known_p_ || known_p_->slot_by_tree_node.at(owner) == invalid_id)
+        {
+            push_pair(pair);
+            return;
+        }
+        known_p_->add(owner, pair);
+        counts_.pair_factors = checked_add(counts_.pair_factors, 1u, "known P logical pair count");
+    }
+
+    void ShardFactBuffer::push_known_p_clique(
+        std::uint32_t owner, const haplobubble::spqr_topology::RawTopologyCliqueView &clique)
+    {
+        if (!known_p_ || clique.endpoint_count != 2u || clique.exception_count != 0u)
+        {
+            push_clique(clique);
+            return;
+        }
+        haplobubble::spqr_topology::require_valid(clique);
+        push_known_p_pair(owner, haplobubble::spqr_topology::make_raw_topology_pair(
+                                     clique.endpoints[0], clique.endpoints[1], clique.topology_mask,
+                                     clique.nontrivial_topology_mask));
+    }
+
+    void ShardFactBuffer::finish_known_p(const QueryKnownPPairs &table)
+    {
+        if (table.raw_poles.size() != table.masks.size())
+            fail("known P columns");
+        for (std::size_t slot = 0; slot < table.raw_poles.size(); ++slot)
+        {
+            const auto packed = table.masks[slot];
+            constexpr auto universe_mask = predicate_two_sep | (predicate_two_sep << 4u);
+            if ((packed & universe_mask) != universe_mask)
+                fail("known P missing computed universe factor");
+            const auto &key = table.raw_poles[slot];
+            universe_pairs_.push_back(key);
+            if ((packed & ~universe_mask) == 0u)
+                continue;
+            auto first = names_.rank(key.lo), second = names_.rank(key.hi);
+            if (first == second)
+                continue;
+            if (second < first)
+                std::swap(first, second);
+            known_p_pairs_.push_back({first, second, static_cast<std::uint8_t>(packed & 15u),
+                                      static_cast<std::uint8_t>(packed >> 4u)});
+        }
     }
 
     void ShardFactBuffer::push_clique(const haplobubble::CanonicalTwoSepCliqueView &clique)
@@ -1478,17 +2502,63 @@ namespace spqr_partition_index::top_view::writer
                 fail("canonical 2sep clique exception is not a full exclusion");
             }
         }
-        RawClique owned;
-        owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
-        if (clique.full_exclusion_count != 0u)
+        if (clique.endpoint_count == 2u)
         {
-            owned.exceptions.assign(clique.full_exclusions,
-                                    clique.full_exclusions + clique.full_exclusion_count);
+            if (clique.full_exclusion_count != 0u)
+            {
+                return;
+            }
+            universe_pairs_.push_back(
+                haplobubble::CanonicalTwoSepKey{clique.endpoints[0], clique.endpoints[1]});
+            counts_.pair_factors =
+                checked_add(counts_.pair_factors, 1u, "pair factor count overflow");
+            return;
         }
-        owned.topology = two_sep;
-        owned.nontrivial = two_sep;
-        owned.factor_id = clique.block;
-        universe_cliques_.push_back(std::move(owned));
+        if (known_p_ && clique.block == known_p_->block &&
+            clique.tree_node < known_p_->eligible_s3.size() &&
+            known_p_->eligible_s3[clique.tree_node] && clique.endpoint_count == 3u &&
+            clique.full_exclusion_count == 2u)
+        {
+            if (names_.canonical_name_count != names_.global_node_count)
+                fail("query S3 requires injective names");
+            std::array<std::pair<std::uint32_t, unsigned>, 3> projected{};
+            for (unsigned i = 0; i < 3u; ++i)
+                projected[i] = {names_.rank(clique.endpoints[i]), i};
+            std::sort(projected.begin(), projected.end());
+            QuerySmallS3Factor small;
+            constexpr std::uint32_t packed = two_sep | (two_sep << 4u);
+            small.masks = packed * 0x01010101u;
+            std::array<unsigned, 3> local{};
+            for (unsigned i = 0; i < 3u; ++i)
+            {
+                small.ranks[i] = projected[i].first;
+                local[projected[i].second] = i;
+            }
+            for (unsigned i = 0; i < 2u; ++i)
+            {
+                auto a = local[clique.full_exclusions[i].first_index];
+                auto b = local[clique.full_exclusions[i].second_index];
+                if (b < a)
+                    std::swap(a, b);
+                const auto q = a == 0u ? b - 1u : 2u;
+                small.masks &= ~(255u << (8u * (q + 1u)));
+            }
+            query_small_s3_.push_back(small);
+        }
+        else
+        {
+            RawClique owned;
+            owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
+            if (clique.full_exclusion_count != 0u)
+            {
+                owned.exceptions.assign(clique.full_exclusions,
+                                        clique.full_exclusions + clique.full_exclusion_count);
+            }
+            owned.topology = two_sep;
+            owned.nontrivial = two_sep;
+            owned.factor_id = clique.block;
+            universe_cliques_.push_back(std::move(owned));
+        }
         counts_.clique_factors =
             checked_add(counts_.clique_factors, 1u, "clique factor count overflow");
         counts_.clique_endpoints = checked_add(counts_.clique_endpoints, clique.endpoint_count,
@@ -1513,6 +2583,26 @@ namespace spqr_partition_index::top_view::writer
         {
             fail("raw topology clique exceeds u32 index space");
         }
+        if (clique.endpoint_count == 2u)
+        {
+            std::uint8_t topology = clique.topology_mask;
+            std::uint8_t nontrivial = clique.nontrivial_topology_mask;
+            if (clique.exception_count != 0u)
+            {
+                const auto &exception = clique.exceptions[0];
+                topology = haplobubble::spqr_topology::effective_topology_mask(
+                    exception, clique.topology_mask);
+                nontrivial = exception.nontrivial_topology_mask;
+            }
+            if (topology != 0u)
+            {
+                overlay_pairs_.push_back(haplobubble::spqr_topology::make_raw_topology_pair(
+                    clique.endpoints[0], clique.endpoints[1], topology, nontrivial));
+                counts_.pair_factors =
+                    checked_add(counts_.pair_factors, 1u, "pair factor count overflow");
+            }
+            return;
+        }
         RawClique owned;
         owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
         if (clique.exception_count != 0u)
@@ -1533,12 +2623,17 @@ namespace spqr_partition_index::top_view::writer
 
     void ShardFactBuffer::push(const haplobubble::spqr_topology::SignedRawUltrabubbleEvent &event)
     {
+        if (directed_join_ != nullptr)
+        {
+            fail("signed ultrabubble arrived after online directed join preparation");
+        }
         if (event.first_raw_ordinal == event.second_raw_ordinal || event.first_sign > 1u ||
             event.second_sign > 1u ||
             !haplobubble::spqr_topology::valid_topology_masks(event.topology_mask,
                                                               event.nontrivial_topology_mask) ||
             (event.topology_mask & predicate_ultrabubble) == 0u ||
-            (event.topology_mask & predicate_snarl) == 0u)
+            (event.topology_mask & predicate_snarl) == 0u ||
+            event.origin > haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::r_expansion)
         {
             fail("invalid signed ultrabubble event");
         }
@@ -1550,13 +2645,33 @@ namespace spqr_partition_index::top_view::writer
     void ShardFactBuffer::push(const haplobubble::spqr_topology::DirectedRawSuperbubbleEvent &event)
     {
         if (event.source_global_raw_ordinal == event.target_global_raw_ordinal ||
-            event.origin > haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::whole_block)
+            event.origin > haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::whole_block ||
+            event.kind > haplobubble::spqr_topology::DirectedRawSuperbubbleKind::whole_block)
         {
             fail("invalid directed superbubble event");
         }
-        superbubble_events_.push_back(event);
+        if (directed_join_ != nullptr)
+        {
+            directed_join_->add(event);
+        }
+        else
+        {
+            superbubble_events_.push_back(event);
+        }
         counts_.directed_superbubble_events = checked_add(
             counts_.directed_superbubble_events, 1u, "directed superbubble event count overflow");
+    }
+
+    void ShardFactBuffer::push_probe(const DirectedCandidateProbeFact &fact)
+    {
+        if ((fact.flags & ~(directed_probe_source_reverse | directed_probe_target_reverse)) != 0u ||
+            fact.reserved != 0u ||
+            fact.kind > static_cast<std::uint8_t>(
+                            haplobubble::spqr_topology::DirectedSpqrCandidateProbeKind::p_node))
+        {
+            fail("invalid directed candidate probe fact");
+        }
+        directed_candidate_probes_.push_back(fact);
     }
 
     TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &names,
@@ -1574,18 +2689,106 @@ namespace spqr_partition_index::top_view::writer
         using RawClique = ShardFactBuffer::RawClique;
         std::vector<haplobubble::CanonicalTwoSepKey> universe_pairs;
         std::vector<RawClique> universe_cliques;
+        std::vector<QuerySmallS3Factor> query_small_s3;
         std::vector<haplobubble::spqr_topology::RawTopologyPair> overlay_pairs;
         std::vector<RawClique> overlay_cliques;
         std::vector<haplobubble::spqr_topology::SignedRawUltrabubbleEvent> ub_events;
         std::vector<haplobubble::spqr_topology::DirectedRawSuperbubbleEvent> sb_events;
+        std::vector<DirectedCandidateProbeFact> directed_probe_facts;
+        std::unique_ptr<ShardFactBuffer::DirectedJoinState> directed_join;
+        std::vector<ShardFactBuffer::RankedPair> pairs;
+        std::vector<ShardFactBuffer::RankedClique> cliques;
+        std::vector<std::uint32_t> ranked_clique_endpoints;
+        std::vector<CliqueExceptionRecord> ranked_clique_exceptions;
+        std::vector<ShardFactBuffer::RankedRelation> relations;
+        const bool profile_finalize = profile_topview_finalize();
+        const bool shadow_four_port_relations =
+            std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr;
+        const bool shadow_four_port_details = std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr;
+        const bool shadow_four_port_predict = std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr;
+        const bool shadow_four_port_detail_hist =
+            std::getenv("BF_SHADOW_FOUR_PORT_DETAIL_HIST") != nullptr;
+        const bool shadow_four_port_probe = std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr;
+        const auto finalize_begin = profile_finalize ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+        auto log_finalize =
+            [&](const char *phase, std::uint64_t extra_a = 0u, std::uint64_t extra_b = 0u)
+        {
+            if (!profile_finalize)
+                return;
+            const auto elapsed = seconds_since(finalize_begin);
+            std::cerr << "[topview-finalize] shard=" << binding.shard_index << " phase=" << phase
+                      << " seconds=" << elapsed << " universe_pairs=" << universe_pairs.size()
+                      << " universe_cliques=" << universe_cliques.size()
+                      << " overlay_pairs=" << overlay_pairs.size()
+                      << " overlay_cliques=" << overlay_cliques.size()
+                      << " ub_events=" << ub_events.size() << " sb_events=" << sb_events.size()
+                      << " directed_probes=" << directed_probe_facts.size()
+                      << " pairs=" << pairs.size() << " cliques=" << cliques.size()
+                      << " relations=" << relations.size() << " extra_a=" << extra_a
+                      << " extra_b=" << extra_b << '\n';
+        };
+        std::size_t universe_pair_total = 0u;
+        std::size_t universe_clique_total = 0u;
+        std::size_t overlay_pair_total = 0u;
+        std::size_t overlay_clique_total = 0u;
+        std::size_t ub_event_total = 0u;
+        std::size_t sb_event_total = 0u;
+        std::size_t directed_probe_total = 0u;
+        const auto reserve_add = [](std::size_t &total, std::size_t value)
+        {
+            if (value > std::numeric_limits<std::size_t>::max() - total)
+            {
+                fail("TOPVIEW worker-buffer merge size overflow");
+            }
+            total += value;
+        };
+        for (const ShardFactBuffer &worker : worker_buffers)
+        {
+            reserve_add(universe_pair_total, worker.universe_pairs_.size());
+            reserve_add(universe_clique_total, worker.universe_cliques_.size());
+            reserve_add(overlay_pair_total, worker.overlay_pairs_.size());
+            reserve_add(overlay_clique_total, worker.overlay_cliques_.size());
+            reserve_add(ub_event_total, worker.ultrabubble_events_.size());
+            reserve_add(sb_event_total, worker.superbubble_events_.size());
+            reserve_add(directed_probe_total, worker.directed_candidate_probes_.size());
+        }
+        // With one producer, take its vector without a copy. With several, reserve the full size
+        const auto reserve_merge = [&](auto &target, std::size_t total, auto member)
+        {
+            std::size_t contributors = 0u;
+            for (const auto &worker : worker_buffers)
+                contributors += !(worker.*member).empty();
+            if (contributors > 1u)
+                target.reserve(total);
+        };
+        reserve_merge(universe_pairs, universe_pair_total, &ShardFactBuffer::universe_pairs_);
+        reserve_merge(universe_cliques, universe_clique_total, &ShardFactBuffer::universe_cliques_);
+        reserve_merge(overlay_pairs, overlay_pair_total, &ShardFactBuffer::overlay_pairs_);
+        reserve_merge(overlay_cliques, overlay_clique_total, &ShardFactBuffer::overlay_cliques_);
+        reserve_merge(ub_events, ub_event_total, &ShardFactBuffer::ultrabubble_events_);
+        reserve_merge(sb_events, sb_event_total, &ShardFactBuffer::superbubble_events_);
+        reserve_merge(directed_probe_facts, directed_probe_total,
+                      &ShardFactBuffer::directed_candidate_probes_);
+
         const auto append = [](auto &target, auto &source)
         {
-            target.insert(target.end(), std::make_move_iterator(source.begin()),
-                          std::make_move_iterator(source.end()));
-            source.clear();
+            if (source.empty())
+                return;
+            if (target.capacity() == 0u)
+                target.swap(source);
+            else
+            {
+                target.insert(target.end(), std::make_move_iterator(source.begin()),
+                              std::make_move_iterator(source.end()));
+                // clear() alone would keep the memory (maybe several GiB) during the final sort
+                std::decay_t<decltype(source)>().swap(source);
+            }
         };
         for (ShardFactBuffer &worker : worker_buffers)
         {
+            if (worker.known_p_ != nullptr)
+                fail("known P query table still borrowed at finalization");
             worker.names_.require_bound();
             if (worker.names_.storage_ != names.storage_ ||
                 worker.names_.node_namespace_fingerprint != names.node_namespace_fingerprint ||
@@ -1599,10 +2802,86 @@ namespace spqr_partition_index::top_view::writer
             append(overlay_cliques, worker.overlay_cliques_);
             append(ub_events, worker.ultrabubble_events_);
             append(sb_events, worker.superbubble_events_);
+            append(directed_probe_facts, worker.directed_candidate_probes_);
+            append(pairs, worker.known_p_pairs_);
+            append(query_small_s3, worker.query_small_s3_);
+            if (worker.directed_join_ != nullptr)
+            {
+                if (directed_join != nullptr)
+                {
+                    fail("multiple online directed join owners");
+                }
+                directed_join = std::move(worker.directed_join_);
+            }
         }
+        if (directed_join != nullptr && (!ub_events.empty() || !sb_events.empty()))
+        {
+            fail("mixed online and materialized directed relation paths");
+        }
+        log_finalize("buffers_merged", worker_buffers.size());
+        // overlays touching the two poles may form cliques, so restore those factors
+        if (!query_small_s3.empty() && !overlay_cliques.empty())
+        {
+            std::vector<std::uint8_t> touched(native_size(names.global_node_count), 0u);
+            for (const auto &c : overlay_cliques)
+                for (auto raw : c.endpoints)
+                    touched.at(raw) = 1u;
+            std::size_t out = 0;
+            for (const auto &small : query_small_s3)
+            {
+                unsigned q = 0;
+                while (q < 3u && small.mask(q + 1u) == 0u)
+                    ++q;
+                if (q == 3u || small.exception_count() != 2u)
+                    fail("query S3 must retain precisely the P poles");
+                unsigned touched_count = 0u;
+                for (auto rank : small.ranks)
+                    touched_count += touched.at(names.aliases(rank).at(0u)) != 0u;
+                if (touched_count < 2u)
+                {
+                    query_small_s3[out++] = small;
+                    continue;
+                }
+                std::array<std::pair<std::uint64_t, unsigned>, 3> raw{};
+                for (unsigned i = 0; i < 3u; ++i)
+                    raw[i] = {names.aliases(small.ranks[i]).at(0u), i};
+                std::sort(raw.begin(), raw.end());
+                std::array<unsigned, 3> inverse{};
+                RawClique c;
+                for (unsigned i = 0; i < 3u; ++i)
+                {
+                    c.endpoints.push_back(raw[i].first);
+                    inverse[raw[i].second] = i;
+                }
+                c.topology = small.mask(0) & 15u;
+                c.nontrivial = small.mask(0) >> 4u;
+                std::array<haplobubble::spqr_topology::RawTopologyCliqueException, 2> ex{};
+                unsigned ex_count = 0;
+                for (unsigned e = 0; e < 3u; ++e)
+                    if (small.mask(e + 1u) != small.mask(0))
+                    {
+                        auto a = inverse[e == 2u ? 1u : 0u], b = inverse[e == 0u ? 1u : 2u];
+                        if (b < a)
+                            std::swap(a, b);
+                        ex.at(ex_count++) = {a, b, 0u, {}, 0u};
+                    }
+                std::sort(ex.begin(), ex.end(),
+                          [](auto a, auto b) {
+                              return std::tie(a.first_index, a.second_index) <
+                                     std::tie(b.first_index, b.second_index);
+                          });
+                c.exceptions.assign(ex.begin(), ex.end());
+                universe_cliques.push_back(std::move(c));
+            }
+            query_small_s3.resize(out);
+        }
+        std::sort(query_small_s3.begin(), query_small_s3.end(),
+                  [](const auto &a, const auto &b) { return a.ranks < b.ranks; });
+        log_finalize("query_s3_admitted", query_small_s3.size());
         std::sort(universe_pairs.begin(), universe_pairs.end());
         universe_pairs.erase(std::unique(universe_pairs.begin(), universe_pairs.end()),
                              universe_pairs.end());
+        log_finalize("universe_pairs_sorted_unique");
         if (universe_pairs.size() >= invalid_id || universe_cliques.size() >= invalid_id)
         {
             fail("raw 2sep factor catalogue exceeds u32 index space");
@@ -1648,18 +2927,75 @@ namespace spqr_partition_index::top_view::writer
             return result;
         };
 
-        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> clique_incidence;
-        for (std::uint32_t index = 0; index != universe_cliques.size(); ++index)
+        // Node ids are dense in [0, N), so a CSR is much smaller than a hash map here
+        struct DenseIncidenceIndex
         {
-            for (std::uint64_t raw : universe_cliques[index].endpoints)
-                clique_incidence[raw].push_back(index);
-        }
-        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> pair_incidence;
-        for (std::uint32_t index = 0; index != universe_pairs.size(); ++index)
+            std::vector<std::uint64_t> offsets;
+            std::vector<std::uint32_t> incidences;
+            std::uint64_t nonempty = 0u;
+
+            std::pair<const std::uint32_t *, const std::uint32_t *> range(std::uint64_t raw) const
+            {
+                if (raw + 1u >= offsets.size())
+                    return {nullptr, nullptr};
+                const std::uint64_t begin = offsets[static_cast<std::size_t>(raw)];
+                const std::uint64_t end = offsets[static_cast<std::size_t>(raw + 1u)];
+                const std::uint32_t *base = incidences.data();
+                return {base + static_cast<std::size_t>(begin),
+                        base + static_cast<std::size_t>(end)};
+            }
+        };
+        const std::size_t raw_count = native_size(names.global_node_count);
+        const auto build_dense_incidence = [&](const auto &visit)
         {
-            pair_incidence[universe_pairs[index].lo].push_back(index);
-            pair_incidence[universe_pairs[index].hi].push_back(index);
-        }
+            DenseIncidenceIndex result;
+            result.offsets.assign(raw_count + 1u, 0u);
+            std::uint64_t total = 0u;
+            visit(
+                [&](std::uint64_t raw, std::uint32_t)
+                {
+                    if (raw >= names.global_node_count)
+                        fail("incidence raw ordinal is outside namespace");
+                    auto &count = result.offsets[static_cast<std::size_t>(raw + 1u)];
+                    if (count == 0u)
+                        ++result.nonempty;
+                    ++count;
+                    ++total;
+                });
+            for (std::size_t i = 1u; i != result.offsets.size(); ++i)
+            {
+                result.offsets[i] = checked_add(result.offsets[i], result.offsets[i - 1u],
+                                                "dense incidence prefix overflow");
+            }
+            result.incidences.resize(native_size(total));
+            std::vector<std::uint32_t> cursor(raw_count, 0u);
+            visit(
+                [&](std::uint64_t raw, std::uint32_t index)
+                {
+                    const std::size_t slot = static_cast<std::size_t>(raw);
+                    const std::uint64_t position = checked_add(result.offsets[slot], cursor[slot]++,
+                                                               "dense incidence cursor overflow");
+                    result.incidences[native_size(position)] = index;
+                });
+            return result;
+        };
+        DenseIncidenceIndex clique_incidence = build_dense_incidence(
+            [&](const auto &add)
+            {
+                for (std::uint32_t index = 0; index != universe_cliques.size(); ++index)
+                    for (std::uint64_t raw : universe_cliques[index].endpoints)
+                        add(raw, index);
+            });
+        DenseIncidenceIndex pair_incidence = build_dense_incidence(
+            [&](const auto &add)
+            {
+                for (std::uint32_t index = 0; index != universe_pairs.size(); ++index)
+                {
+                    add(universe_pairs[index].lo, index);
+                    add(universe_pairs[index].hi, index);
+                }
+            });
+        log_finalize("incidence_maps_built", clique_incidence.nonempty, pair_incidence.nonempty);
         const auto raw_pair_in_universe = [&](std::uint64_t first, std::uint64_t second)
         {
             if (second < first)
@@ -1669,21 +3005,63 @@ namespace spqr_partition_index::top_view::writer
             {
                 return true;
             }
-            const auto found = clique_incidence.find(first);
-            if (found == clique_incidence.end())
-                return false;
-            for (std::uint32_t index : found->second)
+            const auto incidence = clique_incidence.range(first);
+            for (const std::uint32_t *it = incidence.first; it != incidence.second; ++it)
             {
-                const RawMaskMatch match = raw_clique_match(universe_cliques[index], first, second);
+                const RawMaskMatch match = raw_clique_match(universe_cliques[*it], first, second);
                 if (match.endpoints && match.topology != 0u)
                     return true;
             }
             return false;
         };
 
-        std::vector<ShardFactBuffer::RankedPair> pairs;
-        std::vector<ShardFactBuffer::RankedClique> cliques;
-        std::vector<ShardFactBuffer::RankedRelation> relations;
+        // Reserve now, because on big graphs a growing vector would hold two multi GB copies
+        if (overlay_pairs.size() > std::numeric_limits<std::size_t>::max() - universe_pairs.size())
+        {
+            fail("projected pair reserve overflow");
+        }
+        if (pairs.size() >
+            std::numeric_limits<std::size_t>::max() - universe_pairs.size() - overlay_pairs.size())
+            fail("known P projected pair reserve overflow");
+        pairs.reserve(pairs.size() + universe_pairs.size() + overlay_pairs.size());
+        if (overlay_cliques.size() >
+            std::numeric_limits<std::size_t>::max() - universe_cliques.size())
+        {
+            fail("projected clique reserve overflow");
+        }
+        cliques.reserve(universe_cliques.size() + overlay_cliques.size());
+        std::uint64_t ranked_endpoint_reserve = 0u;
+        std::uint64_t ranked_exception_reserve = 0u;
+        for (const RawClique &clique : universe_cliques)
+        {
+            ranked_endpoint_reserve = checked_add(ranked_endpoint_reserve, clique.endpoints.size(),
+                                                  "projected clique endpoint reserve overflow");
+            ranked_exception_reserve =
+                checked_add(ranked_exception_reserve, clique.exceptions.size(),
+                            "projected clique exception reserve overflow");
+        }
+        ranked_clique_endpoints.reserve(native_size(ranked_endpoint_reserve));
+        // Reserve at least 1 so the base pointer is valid even with no exceptions
+        ranked_clique_exceptions.reserve(
+            std::max<std::size_t>(1u, native_size(ranked_exception_reserve)));
+        const bool four_port_directed = four_port_directed_production_enabled();
+        std::size_t projected_relation_reserve = ub_events.size();
+        if (four_port_directed)
+        {
+            if (ub_events.size() >
+                std::numeric_limits<std::size_t>::max() - projected_relation_reserve)
+            {
+                fail("projected four-port relation reserve overflow");
+            }
+            projected_relation_reserve += ub_events.size();
+        }
+        if (sb_events.size() > std::numeric_limits<std::size_t>::max() - projected_relation_reserve)
+        {
+            fail("projected relation reserve overflow");
+        }
+        projected_relation_reserve += sb_events.size();
+        relations.reserve(projected_relation_reserve);
+
         const auto project_pair = [&](std::uint64_t first_raw, std::uint64_t second_raw,
                                       std::uint8_t topology, std::uint8_t nontrivial)
         {
@@ -1695,18 +3073,88 @@ namespace spqr_partition_index::top_view::writer
                 std::swap(first, second);
             pairs.push_back({first, second, topology, nontrivial});
         };
+        struct Endpoint
+        {
+            std::uint32_t rank = 0;
+            std::uint32_t raw_index = 0;
+        };
+        // One buffer reused for every clique, freed after the last one
+        std::vector<Endpoint> projected;
+        std::vector<std::uint32_t> canonical_index;
+        std::vector<std::uint64_t> multiplicity;
+        std::vector<PendingException> pending;
+        const char *disable_small_projection = std::getenv("BF_DISABLE_SMALL_CLIQUE_PROJECTION");
+        const bool small_projection =
+            !(disable_small_projection && disable_small_projection[0] == '1');
         const auto project_clique = [&](const RawClique &source)
         {
-            struct Endpoint
+            if (small_projection && source.endpoints.size() == 3u && source.exceptions.size() <= 3u)
             {
-                std::uint32_t rank = 0;
-                std::uint32_t raw_index = 0;
-            };
+                std::array<Endpoint, 3> endpoints{};
+                for (std::uint32_t i = 0; i != 3u; ++i)
+                    endpoints[i] = {names.rank(source.endpoints[i]), i};
+                const auto compare_swap = [&](unsigned a, unsigned b)
+                {
+                    if (endpoints[b].rank < endpoints[a].rank)
+                        std::swap(endpoints[a], endpoints[b]);
+                };
+                compare_swap(0, 1);
+                compare_swap(1, 2);
+                compare_swap(0, 1);
+                // Fast path only when the three endpoints are different nodes. Else use the general count below
+                if (endpoints[0].rank != endpoints[1].rank &&
+                    endpoints[1].rank != endpoints[2].rank)
+                {
+                    std::array<std::uint32_t, 3> local{};
+                    ShardFactBuffer::RankedClique result;
+                    result.endpoints_begin = ranked_clique_endpoints.size();
+                    result.exceptions_begin = ranked_clique_exceptions.size();
+                    result.endpoints_count = 3u;
+                    result.topology = source.topology;
+                    result.nontrivial = source.nontrivial;
+                    for (std::uint32_t i = 0; i != 3u; ++i)
+                    {
+                        local[endpoints[i].raw_index] = i;
+                        ranked_clique_endpoints.push_back(endpoints[i].rank);
+                    }
+                    std::array<CliqueExceptionRecord, 3> exceptions{};
+                    unsigned seen = 0u;
+                    for (const auto &exception : source.exceptions)
+                    {
+                        if (exception.first_index >= 3u || exception.second_index >= 3u ||
+                            exception.first_index == exception.second_index)
+                            fail("small clique exception endpoints");
+                        auto a = local[exception.first_index], b = local[exception.second_index];
+                        if (b < a)
+                            std::swap(a, b);
+                        const unsigned bit = 1u << (a == 0u ? b - 1u : 2u);
+                        if (seen & bit)
+                            fail("clique exception exceeds alias cross-product");
+                        seen |= bit;
+                        const auto topology = haplobubble::spqr_topology::effective_topology_mask(
+                            exception, source.topology);
+                        if (topology != source.topology ||
+                            exception.nontrivial_topology_mask != source.nontrivial)
+                            exceptions[result.exceptions_count++] = {
+                                a, b, topology, exception.nontrivial_topology_mask, 0u};
+                    }
+                    std::sort(exceptions.begin(), exceptions.begin() + result.exceptions_count,
+                              [](const auto &a, const auto &b) {
+                                  return std::tie(a.first_index, a.second_index) <
+                                         std::tie(b.first_index, b.second_index);
+                              });
+                    ranked_clique_exceptions.insert(ranked_clique_exceptions.end(),
+                                                    exceptions.begin(),
+                                                    exceptions.begin() + result.exceptions_count);
+                    cliques.push_back(result);
+                    return;
+                }
+            }
             if (source.endpoints.size() >= invalid_id)
             {
                 fail("projected clique exceeds u32 index space");
             }
-            std::vector<Endpoint> projected;
+            projected.clear();
             projected.reserve(source.endpoints.size());
             for (std::uint32_t i = 0; i != source.endpoints.size(); ++i)
                 projected.push_back({names.rank(source.endpoints[i]), i});
@@ -1716,25 +3164,30 @@ namespace spqr_partition_index::top_view::writer
                                  std::tie(right.rank, right.raw_index);
                       });
             ShardFactBuffer::RankedClique result;
-            std::vector<std::uint32_t> canonical_index(source.endpoints.size(), invalid_id);
-            std::vector<std::uint64_t> multiplicity;
+            result.endpoints_begin = ranked_clique_endpoints.size();
+            result.exceptions_begin = ranked_clique_exceptions.size();
+            canonical_index.assign(source.endpoints.size(), invalid_id);
+            multiplicity.clear();
             for (const Endpoint &endpoint : projected)
             {
-                if (result.endpoints.empty() || result.endpoints.back() != endpoint.rank)
+                if (result.endpoints_count == 0u || ranked_clique_endpoints.back() != endpoint.rank)
                 {
-                    result.endpoints.push_back(endpoint.rank);
+                    ranked_clique_endpoints.push_back(endpoint.rank);
+                    ++result.endpoints_count;
                     multiplicity.push_back(0u);
                 }
-                const std::uint32_t local =
-                    static_cast<std::uint32_t>(result.endpoints.size() - 1u);
+                const std::uint32_t local = static_cast<std::uint32_t>(result.endpoints_count - 1u);
                 canonical_index[endpoint.raw_index] = local;
                 ++multiplicity[local];
             }
-            if (result.endpoints.size() < 2u)
+            if (result.endpoints_count < 2u)
+            {
+                ranked_clique_endpoints.resize(result.endpoints_begin);
                 return;
+            }
             result.topology = source.topology;
             result.nontrivial = source.nontrivial;
-            std::vector<PendingException> pending;
+            pending.clear();
             pending.reserve(source.exceptions.size());
             for (const auto &exception : source.exceptions)
             {
@@ -1786,10 +3239,14 @@ namespace spqr_partition_index::top_view::writer
                 }
                 if (current.topology != result.topology || current.nontrivial != result.nontrivial)
                 {
-                    result.exceptions.push_back(
+                    ranked_clique_exceptions.push_back(
                         {current.first, current.second, current.topology, current.nontrivial, 0u});
                 }
             }
+            const auto exception_count = ranked_clique_exceptions.size() - result.exceptions_begin;
+            if (exception_count >= invalid_id)
+                fail("projected clique exceptions exceed u32 index space");
+            result.exceptions_count = static_cast<std::uint32_t>(exception_count);
             cliques.push_back(std::move(result));
         };
 
@@ -1799,6 +3256,7 @@ namespace spqr_partition_index::top_view::writer
         }
         for (const RawClique &clique : universe_cliques)
             project_clique(clique);
+        log_finalize("universe_projected");
 
         for (const auto &pair : overlay_pairs)
         {
@@ -1808,6 +3266,8 @@ namespace spqr_partition_index::top_view::writer
                 pair.lo, pair.hi, static_cast<std::uint8_t>(predicate_two_sep | pair.topology_mask),
                 static_cast<std::uint8_t>(predicate_two_sep | pair.nontrivial_topology_mask));
         }
+        std::vector<haplobubble::spqr_topology::RawTopologyPair>().swap(overlay_pairs);
+        log_finalize("overlay_pairs_projected");
 
         struct PendingRawException
         {
@@ -1823,17 +3283,15 @@ namespace spqr_partition_index::top_view::writer
             std::unordered_map<std::uint32_t, std::uint32_t> clique_hits;
             for (std::uint64_t raw : overlay.endpoints)
             {
-                const auto pair_found = pair_incidence.find(raw);
-                if (pair_found != pair_incidence.end())
+                const auto pair_range = pair_incidence.range(raw);
+                for (const std::uint32_t *it = pair_range.first; it != pair_range.second; ++it)
                 {
-                    for (std::uint32_t index : pair_found->second)
-                        ++pair_hits[index];
+                    ++pair_hits[*it];
                 }
-                const auto clique_found = clique_incidence.find(raw);
-                if (clique_found != clique_incidence.end())
+                const auto clique_range = clique_incidence.range(raw);
+                for (const std::uint32_t *it = clique_range.first; it != clique_range.second; ++it)
                 {
-                    for (std::uint32_t index : clique_found->second)
-                        ++clique_hits[index];
+                    ++clique_hits[*it];
                 }
             }
             for (const auto &hit : pair_hits)
@@ -1956,6 +3414,66 @@ namespace spqr_partition_index::top_view::writer
                     project_clique(intersection);
             }
         }
+        std::vector<RawClique>().swap(overlay_cliques);
+        std::vector<Endpoint>().swap(projected);
+        std::vector<std::uint32_t>().swap(canonical_index);
+        std::vector<std::uint64_t>().swap(multiplicity);
+        std::vector<PendingException>().swap(pending);
+        log_finalize("overlay_cliques_projected");
+
+        // Debug only. Explains the few ultrabubble groups with no directed match
+        // Kept out of RankedRelation so that one stays 16 bytes
+        struct ShadowUbDetail
+        {
+            SignedKey key{};
+            RawSignedKey exact{};
+            std::uint8_t origin = 0u;
+            std::uint8_t detail0 = 0u;
+            std::uint8_t detail1 = 0u;
+            std::uint8_t detail2 = 0u;
+        };
+        static_assert(sizeof(ShadowUbDetail) <= 48u, "shadow UB detail must stay compact");
+        struct ShadowProbeDetail
+        {
+            SignedKey key{};
+            std::uint32_t rejection_mask = 0u;
+            std::uint8_t kind = 0u;
+            std::uint8_t reserved0 = 0u;
+            std::uint16_t reserved1 = 0u;
+        };
+        static_assert(sizeof(ShadowProbeDetail) == 20u, "shadow probe detail must stay compact");
+        std::vector<ShadowUbDetail> shadow_ub_details;
+        std::vector<ShadowProbeDetail> shadow_probe_details;
+        if (shadow_four_port_details || shadow_four_port_predict || shadow_four_port_detail_hist)
+        {
+            shadow_ub_details.reserve(ub_events.size());
+        }
+        if (shadow_four_port_probe)
+        {
+            shadow_probe_details.reserve(directed_probe_facts.size());
+        }
+
+        for (const auto &fact : directed_probe_facts)
+        {
+            if (!shadow_four_port_probe)
+                break;
+            if (!raw_pair_in_universe(fact.source_raw_ordinal, fact.target_raw_ordinal))
+                continue;
+            std::uint32_t first = names.rank(fact.source_raw_ordinal);
+            std::uint32_t second = names.rank(fact.target_raw_ordinal);
+            if (first == second)
+                continue;
+            SignedKey key{
+                first, second,
+                static_cast<std::uint8_t>((fact.flags & directed_probe_source_reverse) != 0u),
+                static_cast<std::uint8_t>((fact.flags & directed_probe_target_reverse) != 0u)};
+            shadow_probe_details.push_back(
+                {canonical_rc(key), fact.rejection_mask, fact.kind, 0u, 0u});
+        }
+        if (shadow_four_port_probe)
+        {
+            std::vector<DirectedCandidateProbeFact>().swap(directed_probe_facts);
+        }
 
         for (const auto &event : ub_events)
         {
@@ -1969,11 +3487,34 @@ namespace spqr_partition_index::top_view::writer
                 event.first_sign, event.second_sign);
             SignedKey key{first, second, static_cast<std::uint8_t>(orientation.first_reverse),
                           static_cast<std::uint8_t>(orientation.second_reverse)};
-            relations.push_back({canonical_rc(key), OrientedRelationKind::signed_ultrabubble,
-                                 static_cast<std::uint8_t>(event.topology_mask | predicate_snarl |
-                                                           predicate_ultrabubble),
-                                 event.nontrivial_topology_mask});
+            const SignedKey canonical_key = canonical_rc(key);
+            RawSignedKey exact_key{event.first_raw_ordinal, event.second_raw_ordinal,
+                                   static_cast<std::uint8_t>(orientation.first_reverse),
+                                   static_cast<std::uint8_t>(orientation.second_reverse)};
+            if (shadow_four_port_details || shadow_four_port_predict ||
+                shadow_four_port_detail_hist)
+            {
+                shadow_ub_details.push_back(
+                    {canonical_key, exact_key, static_cast<std::uint8_t>(event.origin),
+                     event.origin_detail0, event.origin_detail1, event.origin_detail2});
+            }
+            relations.push_back(
+                {canonical_key, OrientedRelationKind::signed_ultrabubble,
+                 static_cast<std::uint8_t>(event.topology_mask | predicate_snarl |
+                                           predicate_ultrabubble),
+                 event.nontrivial_topology_mask,
+                 static_cast<std::uint8_t>(1u << static_cast<unsigned>(event.origin))});
+            if (four_port_directed && four_port_predicts_directed(event))
+            {
+                relations.push_back({canonical_key, OrientedRelationKind::directed_superbubble,
+                                     predicate_superbubble,
+                                     (event.nontrivial_topology_mask & predicate_ultrabubble) != 0u
+                                         ? predicate_superbubble
+                                         : static_cast<std::uint8_t>(0u),
+                                     four_port_directed_kind_mask(event.origin)});
+            }
         }
+        log_finalize("ultrabubbles_projected");
         for (const auto &event : sb_events)
         {
             if (!raw_pair_in_universe(event.source_global_raw_ordinal,
@@ -1983,50 +3524,650 @@ namespace spqr_partition_index::top_view::writer
             std::uint32_t second = names.rank(event.target_global_raw_ordinal);
             if (first == second)
                 continue;
-            relations.push_back({{first, second, static_cast<std::uint8_t>(event.source_reverse),
-                                  static_cast<std::uint8_t>(event.target_reverse)},
-                                 OrientedRelationKind::directed_superbubble,
-                                 predicate_superbubble,
-                                 event.nontrivial ? predicate_superbubble : 0u});
+            relations.push_back(
+                {{first, second, static_cast<std::uint8_t>(event.source_reverse),
+                  static_cast<std::uint8_t>(event.target_reverse)},
+                 OrientedRelationKind::directed_superbubble,
+                 predicate_superbubble,
+                 event.nontrivial ? predicate_superbubble : static_cast<std::uint8_t>(0u),
+                 static_cast<std::uint8_t>(1u << static_cast<unsigned>(event.kind))});
         }
-        std::vector<std::uint32_t> used_ranks;
-        std::size_t clique_atom_count = 0u;
-        for (const auto &clique : cliques)
+        log_finalize("superbubbles_projected");
+
+        std::size_t projected_relation_count = relations.size();
+        std::vector<PendingOrientedRelationGroup> relation_groups;
+        relation_groups.reserve(std::max(ub_events.size(), sb_events.size() / 2u));
+        std::vector<haplobubble::spqr_topology::SignedRawUltrabubbleEvent>().swap(ub_events);
+        std::vector<haplobubble::spqr_topology::DirectedRawSuperbubbleEvent>().swap(sb_events);
+        std::sort(relations.begin(), relations.end(),
+                  [](const ShardFactBuffer::RankedRelation &left,
+                     const ShardFactBuffer::RankedRelation &right)
+                  { return canonical_rc(left.key) < canonical_rc(right.key); });
+        for (std::size_t begin = 0u; begin != relations.size();)
         {
-            if (clique.endpoints.size() >
-                std::numeric_limits<std::size_t>::max() - clique_atom_count)
+            const SignedKey group_key = canonical_rc(relations[begin].key);
+            std::size_t end = begin + 1u;
+            while (end != relations.size() && canonical_rc(relations[end].key) == group_key)
             {
-                fail("clique atom reserve overflow");
+                ++end;
             }
-            clique_atom_count += clique.endpoints.size();
+            PendingOrientedRelationGroup group;
+            for (std::size_t index = begin; index != end; ++index)
+            {
+                const auto &relation = relations[index];
+                add_pending_relation(group, relation.key, relation.kind, relation.topology,
+                                     relation.nontrivial, relation.origin_mask);
+            }
+            validate_pending_group(group);
+            relation_groups.push_back(group);
+            begin = end;
         }
-        if (pairs.size() > std::numeric_limits<std::size_t>::max() / 2u ||
-            relations.size() > std::numeric_limits<std::size_t>::max() / 2u ||
-            pairs.size() * 2u > std::numeric_limits<std::size_t>::max() - relations.size() * 2u ||
-            pairs.size() * 2u + relations.size() * 2u >
-                std::numeric_limits<std::size_t>::max() - clique_atom_count)
+        std::vector<ShardFactBuffer::RankedRelation>().swap(relations);
+
+        if (directed_join != nullptr)
         {
-            fail("used atom reserve overflow");
+            relation_groups.reserve(directed_join->groups.size());
+            for (const RawJoinedRelationGroup &raw_group : directed_join->groups)
+            {
+                if (!raw_pair_in_universe(raw_group.key.first, raw_group.key.second))
+                {
+                    continue;
+                }
+                const std::uint32_t first = names.rank(raw_group.key.first);
+                const std::uint32_t second = names.rank(raw_group.key.second);
+                if (first == second)
+                    continue;
+                const SignedKey projected{first, second, raw_group.key.first_reverse,
+                                          raw_group.key.second_reverse};
+                const SignedKey canonical_projected = canonical_rc(projected);
+                PendingOrientedRelationGroup group;
+                const std::uint8_t ub = raw_group.packed_masks[pending_ultrabubble];
+                const std::uint8_t canonical_directed =
+                    raw_group.packed_masks[pending_canonical_directed];
+                const std::uint8_t reverse_directed =
+                    raw_group.packed_masks[pending_reverse_directed];
+                if (ub != 0u)
+                {
+                    add_pending_relation(
+                        group, canonical_rc(projected), OrientedRelationKind::signed_ultrabubble,
+                        pending_topology(ub), pending_nontrivial(ub), raw_group.ub_origin_mask);
+                    ++projected_relation_count;
+                }
+                if (canonical_directed != 0u)
+                {
+                    add_pending_relation(
+                        group, four_port_directed ? canonical_projected : projected,
+                        OrientedRelationKind::directed_superbubble,
+                        pending_topology(canonical_directed),
+                        pending_nontrivial(canonical_directed), raw_group.directed_kind_mask);
+                    ++projected_relation_count;
+                }
+                if (reverse_directed != 0u)
+                {
+                    add_pending_relation(
+                        group,
+                        four_port_directed ? canonical_projected : reverse_complement(projected),
+                        OrientedRelationKind::directed_superbubble,
+                        pending_topology(reverse_directed), pending_nontrivial(reverse_directed),
+                        raw_group.directed_kind_mask);
+                    ++projected_relation_count;
+                }
+                validate_pending_group(group);
+                relation_groups.push_back(group);
+            }
+            std::sort(relation_groups.begin(), relation_groups.end(), pending_group_less);
+            std::size_t out = 0u;
+            for (const PendingOrientedRelationGroup &group : relation_groups)
+            {
+                if (out != 0u &&
+                    pending_group_key(relation_groups[out - 1u]) == pending_group_key(group))
+                {
+                    merge_pending_group(relation_groups[out - 1u], group);
+                }
+                else
+                {
+                    relation_groups[out++] = group;
+                }
+            }
+            relation_groups.resize(out);
+            const std::uint64_t raw_groups = directed_join->groups.size();
+            const std::uint64_t raw_ub_events = directed_join->ub_events;
+            const std::uint64_t raw_directed_events = directed_join->directed_events;
+            directed_join.reset();
+            if (profile_finalize)
+            {
+                std::cerr << "[topview-online-directed-join] shard=" << binding.shard_index
+                          << " raw_groups=" << raw_groups << " ub_events=" << raw_ub_events
+                          << " directed_events=" << raw_directed_events
+                          << " projected_groups=" << relation_groups.size() << '\n';
+            }
         }
-        used_ranks.reserve(pairs.size() * 2u + relations.size() * 2u + clique_atom_count);
+        log_finalize("relation_groups_reduced", projected_relation_count, relation_groups.size());
+        std::vector<haplobubble::CanonicalTwoSepKey>().swap(universe_pairs);
+        std::vector<RawClique>().swap(universe_cliques);
+        std::vector<std::uint64_t>().swap(clique_incidence.offsets);
+        std::vector<std::uint32_t>().swap(clique_incidence.incidences);
+        clique_incidence.nonempty = 0u;
+        std::vector<std::uint64_t>().swap(pair_incidence.offsets);
+        std::vector<std::uint32_t>().swap(pair_incidence.incidences);
+        pair_incidence.nonempty = 0u;
+        log_finalize("raw_catalogues_released");
+        if (shadow_four_port_details || shadow_four_port_predict || shadow_four_port_detail_hist)
+        {
+            std::sort(shadow_ub_details.begin(), shadow_ub_details.end(),
+                      [](const ShadowUbDetail &left, const ShadowUbDetail &right)
+                      {
+                          if (left.key < right.key)
+                              return true;
+                          if (right.key < left.key)
+                              return false;
+                          return std::tie(left.origin, left.detail0, left.detail1, left.detail2,
+                                          left.exact.first, left.exact.first_reverse,
+                                          left.exact.second, left.exact.second_reverse) <
+                                 std::tie(right.origin, right.detail0, right.detail1, right.detail2,
+                                          right.exact.first, right.exact.first_reverse,
+                                          right.exact.second, right.exact.second_reverse);
+                      });
+        }
+        if (shadow_four_port_probe)
+        {
+            std::sort(shadow_probe_details.begin(), shadow_probe_details.end(),
+                      [](const ShadowProbeDetail &left, const ShadowProbeDetail &right)
+                      {
+                          if (left.key < right.key)
+                              return true;
+                          if (right.key < left.key)
+                              return false;
+                          return std::tie(left.rejection_mask, left.kind) <
+                                 std::tie(right.rejection_mask, right.kind);
+                      });
+        }
+
+        if (shadow_four_port_relations || shadow_four_port_details || shadow_four_port_predict ||
+            shadow_four_port_probe)
+        {
+            std::uint64_t ub_groups = 0u;
+            std::uint64_t directed_groups = 0u;
+            std::uint64_t shared_groups = 0u;
+            std::uint64_t ub_only_groups = 0u;
+            std::uint64_t directed_only_groups = 0u;
+            std::uint64_t directed_both_sides = 0u;
+            std::uint64_t directed_one_side = 0u;
+            std::uint64_t mask_compatible_groups = 0u;
+            std::array<std::uint64_t, 16> ub_only_origin_hist{};
+            std::array<std::uint64_t, 16> shared_origin_hist{};
+            std::array<std::array<std::uint64_t, 8>, 16> shared_origin_pair_hist{};
+            std::array<std::array<std::uint64_t, 16>, 16> shared_kind_pair_hist{};
+            for (const auto &group : relation_groups)
+            {
+                const std::uint8_t ub = group.packed_masks[pending_ultrabubble];
+                const std::uint8_t forward = group.packed_masks[pending_canonical_directed];
+                const std::uint8_t reverse = group.packed_masks[pending_reverse_directed];
+                const bool has_ub = ub != 0u;
+                const bool has_directed = forward != 0u || reverse != 0u;
+                ub_groups += has_ub ? 1u : 0u;
+                directed_groups += has_directed ? 1u : 0u;
+                shared_groups += has_ub && has_directed ? 1u : 0u;
+                ub_only_groups += has_ub && !has_directed ? 1u : 0u;
+                directed_only_groups += !has_ub && has_directed ? 1u : 0u;
+                if (has_ub)
+                {
+                    const std::size_t origin_mask = group.ub_origin_mask;
+                    if (origin_mask >= ub_only_origin_hist.size())
+                    {
+                        fail("ultrabubble origin mask exceeds shadow histogram");
+                    }
+                    if (has_directed)
+                    {
+                        ++shared_origin_hist[origin_mask];
+                        const std::size_t directed_origin_mask = group.directed_origin_mask;
+                        if (directed_origin_mask >= shared_origin_pair_hist[origin_mask].size())
+                        {
+                            fail("directed origin mask exceeds shadow histogram");
+                        }
+                        ++shared_origin_pair_hist[origin_mask][directed_origin_mask];
+                        const std::size_t directed_kind_mask = group.directed_kind_mask;
+                        if (directed_kind_mask >= shared_kind_pair_hist[origin_mask].size())
+                        {
+                            fail("directed kind mask exceeds shadow histogram");
+                        }
+                        ++shared_kind_pair_hist[origin_mask][directed_kind_mask];
+                    }
+                    else
+                    {
+                        ++ub_only_origin_hist[origin_mask];
+                    }
+                }
+                directed_both_sides += forward != 0u && reverse != 0u ? 1u : 0u;
+                directed_one_side += (forward != 0u) != (reverse != 0u) ? 1u : 0u;
+                if (has_ub && has_directed)
+                {
+                    const std::uint8_t ub_nontrivial = pending_nontrivial(ub);
+                    const std::uint8_t directed_nontrivial = static_cast<std::uint8_t>(
+                        pending_nontrivial(forward) | pending_nontrivial(reverse));
+                    if (((ub_nontrivial & predicate_ultrabubble) != 0u) ==
+                        ((directed_nontrivial & predicate_superbubble) != 0u))
+                    {
+                        ++mask_compatible_groups;
+                    }
+                }
+            }
+            std::cerr << "[four-port-shadow] shard=" << binding.shard_index
+                      << " groups=" << relation_groups.size() << " ub=" << ub_groups
+                      << " directed=" << directed_groups << " shared=" << shared_groups
+                      << " ub_only=" << ub_only_groups << " directed_only=" << directed_only_groups
+                      << " directed_both_sides=" << directed_both_sides
+                      << " directed_one_side=" << directed_one_side
+                      << " mask_compatible=" << mask_compatible_groups << '\n';
+            for (std::size_t origin_mask = 0u; origin_mask != ub_only_origin_hist.size();
+                 ++origin_mask)
+            {
+                if (ub_only_origin_hist[origin_mask] == 0u && shared_origin_hist[origin_mask] == 0u)
+                {
+                    continue;
+                }
+                std::cerr << "[four-port-origin-shadow] shard=" << binding.shard_index
+                          << " origin_mask=" << origin_mask
+                          << " ub_only=" << ub_only_origin_hist[origin_mask]
+                          << " shared=" << shared_origin_hist[origin_mask] << '\n';
+                for (std::size_t directed_origin_mask = 0u;
+                     directed_origin_mask != shared_origin_pair_hist[origin_mask].size();
+                     ++directed_origin_mask)
+                {
+                    const std::uint64_t count =
+                        shared_origin_pair_hist[origin_mask][directed_origin_mask];
+                    if (count == 0u)
+                        continue;
+                    std::cerr << "[four-port-origin-pair-shadow] shard=" << binding.shard_index
+                              << " ub_origin_mask=" << origin_mask
+                              << " directed_origin_mask=" << directed_origin_mask
+                              << " shared=" << count << '\n';
+                }
+                for (std::size_t directed_kind_mask = 0u;
+                     directed_kind_mask != shared_kind_pair_hist[origin_mask].size();
+                     ++directed_kind_mask)
+                {
+                    const std::uint64_t count =
+                        shared_kind_pair_hist[origin_mask][directed_kind_mask];
+                    if (count == 0u)
+                        continue;
+                    std::cerr << "[four-port-kind-pair-shadow] shard=" << binding.shard_index
+                              << " ub_origin_mask=" << origin_mask
+                              << " directed_kind_mask=" << directed_kind_mask << " shared=" << count
+                              << '\n';
+                }
+            }
+
+            if (shadow_four_port_probe)
+            {
+                std::size_t probe_at = 0u;
+                std::uint64_t probe_groups = 0u;
+                std::uint64_t ub_only_with_probe = 0u;
+                std::uint64_t ub_only_zero_rejection = 0u;
+                std::uint64_t ub_only_probe_events = 0u;
+                std::uint64_t printed = 0u;
+                std::vector<std::pair<std::uint32_t, std::uint64_t>> hist;
+                const auto bump_hist = [&](std::uint32_t mask)
+                {
+                    auto it = std::lower_bound(hist.begin(), hist.end(), mask,
+                                               [](const auto &item, std::uint32_t value)
+                                               { return item.first < value; });
+                    if (it != hist.end() && it->first == mask)
+                    {
+                        ++it->second;
+                    }
+                    else
+                    {
+                        hist.insert(it, {mask, 1u});
+                    }
+                };
+                for (const auto &group : relation_groups)
+                {
+                    const SignedKey group_key = pending_group_key(group);
+                    while (probe_at != shadow_probe_details.size() &&
+                           shadow_probe_details[probe_at].key < group_key)
+                    {
+                        ++probe_at;
+                    }
+                    const std::size_t begin = probe_at;
+                    while (probe_at != shadow_probe_details.size() &&
+                           shadow_probe_details[probe_at].key == group_key)
+                    {
+                        ++probe_at;
+                    }
+                    if (begin == probe_at)
+                        continue;
+                    ++probe_groups;
+                    const bool has_ub = group.packed_masks[pending_ultrabubble] != 0u;
+                    const bool has_directed =
+                        group.packed_masks[pending_canonical_directed] != 0u ||
+                        group.packed_masks[pending_reverse_directed] != 0u;
+                    if (!has_ub || has_directed)
+                        continue;
+                    std::uint32_t rejection_or = 0u;
+                    std::uint32_t zero_rejection = 0u;
+                    std::uint32_t kind_mask = 0u;
+                    for (std::size_t i = begin; i != probe_at; ++i)
+                    {
+                        rejection_or |= shadow_probe_details[i].rejection_mask;
+                        zero_rejection += shadow_probe_details[i].rejection_mask == 0u ? 1u : 0u;
+                        if (shadow_probe_details[i].kind < 32u)
+                        {
+                            kind_mask |= 1u << shadow_probe_details[i].kind;
+                        }
+                    }
+                    ++ub_only_with_probe;
+                    ub_only_zero_rejection += zero_rejection != 0u ? 1u : 0u;
+                    ub_only_probe_events += probe_at - begin;
+                    bump_hist(rejection_or);
+                    if (printed < 64u)
+                    {
+                        std::cerr << "[four-port-probe-shadow] shard=" << binding.shard_index
+                                  << " first_rank=" << group.first_rank
+                                  << " second_rank=" << group.second_rank
+                                  << " first_reverse=" << static_cast<unsigned>(group.first_reverse)
+                                  << " second_reverse="
+                                  << static_cast<unsigned>(group.second_reverse)
+                                  << " probes=" << (probe_at - begin)
+                                  << " zero_rejection=" << zero_rejection
+                                  << " rejection_or=" << rejection_or << " kind_mask=" << kind_mask
+                                  << '\n';
+                        ++printed;
+                    }
+                }
+                std::cerr << "[four-port-probe-summary] shard=" << binding.shard_index
+                          << " probe_events=" << shadow_probe_details.size()
+                          << " probe_groups=" << probe_groups
+                          << " ub_only_with_probe=" << ub_only_with_probe
+                          << " ub_only_zero_rejection=" << ub_only_zero_rejection
+                          << " ub_only_probe_events=" << ub_only_probe_events << '\n';
+                for (const auto &item : hist)
+                {
+                    std::cerr << "[four-port-probe-rejection-hist] shard=" << binding.shard_index
+                              << " rejection_or=" << item.first << " groups=" << item.second
+                              << '\n';
+                }
+            }
+
+            if (shadow_four_port_predict)
+            {
+                const auto predicts_directed = [](const ShadowUbDetail &detail)
+                {
+                    switch (static_cast<haplobubble::spqr_topology::SignedRawUltrabubbleOrigin>(
+                        detail.origin))
+                    {
+                    case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::whole_block:
+                    case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::trivial:
+                    case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::p_node:
+                    case haplobubble::spqr_topology::SignedRawUltrabubbleOrigin::r_expansion:
+                        return (static_cast<std::uint32_t>(detail.detail0) |
+                                (static_cast<std::uint32_t>(detail.detail1) << 8u) |
+                                (static_cast<std::uint32_t>(detail.detail2) << 16u)) == 0u;
+                    }
+                    return false;
+                };
+                std::size_t detail_at = 0u;
+                std::uint64_t predicted_groups = 0u;
+                std::uint64_t true_positive = 0u;
+                std::uint64_t true_negative = 0u;
+                std::uint64_t false_positive = 0u;
+                std::uint64_t false_negative = 0u;
+                std::uint64_t mismatch_printed = 0u;
+                for (const auto &group : relation_groups)
+                {
+                    const SignedKey group_key = pending_group_key(group);
+                    if (detail_at != shadow_ub_details.size() &&
+                        shadow_ub_details[detail_at].key < group_key)
+                    {
+                        fail("four-port predictor detail key has no relation group");
+                    }
+                    const std::size_t detail_begin = detail_at;
+                    while (detail_at != shadow_ub_details.size() &&
+                           shadow_ub_details[detail_at].key == group_key)
+                    {
+                        ++detail_at;
+                    }
+                    const bool has_ub = group.packed_masks[pending_ultrabubble] != 0u;
+                    if (!has_ub)
+                        continue;
+                    if (detail_begin == detail_at)
+                    {
+                        fail("four-port predictor UB group lacks detail");
+                    }
+                    bool predicted = false;
+                    for (std::size_t i = detail_begin; i != detail_at; ++i)
+                    {
+                        predicted = predicted || predicts_directed(shadow_ub_details[i]);
+                    }
+                    const bool has_directed =
+                        group.packed_masks[pending_canonical_directed] != 0u ||
+                        group.packed_masks[pending_reverse_directed] != 0u;
+                    predicted_groups += predicted ? 1u : 0u;
+                    true_positive += predicted && has_directed ? 1u : 0u;
+                    true_negative += !predicted && !has_directed ? 1u : 0u;
+                    false_positive += predicted && !has_directed ? 1u : 0u;
+                    false_negative += !predicted && has_directed ? 1u : 0u;
+                    if (predicted != has_directed && mismatch_printed < 64u)
+                    {
+                        const ShadowUbDetail &detail = shadow_ub_details[detail_begin];
+                        std::cerr << "[four-port-predict-mismatch] shard=" << binding.shard_index
+                                  << " first_rank=" << group.first_rank
+                                  << " second_rank=" << group.second_rank
+                                  << " first_reverse=" << static_cast<unsigned>(group.first_reverse)
+                                  << " second_reverse="
+                                  << static_cast<unsigned>(group.second_reverse)
+                                  << " predicted=" << (predicted ? 1u : 0u)
+                                  << " directed=" << (has_directed ? 1u : 0u)
+                                  << " origin=" << static_cast<unsigned>(detail.origin)
+                                  << " exact_first_raw=" << detail.exact.first
+                                  << " exact_second_raw=" << detail.exact.second
+                                  << " exact_first_reverse="
+                                  << static_cast<unsigned>(detail.exact.first_reverse)
+                                  << " exact_second_reverse="
+                                  << static_cast<unsigned>(detail.exact.second_reverse)
+                                  << " detail0=" << static_cast<unsigned>(detail.detail0)
+                                  << " detail1=" << static_cast<unsigned>(detail.detail1)
+                                  << " detail2=" << static_cast<unsigned>(detail.detail2) << '\n';
+                        ++mismatch_printed;
+                    }
+                }
+                if (detail_at != shadow_ub_details.size())
+                {
+                    fail("four-port predictor detail tail has no relation group");
+                }
+                std::cerr << "[four-port-predict-shadow] shard=" << binding.shard_index
+                          << " ub=" << ub_groups << " directed=" << directed_groups
+                          << " predicted=" << predicted_groups << " tp=" << true_positive
+                          << " tn=" << true_negative << " fp=" << false_positive
+                          << " fn=" << false_negative << '\n';
+            }
+
+            if (shadow_four_port_detail_hist)
+            {
+                std::size_t detail_at = 0u;
+                std::unordered_map<std::uint32_t, std::array<std::uint64_t, 2>> hist;
+                for (const auto &group : relation_groups)
+                {
+                    const SignedKey group_key = pending_group_key(group);
+                    if (detail_at != shadow_ub_details.size() &&
+                        shadow_ub_details[detail_at].key < group_key)
+                    {
+                        fail("four-port detail hist key has no relation group");
+                    }
+                    const std::size_t detail_begin = detail_at;
+                    while (detail_at != shadow_ub_details.size() &&
+                           shadow_ub_details[detail_at].key == group_key)
+                    {
+                        ++detail_at;
+                    }
+                    const std::uint8_t ub = group.packed_masks[pending_ultrabubble];
+                    if (ub == 0u)
+                        continue;
+                    if (detail_begin == detail_at)
+                    {
+                        fail("four-port detail hist UB group lacks detail");
+                    }
+                    const bool has_directed =
+                        group.packed_masks[pending_canonical_directed] != 0u ||
+                        group.packed_masks[pending_reverse_directed] != 0u;
+                    const std::size_t bucket = has_directed ? 0u : 1u;
+                    for (std::size_t i = detail_begin; i != detail_at; ++i)
+                    {
+                        const ShadowUbDetail &detail = shadow_ub_details[i];
+                        const std::uint32_t key =
+                            static_cast<std::uint32_t>(detail.origin) |
+                            (static_cast<std::uint32_t>(detail.detail0) << 8u) |
+                            (static_cast<std::uint32_t>(detail.detail1) << 16u) |
+                            (static_cast<std::uint32_t>(detail.detail2) << 24u);
+                        ++hist[key][bucket];
+                    }
+                }
+                if (detail_at != shadow_ub_details.size())
+                {
+                    fail("four-port detail hist tail has no relation group");
+                }
+                std::vector<std::pair<std::uint32_t, std::array<std::uint64_t, 2>>> ordered(
+                    hist.begin(), hist.end());
+                std::sort(ordered.begin(), ordered.end(),
+                          [](const auto &left, const auto &right)
+                          {
+                              const auto total_left = left.second[0] + left.second[1];
+                              const auto total_right = right.second[0] + right.second[1];
+                              if (total_left != total_right)
+                              {
+                                  return total_left > total_right;
+                              }
+                              return left.first < right.first;
+                          });
+                std::uint64_t printed = 0u;
+                for (const auto &item : ordered)
+                {
+                    if (printed++ >= 256u)
+                        break;
+                    const std::uint32_t key = item.first;
+                    std::cerr << "[four-port-detail-hist] shard=" << binding.shard_index
+                              << " origin=" << static_cast<unsigned>(key & 0xffu)
+                              << " detail0=" << static_cast<unsigned>((key >> 8u) & 0xffu)
+                              << " detail1=" << static_cast<unsigned>((key >> 16u) & 0xffu)
+                              << " detail2=" << static_cast<unsigned>((key >> 24u) & 0xffu)
+                              << " shared_events=" << item.second[0]
+                              << " ub_only_events=" << item.second[1] << '\n';
+                }
+            }
+
+            if (shadow_four_port_details)
+            {
+                std::size_t detail_at = 0u;
+                std::uint64_t detail_groups = 0u;
+                std::uint64_t detail_events = 0u;
+                for (const auto &group : relation_groups)
+                {
+                    const SignedKey group_key = pending_group_key(group);
+                    if (detail_at != shadow_ub_details.size() &&
+                        shadow_ub_details[detail_at].key < group_key)
+                    {
+                        fail("shadow UB detail key has no relation group");
+                    }
+                    const std::size_t detail_begin = detail_at;
+                    while (detail_at != shadow_ub_details.size() &&
+                           shadow_ub_details[detail_at].key == group_key)
+                    {
+                        ++detail_at;
+                    }
+                    const std::uint8_t ub = group.packed_masks[pending_ultrabubble];
+                    const bool has_directed =
+                        group.packed_masks[pending_canonical_directed] != 0u ||
+                        group.packed_masks[pending_reverse_directed] != 0u;
+                    if (ub == 0u || has_directed)
+                        continue;
+                    if (detail_begin == detail_at)
+                    {
+                        fail("UB-only relation group lacks shadow detail");
+                    }
+                    ++detail_groups;
+                    std::uint64_t ordinal = 0u;
+                    for (std::size_t i = detail_begin; i != detail_at; ++i)
+                    {
+                        const ShadowUbDetail &detail = shadow_ub_details[i];
+                        std::cerr << "[four-port-detail-shadow] shard=" << binding.shard_index
+                                  << " first_rank=" << group.first_rank
+                                  << " second_rank=" << group.second_rank
+                                  << " first_reverse=" << static_cast<unsigned>(group.first_reverse)
+                                  << " second_reverse="
+                                  << static_cast<unsigned>(group.second_reverse)
+                                  << " ub_topology=" << static_cast<unsigned>(pending_topology(ub))
+                                  << " ub_nontrivial="
+                                  << static_cast<unsigned>(pending_nontrivial(ub))
+                                  << " origin=" << static_cast<unsigned>(detail.origin)
+                                  << " exact_first_raw=" << detail.exact.first
+                                  << " exact_second_raw=" << detail.exact.second
+                                  << " exact_first_reverse="
+                                  << static_cast<unsigned>(detail.exact.first_reverse)
+                                  << " exact_second_reverse="
+                                  << static_cast<unsigned>(detail.exact.second_reverse)
+                                  << " detail0=" << static_cast<unsigned>(detail.detail0)
+                                  << " detail1=" << static_cast<unsigned>(detail.detail1)
+                                  << " detail2=" << static_cast<unsigned>(detail.detail2)
+                                  << " event=" << ordinal++ << '\n';
+                        ++detail_events;
+                    }
+                }
+                if (detail_at != shadow_ub_details.size())
+                {
+                    fail("shadow UB detail tail has no relation group");
+                }
+                std::cerr << "[four-port-detail-summary] shard=" << binding.shard_index
+                          << " groups=" << detail_groups << " events=" << detail_events << '\n';
+            }
+        }
+        std::vector<ShadowUbDetail>().swap(shadow_ub_details);
+
+        // Name ranks are dense in [0, C), with C the name count, so mark them in a bitmap instead of sorting millions
+        if (names.canonical_name_count >= invalid_id)
+        {
+            fail("canonical namespace exceeds TOPVIEW atom id space");
+        }
+        std::vector<std::uint8_t> used_rank_marks(native_size(names.canonical_name_count), 0u);
+        const auto mark_rank = [&](std::uint32_t rank)
+        {
+            if (rank >= names.canonical_name_count)
+            {
+                fail("used atom rank is outside canonical namespace");
+            }
+            used_rank_marks[rank] = 1u;
+        };
         for (const auto &pair : pairs)
         {
-            used_ranks.push_back(pair.first);
-            used_ranks.push_back(pair.second);
+            mark_rank(pair.first);
+            mark_rank(pair.second);
         }
+        for (const auto &small : query_small_s3)
+            for (auto rank : small.ranks)
+                mark_rank(rank);
         for (const auto &clique : cliques)
         {
-            used_ranks.insert(used_ranks.end(), clique.endpoints.begin(), clique.endpoints.end());
+            for (const std::uint32_t rank : clique.endpoints(ranked_clique_endpoints))
+                mark_rank(rank);
         }
-        for (const auto &relation : relations)
+        for (const auto &group : relation_groups)
         {
-            used_ranks.push_back(relation.key.first);
-            used_ranks.push_back(relation.key.second);
+            mark_rank(group.first_rank);
+            mark_rank(group.second_rank);
         }
-        std::sort(used_ranks.begin(), used_ranks.end());
-        used_ranks.erase(std::unique(used_ranks.begin(), used_ranks.end()), used_ranks.end());
+        std::vector<std::uint32_t> used_ranks;
+        used_ranks.reserve(used_rank_marks.size());
+        for (std::uint64_t rank = 0u; rank != names.canonical_name_count; ++rank)
+        {
+            if (used_rank_marks[native_size(rank)] != 0u)
+            {
+                used_ranks.push_back(static_cast<std::uint32_t>(rank));
+            }
+        }
+        std::vector<std::uint8_t>().swap(used_rank_marks);
+        log_finalize("used_ranks_ready", used_ranks.size());
 
         TopViewData result;
+        result.query_small_s3 = std::move(query_small_s3);
         result.shard_index = binding.shard_index;
         result.shard_offset = 0u;
         result.shard_size = 0u;
@@ -2038,10 +4179,10 @@ namespace spqr_partition_index::top_view::writer
         result.global_relation_begin = 0u;
         result.node_namespace_fingerprint = names.node_namespace_fingerprint;
 
-        const AtomLookup local_by_rank(used_ranks);
+        const AtomLookup local_by_rank(used_ranks, names.canonical_name_count);
         result.atoms.reserve(used_ranks.size());
-        result.alias_offsets.reserve(used_ranks.size() + 1u);
-        result.alias_offsets.push_back(0u);
+        // Start with no alias lists. Switch to real lists at the first name shared by several nodes
+        result.capabilities |= implicit_singleton_aliases_capability;
         for (std::uint32_t rank : used_ranks)
         {
             if (rank >= names.canonical_name_count || result.atoms.size() >= invalid_id)
@@ -2051,14 +4192,62 @@ namespace spqr_partition_index::top_view::writer
             const std::uint32_t local = static_cast<std::uint32_t>(result.atoms.size());
             if (local_by_rank.at(rank) != local)
                 fail("atom lookup is not lexical");
-            const std::uint64_t begin = names.alias_offsets[rank];
-            const std::uint64_t end = names.alias_offsets[rank + 1u];
-            result.atoms.push_back({rank, 0u, names.alias_raws[native_size(begin)]});
-            result.alias_raws.insert(result.alias_raws.end(), names.alias_raws + native_size(begin),
-                                     names.alias_raws + native_size(end));
-            result.alias_offsets.push_back(result.alias_raws.size());
+            const auto aliases = names.aliases(rank);
+            if (result.implicit_singleton_aliases() && aliases.size != 1u)
+            {
+                result.capabilities &= ~implicit_singleton_aliases_capability;
+                result.alias_offsets.reserve(used_ranks.size() + 1u);
+                result.alias_raws.reserve(result.atoms.size());
+                result.alias_offsets.push_back(0u);
+                for (const auto &previous : result.atoms)
+                {
+                    result.alias_raws.push_back(previous.representative_global_raw);
+                    result.alias_offsets.push_back(result.alias_raws.size());
+                }
+            }
+            result.atoms.push_back({rank, 0u, aliases.at(0u)});
+            if (names.rank(aliases.at(0u)) != rank)
+                fail("canonical representative binding mismatch");
+            if (!result.implicit_singleton_aliases())
+            {
+                for (std::uint64_t i = 0u; i != aliases.size; ++i)
+                {
+                    const auto raw = aliases.at(i);
+                    if (names.rank(raw) != rank || (i && aliases.at(i - 1u) >= raw))
+                        fail("canonical alias binding mismatch");
+                    result.alias_raws.push_back(raw);
+                }
+                result.alias_offsets.push_back(result.alias_raws.size());
+            }
         }
+        log_finalize("atoms_ready", result.atoms.size(), result.logical_alias_count());
+        std::vector<std::uint32_t>().swap(used_ranks);
 
+        // Merge repeated pairs and OR their masks while ids are still small local ranks
+        // This runs before the final records are built, and local_by_rank keeps the order
+        const bool local_factor_reduction =
+            std::getenv("BF_DISABLE_LOCAL_FACTOR_REDUCTION") == nullptr;
+        if (local_factor_reduction)
+        {
+            std::sort(pairs.begin(), pairs.end(), [](const auto &a, const auto &b)
+                      { return std::tie(a.first, a.second) < std::tie(b.first, b.second); });
+            std::size_t out = 0u;
+            for (const auto &pair : pairs)
+            {
+                if (out && pairs[out - 1u].first == pair.first &&
+                    pairs[out - 1u].second == pair.second)
+                {
+                    pairs[out - 1u].topology |= pair.topology;
+                    pairs[out - 1u].nontrivial |= pair.nontrivial;
+                }
+                else
+                {
+                    pairs[out++] = pair;
+                }
+            }
+            pairs.resize(out);
+            result.pair_factors.reserve(out);
+        }
         for (const auto &source : pairs)
         {
             const std::uint32_t first = local_by_rank.at(source.first);
@@ -2068,99 +4257,181 @@ namespace spqr_partition_index::top_view::writer
             result.pair_factors.push_back(
                 {first, second, source.topology, source.nontrivial, 0u, 0u});
         }
-        std::sort(result.pair_factors.begin(), result.pair_factors.end(),
-                  [](const PairFactorRecord &left, const PairFactorRecord &right)
-                  {
-                      return std::tie(left.first_atom, left.second_atom) <
-                             std::tie(right.first_atom, right.second_atom);
-                  });
-        std::size_t pair_out = 0;
-        for (const PairFactorRecord &pair : result.pair_factors)
+        if (!local_factor_reduction)
         {
-            if (pair_out != 0u &&
-                result.pair_factors[pair_out - 1u].first_atom == pair.first_atom &&
-                result.pair_factors[pair_out - 1u].second_atom == pair.second_atom)
+            std::sort(result.pair_factors.begin(), result.pair_factors.end(),
+                      [](const PairFactorRecord &left, const PairFactorRecord &right)
+                      {
+                          return std::tie(left.first_atom, left.second_atom) <
+                                 std::tie(right.first_atom, right.second_atom);
+                      });
+            std::size_t pair_out = 0;
+            for (const PairFactorRecord &pair : result.pair_factors)
             {
-                auto &previous = result.pair_factors[pair_out - 1u];
-                previous.topology_mask =
-                    static_cast<std::uint8_t>(previous.topology_mask | pair.topology_mask);
-                previous.nontrivial_mask =
-                    static_cast<std::uint8_t>(previous.nontrivial_mask | pair.nontrivial_mask);
+                if (pair_out != 0u &&
+                    result.pair_factors[pair_out - 1u].first_atom == pair.first_atom &&
+                    result.pair_factors[pair_out - 1u].second_atom == pair.second_atom)
+                {
+                    auto &previous = result.pair_factors[pair_out - 1u];
+                    previous.topology_mask =
+                        static_cast<std::uint8_t>(previous.topology_mask | pair.topology_mask);
+                    previous.nontrivial_mask =
+                        static_cast<std::uint8_t>(previous.nontrivial_mask | pair.nontrivial_mask);
+                }
+                else
+                {
+                    result.pair_factors[pair_out++] = pair;
+                }
             }
-            else
-            {
-                result.pair_factors[pair_out++] = pair;
-            }
+            result.pair_factors.resize(pair_out);
         }
-        result.pair_factors.resize(pair_out);
+        std::vector<ShardFactBuffer::RankedPair>().swap(pairs);
+        log_finalize("pair_factors_ready", result.pair_factors.size());
 
-        std::vector<FinalClique> final_cliques;
-        final_cliques.reserve(cliques.size());
-        for (auto &source : cliques)
+        const std::size_t clique_endpoint_total = ranked_clique_endpoints.size();
+        const std::size_t clique_exception_total = ranked_clique_exceptions.size();
+        for (std::uint32_t &rank : ranked_clique_endpoints)
         {
-            FinalClique target;
-            target.topology = source.topology;
-            target.nontrivial = source.nontrivial;
-            target.endpoints.reserve(source.endpoints.size());
-            for (std::uint32_t rank : source.endpoints)
+            rank = local_by_rank.at(rank);
+        }
+        std::sort(cliques.begin(), cliques.end(),
+                  [&](const ShardFactBuffer::RankedClique &left,
+                      const ShardFactBuffer::RankedClique &right) noexcept
+                  {
+                      const auto left_endpoints = left.endpoints(ranked_clique_endpoints);
+                      const auto right_endpoints = right.endpoints(ranked_clique_endpoints);
+                      return std::lexicographical_compare(
+                          left_endpoints.begin(), left_endpoints.end(), right_endpoints.begin(),
+                          right_endpoints.end());
+                  });
+        result.cliques.reserve(cliques.size());
+        result.clique_endpoints.reserve(clique_endpoint_total);
+        result.clique_exceptions.reserve(clique_exception_total);
+
+        const auto effective_ranked_clique_topology =
+            [&](const ShardFactBuffer::RankedClique &clique, std::uint32_t first,
+                std::uint32_t second, std::uint8_t *nontrivial)
+        {
+            const auto exceptions = clique.exceptions(ranked_clique_exceptions);
+            const auto found =
+                std::lower_bound(exceptions.begin(), exceptions.end(), std::pair{first, second},
+                                 [](const CliqueExceptionRecord &value,
+                                    const std::pair<std::uint32_t, std::uint32_t> &key) {
+                                     return std::pair{value.first_index, value.second_index} < key;
+                                 });
+            if (found == exceptions.end() || found->first_index != first ||
+                found->second_index != second)
             {
-                const std::uint32_t atom = local_by_rank.at(rank);
-                target.endpoints.push_back(atom);
+                *nontrivial = clique.nontrivial;
+                return clique.topology;
             }
-            target.exceptions = std::move(source.exceptions);
-            final_cliques.push_back(std::move(target));
-        }
-        std::sort(final_cliques.begin(), final_cliques.end(), final_clique_less);
-        std::vector<FinalClique> reduced_cliques;
-        for (std::size_t begin = 0; begin != final_cliques.size();)
+            *nontrivial = found->nontrivial_mask;
+            return found->topology_override == topology_mask_inherit ? clique.topology
+                                                                     : found->topology_override;
+        };
+
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> keys;
+        std::vector<CliqueExceptionRecord> merged_exceptions;
+        const auto emit_ranked_clique_group = [&](std::size_t begin, std::size_t end)
         {
-            std::size_t end = begin + 1u;
-            while (end != final_cliques.size() &&
-                   final_cliques[begin].endpoints == final_cliques[end].endpoints)
-                ++end;
-            reduced_cliques.push_back(merge_clique_group(final_cliques, begin, end));
-            begin = end;
-        }
-        for (FinalClique &clique : reduced_cliques)
-        {
+            const auto merged_endpoints = cliques[begin].endpoints(ranked_clique_endpoints);
+            // Only one source and it is already reduced, so just copy it
+            if (local_factor_reduction && end == begin + 1u)
+            {
+                const auto &source = cliques[begin];
+                const auto exceptions = source.exceptions(ranked_clique_exceptions);
+                CliqueFactorRecord header;
+                header.endpoints_begin = result.clique_endpoints.size();
+                header.exceptions_begin = result.clique_exceptions.size();
+                header.endpoints_count = source.endpoints_count;
+                header.exceptions_count = source.exceptions_count;
+                header.topology_mask = source.topology;
+                header.nontrivial_mask = source.nontrivial;
+                result.clique_endpoints.insert(result.clique_endpoints.end(),
+                                               merged_endpoints.begin(), merged_endpoints.end());
+                result.clique_exceptions.insert(result.clique_exceptions.end(), exceptions.begin(),
+                                                exceptions.end());
+                result.cliques.push_back(header);
+                return;
+            }
+            std::uint8_t merged_topology = 0u;
+            std::uint8_t merged_nontrivial = 0u;
+            keys.clear();
+            for (std::size_t i = begin; i != end; ++i)
+            {
+                merged_topology = static_cast<std::uint8_t>(merged_topology | cliques[i].topology);
+                merged_nontrivial =
+                    static_cast<std::uint8_t>(merged_nontrivial | cliques[i].nontrivial);
+                const auto exceptions = cliques[i].exceptions(ranked_clique_exceptions);
+                if (exceptions.size() > std::numeric_limits<std::size_t>::max() - keys.size())
+                {
+                    fail("TOPVIEW clique merge key reserve overflow");
+                }
+                keys.reserve(keys.size() + exceptions.size());
+                for (const auto &exception : exceptions)
+                {
+                    keys.emplace_back(exception.first_index, exception.second_index);
+                }
+            }
+            std::sort(keys.begin(), keys.end());
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+            merged_exceptions.clear();
+            merged_exceptions.reserve(keys.size());
+            for (const auto &key : keys)
+            {
+                std::uint8_t topology = 0u;
+                std::uint8_t nontrivial = 0u;
+                for (std::size_t i = begin; i != end; ++i)
+                {
+                    std::uint8_t local_nontrivial = 0u;
+                    topology = static_cast<std::uint8_t>(
+                        topology | effective_ranked_clique_topology(cliques[i], key.first,
+                                                                    key.second, &local_nontrivial));
+                    nontrivial = static_cast<std::uint8_t>(nontrivial | local_nontrivial);
+                }
+                if (topology != merged_topology || nontrivial != merged_nontrivial)
+                {
+                    merged_exceptions.push_back({key.first, key.second, topology, nontrivial, 0u});
+                }
+            }
+
             CliqueFactorRecord header;
             header.endpoints_begin = result.clique_endpoints.size();
             header.exceptions_begin = result.clique_exceptions.size();
-            header.endpoints_count = static_cast<std::uint32_t>(clique.endpoints.size());
-            header.exceptions_count = static_cast<std::uint32_t>(clique.exceptions.size());
-            header.topology_mask = clique.topology;
-            header.nontrivial_mask = clique.nontrivial;
-            result.clique_endpoints.insert(result.clique_endpoints.end(), clique.endpoints.begin(),
-                                           clique.endpoints.end());
+            header.endpoints_count = static_cast<std::uint32_t>(merged_endpoints.size());
+            header.exceptions_count = static_cast<std::uint32_t>(merged_exceptions.size());
+            header.topology_mask = merged_topology;
+            header.nontrivial_mask = merged_nontrivial;
+            result.clique_endpoints.insert(result.clique_endpoints.end(), merged_endpoints.begin(),
+                                           merged_endpoints.end());
             result.clique_exceptions.insert(result.clique_exceptions.end(),
-                                            clique.exceptions.begin(), clique.exceptions.end());
+                                            merged_exceptions.begin(), merged_exceptions.end());
             result.cliques.push_back(header);
-        }
-
-        for (const auto &relation : relations)
+        };
+        for (std::size_t begin = 0; begin != cliques.size();)
         {
-            OrientedRelationRecord output;
-            output.first_atom = local_by_rank.at(relation.key.first);
-            output.second_atom = local_by_rank.at(relation.key.second);
-            output.first_reverse = relation.key.first_reverse;
-            output.second_reverse = relation.key.second_reverse;
-            output.topology_mask = relation.topology;
-            output.nontrivial_mask = relation.nontrivial;
-            output.kind = relation.kind;
-            if (relation.kind == OrientedRelationKind::directed_superbubble)
-                output.flags = oriented_relation_ordered_flag;
-            result.oriented_relations.push_back(output);
+            std::size_t end = begin + 1u;
+            while (end != cliques.size() && cliques[begin].endpoints(ranked_clique_endpoints) ==
+                                                cliques[end].endpoints(ranked_clique_endpoints))
+            {
+                ++end;
+            }
+            emit_ranked_clique_group(begin, end);
+            begin = end;
         }
-        // oriented relations are checked later, across all parts of the index, by the code below
+        log_finalize("cliques_ready", result.cliques.size(), result.clique_exceptions.size());
+
+        result.pending_oriented_groups = std::move(relation_groups);
+        log_finalize("relation_groups_ready", result.pending_oriented_groups.size());
+        // Relation counts are filled in later, once the reverse complement groups of all index parts are merged
         return result;
     }
 
-    void write_top_view_catalogue(spqr_partition_index::Writer &outer,
-                                  std::vector<TopViewData> &&reduced_shards)
+    static std::vector<TopViewData> finalize_top_view_catalogue_binding(
+        const std::vector<spqr_partition_index::ShardDescriptor> &descriptors,
+        std::vector<TopViewData> &&reduced_shards, bool logical_unbound)
     {
-        if (outer.finished())
-            fail("outer writer is already finished");
-        const auto &descriptors = outer.shards();
         if (reduced_shards.size() != descriptors.size())
             fail("TOPVIEW/native shard catalogue size mismatch");
         std::sort(reduced_shards.begin(), reduced_shards.end(),
@@ -2174,61 +4445,164 @@ namespace spqr_partition_index::top_view::writer
                 if (data.global_node_count != first.global_node_count ||
                     data.canonical_name_count != first.canonical_name_count ||
                     data.node_namespace_fingerprint != first.node_namespace_fingerprint ||
-                    data.capabilities != first.capabilities)
+                    ((data.capabilities ^ first.capabilities) &
+                     ~implicit_singleton_aliases_capability) != 0)
                 {
                     fail("TOPVIEW shards use mixed canonical namespaces");
                 }
             }
         }
 
-        struct GlobalRelation
+        struct GlobalRelationGroup
         {
-            SignedKey key{};
-            OrientedRelationKind kind = OrientedRelationKind::directed_superbubble;
-            std::uint8_t topology = 0;
-            std::uint8_t nontrivial = 0;
-            std::uint64_t shard = 0;
+            PendingOrientedRelationGroup group{};
+            std::uint64_t shard = invalid_u64;
+            std::size_t position = 0u;
         };
-        std::vector<GlobalRelation> relations;
+        const bool profile_finalize = profile_topview_finalize();
+        const auto relation_begin = profile_finalize ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+        std::size_t total_groups = 0u;
+        for (const TopViewData &data : reduced_shards)
+        {
+            if (data.pending_oriented_groups.size() >
+                    std::numeric_limits<std::size_t>::max() - total_groups ||
+                data.oriented_relations.size() > std::numeric_limits<std::size_t>::max() -
+                                                     total_groups -
+                                                     data.pending_oriented_groups.size())
+            {
+                fail("global oriented relation group reserve overflow");
+            }
+            total_groups += data.pending_oriented_groups.size();
+            total_groups += data.oriented_relations.size();
+        }
+        // The groups of each index part are already sorted, so merge them as they are, with no second sort
         for (std::uint64_t shard = 0; shard != reduced_shards.size(); ++shard)
         {
             TopViewData &data = reduced_shards[native_size(shard)];
             if (data.shard_index != shard)
                 fail("TOPVIEW shard catalogue is not contiguous");
+            for (const PendingOrientedRelationGroup &group : data.pending_oriented_groups)
+            {
+                validate_pending_group(group);
+                if (group.first_rank >= data.canonical_name_count ||
+                    group.second_rank >= data.canonical_name_count)
+                {
+                    fail("pending relation rank is outside canonical namespace");
+                }
+            }
+            // Callers may also pass relation records that are already grouped
             for (const OrientedRelationRecord &relation : data.oriented_relations)
             {
                 if (relation.first_atom >= data.atoms.size() ||
-                    relation.second_atom >= data.atoms.size())
+                    relation.second_atom >= data.atoms.size() || relation.first_reverse > 1u ||
+                    relation.second_reverse > 1u || relation.reserved != 0u ||
+                    !valid_topology_masks(relation.topology_mask, relation.nontrivial_mask))
                 {
-                    fail("temporary relation atom is out of range");
+                    fail("temporary relation is invalid");
                 }
-                relations.push_back({{data.atoms[relation.first_atom].canonical_name_rank,
+                const std::uint8_t expected_flags =
+                    relation.kind == OrientedRelationKind::directed_superbubble
+                        ? oriented_relation_ordered_flag
+                        : 0u;
+                if (relation.flags != expected_flags)
+                {
+                    fail("temporary relation flags are invalid");
+                }
+                PendingOrientedRelationGroup group;
+                add_pending_relation(group,
+                                     {data.atoms[relation.first_atom].canonical_name_rank,
                                       data.atoms[relation.second_atom].canonical_name_rank,
                                       relation.first_reverse, relation.second_reverse},
-                                     relation.kind,
-                                     relation.topology_mask,
-                                     relation.nontrivial_mask,
-                                     shard});
+                                     relation.kind, relation.topology_mask,
+                                     relation.nontrivial_mask);
+                validate_pending_group(group);
+                data.pending_oriented_groups.push_back(group);
             }
-            data.oriented_relations.clear();
-            data.oriented_rc_order.clear();
+            std::vector<OrientedRelationRecord>().swap(data.oriented_relations);
+            std::vector<std::uint64_t>().swap(data.oriented_rc_order);
+            if (!std::is_sorted(data.pending_oriented_groups.begin(),
+                                data.pending_oriented_groups.end(), pending_group_less))
+            {
+                std::sort(data.pending_oriented_groups.begin(), data.pending_oriented_groups.end(),
+                          pending_group_less);
+            }
         }
-        std::sort(relations.begin(), relations.end(),
-                  [](const GlobalRelation &left, const GlobalRelation &right)
-                  {
-                      const SignedKey left_group = canonical_rc(left.key);
-                      const SignedKey right_group = canonical_rc(right.key);
-                      return std::tie(left_group.first, left_group.first_reverse, left_group.second,
-                                      left_group.second_reverse, left.key.first,
-                                      left.key.first_reverse, left.key.second,
-                                      left.key.second_reverse, left.kind, left.shard) <
-                             std::tie(right_group.first, right_group.first_reverse,
-                                      right_group.second, right_group.second_reverse,
-                                      right.key.first, right.key.first_reverse, right.key.second,
-                                      right.key.second_reverse, right.kind, right.shard);
-                  });
-        const auto local_atom = [](const TopViewData &data, std::uint32_t rank)
+        if (profile_finalize)
         {
+            std::cerr << "[topview-global-relations] phase=groups_collected"
+                      << " seconds=" << seconds_since(relation_begin) << " groups=" << total_groups
+                      << '\n';
+        }
+        const auto later_group =
+            [](const GlobalRelationGroup &left, const GlobalRelationGroup &right)
+        {
+            if (pending_group_less(right.group, left.group))
+                return true;
+            if (pending_group_less(left.group, right.group))
+                return false;
+            return left.shard > right.shard;
+        };
+        std::priority_queue<GlobalRelationGroup, std::vector<GlobalRelationGroup>,
+                            decltype(later_group)>
+            relation_groups(later_group);
+        for (std::size_t shard = 0; shard != reduced_shards.size(); ++shard)
+        {
+            const auto &groups = reduced_shards[shard].pending_oriented_groups;
+            if (!groups.empty())
+                relation_groups.push({groups.front(), shard, 0u});
+        }
+        const auto take_group = [&]()
+        {
+            const GlobalRelationGroup current = relation_groups.top();
+            relation_groups.pop();
+            auto &input = reduced_shards[native_size(current.shard)].pending_oriented_groups;
+            const auto next = current.position + 1u;
+            if (next < input.size())
+            {
+                relation_groups.push({input[next], current.shard, next});
+            }
+            else
+            {
+                std::vector<PendingOrientedRelationGroup>().swap(input);
+            }
+            return current;
+        };
+        if (profile_finalize)
+        {
+            std::cerr << "[topview-global-relations] phase=groups_sorted"
+                      << " seconds=" << seconds_since(relation_begin) << " groups=" << total_groups
+                      << '\n';
+        }
+        // Dense index parts get a lookup array, and sparse ones keep binary search (less memory)
+        std::vector<std::vector<std::uint32_t>> atom_indices(reduced_shards.size());
+        for (std::size_t shard = 0; shard != reduced_shards.size(); ++shard)
+        {
+            const auto &data = reduced_shards[shard];
+            if (data.pending_oriented_groups.size() < data.atoms.size() / 4u ||
+                data.atoms.empty() || data.canonical_name_count > data.atoms.size() * 2u)
+                continue;
+            auto &index = atom_indices[shard];
+            index.assign(native_size(data.canonical_name_count), invalid_id);
+            for (std::size_t i = 0; i != data.atoms.size(); ++i)
+            {
+                const auto rank = data.atoms[i].canonical_name_rank;
+                if (rank >= index.size() || i >= invalid_id ||
+                    (i != 0u && data.atoms[i - 1u].canonical_name_rank >= rank))
+                    fail("relation owner atom ranks are invalid");
+                index[rank] = static_cast<std::uint32_t>(i);
+            }
+        }
+        const auto local_atom = [&](std::uint64_t owner, std::uint32_t rank)
+        {
+            const auto &data = reduced_shards[native_size(owner)];
+            const auto &index = atom_indices[native_size(owner)];
+            if (!index.empty())
+            {
+                if (rank >= index.size() || index[rank] == invalid_id)
+                    fail("relation owner does not contain its endpoint atom");
+                return index[rank];
+            }
             const auto found = std::lower_bound(data.atoms.begin(), data.atoms.end(), rank,
                                                 [](const AtomRecord &atom, std::uint32_t value)
                                                 { return atom.canonical_name_rank < value; });
@@ -2238,65 +4612,46 @@ namespace spqr_partition_index::top_view::writer
             }
             return static_cast<std::uint32_t>(found - data.atoms.begin());
         };
-        for (std::size_t begin = 0u; begin != relations.size();)
+        while (!relation_groups.empty())
         {
-            const SignedKey group_key = canonical_rc(relations[begin].key);
-            const SignedKey reverse_key = reverse_complement(group_key);
-            std::size_t end = begin + 1u;
-            while (end != relations.size() && canonical_rc(relations[end].key) == group_key)
-                ++end;
-            bool has_ub = false;
-            bool has_first = false;
-            bool has_reverse = false;
-            std::uint8_t ub_topology = 0u;
-            std::uint8_t ub_nontrivial = 0u;
-            std::uint8_t first_topology = 0u;
-            std::uint8_t first_nontrivial = 0u;
-            std::uint8_t reverse_topology = 0u;
-            std::uint8_t reverse_nontrivial = 0u;
-            std::uint64_t owner = invalid_u64;
-            for (std::size_t i = begin; i != end; ++i)
+            const auto first = take_group();
+            PendingOrientedRelationGroup merged = first.group;
+            const SignedKey group_key = pending_group_key(merged);
+            std::uint64_t owner = first.shard;
+            while (!relation_groups.empty() &&
+                   pending_group_key(relation_groups.top().group) == group_key)
             {
-                const GlobalRelation &relation = relations[i];
-                owner = std::min(owner, relation.shard);
-                if (relation.kind == OrientedRelationKind::signed_ultrabubble)
-                {
-                    if (!(relation.key == group_key))
-                    {
-                        fail("signed ultrabubble is not RC-canonical");
-                    }
-                    has_ub = true;
-                    ub_topology = static_cast<std::uint8_t>(ub_topology | relation.topology);
-                    ub_nontrivial = static_cast<std::uint8_t>(ub_nontrivial | relation.nontrivial);
-                }
-                else if (relation.key == group_key)
-                {
-                    // if K equals its reverse, it is one item, not a pair with itself
-                    has_first = true;
-                    first_topology = static_cast<std::uint8_t>(first_topology | relation.topology);
-                    first_nontrivial =
-                        static_cast<std::uint8_t>(first_nontrivial | relation.nontrivial);
-                }
-                else if (relation.key == reverse_key)
-                {
-                    has_reverse = true;
-                    reverse_topology =
-                        static_cast<std::uint8_t>(reverse_topology | relation.topology);
-                    reverse_nontrivial =
-                        static_cast<std::uint8_t>(reverse_nontrivial | relation.nontrivial);
-                }
-                else
-                {
-                    fail("relation does not belong to its RC group");
-                }
+                const auto next = take_group();
+                merge_pending_group(merged, next.group);
+                owner = std::min(owner, next.shard);
             }
+            validate_pending_group(merged);
+            if (owner >= reduced_shards.size())
+            {
+                fail("pending relation owner is outside shard catalogue");
+            }
+
+            const SignedKey reverse_key = reverse_complement(group_key);
+            const std::uint8_t ub_packed = merged.packed_masks[pending_ultrabubble];
+            const std::uint8_t first_packed = merged.packed_masks[pending_canonical_directed];
+            const std::uint8_t reverse_packed = merged.packed_masks[pending_reverse_directed];
+            const bool has_ub = ub_packed != 0u;
+            const bool has_first = first_packed != 0u;
+            const bool has_reverse = reverse_packed != 0u;
+            const std::uint8_t ub_topology = pending_topology(ub_packed);
+            const std::uint8_t ub_nontrivial = pending_nontrivial(ub_packed);
+            const std::uint8_t first_topology = pending_topology(first_packed);
+            const std::uint8_t first_nontrivial = pending_nontrivial(first_packed);
+            const std::uint8_t reverse_topology = pending_topology(reverse_packed);
+            const std::uint8_t reverse_nontrivial = pending_nontrivial(reverse_packed);
+
             const auto emit = [&](const SignedKey &key, OrientedRelationKind kind,
                                   std::uint8_t topology, std::uint8_t nontrivial)
             {
                 TopViewData &target = reduced_shards[native_size(owner)];
                 OrientedRelationRecord output;
-                output.first_atom = local_atom(target, key.first);
-                output.second_atom = local_atom(target, key.second);
+                output.first_atom = local_atom(owner, key.first);
+                output.second_atom = local_atom(owner, key.second);
                 output.first_reverse = key.first_reverse;
                 output.second_reverse = key.second_reverse;
                 output.kind = kind;
@@ -2351,8 +4706,20 @@ namespace spqr_partition_index::top_view::writer
             {
                 fail("empty oriented relation group");
             }
-            begin = end;
         }
+        if (profile_finalize)
+        {
+            std::uint64_t output_relations = 0u;
+            for (const TopViewData &data : reduced_shards)
+            {
+                output_relations = checked_add(output_relations, data.oriented_relations.size(),
+                                               "global oriented relation profile overflow");
+            }
+            std::cerr << "[topview-global-relations] phase=groups_emitted"
+                      << " seconds=" << seconds_since(relation_begin) << " groups=" << total_groups
+                      << " output_relations=" << output_relations << '\n';
+        }
+        std::vector<std::vector<std::uint32_t>>().swap(atom_indices);
         std::uint64_t pair_prefix = 0u;
         std::uint64_t clique_prefix = 0u;
         std::uint64_t relation_prefix = 0u;
@@ -2360,7 +4727,9 @@ namespace spqr_partition_index::top_view::writer
         {
             TopViewData &data = reduced_shards[native_size(shard)];
             const ShardDescriptor &descriptor = descriptors[native_size(shard)];
-            if (descriptor.counts.nodes != data.shard_node_count || descriptor.size == 0u)
+            if (descriptor.counts.nodes != data.shard_node_count ||
+                (logical_unbound ? (descriptor.size != 0u || descriptor.offset != 0u)
+                                 : descriptor.size == 0u))
             {
                 fail("logical/physical shard binding mismatch");
             }
@@ -2375,25 +4744,91 @@ namespace spqr_partition_index::top_view::writer
                 checked_add(clique_prefix, data.cliques.size(), "global clique prefix overflow");
             relation_prefix = checked_add(relation_prefix, data.oriented_relations.size(),
                                           "global relation prefix overflow");
-            std::sort(data.oriented_relations.begin(), data.oriented_relations.end(),
-                      [&](const OrientedRelationRecord &left, const OrientedRelationRecord &right)
-                      { return oriented_relation_semantic_less(data, left, right); });
-            data.oriented_rc_order.resize(data.oriented_relations.size());
-            std::iota(data.oriented_rc_order.begin(), data.oriented_rc_order.end(),
-                      std::uint64_t{0});
-            std::sort(data.oriented_rc_order.begin(), data.oriented_rc_order.end(),
+            // Keep the merge order as oriented_rc_order, and sort the relations only once (~10M)
+            const std::size_t relation_count = data.oriented_relations.size();
+            const bool semantic_ordered =
+                std::is_sorted(data.oriented_relations.begin(), data.oriented_relations.end(),
+                               [&](const auto &left, const auto &right)
+                               { return oriented_relation_semantic_less(data, left, right); });
+            if (semantic_ordered)
+            {
+                // Already in output order, so skip the sort and the copy
+                data.oriented_rc_order.resize(relation_count);
+                std::iota(data.oriented_rc_order.begin(), data.oriented_rc_order.end(),
+                          std::uint64_t{0});
+                if (logical_unbound)
+                    validate_logical_top_view_data(data);
+                else
+                    validate_top_view_data(data);
+                continue;
+            }
+            std::vector<std::uint64_t> semantic_order(relation_count);
+            std::iota(semantic_order.begin(), semantic_order.end(), std::uint64_t{0});
+            std::sort(semantic_order.begin(), semantic_order.end(),
                       [&](std::uint64_t left, std::uint64_t right)
                       {
-                          return oriented_relation_group_less(
-                              data, data.oriented_relations[native_size(left)],
-                              data.oriented_relations[native_size(right)]);
+                          const auto &left_relation = data.oriented_relations[native_size(left)];
+                          const auto &right_relation = data.oriented_relations[native_size(right)];
+                          if (oriented_relation_semantic_less(data, left_relation, right_relation))
+                          {
+                              return true;
+                          }
+                          if (oriented_relation_semantic_less(data, right_relation, left_relation))
+                          {
+                              return false;
+                          }
+                          return left < right;
                       });
-            validate_top_view_data(data);
+            std::vector<OrientedRelationRecord> sorted_relations;
+            sorted_relations.reserve(relation_count);
+            data.oriented_rc_order.assign(relation_count, 0u);
+            for (std::size_t new_index = 0u; new_index != relation_count; ++new_index)
+            {
+                const std::uint64_t old_index = semantic_order[new_index];
+                sorted_relations.push_back(data.oriented_relations[native_size(old_index)]);
+                data.oriented_rc_order[native_size(old_index)] =
+                    static_cast<std::uint64_t>(new_index);
+            }
+            data.oriented_relations.swap(sorted_relations);
+            if (logical_unbound)
+                validate_logical_top_view_data(data);
+            else
+                validate_top_view_data(data);
         }
-        for (const TopViewData &data : reduced_shards)
+        if (profile_finalize)
+        {
+            const auto elapsed = seconds_since(relation_begin);
+            std::cerr << "[topview-global-relations] phase=validated"
+                      << " seconds=" << elapsed << '\n';
+        }
+        return std::move(reduced_shards);
+    }
+
+    std::vector<TopViewData> finalize_top_view_catalogue(
+        const std::vector<spqr_partition_index::ShardDescriptor> &descriptors,
+        std::vector<TopViewData> &&reduced_shards)
+    {
+        return finalize_top_view_catalogue_binding(descriptors, std::move(reduced_shards), false);
+    }
+
+    std::vector<TopViewData> finalize_logical_top_view_catalogue(
+        const std::vector<spqr_partition_index::ShardDescriptor> &descriptors,
+        std::vector<TopViewData> &&reduced_shards)
+    {
+        return finalize_top_view_catalogue_binding(descriptors, std::move(reduced_shards), true);
+    }
+
+    void write_top_view_catalogue(spqr_partition_index::Writer &outer,
+                                  std::vector<TopViewData> &&reduced_shards)
+    {
+        if (outer.finished())
+            fail("outer writer is already finished");
+        std::vector<TopViewData> finalized =
+            finalize_top_view_catalogue(outer.shards(), std::move(reduced_shards));
+        for (const TopViewData &data : finalized)
         {
             outer.add_section(top_view_section_type,
-                              [&](std::ostream &out) { write_top_view(out, data); });
+                              [&](std::ostream &out) { write_validated_top_view(out, data); });
         }
     }
 

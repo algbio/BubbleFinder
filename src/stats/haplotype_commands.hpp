@@ -11,7 +11,7 @@
 
 #include "stats/requests.hpp"
 #include "util/ready_state.hpp"
-#include "stats/provenance/export_jsonl.hpp"
+#include "stats/provenance/provenance.hpp"
 #include "util/haplobubble.hpp"
 
 // Handles the stats ready and stats query commands.
@@ -44,6 +44,10 @@ namespace bubblefinder::stats
     // This candidate set is not the same as the all/allobubble/isobubble pairs, on purpose
     inline constexpr const char *provenance_candidate_universe =
         "oriented-native-union-alt-filtered-normalized-separators/v1";
+
+    // By default `all` reports nontrivial oriented pairs, a pair and its reverse complement once
+    inline constexpr const char *current_all_candidate_universe =
+        "current-all-oriented-nontrivial-pairs/v1";
 
     struct ProvenanceExportOptions
     {

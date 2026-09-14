@@ -2,9 +2,10 @@
 #include "stats/requests.hpp"
 #include "stats/commands.hpp"
 #include "util/mem_time.hpp"
-#include "util/safe_files.hpp"
 #include "util/run_reports.hpp"
+#include "util/safe_files.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/index_haplotypes.hpp"
 #include <algorithm>
 #include <iterator>
 #include <map>
@@ -215,6 +216,11 @@ namespace bubblefinder::stats
     {
         if (argc < 3 || std::string(argv[1]) != "stats" || std::string(argv[2]) != "spqr")
             return -1;
+        // Solve only mode is handled by the normal block statistics code
+        for (int i = 3; i + 1 < argc; ++i)
+            if (std::string(argv[i]) == "--mode" &&
+                (std::string(argv[i + 1]) == "solve-only" || std::string(argv[i + 1]) == "solve"))
+                return -1;
         bool selected = false;
         for (int i = 3; i < argc; ++i)
             selected = selected || std::string(argv[i]) == "--mode";
@@ -243,7 +249,7 @@ namespace bubblefinder::stats
         }
         if (mode != "prepare-only")
             throw std::runtime_error(
-                "stats spqr: --mode must be prepare-only; omit it for ordinary statistics");
+                "stats spqr: --mode must be prepare-only, solve-only or solve");
         if (request.backend != "rust" && request.backend != "ogdf" && request.backend != "sagemath")
             throw std::runtime_error("stats spqr prepare-only: unsupported backend " +
                                      request.backend);
@@ -408,6 +414,8 @@ namespace bubblefinder::stats
                 << "Usage: BubbleFinder stats query --analysis all|isobubble|allobubble|snarls|superbubbles|ultrabubbles\n"
                    "       -g INPUT -o OUTPUT.tsv --report REPORT.json [-j N] [-T] [--sp-compress on|off|macro-direct]\n"
                    "       [--directed] [--spqr-weak-superbubbles]\n"
+                   "       [--expand-pairs] (all/isobubbles/allobubbles only)\n"
+                   "Explicit export uses the same predicates without a pair count limit.\n"
                    "Runs the normal command in this process, including preparation and real TSV output.\n"
                    "Writes no bubbles to the input index. Outputs must not exist. No retained-session claim.\n";
             return std::unique_ptr<QueryRequest>(new QueryRequest);
@@ -430,6 +438,8 @@ namespace bubblefinder::stats
                 q->report_ = value(i, argc, argv);
             else if (key == "-j")
                 q->threads_ = threads(value(i, argc, argv));
+            else if (key == "--expand-pairs")
+                q->expanded_pairs_ = true;
             else if (key == "--include-trivial")
                 extra.push_back("-T");
             else if (key == "--directed" || key == "--spqr-weak-superbubbles")
@@ -439,6 +449,7 @@ namespace bubblefinder::stats
                 auto mode = value(i, argc, argv);
                 if (mode != "on" && mode != "off" && mode != "macro-direct")
                     throw std::runtime_error("stats query: invalid compression mode");
+                q->compression_mode_ = mode;
                 extra.insert(extra.end(), {key, mode});
             }
             else
@@ -448,6 +459,10 @@ namespace bubblefinder::stats
                                              "snarls", "superbubbles", "ultrabubbles"};
         if (!analyses.count(q->analysis_))
             throw std::runtime_error("stats query: unknown or missing analysis");
+        if (q->expanded_pairs_ && q->analysis_ != "all" && q->analysis_ != "isobubbles" &&
+            q->analysis_ != "allobubbles")
+            throw std::runtime_error(
+                "stats query: explicit pairs require all/isobubbles/allobubbles");
         if (seen.count("--directed") && q->analysis_ != "superbubbles")
             throw std::runtime_error("stats query: --directed requires superbubbles");
         if (seen.count("--spqr-weak-superbubbles") && q->analysis_ != "ultrabubbles")
@@ -472,6 +487,12 @@ namespace bubblefinder::stats
         for (auto &s : q->arguments_)
             q->argv_.push_back(s.data());
         q->argv_.push_back(nullptr);
+        if (q->analysis_ == "snarls" &&
+            (q->compression_mode_ == "on" || q->compression_mode_ == "off"))
+        {
+            bfcore::native_metrics::prepare_query_blocks(q->compression_mode_);
+            q->compression_collection_ = true;
+        }
         q->start_ = Clock::now();
         // CLI checks may call std::exit() and skip destructors, so clean up at exit
         if (std::atexit(
@@ -482,6 +503,8 @@ namespace bubblefinder::stats
                 }) != 0)
             throw std::runtime_error("stats query: cannot register output cleanup");
         active_query = q.get();
+        query_expanded_pairs = q->expanded_pairs_;
+        query_expanded_pair_output_completed = false;
         if (q->analysis_ == "snarls")
         {
             query_endpoint_hooks = {&QueryRequest::endpoint_read_ready,
@@ -493,9 +516,13 @@ namespace bubblefinder::stats
 
     QueryRequest::~QueryRequest()
     {
+        if (compression_collection_)
+            bfcore::native_metrics::cancel_query_blocks();
         if (active_query == this)
         {
             query_endpoint_hooks = {};
+            query_expanded_pairs = false;
+            query_expanded_pair_output_completed = false;
             active_query = nullptr;
         }
         if (!result_tmp_.empty())
@@ -548,6 +575,9 @@ namespace bubblefinder::stats
     {
         if (arguments_.empty())
             return;
+        if (expanded_pairs_ && !query_expanded_pair_output_completed)
+            throw std::runtime_error(
+                "stats query: selected route does not support exact expanded pair export");
         const auto stop = Clock::now();
         std::ifstream phases(report_tmp_, std::ios::binary);
         std::ostringstream content;
@@ -561,6 +591,8 @@ namespace bubblefinder::stats
              << "{\"schema\":\"bubblefinder-stats-query/2\",\"completed\":true,\"analysis\":"
              << quote(analysis_) << ",\"input\":" << quote(input_)
              << ",\"output\":" << quote(output_) << ",\"threads\":" << threads_
+             << ",\"pair_output\":"
+             << quote(expanded_pairs_ ? "explicit-oriented-unique" : "factorized")
              << ",\"metrics\":{\"query_time_s\":"
              << std::chrono::duration<double>(stop - start_).count()
              << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes;
@@ -606,7 +638,8 @@ namespace bubblefinder::stats
             << "},\"contract\":{\"normal_application_dispatch\":true,\"preparation_included\":true,\"tsv_write_included\":true,"
                "\"publication_in_query_timer\":false,\"bubble_answers_persisted_in_index\":false,\"retained_session\":false},\"phase_metrics_available\":"
             << (has_phases ? "true" : "false")
-            << ",\"phases\":" << (has_phases ? content.str() : "null") << "}\n";
+            << ",\"phases\":" << (has_phases ? content.str() : "null")
+            << ",\"compression\":" << bfcore::native_metrics::query_blocks_json() << "}\n";
         // Don't overwrite a file another writer put there meanwhile
         std::ofstream report(report_tmp_, std::ios::binary | std::ios::trunc);
         report << json.str();
@@ -670,9 +703,9 @@ namespace bubblefinder::stats
             throw std::invalid_argument(
                 "stats build partitioned requires uncompressed GFA or native GBZ");
         q->profile_ = values.at("--profile");
-        if (q->profile_ != "topology" && q->profile_ != "haplotypes")
+        if (q->profile_ != "topology" && q->profile_ != "haplotypes" && q->profile_ != "carriers")
             throw std::invalid_argument(
-                "stats build partitioned profile requires topology or haplotypes");
+                "stats build partitioned profile requires topology, haplotypes or carriers");
         if (extension == ".gbz" && q->profile_ != "haplotypes")
             throw std::invalid_argument(
                 "stats build: native GBZ constructor always retains haplotypes; topology-only is unsupported");
@@ -758,7 +791,7 @@ namespace bubblefinder::stats
                          "--source-sha256",
                          q->source_sha_,
                          q->directed_ == "on" ? "--directed-spqr-view" : "--no-directed-spqr-view"};
-        if (q->profile_ == "haplotypes")
+        if (q->profile_ != "topology")
             q->arguments_.push_back("--spqr-haplotypes");
         if (mode == "measured")
             q->arguments_.insert(q->arguments_.end(),
@@ -797,6 +830,11 @@ namespace bubblefinder::stats
         ::rmdir(stage_.c_str());
     }
 
+    bool ProductionBuildRequest::source_carriers_requested() noexcept
+    {
+        return active_build != nullptr && active_build->profile_ == "carriers";
+    }
+
     void ProductionBuildRequest::finish()
     {
         const auto constructor_stop = Clock::now();
@@ -831,9 +869,39 @@ namespace bubblefinder::stats
             sections << "{\"type\":" << quote(type) << ",\"bytes\":" << entry.descriptor.size
                      << '}';
         }
-        if (profile_ == "haplotypes" && !happosts)
+        if (profile_ != "topology" && !happosts)
             throw std::runtime_error(
                 "stats build: requested haplotype postings section is missing");
+        const auto *carrier =
+            index.find_unique_section(spqr_partition_index::source_carrier_metadata_section_type);
+        const bool has_carriers = profile_ == "carriers";
+        if ((carrier != nullptr) != has_carriers)
+            throw std::runtime_error(
+                "stats build: biological evidence presence differs from request");
+        if (has_carriers)
+        {
+            const auto payload = index.section_payload(*carrier);
+            if (payload.size < 160 || std::memcmp(payload.data, "BFCARR01", 8) != 0 ||
+                spqr_partition_index::MappedOuterV4Index::read_u32(payload, 8,
+                                                                   "CARRMETA version") != 1 ||
+                spqr_partition_index::MappedOuterV4Index::read_u32(payload, 12, "CARRMETA flags") !=
+                    0 ||
+                spqr_partition_index::MappedOuterV4Index::read_u32(payload, 152,
+                                                                   "CARRMETA semantics") != 1)
+                throw std::runtime_error("stats build: invalid biological evidence header");
+            constexpr char hex[] = "0123456789abcdef";
+            std::string actual;
+            actual.reserve(64);
+            for (std::uint64_t i = 56; i < 88; ++i)
+            {
+                const auto byte = payload.at(i);
+                actual.push_back(hex[byte >> 4]);
+                actual.push_back(hex[byte & 15]);
+            }
+            if (actual != source_sha_)
+                throw std::runtime_error(
+                    "stats build: strict source SHA256 differs from caller binding");
+        }
         const auto bytes = index.file_size();
         index.close();
         build_fsync(staged_index_);
@@ -846,7 +914,13 @@ namespace bubblefinder::stats
             << quote(profile_)
             << ",\"directed_spqr_view_requested\":" << (directed_ == "on" ? "true" : "false")
             << ",\"source\":" << quote(input_) << ",\"source_sha256\":" << quote(source_sha_)
-            << ",\"source_sha256_verified\":false,\"source_binding\":\"caller-declared-hash;stat-identity-stable\""
+            << ",\"source_sha256_verified\":" << (has_carriers ? "true" : "false")
+            << ",\"source_binding\":"
+            << quote(
+                   has_carriers
+                       ? "strict-reference-source-reader-sha256;wide-and-strict-stat-identity-stable"
+                       : "caller-declared-hash;stat-identity-stable")
+            << ",\"biological_carrier_evidence\":" << (has_carriers ? "true" : "false")
             << ",\"output\":" << quote(output_) << ",\"progress\":" << quote(progress_)
             << ",\"artifact_bytes\":" << bytes << ",\"threads\":" << threads_
             << ",\"max_component_workers\":" << std::min<std::uint32_t>(8, threads_)
