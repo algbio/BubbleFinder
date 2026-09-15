@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include "../../external/spqr-rust/include/sp_compress.h"
+
 // Writes live progress of an SPQR run so another program can read it.
 namespace bfcore::spqr_live
 {
@@ -216,8 +218,15 @@ namespace bfcore
 namespace bfcore::native_metrics
 {
 
-    bool requested() noexcept;
     bool active() noexcept;
+
+    // only stats compression builds this, env variables can't turn it on
+    struct RunOptions
+    {
+        std::string mode, report, input_sha256, binary_sha256;
+        std::string edge_counts_output;
+        bool collect_reduced_edge_counts = true;
+    };
 
     void prepare_query_blocks(std::string_view mode);
     void cancel_query_blocks() noexcept;
@@ -281,7 +290,7 @@ namespace bfcore::native_metrics
 
     // Call each once, in order. Prepare, topology, solve, publish.
     // Mapping records must already be sorted
-    void prepare_run(std::string_view actual_mode);
+    void prepare_run(const RunOptions &options);
     void append_source_record(std::string_view canonical_record);
     void begin_source_record(char category, std::uint64_t canonical_bytes);
     void append_source_record_bytes(std::string_view canonical_bytes);
@@ -299,9 +308,13 @@ namespace bfcore::native_metrics
     void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
                                          std::uint64_t core_edges, std::uint64_t macro_count,
                                          std::uint64_t series_reductions,
-                                         std::uint64_t parallel_reductions);
+                                         std::uint64_t parallel_reductions,
+                                         const SpCompressTreeView *snapshot = nullptr);
 
     void begin_scientific_output();
+    // clique lines count records, not unique pairs, and get their own hash
+    void begin_scientific_clique_output();
+    void record_scientific_clique(const std::vector<std::string> &endpoints);
     void record_scientific_pair(std::string_view first, std::string_view second);
     void finish_scientific_output(std::size_t expected_pair_count);
 

@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -41,7 +42,6 @@
 #include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
 #include "util/mem_time.hpp"
-#include "sp_compress.h"
 #include "io/gfa_parser.hpp"
 #include "io/partitioned_input.hpp"
 
@@ -239,6 +239,8 @@ namespace bfcore::spqr_live
             std::uint64_t begin, end;
         };
         std::vector<PhaseInterval> phase_intervals;
+        std::vector<PhaseInterval> reduction_intervals;
+        std::uint64_t active_reducers = 0, reduction_begin_ns = 0;
         std::uint64_t phase_begin_ns = started_ns;
         bool work_enabled = false;
         std::string work_scope;
@@ -366,15 +368,39 @@ namespace bfcore::spqr_live
                     << "  \"tmp_accounting_valid\": " << (temporary.valid ? "true" : "false")
                     << ",\n"
                     << "  \"tmp_accounting_basis\": \"owned_scratch_logical_extents_excluding_final_output\",\n";
-                out << "  \"phase_interval_basis\": \"primary_control_flow_not_exclusive_cpu_cost\",\n"
-                    << "  \"phase_intervals_monotonic_ns\": [";
-                for (const auto &interval : phase_intervals)
+                // Write the full history once, after success. Each second would be too slow
+                if (completed)
                 {
-                    out << "{\"phase\":\"" << json_escape(interval.phase)
-                        << "\",\"begin\":" << interval.begin << ",\"end\":" << interval.end << "},";
+                    out << "  \"reduction_interval_basis\": \"union_of_actual_backend_reducer_wall_intervals_may_overlap_primary_phases\",\n"
+                        << "  \"reduction_intervals_monotonic_ns\": [";
+                    bool first_reduction = true;
+                    for (const auto &interval : reduction_intervals)
+                    {
+                        if (!first_reduction)
+                            out << ',';
+                        first_reduction = false;
+                        out << "{\"phase\":\"reduce_graph\",\"begin\":" << interval.begin
+                            << ",\"end\":" << interval.end << '}';
+                    }
+                    if (active_reducers)
+                    {
+                        if (!first_reduction)
+                            out << ',';
+                        out << "{\"phase\":\"reduce_graph\",\"begin\":" << reduction_begin_ns
+                            << ",\"end\":" << now << '}';
+                    }
+                    out << "],\n";
+                    out << "  \"phase_interval_basis\": \"primary_control_flow_not_exclusive_cpu_cost\",\n"
+                        << "  \"phase_intervals_monotonic_ns\": [";
+                    for (const auto &interval : phase_intervals)
+                    {
+                        out << "{\"phase\":\"" << json_escape(interval.phase)
+                            << "\",\"begin\":" << interval.begin << ",\"end\":" << interval.end
+                            << "},";
+                    }
+                    out << "{\"phase\":\"" << json_escape(phase)
+                        << "\",\"begin\":" << phase_begin_ns << ",\"end\":" << now << "}],\n";
                 }
-                out << "{\"phase\":\"" << json_escape(phase) << "\",\"begin\":" << phase_begin_ns
-                    << ",\"end\":" << now << "}],\n";
             }
             out << "  \"path_counters\": {\"native_u32_blocks\": " << native_u32_blocks
                 << ", \"wide_u64_blocks\": " << wide_u64_blocks << "},\n"
@@ -584,6 +610,30 @@ namespace bfcore::spqr_live
         impl_->stop_thread();
         if (impl_->metadata.operation == "spqri-create" && impl_->coalesce_work_samples)
             temporary_space::enabled.store(false, std::memory_order_relaxed);
+    }
+
+    bool Writer::records_work_intervals() const noexcept
+    {
+        return impl_->coalesce_work_samples && impl_->metadata.operation == "spqri-create";
+    }
+
+    void Writer::reduction_activity(bool entering)
+    {
+        std::lock_guard<std::mutex> lock(impl_->state_mutex);
+        const auto now = monotonic_ns();
+        if (entering)
+        {
+            if (impl_->active_reducers++ == 0)
+                impl_->reduction_begin_ns = now;
+        }
+        else
+        {
+            if (impl_->active_reducers == 0)
+                std::terminate();
+            if (--impl_->active_reducers == 0)
+                impl_->reduction_intervals.push_back(
+                    {"reduce_graph", impl_->reduction_begin_ns, now});
+        }
     }
 
     void Writer::set_phase(const std::string &phase)
@@ -1698,17 +1748,6 @@ namespace bfcore::native_metrics
                 { return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'); });
         }
 
-        std::string required_environment_sha256(const char *name)
-        {
-            const char *value = std::getenv(name);
-            if (value == nullptr || !is_canonical_sha256(value))
-            {
-                throw std::invalid_argument(
-                    std::string("compression-statistics requires canonical ") + name);
-            }
-            return value;
-        }
-
         class StreamingSourceCertificate
         {
           public:
@@ -2215,6 +2254,55 @@ namespace bfcore::native_metrics
             PairMultisetSpoolReceipt receipt_;
         };
 
+        class EdgeCountsWriter
+        {
+          public:
+            explicit EdgeCountsWriter(const std::string &path)
+                : path_(path), temporary_(path + ".tmp." + std::to_string(::getpid()))
+            {
+                fd_ = ::open(temporary_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+                if (fd_ < 0)
+                    throw std::runtime_error("stats compression: cannot create edge-count output");
+                buffer_ = "block_observation_id\treduced_edge_id\toriginal_edges\n";
+            }
+            ~EdgeCountsWriter()
+            {
+                if (fd_ >= 0)
+                    ::close(fd_);
+                if (!temporary_.empty())
+                    ::unlink(temporary_.c_str());
+            }
+            void append(std::uint64_t block, std::uint64_t edge, std::uint64_t count)
+            {
+                buffer_ += std::to_string(block) + '\t' + std::to_string(edge) + '\t' +
+                           std::to_string(count) + '\n';
+                if (buffer_.size() >= 65536)
+                    flush();
+            }
+            void publish()
+            {
+                flush();
+                if (::fsync(fd_) != 0)
+                    throw std::runtime_error("stats compression: cannot sync edge counts");
+                const int fd = fd_;
+                fd_ = -1;
+                if (::close(fd) != 0 || ::link(temporary_.c_str(), path_.c_str()) != 0)
+                    throw std::runtime_error("stats compression: cannot publish edge counts");
+                ::unlink(temporary_.c_str());
+                temporary_.clear();
+                fsync_parent(path_);
+            }
+
+          private:
+            void flush()
+            {
+                write_all(fd_, buffer_, "stats compression: cannot write edge counts");
+                buffer_.clear();
+            }
+            int fd_ = -1;
+            std::string path_, temporary_, buffer_;
+        };
+
         struct State
         {
             bool active = false;
@@ -2223,6 +2311,8 @@ namespace bfcore::native_metrics
             bool solve_finished = false;
             bool output_started = false;
             bool output_finished = false;
+            bool clique_output = false;
+            std::uint64_t clique_endpoint_occurrences = 0;
             std::string mode;
             std::string sidecar;
             std::string input_sha256;
@@ -2244,6 +2334,10 @@ namespace bfcore::native_metrics
             std::uint64_t macro_count = 0;
             std::uint64_t series_reductions = 0;
             std::uint64_t parallel_reductions = 0;
+            bool collect_reduced_edge_counts = false;
+            std::map<std::uint64_t, std::uint64_t> edge_histogram;
+            std::uint64_t represented_edges = 0, counted_core_edges = 0;
+            std::unique_ptr<EdgeCountsWriter> edge_writer;
             std::unique_ptr<Sha256> pair_digest;
             std::unique_ptr<PairMultisetSpool> pair_multiset;
             std::uint64_t pair_count = 0;
@@ -2254,6 +2348,7 @@ namespace bfcore::native_metrics
 
         State state;
         std::mutex state_mutex;
+        std::atomic<bool> stats_enabled{false};
 
         struct QueryBlocks
         {
@@ -2282,6 +2377,119 @@ namespace bfcore::native_metrics
                                           label);
             }
             target += value;
+        }
+
+        // Cache only the edge count sums per reduced edge, and never expand paths or the graph
+        void collect_edge_counts(const BlockMetrics &metrics, std::uint64_t core_edges,
+                                 const SpCompressTreeView *tree)
+        {
+            if (!state.collect_reduced_edge_counts)
+                return;
+            const auto emit = [&](std::uint64_t edge, std::uint64_t count)
+            {
+                if (count == 0)
+                    throw std::logic_error("stats compression: empty reduced edge");
+                add(state.edge_histogram[count], 1, "edge histogram");
+                add(state.represented_edges, count, "represented input edges");
+                add(state.counted_core_edges, 1, "observed core edges");
+                if (state.edge_writer)
+                    state.edge_writer->append(state.eligible_blocks - 1, edge, count);
+            };
+            if (!tree)
+            {
+                if (core_edges != metrics.input_edges)
+                    throw std::logic_error(
+                        "stats compression: compressed block snapshot is missing");
+                if (core_edges)
+                    add(state.edge_histogram[1], core_edges, "identity edge histogram");
+                add(state.represented_edges, core_edges, "identity input edges");
+                add(state.counted_core_edges, core_edges, "identity core edges");
+                if (state.edge_writer)
+                    for (std::uint64_t e = 0; e < core_edges; ++e)
+                        state.edge_writer->append(state.eligible_blocks - 1, e, 1);
+                return;
+            }
+            if (tree->core_edges_len != core_edges || (core_edges && !tree->core_edges_ptr) ||
+                (tree->macros_len && !tree->macros_ptr) ||
+                (tree->children_len && !tree->children_ptr))
+                throw std::logic_error("stats compression: invalid borrowed snapshot");
+            std::vector<std::uint64_t> weights(tree->macros_len, 0);
+            std::vector<std::uint8_t> visiting(tree->macros_len, 0);
+            struct Frame
+            {
+                std::uint64_t node, next, sum;
+            };
+            std::vector<Frame> stack;
+            const auto real_weight = [&](SpCompressChildRef ref) -> std::uint64_t
+            {
+                if ((ref & SP_COMPRESS_PAYLOAD_MASK) >= metrics.input_edges)
+                    throw std::logic_error("stats compression: input edge outside block");
+                return 1;
+            };
+            const auto push = [&](std::uint64_t id)
+            {
+                if (id >= tree->macros_len || visiting[id])
+                    throw std::logic_error("stats compression: invalid/cyclic macro reference");
+                const auto &node = tree->macros_ptr[id];
+                if ((node.kind != 1 && node.kind != 2) || !node.children_count ||
+                    node.children_offset > tree->children_len ||
+                    node.children_count > tree->children_len - node.children_offset)
+                    throw std::logic_error("stats compression: invalid macro children");
+                visiting[id] = 1;
+                stack.push_back({id, 0, 0});
+            };
+            std::uint64_t block_sum = 0;
+            for (std::uint64_t edge = 0; edge < core_edges; ++edge)
+            {
+                const auto root = tree->core_edges_ptr[edge].child;
+                std::uint64_t weight = 1;
+                if (!SP_COMPRESS_CHILD_IS_MACRO(root))
+                    weight = real_weight(root);
+                else
+                {
+                    const auto id = SP_COMPRESS_CHILD_AS_MACRO(root);
+                    if (id >= weights.size())
+                        throw std::logic_error("stats compression: invalid root macro");
+                    if (!weights[id])
+                        push(id);
+                    while (!stack.empty())
+                    {
+                        auto &frame = stack.back();
+                        const auto &node = tree->macros_ptr[frame.node];
+                        if (frame.next == node.children_count)
+                        {
+                            weights[frame.node] = frame.sum;
+                            visiting[frame.node] = 0;
+                            stack.pop_back();
+                            continue;
+                        }
+                        const auto child = tree->children_ptr[node.children_offset + frame.next];
+                        std::uint64_t child_weight;
+                        if (SP_COMPRESS_CHILD_IS_MACRO(child))
+                        {
+                            const auto child_id = SP_COMPRESS_CHILD_AS_MACRO(child);
+                            if (child_id >= weights.size())
+                                throw std::logic_error("stats compression: invalid child macro");
+                            if (!weights[child_id])
+                            {
+                                push(child_id);
+                                continue;
+                            }
+                            child_weight = weights[child_id];
+                        }
+                        else
+                            child_weight = real_weight(child);
+                        add(frame.sum, child_weight, "macro edge weight");
+                        ++frame.next;
+                    }
+                    weight = weights[id];
+                }
+                add(block_sum, weight, "block represented edges");
+                emit(edge, weight);
+            }
+            if (block_sum != metrics.input_edges)
+                throw std::logic_error(
+                    "stats compression: represented edges differ from block input edges");
         }
 
         std::uint64_t elapsed(Clock::time_point start)
@@ -2472,12 +2680,6 @@ namespace bfcore::native_metrics
 
     }
 
-    bool requested() noexcept
-    {
-        const char *value = std::getenv("BUBBLEFINDER_METRICS_NATIVE_SIDECAR");
-        return value != nullptr && value[0] != '\0';
-    }
-
     void prepare_query_blocks(std::string_view mode)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
@@ -2635,42 +2837,37 @@ namespace bfcore::native_metrics
 
     bool active() noexcept
     {
-        std::lock_guard<std::mutex> lock(state_mutex);
-        return state.active;
+        return stats_enabled.load(std::memory_order_relaxed);
     }
 
-    void prepare_run(std::string_view actual_mode)
+    void prepare_run(const RunOptions &options)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         if (state.active)
             throw std::logic_error("compression-statistics run was prepared more than once");
-        const char *sidecar = std::getenv("BUBBLEFINDER_METRICS_NATIVE_SIDECAR");
-        if (sidecar == nullptr || sidecar[0] == '\0')
+        if (options.report.empty())
         {
             throw std::logic_error("compression-statistics sidecar path is missing");
         }
-        if (actual_mode != "off" && actual_mode != "on")
+        if (options.mode != "off" && options.mode != "on")
         {
             throw std::invalid_argument(
                 "compression-statistics requires SP-compress mode off or on");
         }
-        const char *expected = std::getenv("BUBBLEFINDER_METRICS_NATIVE_MODE");
-        if (expected != nullptr && expected[0] != '\0' && actual_mode != expected)
-        {
-            throw std::invalid_argument(
-                "compression-statistics requested mode does not match the CLI mode");
-        }
-        const std::string input_sha256 =
-            required_environment_sha256("BUBBLEFINDER_METRICS_INPUT_SHA256");
-        const std::string binary_sha256 =
-            required_environment_sha256("BUBBLEFINDER_METRICS_BINARY_SHA256");
+        if (!is_canonical_sha256(options.input_sha256) ||
+            !is_canonical_sha256(options.binary_sha256))
+            throw std::invalid_argument("stats compression: invalid provenance SHA-256");
         state = State{};
         state.active = true;
-        state.mode.assign(actual_mode);
-        state.sidecar = sidecar;
-        state.input_sha256 = input_sha256;
-        state.binary_sha256 = binary_sha256;
+        state.mode = options.mode;
+        state.sidecar = options.report;
+        state.input_sha256 = options.input_sha256;
+        state.binary_sha256 = options.binary_sha256;
+        state.collect_reduced_edge_counts = options.collect_reduced_edge_counts;
+        if (!options.edge_counts_output.empty())
+            state.edge_writer = std::make_unique<EdgeCountsWriter>(options.edge_counts_output);
         state.source_certificate = std::make_unique<StreamingSourceCertificate>();
+        stats_enabled.store(true, std::memory_order_relaxed);
     }
 
     void append_source_record(std::string_view record)
@@ -2804,12 +3001,14 @@ namespace bfcore::native_metrics
         append_block(metrics);
         add(state.core_nodes, metrics.input_nodes, "core_nodes");
         add(state.core_edges, metrics.input_edges, "core_edges");
+        collect_edge_counts(metrics, metrics.input_edges, nullptr);
     }
 
     void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
                                          std::uint64_t core_edges, std::uint64_t macro_count,
                                          std::uint64_t series_reductions,
-                                         std::uint64_t parallel_reductions)
+                                         std::uint64_t parallel_reductions,
+                                         const SpCompressTreeView *snapshot)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         append_query_block(metrics, core_nodes, core_edges, macro_count, series_reductions,
@@ -2823,6 +3022,7 @@ namespace bfcore::native_metrics
         add(state.macro_count, macro_count, "macro_count");
         add(state.series_reductions, series_reductions, "series_reductions");
         add(state.parallel_reductions, parallel_reductions, "parallel_reductions");
+        collect_edge_counts(metrics, core_edges, snapshot);
     }
 
     void record_scientific_pair(std::string_view first, std::string_view second)
@@ -2843,6 +3043,34 @@ namespace bfcore::native_metrics
         add(state.pair_count, 1, "pair_count");
     }
 
+    void begin_scientific_clique_output()
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        require_active();
+        if (!state.solve_finished || state.output_started)
+            throw std::logic_error("compression-statistics clique output lifecycle is invalid");
+        state.pair_digest = std::make_unique<Sha256>();
+        state.pair_digest->update("bubblefinder-signed-clique-cover-records/1\n");
+        state.clique_output = true;
+        state.output_started = true;
+        state.output_t0 = Clock::now();
+    }
+
+    void record_scientific_clique(const std::vector<std::string> &endpoints)
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        require_active();
+        if (!state.clique_output || !state.output_started || state.output_finished ||
+            !state.pair_digest || endpoints.size() < 2)
+            throw std::logic_error(
+                "compression-statistics clique arrived outside scientific output");
+        update_u64_le(*state.pair_digest, endpoints.size());
+        for (const auto &endpoint : endpoints)
+            state.pair_digest->update_framed(endpoint);
+        add(state.pair_count, 1, "clique_record_count");
+        add(state.clique_endpoint_occurrences, endpoints.size(), "clique_endpoint_occurrences");
+    }
+
     void finish_scientific_output(std::size_t expected_pair_count)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
@@ -2851,6 +3079,14 @@ namespace bfcore::native_metrics
             state.pair_count != expected_pair_count)
         {
             throw std::logic_error("compression-statistics pair certificate count mismatch");
+        }
+        if (state.clique_output)
+        {
+            state.pair_ordered_sha256 = state.pair_digest->finish_hex();
+            state.pair_digest.reset();
+            state.certificate_ns = elapsed(state.output_t0);
+            state.output_finished = true;
+            return;
         }
         if (!state.pair_multiset)
         {
@@ -2919,8 +3155,10 @@ namespace bfcore::native_metrics
                           static_cast<double>(physical_unique_edge_denominator);
 
             document = "{\n";
-            document += "\"schema\":\"bubblefinder-metrics-native/5.0.0\",";
-            document += "\"protocol_id\":\"metrics-gbz-native-v1\",";
+            document +=
+                state.clique_output
+                    ? "\"schema\":\"bubblefinder-metrics-native/6.0.0\",\"protocol_id\":\"native-compression-clique-cover/1\","
+                    : "\"schema\":\"bubblefinder-metrics-native/5.0.0\",\"protocol_id\":\"metrics-gbz-native-v1\",";
             document += "\"status\":\"complete\",";
             document += "\"mode\":" + quote(state.mode) + ",";
             document +=
@@ -2960,6 +3198,50 @@ namespace bfcore::native_metrics
             append_distribution(document, "nodes_per_unitig", nodes);
             append_distribution(document, "distinct_nodes_per_unitig", distinct_nodes);
             append_distribution(document, "bp_per_unitig", bases);
+            if (state.collect_reduced_edge_counts)
+            {
+                if (state.represented_edges != state.block_input_edges ||
+                    state.counted_core_edges != compressed_edges)
+                    throw std::logic_error("stats compression: incomplete reduced-edge census");
+                document +=
+                    "\"original_edges_per_reduced_edge\":{\"scope\":\"observed_block_cores\","
+                    "\"method\":\"memoized_series_parallel_child_counts_no_graph_expansion\","
+                    "\"count\":" +
+                    std::to_string(state.counted_core_edges) +
+                    ","
+                    "\"sum\":" +
+                    std::to_string(state.represented_edges) +
+                    ","
+                    "\"mean\":" +
+                    (state.counted_core_edges
+                         ? number(static_cast<double>(state.represented_edges) /
+                                  state.counted_core_edges)
+                         : "null") +
+                    ","
+                    "\"min\":" +
+                    (state.edge_histogram.empty()
+                         ? "null"
+                         : std::to_string(state.edge_histogram.begin()->first)) +
+                    ","
+                    "\"max\":" +
+                    (state.edge_histogram.empty()
+                         ? "null"
+                         : std::to_string(state.edge_histogram.rbegin()->first)) +
+                    ","
+                    "\"histogram\":[";
+                bool first = true;
+                for (const auto &entry : state.edge_histogram)
+                {
+                    if (!first)
+                        document += ',';
+                    first = false;
+                    document += '[' + std::to_string(entry.first) + ',' +
+                                std::to_string(entry.second) + ']';
+                }
+                document += "],\"histogram_columns\":[\"original_edges\",\"reduced_edge_count\"]},";
+                if (state.edge_writer)
+                    state.edge_writer->publish();
+            }
             document += "\"bp_length_status\":" +
                         quote(state.raw.bp_lengths_complete ? "available" : "unavailable") + ",";
             document += "\"bp_unavailable_reason\":" +
@@ -2998,28 +3280,46 @@ namespace bfcore::native_metrics
             document += "\"peak_rss_bytes\":" + std::to_string(memtime::peakRSSBytes()) + ",";
             document += "\"decomposition_time_speedup\":null,";
             document += "\"peak_rss_reduction\":null,";
-            document += "\"scientific_pair_count\":" + std::to_string(state.pair_count) + ",";
-            document +=
-                "\"scientific_pair_ordered_sha256\":" + quote(state.pair_ordered_sha256) + ",";
-            document +=
-                "\"scientific_pair_multiset_sha256\":" + quote(state.pair_multiset_sha256) + ",";
-            document += "\"scientific_pair_multiset\":{";
-            document += "\"protocol_id\":\"metrics-gbz-native-v1\",";
-            document += "\"entry_domain\":\"bubblefinder-metrics-pair-entry/1\\n\",";
-            document += "\"collection_domain\":\"bubblefinder-metrics-pair-multiset/1\\n\",";
-            document +=
-                "\"collection_sha256\":" + quote(state.pair_multiset_spool.collection_sha256) + ",";
-            document += "\"spool_sha256\":" + quote(state.pair_multiset_spool.spool_sha256) + ",";
-            document += "\"spool_path\":" + quote(state.pair_multiset_spool.path) + ",";
-            document += "\"spool_bytes\":" + std::to_string(state.pair_multiset_spool.bytes) + ",";
-            document +=
-                "\"record_count\":" + std::to_string(state.pair_multiset_spool.records) + ",";
-            document += "\"entry_bytes\":32,";
-            document += "\"sort_chunk_bytes\":67108864,";
-            document +=
-                "\"sort_run_count\":" + std::to_string(state.pair_multiset_spool.sort_run_count) +
-                ",";
-            document += "\"duplicates_retained\":true},";
+            if (state.clique_output)
+            {
+                document += "\"scientific_output\":{\"representation\":\"signed-clique-cover\","
+                            "\"semantics\":\"set-union-of-unordered-endpoint-pairs\","
+                            "\"unique_pair_count\":null,\"record_count\":" +
+                            std::to_string(state.pair_count) + ",";
+                document += "\"endpoint_occurrences\":" +
+                            std::to_string(state.clique_endpoint_occurrences) + ",";
+                document += "\"digest_domain\":\"bubblefinder-signed-clique-cover-records/1\\n\","
+                            "\"ordered_sha256\":" +
+                            quote(state.pair_ordered_sha256) + "},";
+            }
+            else
+            {
+                document += "\"scientific_pair_count\":" + std::to_string(state.pair_count) + ",";
+                document +=
+                    "\"scientific_pair_ordered_sha256\":" + quote(state.pair_ordered_sha256) + ",";
+                document +=
+                    "\"scientific_pair_multiset_sha256\":" + quote(state.pair_multiset_sha256) +
+                    ",";
+                document += "\"scientific_pair_multiset\":{";
+                document += "\"protocol_id\":\"metrics-gbz-native-v1\",";
+                document += "\"entry_domain\":\"bubblefinder-metrics-pair-entry/1\\n\",";
+                document += "\"collection_domain\":\"bubblefinder-metrics-pair-multiset/1\\n\",";
+                document +=
+                    "\"collection_sha256\":" + quote(state.pair_multiset_spool.collection_sha256) +
+                    ",";
+                document +=
+                    "\"spool_sha256\":" + quote(state.pair_multiset_spool.spool_sha256) + ",";
+                document += "\"spool_path\":" + quote(state.pair_multiset_spool.path) + ",";
+                document +=
+                    "\"spool_bytes\":" + std::to_string(state.pair_multiset_spool.bytes) + ",";
+                document +=
+                    "\"record_count\":" + std::to_string(state.pair_multiset_spool.records) + ",";
+                document += "\"entry_bytes\":32,";
+                document += "\"sort_chunk_bytes\":67108864,";
+                document += "\"sort_run_count\":" +
+                            std::to_string(state.pair_multiset_spool.sort_run_count) + ",";
+                document += "\"duplicates_retained\":true},";
+            }
             document += "\"source_data\":{";
             document += "\"materialization\":\"none\",";
             document += "\"certificate_version\":" + quote(kSourceCertificateVersion) + ",";

@@ -33,17 +33,19 @@ namespace bubblefinder::stats
             std::string command, input, output, blocks, unitigs;
             std::string backend = "rust", mode = "solve-only";
             std::string select = "all";
+            bool unitig_paths = false;
             std::uint32_t threads = 1;
         };
 
         void help()
         {
             std::cout
-                << "Usage: BubbleFinder stats <graph|blocks|spqr|build|index|ready|session|query|export> ...\n"
+                << "Usage: BubbleFinder stats <graph|blocks|spqr|build|index|ready|session|query|compression|export> ...\n"
                    "  graph   Raw undirected topology of GFA/GFA.gz/GBZ; connected and biconnected components.\n"
                    "          --blocks-out FILE also exports BFSPQRB v1 in the same BC-tree pass.\n"
                    "          --select all|largest selects exported blocks (default all).\n"
                    "          --unitigs-out FILE exports source oriented unitigs as TSV (no SPQR solve).\n"
+                   "          --unitig-paths appends ordered source node names and orientations to each unitig.\n"
                    "  blocks  Validate and summarize an existing BFSPQRB v1 stream without solving it.\n"
                    "          --select largest --blocks-out FILE extracts one already-built block.\n"
                    "  spqr    Run --backend rust|ogdf|sagemath on a BFSPQRB v1 stream.\n"
@@ -88,6 +90,13 @@ namespace bubblefinder::stats
                     key = "-o";
                 if (key == "--threads")
                     key = "-j";
+                if (key == "--unitig-paths")
+                {
+                    if (!seen.insert(key).second)
+                        throw std::runtime_error("stats: repeated --unitig-paths");
+                    o.unitig_paths = true;
+                    continue;
+                }
                 if (key != "-g" && key != "-o" && key != "-j" && key != "--blocks-out" &&
                     key != "--backend" && key != "--mode" && key != "--select" &&
                     key != "--unitigs-out")
@@ -115,6 +124,9 @@ namespace bubblefinder::stats
             }
             if (o.input.empty() || o.output.empty())
                 throw std::runtime_error("stats: -g INPUT and -o REPORT.json are required");
+            if (o.unitig_paths && (o.unitigs.empty() || o.command != "graph"))
+                throw std::runtime_error(
+                    "stats: --unitig-paths requires stats graph --unitigs-out");
             if (!o.unitigs.empty() && o.command != "graph")
                 throw std::runtime_error("stats: --unitigs-out requires stats graph");
             if ((seen.count("--select") || !o.blocks.empty()) && o.command == "spqr")
@@ -288,7 +300,7 @@ namespace bubblefinder::stats
                 const auto begin = Clock::now();
                 atomic_output::write_stream(
                     o.unitigs, "stats unitigs", [&](std::ostream &out)
-                    { bfcore::metrics_topology::write_unitigs(legacy, out); });
+                    { bfcore::metrics_topology::write_unitigs(legacy, out, o.unitig_paths); });
                 unitig_s = std::chrono::duration<double>(Clock::now() - begin).count();
                 unitigs_written = true;
             }
@@ -386,10 +398,9 @@ namespace bubblefinder::stats
             if (!o.unitigs.empty() && !unitigs_written)
             {
                 const auto begin = Clock::now();
-                atomic_output::write_stream(o.unitigs, "stats unitigs",
-                                            [&](std::ostream &out) {
-                                                bfcore::metrics_topology::write_unitigs(graph, out);
-                                            });
+                atomic_output::write_stream(
+                    o.unitigs, "stats unitigs", [&](std::ostream &out)
+                    { bfcore::metrics_topology::write_unitigs(graph, out, o.unitig_paths); });
                 unitig_s = seconds(begin, Clock::now());
             }
             // Only the topology is needed below. Free names and the rest before the BC tree

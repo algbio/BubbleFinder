@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "util/safe_files.hpp"
@@ -45,6 +46,11 @@ inline std::vector<Stat*>& registry_list() {
     return v;
 }
 
+
+inline bool enabled() {
+    return false;
+}
+
 inline Stat* register_label(const char* label) {
     auto &m = registry_map();
     std::lock_guard<std::mutex> lk(registry_mutex());
@@ -59,15 +65,29 @@ inline Stat* register_label(const char* label) {
 }
 
 struct Scope {
-    Stat* s;
-    bool doMem;
-    std::chrono::steady_clock::time_point t0;
+    Stat* s{nullptr};
+    bool doMem{false};
+    std::chrono::steady_clock::time_point t0{};
     size_t rss0{0}, hwm0{0};
 
-    Scope(Stat* statPtr, bool enableMem)
-        : s(statPtr), doMem(enableMem),
-          t0(std::chrono::steady_clock::now())
+    Scope(const char* label, bool enableMem)
     {
+        if (!enabled()) return;
+        s = register_label(label);
+        doMem = enableMem;
+        t0 = std::chrono::steady_clock::now();
+        if (doMem) {
+            rss0 = memtime::currentRSSBytes();
+            hwm0 = memtime::peakRSSBytes();
+        }
+    }
+
+    Scope(Stat* statPtr, bool enableMem)
+    {
+        if (!enabled() || statPtr == nullptr) return;
+        s = statPtr;
+        doMem = enableMem;
+        t0 = std::chrono::steady_clock::now();
         if (doMem) {
             rss0 = memtime::currentRSSBytes();
             hwm0 = memtime::peakRSSBytes();
@@ -75,6 +95,7 @@ struct Scope {
     }
 
     ~Scope() {
+        if (s == nullptr) return;
         const auto t1 = std::chrono::steady_clock::now();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
         s->ns.fetch_add(ns, std::memory_order_relaxed);
@@ -111,6 +132,7 @@ struct Scope {
 };
 
 inline void report(std::size_t topN = 0) {
+    if (registry_list().empty()) return;
     auto &lst = registry_list();
     std::vector<Stat*> v(lst.begin(), lst.end());
     std::sort(v.begin(), v.end(), [](const Stat* a, const Stat* b) {
@@ -137,6 +159,7 @@ inline void report(std::size_t topN = 0) {
 }
 
 inline void report_to_json(const std::string& path, std::size_t topN = 0) {
+    if (registry_list().empty()) return;
     auto &lst = registry_list();
     std::vector<Stat*> v(lst.begin(), lst.end());
     std::sort(v.begin(), v.end(), [](const Stat* a, const Stat* b) {
@@ -205,6 +228,5 @@ inline void report_to_json(const std::string& path, std::size_t topN = 0) {
 #define MARK_SCOPE_MEM(label_literal) \
     MARK_SCOPE_MEM_IMPL(label_literal, MARK_UNIQ())
 
-#define MARK_SCOPE_MEM_IMPL(label_literal, N)                                      \
-    static mark::Stat* MARK_JOIN(mark_mstat_, N) = mark::register_label(label_literal); \
-    mark::Scope        MARK_JOIN(mark_mscope_, N)(MARK_JOIN(mark_mstat_, N), true)
+#define MARK_SCOPE_MEM_IMPL(label_literal, N) \
+    mark::Scope MARK_JOIN(mark_mscope_, N)(label_literal, true)

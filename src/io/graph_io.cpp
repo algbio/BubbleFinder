@@ -1,6 +1,4 @@
 #include "graph_io.hpp"
-#include "util/run_reports.hpp"
-#include "util/safe_files.hpp"
 #include "util/context.hpp"
 #include "util/graph_index.hpp"
 #include "util/timer.hpp"
@@ -869,7 +867,6 @@ void buildSnarlGraphFromLinks(BiGraph& bg,
     auto encodePair = [](uint32_t a, uint32_t b) -> uint64_t {
         return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
     };
-
     std::vector<uint8_t> link_is_multi;
     markRepeatedU64KeysByIndex(
         link_count,
@@ -2398,6 +2395,58 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
     return bg;
 }
 
+void materializeRawReadySpqrIndexInternal(
+    const spqr_index::IndexedSpqrTree* index)
+{
+    if (!index) {
+        throw std::invalid_argument(
+            "batch-session cannot materialize a null SPQRI ready state");
+    }
+    auto& C = ctx();
+    const std::string profile =
+        spqr_index::canonical_graph_profile(index->graph_view);
+    if (!spqr_index::graph_profile_is_raw(profile)) {
+        throw std::runtime_error(
+            "batch-session require a raw SPQRI ready state; observed profile '" +
+            profile + "'");
+    }
+    if (C.bubbleType != Context::BubbleType::SNARL &&
+        C.bubbleType != Context::BubbleType::SUPERBUBBLE &&
+        C.bubbleType != Context::BubbleType::ULTRABUBBLE) {
+        throw std::invalid_argument(
+            "batch-session ready-state materialization supports only the three "
+            "topological analyses");
+    }
+
+    C.inputFormat = Context::InputFormat::SpqrIndex;
+    C.spqrIndexInputLoaded = true;
+    C.spqrIndexInputGraphView = profile;
+    C.spqrIndexHasCompleteBubbleEdgeTypes =
+        index->has_complete_bubble_edge_types();
+    C.spqrIndexBubbleEdgeTypesChecked = true;
+    C.directSpqrInputGraphUsesIndexNames = false;
+    C.directSpqrInputGraphEdgesMaterialized = true;
+    BiGraph graph = buildBiGraphFromSpqrIndex(*index);
+    switch (C.bubbleType) {
+        case Context::BubbleType::SNARL:
+            buildSnarlGraph(graph);
+            break;
+        case Context::BubbleType::SUPERBUBBLE:
+            buildSuperbubbleGraph(graph, C.directedSuperbubbles);
+            break;
+        case Context::BubbleType::ULTRABUBBLE:
+            if (C.doubledUltrabubbles) {
+                buildSuperbubbleGraph(graph, false);
+            } else {
+                buildUltrabubbleLightGraph(graph);
+            }
+            break;
+        default:
+            throw std::logic_error("unreachable batch-session topological analysis");
+    }
+    initializeGraphState();
+
+}
 
 void readSpqrIndexGraph()
 {
@@ -2510,7 +2559,9 @@ void readSpqrIndexGraph()
 
     bool retainedDirectSnarlReadySections = false;
     auto dropLoadedGraphEdgeTablesIfUsed = [&]() {
-        if (keepInputIndexForDirectSnarlBlocks ||
+        // Keep the edge tables if the stats export still needs them
+        if (C.statsProvenanceExport ||
+            keepInputIndexForDirectSnarlBlocks ||
             retainedDirectSnarlReadySections ||
             !C.directSpqrInputGraphEdgesMaterialized ||
             loaded->graph_edges.empty()) {
@@ -2638,6 +2689,15 @@ void readSpqrIndexGraph()
 }
 
 
+void consumeRawReadySpqrIndex(std::unique_ptr<spqr_index::IndexedSpqrTree> index)
+{
+    if (ctx().spqrIndex)
+        throw std::invalid_argument("raw analysis requires an empty destination Context");
+    // Keep the index local until its graph is ready, then attach it
+    materializeRawReadySpqrIndexInternal(index.get());
+    ctx().spqrIndex = std::move(index);
+}
+
 namespace {
 
 BiGraph parse_graph_input(const std::string& path, int threads) {
@@ -2661,34 +2721,38 @@ BiGraph parse_graph_input(const std::string& path, int threads) {
     const bool direct_u32_only =
         C.strictBubbleMode != Context::StrictBubbleMode::None;
     if (canUseTopologyOnlyGfaParser(C, compression)) {
-        auto graph_only = compression == Context::Compression::Gzip
-            ? gfa_wide::read_gzip(path, threads, false)
-            : gfa_wide::read_mmap(path, threads, false);
-        logger::info("GFA parser: topology-only backend: {} segments, {} links",
-                     graph_only.node_count(), graph_only.edge_count());
-        std::vector<std::uint64_t> legacy_node_order;
-        const bool identity_legacy_order = graph_only.legacy_node_order_identity;
-        const bool direct_identity_snarl_graph =
-            identity_legacy_order && graph_only.node_count() != 0u &&
+        const bool direct_exact_snarl_graph =
+            compression == Context::Compression::None &&
             C.bubbleType == Context::BubbleType::SNARL &&
             C.strictBubbleMode == Context::StrictBubbleMode::None &&
             !C.haplobubbleCandidateSink &&
             C.spCompressMode == Context::SpCompressMode::On &&
-            C.spqrIndexPath.empty() && C.threads == 1u &&
+            C.spqrIndexPath.empty() && threads == 1 && C.threads == 1u &&
             !bfcore::native_metrics::active();
-        if (direct_identity_snarl_graph) {
+        std::vector<std::uint64_t> legacy_node_order;
+        auto graph_only = compression == Context::Compression::Gzip
+            ? gfa_wide::read_gzip(path, threads, false)
+            : direct_exact_snarl_graph
+                ? gfa_wide::read_mmap_with_legacy_order(
+                      path, legacy_node_order, 1, false)
+                : gfa_wide::read_mmap(path, threads, false);
+        logger::info("GFA parser: topology-only backend: {} segments, {} links",
+                     graph_only.node_count(), graph_only.edge_count());
+        if (direct_exact_snarl_graph && graph_only.node_count() != 0u) {
             const std::uint64_t nodes = graph_only.node_count();
             const std::uint64_t edges = graph_only.edge_count();
-            // clear these before the snarl graph is built, as the normal parser does
+            // Clear this before buildSnarlGraph(), so a reused Context behaves the same
             ctx().segmentBpLengthsByName.clear();
-            buildIdentityWideSnarlGraph(std::move(graph_only), threads);
+            buildLegacyOrderedWideSnarlGraph(
+                std::move(graph_only), threads, std::move(legacy_node_order));
             direct_snarl_graph_built = true;
             logger::info(
                 "GFA parser: built legacy-equivalent snarl graph directly from "
-                "identity-ordered topology: {} segments, {} links",
+                "topology with exact first-occurrence order: {} segments, {} links",
                 nodes, edges);
             return std::nullopt;
         }
+        const bool identity_legacy_order = graph_only.legacy_node_order_identity;
         // Use the parser's node order, not the GFA text order, so GFA and .spqri agree
         const bool canonical_ultrabubble_order =
             C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
@@ -4107,6 +4171,7 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
     auto tables = buildFastSnarlOutputTables(C, filter_trivial);
     auto &pairs = C.fastSnarlPairs;
     auto &cliques = C.fastSnarlCliques;
+
     auto endpointLess = [&](FastEndpointKey a, FastEndpointKey b) {
         return fastEndpointKeyLess(tables, a, b);
     };
@@ -4229,6 +4294,7 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
         for (size_t i = 0; i < clique.size(); ++i) {
             if (i) buf.push_back(' ');
             appendFastEndpointKey(tables, clique[i], buf);
+            if (buf.size() >= kIoChunkHighWater) flushStringBuf(out, buf);
         }
         buf.push_back('\n');
 
@@ -4785,6 +4851,64 @@ private:
     std::unordered_set<Pair, Hash> seen_;
 };
 
+static void filterTrivialSelectedSuperbubbles(Context &C)
+{
+    if (C.bubbleType != Context::BubbleType::SUPERBUBBLE ||
+        C.weakSuperbubbles || C.includeTrivial || C.superbubbles.empty()) return;
+
+    // Drop trivial superbubbles from the results. One is trivial when every out edge of s goes to t
+    if (C.directSpqrInputGraphEdgesMaterialized || !C.spqrIndex) {
+        C.superbubbles.erase(std::remove_if(
+            C.superbubbles.begin(), C.superbubbles.end(), [&](const auto &pair) {
+                bool seen = false, only_target = true;
+                C.G.forEachAdj(pair.first, [&](node, edge e) {
+                    if (C.G.source(e) != pair.first) return;
+                    seen = true;
+                    if (C.G.target(e) != pair.second) only_target = false;
+                });
+                return seen && only_target;
+            }), C.superbubbles.end());
+        return;
+    }
+
+    // The index already stores the edge endpoints, so filter from it
+    // without rebuilding the graph
+    const auto &index = *C.spqrIndex;
+    const auto count = index.graph_node_count();
+    const auto none = std::numeric_limits<std::uint32_t>::max();
+    // sole[v] holds the only neighbour of v. sole[v] == v means v has several, so it cannot be in a trivial pair
+    std::vector<std::uint32_t> sole(count, none);
+    const auto add = [&](std::uint32_t source, std::uint32_t target) {
+        if (source >= count || target >= count)
+            throw std::runtime_error("superbubble output endpoint out of range");
+        auto &value = sole[source];
+        if (value == none) value = target;
+        else if (value != target) value = source;
+    };
+    if (index.graph_edge_record_count() == index.graph_edge_count()) {
+        for (std::size_t i = 0; i != index.graph_edge_record_count(); ++i) {
+            const auto e = index.graph_edge_record_at(i);
+            add(e.src, e.dst);
+        }
+    } else if (spqr_index::graph_profile_is_oriented_double(C.spqrIndexInputGraphView) &&
+               index.real_edge_count() == index.graph_edge_count()) {
+        for (std::uint32_t i = 0; i != index.real_edge_count(); ++i) {
+            const auto e = index.real_edge_endpoint_at(i);
+            add(e.src, e.dst);
+        }
+    } else {
+        throw std::runtime_error("superbubble trivial filter needs exact input endpoints");
+    }
+    C.superbubbles.erase(std::remove_if(
+        C.superbubbles.begin(), C.superbubbles.end(), [&](const auto &pair) {
+            const auto source = static_cast<std::uint32_t>(pair.first.index());
+            const auto target = static_cast<std::uint32_t>(pair.second.index());
+            if (source >= count || target >= count)
+                throw std::runtime_error("superbubble output vertex out of range");
+            return source != target && sole[source] == target;
+        }), C.superbubbles.end());
+}
+
 static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 {
     auto &C = ctx();
@@ -4796,16 +4920,6 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 
     if (C.bubbleType == Context::BubbleType::SNARL)
     {
-        if (bfcore::native_metrics::active()) {
-            if (C.includeTrivial || C.fastSnarlPairsEnabled || C.compactOutputChains) {
-                throw std::runtime_error(
-                    "compression-statistics native certificate does not support alternate snarl writers");
-            }
-            bfcore::native_metrics::begin_scientific_output();
-        }
-        if (!write_count) {
-            throw std::runtime_error("cannot append snarl records without their count");
-                }
         if (C.fastSnarlPairsEnabled)
         {
             writeFastSnarlPairs(out, C);
@@ -5047,6 +5161,7 @@ static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
         return static_cast<std::uint64_t>(output_pairs.size());
     }
 
+    filterTrivialSelectedSuperbubbles(C);
     if (write_count && tryWriteDirectIndexedNumericSuperbubbles(out, C))
         {
         if (!out) throw std::runtime_error("Error while writing superbubbles");

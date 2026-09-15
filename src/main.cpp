@@ -517,8 +517,8 @@ static void usage(const char *prog, int exitCode)
 
         { "--clsd-trees", "<file>",
           "Write CLSD superbubble trees (ultrabubble hierarchy) to <file> (ultrabubbles command only)" },
-        { "--spqr-weak-superbubbles", nullptr,
-          "Use the SPQR-tree weak superbubble backend for ultrabubbles" },
+        { "--spqr", nullptr,
+          "Compute ultrabubbles directly on the raw SPQR trees" },
 
         { "-T, --include-trivial", nullptr,
           "Include trivial bubbles in output (default: excluded; ultrabubbles, superbubbles and snarls commands)" },
@@ -1030,11 +1030,11 @@ void readArgs(int argc, char **argv)
                 std::exit(1);
             }
         }
-        else if (s == "--spqr-weak-superbubbles")
+        else if (s == "--spqr")
         {
             if (C.bubbleType != Context::BubbleType::ULTRABUBBLE)
             {
-                std::cerr << "Error: option '--spqr-weak-superbubbles' is only supported with the "
+                std::cerr << "Error: option '--spqr' is only supported with the "
                              "'ultrabubbles' command.\n";
                 std::exit(1);
             }
@@ -1297,7 +1297,7 @@ void readArgs(int argc, char **argv)
     {
         if (C.doubledUltrabubbles)
         {
-            std::cerr << "Error: option '--spqr-weak-superbubbles' is not supported with '--doubled'.\n";
+            std::cerr << "Error: option '--spqr' is not supported with '--doubled'.\n";
             std::exit(1);
         }
         if (C.clsdTrees)
@@ -1305,6 +1305,30 @@ void readArgs(int argc, char **argv)
             std::cerr << "Error: option '--clsd-trees' is only supported by the CLSD ultrabubble backend.\n";
             std::exit(1);
         }
+        if (C.compactOutputChains || !C.spqrIndexPath.empty())
+        {
+            std::cerr << "Error: --spqr does not support --compact-output-chains or "
+                         "--spqr-index; pass a generic .spqri directly with -g.\n";
+            std::exit(1);
+        }
+    }
+
+    if (!g_block_shard_context_path.empty())
+    {
+        if (C.bubbleType != Context::BubbleType::SNARL)
+        {
+            std::cerr << "Error: internal block shard context is only valid for snarls.\n";
+            std::exit(1);
+        }
+        loadBlockShardContext(g_block_shard_context_path);
+    }
+    if (C.haplobubbleCandidateSink &&
+        (C.bubbleType != Context::BubbleType::SNARL ||
+         C.allIncludeSuperbubbles ||
+         C.allIncludeUltrabubbles))
+    {
+        std::cerr << "Error: internal haplobubble candidate sink has an invalid command context.\n";
+        std::exit(1);
     }
 
     std::string coreExt;
@@ -20290,7 +20314,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                     bfcore::native_metrics::record_compressed_block_metrics(
                         metrics, stats.core_nodes, stats.core_edges_count,
                         stats.macro_count, stats.series_reductions,
-                        stats.parallel_reductions);
+                        stats.parallel_reductions, &blk.macroTreeView);
                 }
                 if (blk.flatEdges)
                 {
@@ -20453,7 +20477,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                     bfcore::native_metrics::record_compressed_block_metrics(
                         metrics, stats.core_nodes, stats.core_edges_count,
                         stats.macro_count, stats.series_reductions,
-                        stats.parallel_reductions);
+                        stats.parallel_reductions, &blk.macroTreeView);
                 }
 
                 if (directOnAccepted && blk.flatEdges &&
@@ -23068,7 +23092,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                     }
 
                     {
-                        myPreps.reserve(myPreps.size() + localPreps.size());
+                        // Let the vector grow on its own, because reserving per component is quadratic
                         for (auto &bp : localPreps)
                         {
                             myPreps.emplace_back(std::move(bp));
@@ -25597,6 +25621,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
             
             // Track which edges were output already to avoid duplicating self-loops
             std::unordered_set<spqr_compat::edge> self_loops_output;
+            // A node can be in millions of skeletons. Scan its loops only the first time
+            std::vector<std::uint8_t> self_loop_adjacency_scanned(
+                C.G.numberOfNodes(), 0u);
 
             constexpr size_t kBlockProgressStep = 256;
             constexpr size_t kLogEachBlockIfLeq = 50;
@@ -26130,6 +26157,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                         // The BC tree contains no self-loops, hence we need to output self-loops manually.
                         for (spqr_compat::node vCc : tmpNodes) {
                             spqr_compat::node vOrig = ccToOrig[vCc];
+                            if (self_loop_adjacency_scanned[vOrig.idx]) continue;
+                            self_loop_adjacency_scanned[vOrig.idx] = 1u;
                             
                             C.G.forEachAdj(vOrig, [&](node /*neighbor*/, edge e) {
                                 spqr_compat::node src = C.G.source(e);
@@ -26372,6 +26401,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                         const std::string directPreindexedEmptyName;
                         spqr_compat::NodeArray<std::uint32_t> spqrNodeDirectIndex(
                             spqrTree, spqr_index::invalid_id);
+                        // Find each child's virtual edge in its parent once, instead of scanning the big parent skeleton for every child
+                        spqr_compat::NodeArray<spqr_compat::edge> parentVirtualByChild(
+                            spqrTree, nullptr);
 
                         spqr_compat::NodeArray<uint32_t> markBlk(blockGraph, 0);
                         uint32_t stampBlk = 1;
@@ -26422,6 +26454,16 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
 
                             const spqr_compat::Skeleton skel =
                                 spqr.skeleton(treeNode);
+                            skel.forEachEdge([&](spqr_compat::edge e,
+                                                 spqr_compat::node,
+                                                 spqr_compat::node) {
+                                if (!skel.isVirtual(e)) return;
+                                const auto child = skel.twinTreeNode(e);
+                                if (child && spqr.parent(child) == treeNode &&
+                                    !parentVirtualByChild[child]) {
+                                    parentVirtualByChild[child] = e;
+                                }
+                            });
 
                             for (std::uint32_t h = 0;
                                  h < skel.numberOfNodes();
@@ -26457,7 +26499,10 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
 
                             std::string vName = makeStoredOnlyId("V", virtEdgeCtr);
 
-                            spqr_compat::edge eSrc = spqr.skeletonEdgeSrc(te);
+                            spqr_compat::edge eSrc =
+                                spqr.parent(tgt) == src
+                                    ? parentVirtualByChild[tgt]
+                                    : spqr.skeletonEdgeSrc(te);
 
                             if (eSrc)
                             {
@@ -26556,6 +26601,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                                 spqr_compat::node vB = skel.original(spqr_compat::node(h));
                                 spqr_compat::node vCc = blockToCC[vB];
                                 spqr_compat::node vOrig = ccToOrig[vCc];
+                                if (self_loop_adjacency_scanned[vOrig.idx]) continue;
+                                self_loop_adjacency_scanned[vOrig.idx] = 1u;
 
                                 C.G.forEachAdj(vOrig, [&](node /*neighbor*/, edge e) {
                                     spqr_compat::node src = C.G.source(e);
@@ -34196,6 +34243,12 @@ int main(int argc, char **argv)
     }
 #endif
 
+    auto stats_compression = bubblefinder::stats::CompressionRequest::parse(argc, argv);
+    if (stats_compression) {
+        if (stats_compression->argv().empty()) return 0;
+        argc = static_cast<int>(stats_compression->argv().size() - 1);
+        argv = stats_compression->argv().data();
+    }
     auto stats_build = bubblefinder::stats::ProductionBuildRequest::parse(argc, argv);
     if (stats_build) {
         argc = static_cast<int>(stats_build->argv().size() - 1);
@@ -34363,6 +34416,10 @@ int main(int argc, char **argv)
             stats_query->finish();
             stats_query.reset();
         }
+        if (stats_compression) {
+            stats_compression->finish();
+            stats_compression.reset();
+        }
         remove_materialized_spqr_input.finish();
         fastSuccessfulExit(0);
     };
@@ -34383,7 +34440,7 @@ int main(int argc, char **argv)
         successful_exit();
     }
 
-    if (bfcore::native_metrics::requested()) {
+    if (stats_compression) {
         auto& options = ctx();
         if (options.bubbleType != Context::BubbleType::SNARL ||
             options.strictBubbleMode != Context::StrictBubbleMode::None ||
@@ -34391,13 +34448,13 @@ int main(int argc, char **argv)
             options.includeTrivial || options.compactOutputChains ||
             options.fastSnarlPairsEnabled || options.forcePartitionedSpqri) {
             throw std::runtime_error(
-                "compression-statistics instrumentation requires plain non-trivial snarls, "
+                "stats compression requires plain non-trivial snarls, "
                 "SP-compress off/on and direct GFA/GBZ graph loading");
         }
         const char* actual_mode =
             options.spCompressMode == Context::SpCompressMode::Off ? "off" :
             options.spCompressMode == Context::SpCompressMode::On ? "on" : "unsupported";
-        bfcore::native_metrics::prepare_run(actual_mode);
+        stats_compression->prepare(actual_mode);
     }
 
     // The compression statistics command picks its reader later,

@@ -21,6 +21,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -647,7 +648,7 @@ namespace bfcore::spqr
 
     BlockCertificate canonicalize_block(const Block &block, std::uint32_t threads)
     {
-        const auto prepared = prepare(block, threads);
+        auto prepared = prepare(block, threads);
         BlockCertificate item;
         item.block_id = block.block_id;
         item.original_vertex_count = prepared.original_vertices.size();
@@ -669,6 +670,12 @@ namespace bfcore::spqr
         }
         item.tree_edge_count = block.tree_nodes.size() - 1U;
         item.semantic_sha256 = canonical_block_sha256(prepared);
+        // Hash each label once in place, because rehashing per edge is quadratic on big P/R nodes
+        for (std::size_t node = 0; node < prepared.adjacency.size(); ++node)
+        {
+            if (!prepared.adjacency[node].empty())
+                prepared.local_labels[node] = sha256_hex(prepared.local_labels[node]);
+        }
         std::set<Pole> separation_pairs;
         for (std::size_t node = 0; node < prepared.adjacency.size(); ++node)
         {
@@ -676,8 +683,8 @@ namespace bfcore::spqr
             {
                 if (node >= arc.neighbor)
                     continue;
-                auto first_hash = sha256_hex(prepared.local_labels[node]);
-                auto second_hash = sha256_hex(prepared.local_labels[arc.neighbor]);
+                auto first_hash = prepared.local_labels[node];
+                auto second_hash = prepared.local_labels[arc.neighbor];
                 if (second_hash < first_hash)
                     std::swap(first_hash, second_hash);
                 item.virtual_incidences.push_back({arc.poles.first, arc.poles.second,
@@ -705,18 +712,11 @@ namespace bfcore::spqr
         return canonicalize_block(block, 1u);
     }
 
-    Certificate canonicalize_block_certificates(std::vector<BlockCertificate> blocks)
+    Certificate canonicalize_block_certificates(std::vector<BlockCertificate> blocks,
+                                                bool boundedMemory)
     {
-        std::set<std::string> block_ids;
-        std::vector<std::string> global_records;
-        global_records.reserve(blocks.size());
-        for (const auto &item : blocks)
+        const auto encode_record = [](const BlockCertificate &item, std::string &global)
         {
-            if (!block_ids.insert(item.block_id).second)
-            {
-                throw std::invalid_argument("duplicate SPQR block id");
-            }
-            std::string global;
             append_framed(global, item.block_id);
             append_framed(global, item.semantic_sha256);
             append_framed(global, std::to_string(item.original_vertex_count));
@@ -725,6 +725,47 @@ namespace bfcore::spqr
             append_framed(global, std::to_string(item.p_count));
             append_framed(global, std::to_string(item.r_count));
             append_framed(global, std::to_string(item.tree_edge_count));
+        };
+        if (boundedMemory)
+        {
+            std::sort(blocks.begin(), blocks.end(),
+                      [](const auto &a, const auto &b) { return a.block_id < b.block_id; });
+            if (std::adjacent_find(blocks.begin(), blocks.end(), [](const auto &a, const auto &b)
+                                   { return a.block_id == b.block_id; }) != blocks.end())
+                throw std::invalid_argument("duplicate SPQR block id");
+            std::vector<std::size_t> order(blocks.size());
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            // Records start with [8 byte length][id], so sort by (length, id)
+            std::sort(order.begin(), order.end(),
+                      [&](auto a, auto b)
+                      {
+                          const auto &first = blocks[a].block_id;
+                          const auto &second = blocks[b].block_id;
+                          return first.size() != second.size() ? first.size() < second.size()
+                                                               : first < second;
+                      });
+            Sha256 digest;
+            std::string record;
+            for (const auto index : order)
+            {
+                record.clear();
+                encode_record(blocks[index], record);
+                digest.update_framed(record);
+            }
+            Certificate certificate;
+            certificate.blocks = std::move(blocks);
+            certificate.semantic_sha256 = digest.finish_hex();
+            return certificate;
+        }
+        std::set<std::string> block_ids;
+        std::vector<std::string> global_records;
+        global_records.reserve(blocks.size());
+        for (const auto &item : blocks)
+        {
+            if (!block_ids.insert(item.block_id).second)
+                throw std::invalid_argument("duplicate SPQR block id");
+            std::string global;
+            encode_record(item, global);
             global_records.push_back(std::move(global));
         }
         std::sort(blocks.begin(), blocks.end(), [](const auto &first, const auto &second)
@@ -752,11 +793,24 @@ namespace bfcore::spqr
         return canonicalize_block_certificates(std::move(prepared));
     }
 
-    void write_certificate_json_value(std::ostream &stream, const Certificate &certificate)
+    void write_certificate_json_value(std::ostream &stream, const Certificate &certificate,
+                                      bool fastStrings)
     {
-        stream << "{\"schema\":" << json_string(kSchema)
-               << ",\"semantic_sha256\":" << json_string(certificate.semantic_sha256)
-               << ",\"blocks\":[";
+        // Ids and hashes are quoted as is. Strings that need escaping use json_string
+        const auto quote = [fastStrings](std::string_view value)
+        {
+            if (!fastStrings || std::any_of(value.begin(), value.end(), [](unsigned char c)
+                                            { return c < 0x20U || c == '"' || c == '\\'; }))
+                return json_string(value);
+            std::string result;
+            result.reserve(value.size() + 2);
+            result.push_back('"');
+            result.append(value);
+            result.push_back('"');
+            return result;
+        };
+        stream << "{\"schema\":" << quote(kSchema)
+               << ",\"semantic_sha256\":" << quote(certificate.semantic_sha256) << ",\"blocks\":[";
         for (std::size_t index = 0; index < certificate.blocks.size(); ++index)
         {
             if (index != 0)
@@ -764,13 +818,13 @@ namespace bfcore::spqr
                 stream << ',';
             }
             const auto &block = certificate.blocks[index];
-            stream << "{\"block_id\":" << json_string(block.block_id)
+            stream << "{\"block_id\":" << quote(block.block_id)
                    << ",\"original_vertex_count\":" << block.original_vertex_count
                    << ",\"original_edge_count\":" << block.original_edge_count
                    << ",\"s_count\":" << block.s_count << ",\"p_count\":" << block.p_count
                    << ",\"r_count\":" << block.r_count
                    << ",\"tree_edge_count\":" << block.tree_edge_count
-                   << ",\"semantic_sha256\":" << json_string(block.semantic_sha256)
+                   << ",\"semantic_sha256\":" << quote(block.semantic_sha256)
                    << ",\"virtual_incidences\":[";
             for (std::size_t incidence = 0; incidence < block.virtual_incidences.size();
                  ++incidence)
@@ -780,10 +834,9 @@ namespace bfcore::spqr
                     stream << ',';
                 }
                 const auto &item = block.virtual_incidences[incidence];
-                stream << "{\"separator\":[" << json_string(item.first) << ','
-                       << json_string(item.second) << "],\"incident_node_sha256\":["
-                       << json_string(item.first_node_sha256) << ','
-                       << json_string(item.second_node_sha256) << "]}";
+                stream << "{\"separator\":[" << quote(item.first) << ',' << quote(item.second)
+                       << "],\"incident_node_sha256\":[" << quote(item.first_node_sha256) << ','
+                       << quote(item.second_node_sha256) << "]}";
             }
             stream << "],\"separation_pairs\":[";
             for (std::size_t separator = 0; separator < block.separation_pairs.size(); ++separator)
@@ -792,8 +845,8 @@ namespace bfcore::spqr
                 {
                     stream << ',';
                 }
-                stream << '[' << json_string(block.separation_pairs[separator].first) << ','
-                       << json_string(block.separation_pairs[separator].second) << ']';
+                stream << '[' << quote(block.separation_pairs[separator].first) << ','
+                       << quote(block.separation_pairs[separator].second) << ']';
             }
             stream << "]}";
         }
