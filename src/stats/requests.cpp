@@ -212,6 +212,112 @@ namespace bubblefinder::stats
         }
     }
 
+    std::unique_ptr<CompressionRequest> CompressionRequest::parse(int argc, char **argv)
+    {
+        if (argc < 3 || std::string(argv[1]) != "stats" || std::string(argv[2]) != "compression")
+            return nullptr;
+        auto request = std::unique_ptr<CompressionRequest>(new CompressionRequest);
+        if (help(argc, argv))
+        {
+            std::cout
+                << "Usage: BubbleFinder stats compression -g INPUT -o REPORT.json "
+                   "[--sp-compress on|off] [-j N] [--edge-counts COUNTS.tsv] "
+                   "[--snarls-output SNARLS.tsv] [--input-sha256 SHA] [--binary-sha256 SHA]\n"
+                   "Collects source unitigs and SP-reduction statistics; not an uninstrumented benchmark.\n"
+                   "Reduced-edge counts sum original edge leaves, including parallel branches, without graph expansion.\n"
+                   "Omitted fingerprints are computed in this stats command only.\n";
+            return request;
+        }
+        std::string output;
+        std::uint32_t nthreads = 1;
+        std::set<std::string> seen;
+        for (int i = 3; i < argc; ++i)
+        {
+            const auto key = option(argv[i]);
+            if (!seen.insert(key).second)
+                throw std::runtime_error("stats compression: duplicate option " + key);
+            const auto v = value(i, argc, argv);
+            if (key == "-g")
+                request->input_ = v;
+            else if (key == "-o")
+                request->report_ = v;
+            else if (key == "-j")
+                nthreads = threads(v);
+            else if (key == "--sp-compress")
+                request->mode_ = v;
+            else if (key == "--snarls-output")
+                output = v;
+            else if (key == "--edge-counts")
+                request->edge_counts_ = v;
+            else if (key == "--input-sha256")
+                request->input_sha_ = v;
+            else if (key == "--binary-sha256")
+                request->binary_sha_ = v;
+            else
+                throw std::runtime_error("stats compression: unknown option " + key);
+        }
+        if (request->mode_ != "on" && request->mode_ != "off")
+            throw std::runtime_error("stats compression: --sp-compress must be on or off");
+        std::vector<std::string> outputs{request->report_};
+        if (!output.empty())
+            outputs.push_back(output);
+        if (!request->edge_counts_.empty())
+            outputs.push_back(request->edge_counts_);
+        reserve({request->input_}, outputs, request->locks_);
+        if (output.empty())
+        {
+            request->temporary_output_ = temporary(request->report_);
+            output = request->temporary_output_;
+        }
+        if (request->input_sha_.empty())
+            request->input_sha_ = bfcore::sha256_file_hex(request->input_);
+        if (request->binary_sha_.empty())
+            request->binary_sha_ = bfcore::sha256_file_hex("/proc/self/exe");
+        request->arguments_ = {argv[0],
+                               "snarls",
+                               "-g",
+                               request->input_,
+                               "-o",
+                               output,
+                               "-j",
+                               std::to_string(nthreads),
+                               "--sp-compress",
+                               request->mode_};
+        for (auto &arg : request->arguments_)
+            request->argv_.push_back(arg.data());
+        request->argv_.push_back(nullptr);
+        return request;
+    }
+
+    void CompressionRequest::prepare(std::string_view actual_mode)
+    {
+        if (actual_mode != mode_)
+            throw std::runtime_error("stats compression: mode mismatch");
+        bfcore::native_metrics::prepare_run(
+            {mode_, report_, input_sha_, binary_sha_, edge_counts_, true});
+    }
+
+    void CompressionRequest::finish()
+    {
+        if (!fs::is_regular_file(report_))
+            throw std::runtime_error("stats compression: report was not published");
+        if (!temporary_output_.empty())
+        {
+            if (::unlink(temporary_output_.c_str()) != 0)
+                throw std::runtime_error(
+                    "stats compression: cannot remove private temporary output");
+            temporary_output_.clear();
+        }
+        cleanup(locks_);
+    }
+
+    CompressionRequest::~CompressionRequest()
+    {
+        if (!temporary_output_.empty())
+            ::unlink(temporary_output_.c_str());
+        cleanup(locks_);
+    }
+
     int maybe_run_backend_preparation_cli(int argc, char **argv)
     {
         if (argc < 3 || std::string(argv[1]) != "stats" || std::string(argv[2]) != "spqr")
@@ -413,8 +519,10 @@ namespace bubblefinder::stats
             std::cout
                 << "Usage: BubbleFinder stats query --analysis all|isobubble|allobubble|snarls|superbubbles|ultrabubbles\n"
                    "       -g INPUT -o OUTPUT.tsv --report REPORT.json [-j N] [-T] [--sp-compress on|off|macro-direct]\n"
-                   "       [--directed] [--spqr-weak-superbubbles]\n"
-                   "       [--expand-pairs] (all/isobubbles/allobubbles only)\n"
+                   "       [--directed] [--spqr]\n"
+                   "       [--expand-pairs] [--count-unique-pairs] (all/isobubbles/allobubbles only)\n"
+                   "       [--factors-out FILE] (lossless transient factors for the external counter)\n"
+                   "Exact counting preserves compact TSV output; its additional traversal is timed explicitly.\n"
                    "Explicit export uses the same predicates without a pair count limit.\n"
                    "Runs the normal command in this process, including preparation and real TSV output.\n"
                    "Writes no bubbles to the input index. Outputs must not exist. No retained-session claim.\n";
@@ -440,9 +548,13 @@ namespace bubblefinder::stats
                 q->threads_ = threads(value(i, argc, argv));
             else if (key == "--expand-pairs")
                 q->expanded_pairs_ = true;
+            else if (key == "--count-unique-pairs")
+                q->count_unique_pairs_ = true;
+            else if (key == "--factors-out")
+                q->factors_output_ = value(i, argc, argv);
             else if (key == "--include-trivial")
                 extra.push_back("-T");
-            else if (key == "--directed" || key == "--spqr-weak-superbubbles")
+            else if (key == "--directed" || key == "--spqr")
                 extra.push_back(key);
             else if (key == "--sp-compress")
             {
@@ -459,30 +571,30 @@ namespace bubblefinder::stats
                                              "snarls", "superbubbles", "ultrabubbles"};
         if (!analyses.count(q->analysis_))
             throw std::runtime_error("stats query: unknown or missing analysis");
-        if (q->expanded_pairs_ && q->analysis_ != "all" && q->analysis_ != "isobubbles" &&
-            q->analysis_ != "allobubbles")
+        if ((q->expanded_pairs_ || q->count_unique_pairs_ || !q->factors_output_.empty()) &&
+            q->analysis_ != "all" && q->analysis_ != "isobubbles" && q->analysis_ != "allobubbles")
             throw std::runtime_error(
                 "stats query: explicit pairs require all/isobubbles/allobubbles");
         if (seen.count("--directed") && q->analysis_ != "superbubbles")
             throw std::runtime_error("stats query: --directed requires superbubbles");
-        if (seen.count("--spqr-weak-superbubbles") && q->analysis_ != "ultrabubbles")
-            throw std::runtime_error("stats query: --spqr-weak-superbubbles requires ultrabubbles");
-        reserve({q->input_}, {q->output_, q->report_}, q->locks_);
+        if (seen.count("--spqr") && q->analysis_ != "ultrabubbles")
+            throw std::runtime_error("stats query: --spqr requires ultrabubbles");
+        std::vector<std::string> outputs{q->output_, q->report_};
+        if (seen.count("--factors-out"))
+            outputs.push_back(q->factors_output_);
+        reserve({q->input_}, outputs, q->locks_);
         q->input_ = fs::absolute(q->input_).lexically_normal().string();
         q->output_ = fs::absolute(q->output_).lexically_normal().string();
         q->report_ = fs::absolute(q->report_).lexically_normal().string();
         q->result_tmp_ = temporary(q->output_);
         q->report_tmp_ = temporary(q->report_);
-        q->arguments_ = {argv[0],
-                         q->analysis_,
-                         "-g",
-                         q->input_,
-                         "-o",
-                         q->result_tmp_,
-                         "-j",
-                         std::to_string(q->threads_),
-                         "--report-json",
-                         q->report_tmp_};
+        if (!q->factors_output_.empty())
+        {
+            q->factors_output_ = fs::absolute(q->factors_output_).lexically_normal().string();
+            q->factors_tmp_ = temporary(q->factors_output_);
+        }
+        q->arguments_ = {argv[0], q->analysis_,   "-g", q->input_,
+                         "-o",    q->result_tmp_, "-j", std::to_string(q->threads_)};
         q->arguments_.insert(q->arguments_.end(), extra.begin(), extra.end());
         for (auto &s : q->arguments_)
             q->argv_.push_back(s.data());
@@ -503,6 +615,12 @@ namespace bubblefinder::stats
                 }) != 0)
             throw std::runtime_error("stats query: cannot register output cleanup");
         active_query = q.get();
+        query_count_unique_pairs = q->count_unique_pairs_;
+        query_unique_pairs_completed = false;
+        query_unique_pairs = query_unique_count_ns = 0;
+        query_factors_output = q->factors_tmp_;
+        query_factors_completed = false;
+        query_factors_export_ns = 0;
         query_expanded_pairs = q->expanded_pairs_;
         query_expanded_pair_output_completed = false;
         if (q->analysis_ == "snarls")
@@ -521,6 +639,11 @@ namespace bubblefinder::stats
         if (active_query == this)
         {
             query_endpoint_hooks = {};
+            query_count_unique_pairs = query_unique_pairs_completed = false;
+            query_unique_pairs = query_unique_count_ns = 0;
+            query_factors_output.clear();
+            query_factors_completed = false;
+            query_factors_export_ns = 0;
             query_expanded_pairs = false;
             query_expanded_pair_output_completed = false;
             active_query = nullptr;
@@ -529,6 +652,8 @@ namespace bubblefinder::stats
             ::unlink(result_tmp_.c_str());
         if (!report_tmp_.empty())
             ::unlink(report_tmp_.c_str());
+        if (!factors_tmp_.empty())
+            ::unlink(factors_tmp_.c_str());
         cleanup(locks_);
     }
 
@@ -578,13 +703,12 @@ namespace bubblefinder::stats
         if (expanded_pairs_ && !query_expanded_pair_output_completed)
             throw std::runtime_error(
                 "stats query: selected route does not support exact expanded pair export");
+        if (count_unique_pairs_ && !query_unique_pairs_completed)
+            throw std::runtime_error(
+                "stats query: selected route did not produce its exact unique-pair count");
+        if (!factors_output_.empty() && !query_factors_completed)
+            throw std::runtime_error("stats query: selected route did not export its factors");
         const auto stop = Clock::now();
-        std::ifstream phases(report_tmp_, std::ios::binary);
-        std::ostringstream content;
-        content << phases.rdbuf();
-        if (!phases)
-            throw std::runtime_error("stats query: cannot read private phase report");
-        const bool has_phases = !content.str().empty();
         const auto bytes = fs::file_size(result_tmp_);
         std::ostringstream json;
         json << std::setprecision(17)
@@ -596,6 +720,20 @@ namespace bubblefinder::stats
              << ",\"metrics\":{\"query_time_s\":"
              << std::chrono::duration<double>(stop - start_).count()
              << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes;
+        if (count_unique_pairs_)
+        {
+            json
+                << ",\"output_unique_boundary_pairs\":" << query_unique_pairs
+                << ",\"unique_pair_count_time_s\":" << (query_unique_count_ns / 1e9)
+                << ",\"unique_pair_count_basis\":\"native-final-oriented-keys-after-selection-and-trivial-filter\""
+                   ",\"unique_pair_count_included_in_query_time\":true";
+        }
+        if (!factors_output_.empty())
+        {
+            json << ",\"factor_export_time_s\":" << (query_factors_export_ns / 1e9)
+                 << ",\"factor_export_bytes\":" << fs::file_size(factors_tmp_)
+                 << ",\"factor_export_included_in_query_time\":true";
+        }
         if (endpoint_output_finished_)
         {
             const auto seconds = [](auto begin, auto end)
@@ -611,9 +749,12 @@ namespace bubblefinder::stats
                  << seconds(output_begin_, output_end_)
                  << ",\"post_output_before_report_s\":" << seconds(output_end_, stop);
         }
-        json
-            << "},\"endpoint_phases\":{\"schema\":\"bubblefinder-endpoint-phases/1\",\"available\":"
-            << (endpoint_output_finished_ ? "true" : "false");
+        json << '}';
+        if (!factors_output_.empty())
+            json << ",\"factor_export\":{\"path\":" << quote(factors_output_)
+                 << ",\"format\":\"BFUCF001\",\"unfiltered\":true}";
+        json << ",\"endpoint_phases\":{\"schema\":\"bubblefinder-endpoint-phases/1\",\"available\":"
+             << (endpoint_output_finished_ ? "true" : "false");
         if (endpoint_output_finished_)
         {
             json
@@ -637,8 +778,7 @@ namespace bubblefinder::stats
         json
             << "},\"contract\":{\"normal_application_dispatch\":true,\"preparation_included\":true,\"tsv_write_included\":true,"
                "\"publication_in_query_timer\":false,\"bubble_answers_persisted_in_index\":false,\"retained_session\":false},\"phase_metrics_available\":"
-            << (has_phases ? "true" : "false")
-            << ",\"phases\":" << (has_phases ? content.str() : "null")
+            << "false,\"phases\":null"
             << ",\"compression\":" << bfcore::native_metrics::query_blocks_json() << "}\n";
         // Don't overwrite a file another writer put there meanwhile
         std::ofstream report(report_tmp_, std::ios::binary | std::ios::trunc);
@@ -647,6 +787,8 @@ namespace bubblefinder::stats
         if (!report)
             throw std::runtime_error("stats query: cannot finish report");
         missing(report_);
+        if (!factors_output_.empty())
+            publish(factors_tmp_, factors_output_);
         publish(result_tmp_, output_);
         publish(report_tmp_, report_);
         cleanup(locks_);

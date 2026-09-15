@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -1043,6 +1044,415 @@ namespace bubblefinder::stats::provenance
         {
             output.push_back(complement_upper(upper_ascii(*iterator)));
         }
+        return output;
+    }
+
+    // Finds the haplotype walks that go through a pair of nodes and gives each walk an id.
+    namespace
+    {
+
+        void validate_identifier(const std::string &value, const char *label)
+        {
+            if (value.empty() || value.find_first_of("\t\r\n;") != std::string::npos)
+            {
+                throw std::invalid_argument(
+                    std::string(label) +
+                    " must be non-empty and contain no tab, newline, or semicolon");
+            }
+        }
+
+        std::string traversal_id(std::string_view canonical_pair_id, std::string_view haplotype_id,
+                                 std::uint64_t path_index)
+        {
+            bfcore::Sha256 digest;
+            // Fixed prefix for the hash. Changing it changes every traversal id
+            digest.update("BF_HAPLOTYPE_TRAVERSAL_V1\0");
+            digest.update(canonical_pair_id);
+            digest.update("\0");
+            digest.update(haplotype_id);
+            digest.update("\0");
+            digest.update(std::to_string(path_index));
+            return "bftrav:" + digest.finish_hex();
+        }
+
+        Endpoint flip(Endpoint endpoint)
+        {
+            endpoint.reverse = !endpoint.reverse;
+            return endpoint;
+        }
+
+        struct Hit
+        {
+            std::uint64_t step = 0;
+            Endpoint endpoint;
+        };
+
+        bool valid_canonical(const Pair &pair, const Hit &first, const Hit &second)
+        {
+            return first.endpoint == pair.first && second.endpoint == flip(pair.second);
+        }
+
+        bool valid_reverse(const Pair &pair, const Hit &first, const Hit &second)
+        {
+            return first.endpoint == pair.second && second.endpoint == flip(pair.first);
+        }
+
+        std::string oriented_step_sequence(const GfaSequenceIndex &sequences,
+                                           const std::string &node, bool reverse)
+        {
+            std::string value = sequences.read_sequence(node);
+            if (reverse)
+                return reverse_complement_upper(value);
+            return value;
+        }
+
+        // LRU cache of oriented sequences for one enumeration, capped by bytes and entries
+        // Segments that are too big are never cached
+        class OrientedSequenceCache
+        {
+          public:
+            explicit OrientedSequenceCache(std::size_t byte_limit = 16U * 1024U * 1024U,
+                                           std::size_t entry_limit = 8192U,
+                                           std::size_t segment_limit = 1024U * 1024U)
+                : byte_limit_(byte_limit), entry_limit_(entry_limit), segment_limit_(segment_limit)
+            {
+            }
+
+            void append(const GfaSequenceIndex &sequences, std::uint64_t node_id,
+                        const std::string &node, bool reverse, std::string &allele)
+            {
+                const Key key{node_id, reverse};
+                const auto found = entries_.find(key);
+                if (found != entries_.end())
+                {
+                    // No check per cache hit. The whole bubble pair is checked against the source file
+                    // before the visitor sees it
+                    allele.append(found->second.sequence);
+                    recency_.splice(recency_.end(), recency_, found->second.recency);
+                    return;
+                }
+                std::string value = oriented_step_sequence(sequences, node, reverse);
+                const std::size_t charge = value.capacity();
+                if (entry_limit_ == 0 || charge >= byte_limit_ || value.size() > segment_limit_)
+                {
+                    allele.append(value);
+                    return;
+                }
+                // count the trailing NUL too, so short strings are overcounted rather than undercounted
+                const std::size_t bytes = charge + 1U;
+                while (!entries_.empty() &&
+                       (entries_.size() >= entry_limit_ || cached_bytes_ > byte_limit_ - bytes))
+                {
+                    const auto oldest = entries_.find(recency_.front());
+                    cached_bytes_ -= oldest->second.sequence.capacity() + 1U;
+                    entries_.erase(oldest);
+                    recency_.pop_front();
+                }
+                recency_.push_back(key);
+                auto inserted =
+                    entries_.emplace(key, Entry{std::move(value), std::prev(recency_.end())});
+                cached_bytes_ += inserted.first->second.sequence.capacity() + 1U;
+                allele.append(inserted.first->second.sequence);
+            }
+
+            std::size_t cached_bytes() const noexcept { return cached_bytes_; }
+            std::size_t size() const noexcept { return entries_.size(); }
+
+          private:
+            struct Key
+            {
+                std::uint64_t node;
+                bool reverse;
+                bool operator==(const Key &other) const noexcept
+                {
+                    return node == other.node && reverse == other.reverse;
+                }
+            };
+            struct KeyHash
+            {
+                std::size_t operator()(const Key &key) const noexcept
+                {
+                    return std::hash<std::uint64_t>{}(key.node) ^
+                           (key.reverse ? std::size_t{0x9e3779b9U} : 0U);
+                }
+            };
+            struct Entry
+            {
+                std::string sequence;
+                std::list<Key>::iterator recency;
+            };
+            std::size_t byte_limit_;
+            std::size_t entry_limit_;
+            std::size_t segment_limit_;
+            std::size_t cached_bytes_ = 0;
+            std::list<Key> recency_;
+            std::unordered_map<Key, Entry, KeyHash> entries_;
+        };
+
+    }
+
+    const char *traversal_status_name(TraversalStatus status) noexcept
+    {
+        switch (status)
+        {
+        case TraversalStatus::Complete:
+            return "complete";
+        case TraversalStatus::Incomplete:
+            return "incomplete";
+        case TraversalStatus::AmbiguousBoundaries:
+            return "ambiguous_boundaries";
+        case TraversalStatus::MissingSequence:
+            return "missing_sequence";
+        }
+        return "incomplete";
+    }
+
+    void visit_pair_traversals(const std::vector<Pair> &pairs, const HaplotypeCorpusView &corpus,
+                               const GfaSequenceIndex &sequences,
+                               const PairTraversalVisitor &visitor,
+                               const std::vector<TraversalBoundaryContext> &boundary_contexts)
+    {
+        if (!visitor || !corpus.step_at)
+            throw std::invalid_argument("traversal visitor and step accessor are required");
+        if (!boundary_contexts.empty() && boundary_contexts.size() != pairs.size())
+            throw std::invalid_argument("traversal boundary context cardinality mismatch");
+        if (corpus.paths.empty())
+        {
+            throw std::invalid_argument("haplotype traversal corpus contains no paths");
+        }
+        for (const auto &pair : pairs)
+        {
+            validate_canonical_pair(pair);
+        }
+
+        std::unordered_set<std::string> path_ids;
+        path_ids.reserve(corpus.paths.size() * 2U);
+        for (const auto &path : corpus.paths)
+        {
+            validate_identifier(path.haplotype_id, "haplotype_id");
+            if (!path_ids.insert(path.haplotype_id).second)
+            {
+                throw std::invalid_argument("duplicate haplotype_id: " + path.haplotype_id);
+            }
+            if (path.step_begin > path.step_end || path.step_end > corpus.step_count)
+            {
+                throw std::invalid_argument("haplotype path has an invalid step range");
+            }
+        }
+        for (std::uint64_t position = 0; position < corpus.step_count; ++position)
+        {
+            const auto step = corpus.step_at(position);
+            if (step.node >= corpus.node_names.size())
+            {
+                throw std::invalid_argument("haplotype step references an unknown node");
+            }
+        }
+
+        std::unordered_map<std::string, std::uint64_t> boundary_ids;
+        for (const auto &pair : pairs)
+        {
+            boundary_ids.emplace(pair.first.node, std::numeric_limits<std::uint64_t>::max());
+            boundary_ids.emplace(pair.second.node, std::numeric_limits<std::uint64_t>::max());
+        }
+        for (std::uint64_t node = 0; node < corpus.node_names.size(); ++node)
+        {
+            const auto found = boundary_ids.find(corpus.node_names[node]);
+            if (found == boundary_ids.end())
+            {
+                continue;
+            }
+            if (found->second != std::numeric_limits<std::uint64_t>::max())
+            {
+                throw std::invalid_argument("haplotype corpus has duplicate boundary node name: " +
+                                            found->first);
+            }
+            found->second = node;
+        }
+        for (const auto &item : boundary_ids)
+        {
+            if (item.second == std::numeric_limits<std::uint64_t>::max())
+            {
+                throw std::invalid_argument("haplotype corpus is missing boundary node: " +
+                                            item.first);
+            }
+        }
+
+        // For each path, how often it touches a bubble end, and its first two positions there.
+        // Three or more hits is ambiguous
+        struct BoundaryPath
+        {
+            std::size_t path;
+            std::uint64_t first;
+            std::uint64_t second;
+            std::uint64_t count;
+        };
+        std::unordered_map<std::uint64_t, std::vector<BoundaryPath>> paths_by_boundary;
+        paths_by_boundary.reserve(boundary_ids.size());
+        for (const auto &item : boundary_ids)
+            paths_by_boundary.emplace(item.second, std::vector<BoundaryPath>{});
+        for (std::size_t path_index = 0; path_index < corpus.paths.size(); ++path_index)
+        {
+            const auto &path = corpus.paths[path_index];
+            for (std::uint64_t position = path.step_begin; position < path.step_end; ++position)
+            {
+                const auto found = paths_by_boundary.find(corpus.step_at(position).node);
+                if (found == paths_by_boundary.end())
+                    continue;
+                auto &entries = found->second;
+                if (entries.empty() || entries.back().path != path_index)
+                    entries.push_back({path_index, position, position, 1});
+                else
+                {
+                    auto &entry = entries.back();
+                    if (entry.count == 1)
+                        entry.second = position;
+                    ++entry.count;
+                }
+            }
+        }
+
+        OrientedSequenceCache sequence_cache;
+        sequences.validate_source();
+        for (std::size_t pair_index = 0; pair_index < pairs.size(); ++pair_index)
+        {
+            const auto &pair = pairs[pair_index];
+            const auto boundary_context = boundary_contexts.empty() ? TraversalBoundaryContext{}
+                                                                    : boundary_contexts[pair_index];
+            PairTraversals result;
+            result.boundaries = pair;
+            const auto canonical_pair_id = pair_id(pair);
+
+            const std::uint64_t first_node = boundary_ids.at(pair.first.node);
+            const std::uint64_t second_node = boundary_ids.at(pair.second.node);
+            const auto &first_paths = paths_by_boundary.at(first_node);
+            const auto &second_paths = paths_by_boundary.at(second_node);
+            std::size_t left = 0, right = 0;
+            // lists are in path order, so merge without sorting. If s == t, count its steps once
+            const bool same_node = first_node == second_node;
+            while (left < first_paths.size() || (!same_node && right < second_paths.size()))
+            {
+                const auto missing = std::numeric_limits<std::size_t>::max();
+                const auto lp = left < first_paths.size() ? first_paths[left].path : missing;
+                const auto rp =
+                    !same_node && right < second_paths.size() ? second_paths[right].path : missing;
+                const auto path_index = std::min(lp, rp);
+                const BoundaryPath *a = lp == path_index ? &first_paths[left++] : nullptr;
+                const BoundaryPath *b = rp == path_index ? &second_paths[right++] : nullptr;
+                ++result.haplotype_path_count;
+                const auto &path = corpus.paths[path_index];
+                TraversalRecord record;
+                record.traversal_id =
+                    traversal_id(canonical_pair_id, path.haplotype_id, path_index);
+                record.haplotype_id = path.haplotype_id;
+                const auto hit_count = (a ? a->count : 0) + (b ? b->count : 0);
+                if (hit_count != 2)
+                {
+                    record.status = hit_count < 2 ? TraversalStatus::Incomplete
+                                                  : TraversalStatus::AmbiguousBoundaries;
+                    record.reason = hit_count < 2 ? "only_one_boundary_present"
+                                                  : "boundary_occurrence_count_not_two";
+                    result.traversals.push_back(std::move(record));
+                    continue;
+                }
+                std::uint64_t positions[2];
+                if (a && b)
+                {
+                    positions[0] = a->first;
+                    positions[1] = b->first;
+                }
+                else
+                {
+                    const auto *entry = a ? a : b;
+                    positions[0] = entry->first;
+                    positions[1] = entry->second;
+                }
+                if (positions[1] < positions[0])
+                    std::swap(positions[0], positions[1]);
+                const auto hit_at = [&](std::uint64_t position)
+                {
+                    const auto step = corpus.step_at(position);
+                    return Hit{position, {corpus.node_names[step.node], step.reverse}};
+                };
+                const Hit hits[] = {hit_at(positions[0]), hit_at(positions[1])};
+
+                bool canonical = valid_canonical(pair, hits[0], hits[1]);
+                bool reverse = valid_reverse(pair, hits[0], hits[1]);
+                using Kind = TraversalBoundaryContext::Kind;
+                if (boundary_context.kind == Kind::UnorientedNodes)
+                {
+                    canonical = hits[0].endpoint.node == pair.first.node &&
+                                hits[1].endpoint.node == pair.second.node;
+                    reverse = hits[0].endpoint.node == pair.second.node &&
+                              hits[1].endpoint.node == pair.first.node;
+                }
+                else if (boundary_context.kind == Kind::DirectedWalkStates)
+                {
+                    const auto &source =
+                        boundary_context.walk_source_is_first ? pair.first : pair.second;
+                    const auto &sink =
+                        boundary_context.walk_source_is_first ? pair.second : pair.first;
+                    const bool allowed =
+                        (hits[0].endpoint == source && hits[1].endpoint == sink) ||
+                        (hits[0].endpoint == flip(sink) && hits[1].endpoint == flip(source));
+                    canonical = allowed && hits[0].endpoint.node == pair.first.node;
+                    reverse = allowed && hits[0].endpoint.node == pair.second.node;
+                }
+                if (!canonical && !reverse)
+                {
+                    record.status = TraversalStatus::AmbiguousBoundaries;
+                    record.reason = "oriented_boundary_order_mismatch";
+                    result.traversals.push_back(std::move(record));
+                    continue;
+                }
+
+                bool missing_sequence = false;
+                std::string allele;
+                for (std::uint64_t position = hits[0].step + 1U; position < hits[1].step;
+                     ++position)
+                {
+                    const auto step = corpus.step_at(position);
+                    const std::string &node = corpus.node_names[step.node];
+                    if (!sequences.contains(node) || !sequences.sequence_present(node))
+                    {
+                        missing_sequence = true;
+                        break;
+                    }
+                    sequence_cache.append(sequences, step.node, node, step.reverse, allele);
+                }
+                if (missing_sequence)
+                {
+                    record.status = TraversalStatus::MissingSequence;
+                    record.reason = "gfa_segment_sequence_missing";
+                    result.traversals.push_back(std::move(record));
+                    continue;
+                }
+
+                record.status = TraversalStatus::Complete;
+                record.sequence = std::move(allele);
+                record.orientation = canonical ? "canonical" : "reverse_complement";
+                result.traversals.push_back(std::move(record));
+            }
+            // check the whole result, cache hits too, before handing it out
+            sequences.validate_source();
+            visitor(std::move(result));
+            // check again that the visitor did not change the source
+            sequences.validate_source();
+        }
+    }
+
+    std::vector<PairTraversals>
+    enumerate_pair_traversals(const std::vector<Pair> &pairs, const HaplotypeCorpus &corpus,
+                              const GfaSequenceIndex &sequences,
+                              const std::vector<TraversalBoundaryContext> &boundary_contexts)
+    {
+        const HaplotypeCorpusView view{corpus.node_names, corpus.paths, corpus.steps.size(),
+                                       [&](std::uint64_t position)
+                                       { return corpus.steps.at(position); }};
+        std::vector<PairTraversals> output;
+        output.reserve(pairs.size());
+        visit_pair_traversals(
+            pairs, view, sequences,
+            [&](PairTraversals &&pair) { output.push_back(std::move(pair)); }, boundary_contexts);
         return output;
     }
 
@@ -2902,7 +3312,7 @@ namespace bubblefinder::stats::provenance
                                       "': " + std::strerror(error));
         }
 
-        void validate_identifier(std::string_view value, std::string_view label)
+        void export_validate_identifier(std::string_view value, std::string_view label)
         {
             if (value.empty() || value.find_first_of("\t\r\n;") != std::string_view::npos)
             {
@@ -2927,9 +3337,9 @@ namespace bubblefinder::stats::provenance
 
         void validate_binding(const ExportBinding &binding, bool require_region_universe)
         {
-            validate_identifier(binding.dataset_id, "dataset_id");
-            validate_identifier(binding.physical_input_id, "physical_input_id");
-            validate_identifier(binding.candidate_universe, "candidate_universe");
+            export_validate_identifier(binding.dataset_id, "dataset_id");
+            export_validate_identifier(binding.physical_input_id, "physical_input_id");
+            export_validate_identifier(binding.candidate_universe, "candidate_universe");
             validate_sha256(binding.source_sha256, "source_sha256");
             validate_mapping_policy(
                 {binding.biological_release, binding.cohort_id, binding.required_haplotype_slots});
@@ -2946,7 +3356,7 @@ namespace bubblefinder::stats::provenance
             std::vector<std::string> result = input;
             for (const auto &value : result)
             {
-                validate_identifier(value, label);
+                export_validate_identifier(value, label);
             }
             std::sort(result.begin(), result.end());
             const auto duplicate = std::adjacent_find(result.begin(), result.end());
@@ -2969,7 +3379,8 @@ namespace bubblefinder::stats::provenance
             std::vector<CohortCarrierKey> result = input;
             for (const auto &value : result)
             {
-                validate_identifier(value.individual_id, std::string(label) + " individual_id");
+                export_validate_identifier(value.individual_id,
+                                           std::string(label) + " individual_id");
                 if (std::find(required_slots.begin(), required_slots.end(), value.haplotype_slot) ==
                     required_slots.end())
                 {
@@ -3469,7 +3880,7 @@ namespace bubblefinder::stats::provenance
             result.reserve(records.size());
             for (const auto &record : records)
             {
-                validate_identifier(record.site_id, "site_id");
+                export_validate_identifier(record.site_id, "site_id");
                 if (!identifiers.insert(record.site_id).second)
                 {
                     throw std::invalid_argument("duplicate site_id: " + record.site_id);
@@ -3559,7 +3970,7 @@ namespace bubblefinder::stats::provenance
             result.reserve(records.size());
             for (const auto &record : records)
             {
-                validate_identifier(record.snarl_id, "snarl_id");
+                export_validate_identifier(record.snarl_id, "snarl_id");
                 if (!identifiers.insert(record.snarl_id).second)
                 {
                     throw std::invalid_argument("duplicate snarl_id: " + record.snarl_id);
@@ -3792,8 +4203,8 @@ namespace bubblefinder::stats::provenance
             std::set<std::string> haplotypes;
             for (const auto &traversal : record.traversals)
             {
-                validate_identifier(traversal.traversal_id, "traversal_id");
-                validate_identifier(traversal.haplotype_id, "haplotype_id");
+                export_validate_identifier(traversal.traversal_id, "traversal_id");
+                export_validate_identifier(traversal.haplotype_id, "haplotype_id");
                 if (!traversal_ids.insert(traversal.traversal_id))
                 {
                     throw std::invalid_argument("duplicate traversal_id: " +
@@ -3820,7 +4231,7 @@ namespace bubblefinder::stats::provenance
                 }
                 else
                 {
-                    validate_identifier(traversal.reason, "incomplete traversal reason");
+                    export_validate_identifier(traversal.reason, "incomplete traversal reason");
                     if (!traversal.sequence.empty() || !traversal.orientation.empty())
                     {
                         throw std::invalid_argument(
@@ -4240,7 +4651,7 @@ namespace bubblefinder::stats::provenance
         for (const auto *name :
              {&names.sites, &names.native_regions, &names.haplotype_traversals, &names.receipt})
         {
-            validate_identifier(*name, "bundle member filename");
+            export_validate_identifier(*name, "bundle member filename");
             const std::filesystem::path path(*name);
             if (path.has_parent_path() || path.filename().string() != *name || *name == "." ||
                 *name == ".." || name->find('\\') != std::string::npos ||
@@ -4308,7 +4719,7 @@ namespace bubblefinder::stats::provenance
         for (const auto *name :
              {&names.sites, &names.native_regions, &names.haplotype_traversals, &names.receipt})
         {
-            validate_identifier(*name, "bundle member filename");
+            export_validate_identifier(*name, "bundle member filename");
             const std::filesystem::path path(*name);
             if (path.has_parent_path() || path.filename().string() != *name || *name == "." ||
                 *name == ".." || name->find('\\') != std::string::npos ||

@@ -1001,24 +1001,6 @@ void readArgs(int argc, char **argv)
         }
     }
 
-    if (!g_block_shard_context_path.empty())
-    {
-        if (C.bubbleType != Context::BubbleType::SNARL)
-        {
-            std::cerr << "Error: internal block shard context is only valid for snarls.\n";
-            std::exit(1);
-        }
-        loadBlockShardContext(g_block_shard_context_path);
-    }
-    if (C.haplobubbleCandidateSink &&
-        (C.bubbleType != Context::BubbleType::SNARL ||
-         C.allIncludeSuperbubbles ||
-         C.allIncludeUltrabubbles))
-    {
-        std::cerr << "Error: internal haplobubble candidate sink has an invalid command context.\n";
-        std::exit(1);
-    }
-
     std::string coreExt;
     C.compression = detectCompressionAndCoreExt(C.graphPath, coreExt);
     std::string outputCoreExt;
@@ -17413,7 +17395,7 @@ namespace solver
                             bfcore::native_metrics::record_compressed_block_metrics(
                                 metrics, stats.core_nodes, stats.core_edges_count,
                                 stats.macro_count, stats.series_reductions,
-                                stats.parallel_reductions);
+                                stats.parallel_reductions, &blk.macroTreeView);
                         }
                         if (!builtSpqr && !directMacroTreeReady &&
                             C.spCompressMode == Context::SpCompressMode::Off)
@@ -25139,16 +25121,16 @@ static void runPartitionedSpqrInput(int argc,
     const bool inputUsesThisIndex =
         !C.spqrIndexPath.empty() && sameInputFile(C.spqrIndexPath, index_path);
     const bool residualGraph = partitioned_snarls::hasResidualGraph(reader);
-    const bool directIndexedSnarlsEligible =
+    const bool structuralSnarlsEligible =
         !strict &&
         C.bubbleType == Context::BubbleType::SNARL &&
-        !C.includeTrivial &&
         !C.clsdTrees &&
         !manifestHasWideBlocks &&
         wide_sections.empty() &&
         !oriented_shards &&
         !residualGraph;
-    if (directIndexedSnarlsEligible && active_count == shard_count &&
+    const bool directIndexedSnarlsEligible = structuralSnarlsEligible && !C.includeTrivial;
+    if (structuralSnarlsEligible && active_count == shard_count &&
         !C.compactOutputChains && !C.haplobubbleCandidateSink && !bfcore::native_metrics::active() &&
         C.spCompressMode != Context::SpCompressMode::MacroDirect &&
         std::getenv("BF_LEGACY_STANDALONE_SNARLS") == nullptr) {
@@ -26518,13 +26500,12 @@ static void runWideGraphInMemory(
 static bool runWideGfaInput(int argc, char **argv)
 {
     auto& C = ctx();
-    if (std::getenv("BF_EXPERIMENTAL_SHARED_ULTRABUBBLES") != nullptr &&
-        C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
         C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
         !C.compactOutputChains && C.spqrIndexPath.empty() &&
         C.inputFormat == Context::InputFormat::Gfa &&
-        C.compression == Context::Compression::None &&
-        !spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz") &&
+        (C.compression == Context::Compression::None ||
+         C.compression == Context::Compression::Gzip) &&
         !bfcore::native_metrics::active()) {
         ::spqr_set_thread_count(C.threads);
         if (const auto count = haplobubble::compute_gfa_ultrabubbles_to_tsv(
@@ -26532,6 +26513,12 @@ static bool runWideGfaInput(int argc, char **argv)
             std::cout << "Bubbles found: " << *count << std::endl;
             return true;
         }
+        throw std::runtime_error("ultrabubbles --spqr requires u32-local SPQR components");
+    }
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && C.spqrWeakUltrabubbles) {
+        throw std::runtime_error(
+            "ultrabubbles --spqr requires bidirected GFA, GFA.gz, GBZ or a generic .spqri; "
+            "legacy orientation backends are not used by --spqr");
     }
     const bool shared_superbubbles =
         std::getenv("BF_LEGACY_STANDALONE_SUPERBUBBLES") == nullptr &&
@@ -26577,6 +26564,13 @@ static bool runWideGfaInput(int argc, char **argv)
               << max_component_workers << '\n';
     const bool persistent_index =
         C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY;
+    const bool disable_query_reduction =
+        C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        C.spCompressMode == Context::SpCompressMode::Off;
+    spqr_index::ScopedSpReductionPolicy reduction_policy(!disable_query_reduction);
+    if (disable_query_reduction) {
+        std::cerr << "[spqri] SP reduction disabled for raw and directed query trees\n";
+    }
     // saved indexes never store bubble results
     const bool build_top_view = !persistent_index &&
         C.strictBubbleMode != Context::StrictBubbleMode::None;
@@ -26589,7 +26583,8 @@ static bool runWideGfaInput(int argc, char **argv)
             spqr_index::build_partitioned_gbz_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
                 C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
-                nullptr, build_top_view, progress);
+                nullptr, false, progress);
+            // The GBZ fallback writes only the structure. The query below computes results
         } else if (persistent_index &&
                    bubblefinder::stats::ProductionBuildRequest::source_carriers_requested()) {
             spqr_index::build_partitioned_spqri_with_source_carriers(
@@ -26689,7 +26684,7 @@ static bool runWideGfaInput(int argc, char **argv)
                 const auto certificate =
                     haplobubble::stream_prepared_top_view_to_tsv(
                         top_views, graph, profiles, output_path,
-                        selection, C.includeTrivial);
+                        selection, C.includeTrivial, C.threads);
                 emitted = certificate.writer.sinks.empty()
                     ? 0u : certificate.writer.sinks.front().emitted_pairs;
             });

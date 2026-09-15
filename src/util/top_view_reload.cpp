@@ -24,6 +24,7 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -34,6 +35,7 @@
 #include "util/spqr_bubbles.hpp"
 #include "util/spqri_builder.hpp"
 #include "io/graph_io.hpp"
+#include "io/snarl_clique_cover.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/all_output.hpp"
@@ -410,6 +412,60 @@ namespace haplobubble
             std::uint32_t union_index = uninitialized;
         };
 
+        // Writes the little endian file read by the counting tool, buffered. Normal queries do not use it
+        class FactorExportOutput
+        {
+          public:
+            explicit FactorExportOutput(std::ostream &out) : out_(out) {}
+            void byte(std::uint8_t value)
+            {
+                if (used_ == data_.size())
+                    flush();
+                data_[used_++] = static_cast<char>(value);
+            }
+            void u16(std::uint16_t value)
+            {
+                for (unsigned i = 0; i < 2; ++i)
+                    byte(value >> (8 * i));
+            }
+            void u32(std::uint32_t value)
+            {
+                for (unsigned i = 0; i < 4; ++i)
+                    byte(value >> (8 * i));
+            }
+            void u64(std::uint64_t value)
+            {
+                for (unsigned i = 0; i < 8; ++i)
+                    byte(value >> (8 * i));
+            }
+            void magic(const char *value)
+            {
+                for (unsigned i = 0; i < 8; ++i)
+                    byte(value[i]);
+            }
+            void flush()
+            {
+                out_.write(data_.data(), static_cast<std::streamsize>(used_));
+                if (!out_)
+                    fail("factor export write");
+                used_ = 0;
+            }
+            void header(std::uint64_t vertices, std::uint64_t profiles, std::uint64_t words,
+                        std::uint64_t cliques, std::uint64_t pairs, std::uint64_t oriented)
+            {
+                magic("BFUCF001");
+                u32(1);
+                u32(0);
+                for (auto value : {vertices, profiles, words, cliques, pairs, oriented})
+                    u64(value);
+            }
+
+          private:
+            std::ostream &out_;
+            std::array<char, 65536> data_{};
+            std::size_t used_ = 0;
+        };
+
         class TopViewNamespace
         {
           public:
@@ -427,13 +483,18 @@ namespace haplobubble
 
             std::uint64_t size() const noexcept { return canonical_names_; }
 
-            void append_name(NameId id, std::string &output) const
+            std::string_view name(NameId id, std::array<char, 20> &storage) const
             {
                 const ReferencedAtom &referenced = entry(id);
                 const auto &atom = views_[referenced.shard].atoms().at(referenced.atom);
                 const auto name = names_.name(atom.representative_global_raw);
+                return rendered_name(name, storage);
+            }
+
+            void append_name(NameId id, std::string &output) const
+            {
                 std::array<char, 20> storage{};
-                append_escaped(output, rendered_name(name, storage));
+                append_escaped(output, name(id, storage));
             }
 
             StrengthClass classify(NameId first, NameId second)
@@ -471,6 +532,130 @@ namespace haplobubble
                     }
                 }
                 profiles_frozen_ = true;
+            }
+
+            // Only used by the stats export, not by normal query output
+            void visit_classified_vertices(
+                const std::function<void(NameId, std::string_view, std::uint32_t)> &consume)
+            {
+                const auto width = postings_.counts().words_per_profile;
+                std::vector<std::vector<std::uint64_t>> groups(
+                    1, std::vector<std::uint64_t>(width, 0u));
+                std::unordered_map<std::uint64_t, std::uint32_t> known;
+                std::unordered_multimap<std::uint64_t, std::uint32_t> hashes;
+                const auto hash_words = [](const auto &words)
+                {
+                    std::uint64_t h = 1469598103934665603ull;
+                    for (auto w : words)
+                    {
+                        h ^= w;
+                        h *= 1099511628211ull;
+                    }
+                    return h;
+                };
+                hashes.emplace(hash_words(groups.front()), 0u);
+                std::vector<std::uint64_t> scratch(width);
+                for (const auto &e : entries_)
+                {
+                    const auto p = profile(e.rank);
+                    const auto key = p.union_index != CachedProfile::uninitialized
+                                         ? (std::uint64_t(p.union_index) << 1) | 1u
+                                         : std::uint64_t(p.direct_id) << 1;
+                    auto found = known.find(key);
+                    std::uint32_t group = 0u;
+                    if (found != known.end())
+                        group = found->second;
+                    else
+                    {
+                        for (std::uint64_t i = 0; i < width; ++i)
+                            scratch[i] = word(p, i);
+                        const auto h = hash_words(scratch);
+                        const auto range = hashes.equal_range(h);
+                        group = CachedProfile::uninitialized;
+                        for (auto it = range.first; it != range.second; ++it)
+                            if (groups[it->second] == scratch)
+                            {
+                                group = it->second;
+                                break;
+                            }
+                        if (group == CachedProfile::uninitialized)
+                        {
+                            if (groups.size() >= CachedProfile::uninitialized)
+                                fail("stats class group width");
+                            group = static_cast<std::uint32_t>(groups.size());
+                            groups.push_back(scratch);
+                            hashes.emplace(h, group);
+                        }
+                        known.emplace(key, group);
+                    }
+                    std::array<char, 20> storage{};
+                    consume(e.rank, name(e.rank, storage), group);
+                }
+            }
+
+            void export_factor_namespace(FactorExportOutput &out, std::uint64_t cliques,
+                                         std::uint64_t pairs, std::uint64_t oriented)
+            {
+                const auto width = postings_.counts().words_per_profile;
+                std::vector<std::uint64_t> dictionary(width, 0u), scratch(width);
+                std::unordered_map<std::uint64_t, std::uint32_t> remap;
+                std::unordered_multimap<std::uint64_t, std::uint32_t> hashes;
+                const auto hash_words = [&](const std::uint64_t *words)
+                {
+                    std::uint64_t h = 1469598103934665603ull;
+                    for (std::uint64_t i = 0; i < width; ++i)
+                    {
+                        h ^= words[i];
+                        h *= 1099511628211ull;
+                    }
+                    return h;
+                };
+                hashes.emplace(hash_words(dictionary.data()), 0u);
+                const auto profile_key = [](CachedProfile p)
+                {
+                    return p.union_index != CachedProfile::uninitialized
+                               ? (std::uint64_t(p.union_index) << 1) | 1u
+                               : std::uint64_t(p.direct_id) << 1;
+                };
+                std::uint64_t count = 1;
+                for (const auto &entry : entries_)
+                {
+                    const auto p = profile(entry.rank);
+                    const auto key = profile_key(p);
+                    if (remap.find(key) != remap.end())
+                        continue;
+                    for (std::uint64_t i = 0; i < width; ++i)
+                        scratch[i] = word(p, i);
+                    const auto h = hash_words(scratch.data());
+                    const auto range = hashes.equal_range(h);
+                    auto id = CachedProfile::uninitialized;
+                    for (auto it = range.first; it != range.second; ++it)
+                    {
+                        if (std::equal(scratch.begin(), scratch.end(),
+                                       dictionary.begin() + it->second * width))
+                        {
+                            id = it->second;
+                            break;
+                        }
+                    }
+                    if (id == CachedProfile::uninitialized)
+                    {
+                        if (count >= CachedProfile::uninitialized)
+                            fail("factor profile ID overflow");
+                        id = static_cast<std::uint32_t>(count++);
+                        dictionary.insert(dictionary.end(), scratch.begin(), scratch.end());
+                        hashes.emplace(h, id);
+                    }
+                    remap.emplace(key, id);
+                }
+                out.header(entries_.size(), count, width, cliques, pairs, oriented);
+                for (auto value : dictionary)
+                    out.u64(value);
+                for (const auto &entry : entries_)
+                {
+                    out.u32(entry.rank);
+                    out.u32(remap.at(profile_key(profile(entry.rank))));
+                }
             }
 
           private:
@@ -1179,6 +1364,8 @@ namespace haplobubble
                         BaseFactorCursor::pairs(view, range.first, range.second);
                     if (!cursor.empty())
                         heap_.push(std::move(cursor));
+                    if (include_plain_cliques_ || include_exception_cliques_)
+                        enqueue_next_clique(shard);
                 }
                 update_peak();
                 advance();
@@ -1254,51 +1441,49 @@ namespace haplobubble
                                                      : include_exception_cliques_;
             }
 
-            void skip_unadmitted_cliques()
+            struct CliqueFrontier
             {
-                for (std::size_t shard = 0u; shard != views_.size(); ++shard)
+                std::size_t shard;
+                PartitionAllOrientedKey key;
+            };
+            struct FrontierCompare
+            {
+                bool operator()(const CliqueFrontier &a, const CliqueFrontier &b) const
                 {
-                    const auto cliques = views_[shard].cliques();
-                    while (next_clique_[shard] != cliques.size &&
-                           !should_admit_clique(shard, next_clique_[shard]))
-                    {
-                        ++next_clique_[shard];
-                    }
+                    if (a.key == b.key)
+                        return a.shard > b.shard;
+                    return b.key < a.key;
                 }
-            }
+            };
 
-            bool next_frontier(std::size_t &shard, PartitionAllOrientedKey &key) const
+            void enqueue_next_clique(std::size_t shard)
             {
-                bool found = false;
-                for (std::size_t candidate = 0u; candidate != views_.size(); ++candidate)
+                const auto cliques = views_[shard].cliques();
+                while (next_clique_[shard] != cliques.size &&
+                       !should_admit_clique(shard, next_clique_[shard]))
                 {
-                    if (next_clique_[candidate] == views_[candidate].cliques().size)
-                    {
-                        continue;
-                    }
-                    const auto candidate_key =
-                        clique_lower_bound(views_[candidate], next_clique_[candidate]);
-                    if (!found || candidate_key < key)
-                    {
-                        shard = candidate;
-                        key = candidate_key;
-                        found = true;
-                    }
+                    ++next_clique_[shard];
                 }
-                return found;
+                if (next_clique_[shard] != cliques.size)
+                {
+                    frontiers_.push(
+                        {shard, clique_lower_bound(views_[shard], next_clique_[shard])});
+                }
             }
 
             void admit_cliques()
             {
-                while (true)
+                // Cliques go to their own stream in this mode, so there is nothing to add here
+                if (!include_plain_cliques_ && !include_exception_cliques_)
+                    return;
+                while (!frontiers_.empty())
                 {
-                    skip_unadmitted_cliques();
-                    std::size_t shard = 0u;
-                    PartitionAllOrientedKey frontier{};
-                    if (!next_frontier(shard, frontier))
-                        return;
+                    const auto pending = frontiers_.top();
+                    const std::size_t shard = pending.shard;
+                    const auto frontier = pending.key;
                     if (!heap_.empty() && heap_.top().value().key < frontier)
                         return;
+                    frontiers_.pop();
 
                     const std::uint64_t clique_index = next_clique_[shard]++;
                     BaseFactorCursor cursor = BaseFactorCursor::clique(views_[shard], clique_index);
@@ -1310,6 +1495,7 @@ namespace haplobubble
                             fail("TOPVIEW clique frontier order");
                         }
                     }
+                    enqueue_next_clique(shard);
                     if (!cursor.empty())
                         heap_.push(std::move(cursor));
                     update_peak();
@@ -1321,6 +1507,8 @@ namespace haplobubble
             PartitionTopViewMergeCertificate &certificate_;
             bool include_plain_cliques_ = true;
             bool include_exception_cliques_ = true;
+            std::priority_queue<CliqueFrontier, std::vector<CliqueFrontier>, FrontierCompare>
+                frontiers_;
             std::priority_queue<BaseFactorCursor, std::vector<BaseFactorCursor>, CursorCompare>
                 heap_;
             StructuralRow current_{};
@@ -2278,10 +2466,9 @@ namespace haplobubble
             std::vector<NameId> seconds_;
         };
 
-        template <bool Expanded = false>
+        template <bool Expanded = false, class Sink = PartitionAllStreamWriter>
         void stream_final_rows(BaseStream &base, OrientedStream &oriented, TopViewNamespace &names,
-                               PartitionAllStreamWriter &writer,
-                               PartitionTopViewMergeCertificate &certificate,
+                               Sink &writer, PartitionTopViewMergeCertificate &certificate,
                                std::uint64_t first_begin = 0u,
                                std::uint64_t first_end = std::uint64_t{1} << 32u)
         {
@@ -2349,7 +2536,8 @@ namespace haplobubble
                 previous = row.key;
                 have_previous = true;
             }
-            pair_runs.flush(writer, certificate);
+            if constexpr (!Expanded)
+                pair_runs.flush(writer, certificate);
         }
 
         void emit_partitioned_pair_rows(const std::vector<tv::TopViewRef> &views,
@@ -2482,6 +2670,135 @@ namespace haplobubble
             timer.mark("clique_rows");
         }
 
+        // Same merge as the pair list export, but only counts pairs
+        struct UniquePairCounter
+        {
+            CompactSelection selection;
+            bool include_trivial;
+            std::uint64_t count = 0;
+            void push(const PartitionAllRow &row)
+            {
+                if ((include_trivial ? row.topology_mask : row.nontrivial_topology_mask) == 0)
+                    return;
+                if (selection == CompactSelection::Iso && row.strength != StrengthClass::Iso)
+                    return;
+                if (selection == CompactSelection::Allo && row.strength != StrengthClass::Allo)
+                    return;
+                add(count, 1, "unique pair count overflow");
+            }
+        };
+
+        void export_count_factors(const std::vector<tv::TopViewRef> &views, TopViewNamespace *names)
+        {
+            using namespace bubblefinder::stats;
+            if (query_factors_output.empty())
+                return;
+            if (query_factors_completed)
+                fail("factor exporter invoked twice");
+            const auto begin = std::chrono::steady_clock::now();
+            std::uint64_t cliques = 0, pairs = 0, oriented = 0;
+            for (const auto &view : views)
+            {
+                add(cliques, view.cliques().size, "factor export clique count");
+                add(cliques, view.query_small_s3().size, "factor export S3 count");
+                add(pairs, view.pair_factors().size, "factor export pair count");
+                add(oriented, view.oriented_relations().size, "factor export relation count");
+            }
+            atomic_output::write_stream(
+                query_factors_output, "transient count factors",
+                [&](std::ostream &stream)
+                {
+                    FactorExportOutput out(stream);
+                    if (names)
+                        names->export_factor_namespace(out, cliques, pairs, oriented);
+                    else
+                        out.header(0, 1, 0, 0, 0, 0);
+                    const auto rank = [](const tv::TopViewRef &view, std::uint32_t atom)
+                    { return view.atoms().at(atom).canonical_name_rank; };
+                    const auto exception = [&](const tv::CliqueExceptionRecord &ex)
+                    {
+                        out.u32(ex.first_index);
+                        out.u32(ex.second_index);
+                        out.byte(ex.topology_override);
+                        out.byte(ex.nontrivial_mask);
+                        out.u16(0);
+                    };
+                    for (const auto &view : views)
+                    {
+                        for (std::uint64_t i = 0; i < view.cliques().size; ++i)
+                        {
+                            const auto c = view.cliques().at(i);
+                            out.u32(c.endpoints_count);
+                            out.byte(c.topology_mask);
+                            out.byte(c.nontrivial_mask);
+                            out.u16(0);
+                            out.u64(c.exceptions_count);
+                            for (std::uint32_t j = 0; j < c.endpoints_count; ++j)
+                                out.u32(
+                                    rank(view, view.clique_endpoints().at(c.endpoints_begin + j)));
+                            for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
+                                exception(view.clique_exceptions().at(c.exceptions_begin + j));
+                        }
+                        for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
+                        {
+                            const auto s = view.query_small_s3().at(i);
+                            out.u32(3);
+                            out.byte(s.mask(0) & 15u);
+                            out.byte(s.mask(0) >> 4u);
+                            out.u16(0);
+                            out.u64(s.exception_count());
+                            for (auto r : s.ranks)
+                                out.u32(r);
+                            for (unsigned j = 0; j < 3; ++j)
+                                if (s.mask(j + 1) != s.mask(0))
+                                {
+                                    out.u32(j == 2 ? 1 : 0);
+                                    out.u32(j == 0 ? 1 : 2);
+                                    out.byte(s.mask(j + 1) & 15u);
+                                    out.byte(s.mask(j + 1) >> 4u);
+                                    out.u16(0);
+                                }
+                        }
+                    }
+                    for (const auto &view : views)
+                        for (std::uint64_t i = 0; i < view.pair_factors().size; ++i)
+                        {
+                            const auto p = view.pair_factors().at(i);
+                            out.u32(rank(view, p.first_atom));
+                            out.u32(rank(view, p.second_atom));
+                            out.byte(p.topology_mask);
+                            out.byte(p.nontrivial_mask);
+                            out.u16(0);
+                        }
+                    for (const auto &view : views)
+                        for (std::uint64_t i = 0; i < view.oriented_relations().size; ++i)
+                        {
+                            const auto r = view.oriented_relations().at(i);
+                            out.u32(rank(view, r.first_atom));
+                            out.u32(rank(view, r.second_atom));
+                            out.byte(r.first_reverse);
+                            out.byte(r.second_reverse);
+                            out.byte(r.topology_mask);
+                            out.byte(r.nontrivial_mask);
+                            if (r.kind == tv::OrientedRelationKind::directed_superbubble)
+                                out.byte(1);
+                            else if (r.kind == tv::OrientedRelationKind::signed_ultrabubble)
+                                out.byte(2);
+                            else
+                                fail("factor export relation kind");
+                            out.byte(0);
+                            out.u16(0);
+                        }
+                    out.magic("BFUCFEND");
+                    out.flush();
+                });
+            query_factors_export_ns =
+                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - begin)
+                                               .count());
+            query_factors_completed = true;
+        }
+
         PartitionTopViewStreamResult
         stream_bound_top_views_to_tsv(const std::vector<tv::TopViewRef> &views,
                                       GlobalNamesRef names, ProfileRef postings,
@@ -2515,6 +2832,9 @@ namespace haplobubble
                 validate_partition_top_view_merge_certificate(result.merge, result.writer);
                 if (bubblefinder::stats::query_expanded_pairs)
                     bubblefinder::stats::query_expanded_pair_output_completed = true;
+                if (bubblefinder::stats::query_count_unique_pairs)
+                    bubblefinder::stats::query_unique_pairs_completed = true;
+                export_count_factors(views, nullptr);
                 return result;
             }
             result.merge.shards = views.size();
@@ -2541,6 +2861,22 @@ namespace haplobubble
             if (!producer_called)
                 fail("TOPVIEW stream producer not called");
             validate_partition_top_view_merge_certificate(result.merge, result.writer);
+            if (bubblefinder::stats::query_count_unique_pairs)
+            {
+                const auto count_begin = std::chrono::steady_clock::now();
+                PartitionTopViewMergeCertificate counted;
+                BaseStream base(views, counted, true, true);
+                OrientedStream oriented(views, counted);
+                UniquePairCounter sink{selection, include_trivial};
+                stream_final_rows<true>(base, oriented, namespace_view, sink, counted);
+                bubblefinder::stats::query_unique_pairs = sink.count;
+                bubblefinder::stats::query_unique_count_ns =
+                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - count_begin)
+                                                   .count());
+                bubblefinder::stats::query_unique_pairs_completed = true;
+            }
+            export_count_factors(views, &namespace_view);
             return result;
         }
 
@@ -2969,7 +3305,8 @@ namespace haplobubble
                                 known_p->masks.resize(known_p->raw_poles.size());
                                 if (namespace_view.canonical_names() == node_count &&
                                     !std::getenv("BF_DISABLE_QUERY_S3") &&
-                                    !bubblefinder::stats::query_expanded_pairs)
+                                    !bubblefinder::stats::query_expanded_pairs &&
+                                    !bubblefinder::stats::query_count_unique_pairs)
                                 {
                                     known_p->eligible_s3.resize(tree->tree_node_count());
                                     const auto offsets = topology.csr_offsets();
@@ -3184,39 +3521,608 @@ namespace haplobubble
             selection, include_trivial, workers, begin);
     }
 
+    namespace
+    {
+        std::vector<tv::TopViewRef> borrow_prepared_top_views(
+            const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
+            const gfa_wide::Graph &names,
+            const spqr_partition_index::haplotype_postings::PreparedProfileView &postings)
+        {
+            if (names.node_count() == 0u || postings.counts().graph_nodes != names.node_count())
+            {
+                fail("direct TOPVIEW owner binding");
+            }
+            if (top_views.empty())
+                return {};
+            const std::uint64_t canonical_names = top_views.front().canonical_name_count;
+            const auto namespace_fingerprint = top_views.front().node_namespace_fingerprint;
+            std::vector<tv::TopViewRef> views;
+            views.reserve(top_views.size());
+            for (std::uint64_t shard = 0u; shard != top_views.size(); ++shard)
+            {
+                const auto &data = top_views[static_cast<std::size_t>(shard)];
+                if (data.shard_index != shard || data.global_node_count != names.node_count() ||
+                    data.canonical_name_count != canonical_names ||
+                    data.node_namespace_fingerprint != namespace_fingerprint)
+                {
+                    fail("direct TOPVIEW shard binding");
+                }
+                views.push_back(tv::TopViewRef::borrow(data));
+            }
+            return views;
+        }
+    }
+
     PartitionTopViewStreamResult stream_prepared_top_view_to_tsv(
         const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
         const gfa_wide::Graph &names,
         const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
-        const std::string &output_path, CompactSelection selection, bool include_trivial)
+        const std::string &output_path, CompactSelection selection, bool include_trivial,
+        std::uint32_t workers)
     {
         validate_selection(selection);
-        if (names.node_count() == 0u || postings.counts().graph_nodes != names.node_count())
-        {
-            fail("direct TOPVIEW owner binding");
-        }
-        if (top_views.empty())
-            return stream_bound_top_views_to_tsv({}, GlobalNamesRef::borrow(names),
-                                                 ProfileRef::borrow(postings), output_path,
-                                                 selection, include_trivial);
-        const std::uint64_t canonical_names = top_views.front().canonical_name_count;
-        const auto namespace_fingerprint = top_views.front().node_namespace_fingerprint;
-        std::vector<tv::TopViewRef> views;
-        views.reserve(top_views.size());
-        for (std::uint64_t shard = 0u; shard != top_views.size(); ++shard)
-        {
-            const auto &data = top_views[static_cast<std::size_t>(shard)];
-            if (data.shard_index != shard || data.global_node_count != names.node_count() ||
-                data.canonical_name_count != canonical_names ||
-                data.node_namespace_fingerprint != namespace_fingerprint)
-            {
-                fail("direct TOPVIEW shard binding");
-            }
-            views.push_back(tv::TopViewRef::borrow(data));
-        }
+        if (workers == 0u)
+            fail("direct TOPVIEW worker count");
+        const auto views = borrow_prepared_top_views(top_views, names, postings);
         return stream_bound_top_views_to_tsv(views, GlobalNamesRef::borrow(names),
                                              ProfileRef::borrow(postings), output_path, selection,
-                                             include_trivial);
+                                             include_trivial, workers);
+    }
+
+    void visit_prepared_top_view_pairs(
+        const std::vector<tv::TopViewData> &top_views, const gfa_wide::Graph &graph,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        const PreparedPairConsumer &consume)
+    {
+        if (!consume)
+            fail("empty prepared pair consumer");
+        const auto views = borrow_prepared_top_views(top_views, graph, postings);
+        if (views.empty())
+            return;
+        PartitionTopViewMergeCertificate certificate;
+        certificate.shards = views.size();
+        TopViewNamespace names(views, GlobalNamesRef::borrow(graph), ProfileRef::borrow(postings),
+                               certificate);
+        struct Sink
+        {
+            TopViewNamespace &names;
+            const PreparedPairConsumer &consume;
+            void push(const PartitionAllRow &row)
+            {
+                if (row.first >= names.size() || row.second >= names.size() ||
+                    (row.first == row.second && row.first_reverse == row.second_reverse))
+                    fail("prepared pair endpoint domain");
+                if (!row.nontrivial_topology_mask)
+                    return;
+                std::array<char, 20> first_storage{}, second_storage{};
+                consume(row, names.name(row.first, first_storage),
+                        names.name(row.second, second_storage));
+            }
+        } sink{names, consume};
+        BaseStream base(views, certificate, true, true);
+        OrientedStream oriented(views, certificate);
+        stream_final_rows<true>(base, oriented, names, sink, certificate);
+    }
+
+    void export_prepared_top_view_query_factors(
+        const std::vector<tv::TopViewData> &top_views, const gfa_wide::Graph &graph,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        std::FILE *output)
+    {
+        if (!output)
+            fail("stats factor output absent");
+        const auto views = borrow_prepared_top_views(top_views, graph, postings);
+        const auto put = [&](std::string_view s)
+        {
+            if (std::fwrite(s.data(), 1, s.size(), output) != s.size())
+                fail("stats factor output write");
+        };
+        const auto number = [&](std::uint64_t n)
+        {
+            std::array<char, 20> buf{};
+            const auto r = std::to_chars(buf.data(), buf.data() + buf.size(), n);
+            if (r.ec != std::errc{})
+                fail("stats factor number");
+            put({buf.data(), static_cast<std::size_t>(r.ptr - buf.data())});
+        };
+        const auto json_string = [&](std::string_view s)
+        {
+            put("\"");
+            constexpr char hex[] = "0123456789abcdef";
+            for (const unsigned char c : s)
+            {
+                if (c == '"' || c == '\\')
+                {
+                    const char x[2] = {'\\', static_cast<char>(c)};
+                    put({x, 2});
+                }
+                else if (c < 32)
+                {
+                    const char x[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+                    put({x, 6});
+                }
+                else
+                {
+                    const char x = static_cast<char>(c);
+                    put({&x, 1});
+                }
+            }
+            put("\"");
+        };
+        put("[\"header\",\"BFQF1\",false,{\"within_nonempty\":\"isobubbles\",\"between_nonempty\":\"allobubbles\",\"empty_incident\":\"unknown\"},{\"snarl\":1,\"superbubble\":2,\"ultrabubble\":4,\"2sep\":8}]\n");
+        std::uint64_t vertices = 0, cliques = 0, pairs = 0, relations = 0;
+        if (!views.empty())
+        {
+            PartitionTopViewMergeCertificate cert;
+            cert.shards = views.size();
+            TopViewNamespace names(views, GlobalNamesRef::borrow(graph),
+                                   ProfileRef::borrow(postings), cert);
+            names.visit_classified_vertices(
+                [&](NameId rank, std::string_view name, std::uint32_t group)
+                {
+                    put("[\"vertex\",");
+                    number(rank);
+                    put(",");
+                    json_string(name);
+                    put(",");
+                    number(group);
+                    put("]\n");
+                    ++vertices;
+                });
+            constexpr unsigned base_mask = tv::predicate_two_sep | tv::predicate_snarl;
+            std::vector<NameId> ids;
+            for (const auto &view : views)
+            {
+                for (std::uint64_t i = 0; i < view.cliques().size; ++i)
+                {
+                    const auto c = view.cliques().at(i);
+                    validated_plain_clique_names(view, i, ids);
+                    // Building a cursor checks all exceptions (even zero ones) but doesn't list pairs
+                    (void)BaseFactorCursor::clique(view, i);
+                    put("[\"clique\",");
+                    number(c.nontrivial_mask & base_mask);
+                    put(",[");
+                    for (std::size_t j = 0; j < ids.size(); ++j)
+                    {
+                        if (j)
+                            put(",");
+                        number(ids[j]);
+                    }
+                    put("],[");
+                    for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
+                    {
+                        const auto e = view.clique_exceptions().at(c.exceptions_begin + j);
+                        if (j)
+                            put(",");
+                        put("[");
+                        number(e.first_index);
+                        put(",");
+                        number(e.second_index);
+                        put(",");
+                        number(e.nontrivial_mask & base_mask);
+                        put("]");
+                    }
+                    put("]]\n");
+                    ++cliques;
+                }
+                for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
+                {
+                    const auto s = view.query_small_s3().at(i);
+                    put("[\"clique\",");
+                    number((s.mask(0) >> 4) & base_mask);
+                    put(",[");
+                    for (unsigned j = 0; j < 3; ++j)
+                    {
+                        if (j)
+                            put(",");
+                        number(s.ranks[j]);
+                    }
+                    put("],[");
+                    for (unsigned j = 0; j < 3; ++j)
+                    {
+                        if (j)
+                            put(",");
+                        put("[");
+                        number(j == 2 ? 1 : 0);
+                        put(",");
+                        number(j == 0 ? 1 : 2);
+                        put(",");
+                        number((s.mask(j + 1) >> 4) & base_mask);
+                        put("]");
+                    }
+                    put("]]\n");
+                    ++cliques;
+                }
+                auto cursor = BaseFactorCursor::pairs(view);
+                while (!cursor.empty())
+                {
+                    const auto row = cursor.value();
+                    put("[\"pair\",");
+                    number(row.key.first);
+                    put(",");
+                    number(row.key.second);
+                    put(",");
+                    number(row.nontrivial_mask & base_mask);
+                    put("]\n");
+                    ++pairs;
+                    cursor.advance();
+                }
+            }
+            OrientedStream oriented(views, cert);
+            while (!oriented.empty())
+            {
+                const auto row = oriented.value();
+                put("[\"oriented\",");
+                number(row.key.first);
+                put(",");
+                number(row.key.second);
+                put(",");
+                number(row.key.first_reverse);
+                put(",");
+                number(row.key.second_reverse);
+                put(",");
+                number(row.nontrivial_mask);
+                put("]\n");
+                ++relations;
+                oriented.advance();
+            }
+        }
+        put("[\"footer\",");
+        number(vertices);
+        put(",");
+        number(cliques);
+        put(",");
+        number(pairs);
+        put(",");
+        number(relations);
+        put("]\n");
+    }
+
+    void export_prepared_top_view_query_sites(
+        const std::vector<tv::TopViewData> &top_views, const gfa_wide::Graph &graph,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        std::FILE *output)
+    {
+        if (!output)
+            fail("stats site output absent");
+        const auto views = borrow_prepared_top_views(top_views, graph, postings);
+        const auto write = [&](std::string_view s)
+        {
+            if (std::fwrite(s.data(), 1, s.size(), output) != s.size())
+                fail("stats site output write");
+        };
+        // Buffer output in 64 KiB chunks. The caller does the final flush and atomic write
+        std::string buffer;
+        buffer.reserve(65536);
+        const auto put = [&](std::string_view s)
+        {
+            if (s.size() >= 65536)
+            {
+                if (!buffer.empty())
+                {
+                    write(buffer);
+                    buffer.clear();
+                }
+                write(s);
+            }
+            else
+            {
+                if (buffer.size() + s.size() > 65536)
+                {
+                    write(buffer);
+                    buffer.clear();
+                }
+                buffer.append(s.data(), s.size());
+            }
+        };
+        const auto number = [&](std::uint64_t n)
+        {
+            std::array<char, 20> buf{};
+            const auto r = std::to_chars(buf.data(), buf.data() + buf.size(), n);
+            if (r.ec != std::errc{})
+                fail("stats site number");
+            put({buf.data(), static_cast<std::size_t>(r.ptr - buf.data())});
+        };
+        const auto json_string = [&](std::string_view s)
+        {
+            put("\"");
+            constexpr char hex[] = "0123456789abcdef";
+            for (const unsigned char c : s)
+            {
+                if (c == '"' || c == '\\')
+                {
+                    const char x[2] = {'\\', static_cast<char>(c)};
+                    put({x, 2});
+                }
+                else if (c < 32)
+                {
+                    const char x[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+                    put({x, 6});
+                }
+                else
+                {
+                    const char x = static_cast<char>(c);
+                    put({&x, 1});
+                }
+            }
+            put("\"");
+        };
+        put("[\"header\",\"BFQS1\",false]\n");
+        std::uint64_t sites = 0, oriented_rows = 0;
+        if (!views.empty())
+        {
+            PartitionTopViewMergeCertificate cert;
+            cert.shards = views.size();
+            TopViewNamespace names(views, GlobalNamesRef::borrow(graph),
+                                   ProfileRef::borrow(postings), cert);
+            struct Vertex
+            {
+                NameId rank;
+                std::string name;
+                std::uint32_t group;
+            };
+            std::vector<Vertex> vertices;
+            names.visit_classified_vertices(
+                [&](NameId rank, std::string_view name, std::uint32_t group)
+                {
+                    // Numeric names live in a temporary buffer, so copy them now
+                    vertices.push_back({rank, std::string(name), group});
+                });
+            std::sort(vertices.begin(), vertices.end(),
+                      [](const auto &a, const auto &b) { return a.name < b.name; });
+            std::unordered_map<NameId, std::uint32_t> lex_rank;
+            lex_rank.reserve(vertices.size());
+            for (std::size_t i = 0; i < vertices.size(); ++i)
+            {
+                if (i > std::numeric_limits<std::uint32_t>::max())
+                    fail("stats site namespace width");
+                if (vertices[i].name.empty() || (i && vertices[i - 1].name == vertices[i].name) ||
+                    !lex_rank.emplace(vertices[i].rank, static_cast<std::uint32_t>(i)).second)
+                    fail("stats site duplicate/empty namespace name");
+            }
+            const auto lex = [&](NameId rank)
+            {
+                const auto it = lex_rank.find(rank);
+                if (it == lex_rank.end())
+                    fail("stats site unknown endpoint");
+                return it->second;
+            };
+            using Key = std::pair<std::uint32_t, std::uint32_t>;
+            struct Contribution
+            {
+                Key key;
+                std::uint32_t packed;
+            };
+            struct Exception
+            {
+                Key key;
+                std::uint8_t mask;
+            };
+            struct Clique
+            {
+                std::vector<std::uint32_t> endpoints;
+                std::vector<Exception> exceptions;
+                std::size_t first = 0, second = 1, exception = 0;
+                std::uint8_t mask = 0;
+                Contribution current{};
+
+                bool advance()
+                {
+                    // If the clique's default mask is zero, only its stored exceptions matter
+                    if (!mask)
+                    {
+                        while (exception < exceptions.size())
+                        {
+                            const auto e = exceptions[exception++];
+                            if (e.mask)
+                            {
+                                current = {e.key, e.mask};
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    while (first + 1 < endpoints.size())
+                    {
+                        const Key key{endpoints[first], endpoints[second]};
+                        auto effective = mask;
+                        if (exception < exceptions.size())
+                        {
+                            const auto &e = exceptions[exception];
+                            if (e.key < key)
+                                fail("stats site exception cursor");
+                            if (e.key == key)
+                            {
+                                effective = e.mask;
+                                ++exception;
+                            }
+                        }
+                        if (++second == endpoints.size())
+                        {
+                            ++first;
+                            second = first + 1;
+                        }
+                        if (effective)
+                        {
+                            current = {key, effective};
+                            return true;
+                        }
+                    }
+                    if (exception != exceptions.size())
+                        fail("stats site unconsumed exception");
+                    return false;
+                }
+            };
+            constexpr unsigned base_mask = tv::predicate_snarl | tv::predicate_two_sep;
+            std::vector<Clique> cliques;
+            std::vector<Contribution> explicit_rows;
+            const auto explicit_row = [&](const StructuralRow &row, unsigned mask)
+            {
+                if (!mask)
+                    return;
+                const auto a = lex(row.key.first), b = lex(row.key.second);
+                if (a == b)
+                    fail("stats site self-collapsed native pair");
+                // Keep the original order and strands in the state, because after sorting by name
+                // a ++ pair looks the same either way
+                const unsigned state = (row.key.first > row.key.second ? 4u : 0u) |
+                                       (unsigned(row.key.first_reverse) << 1u) |
+                                       unsigned(row.key.second_reverse);
+                explicit_rows.push_back(
+                    {{std::min(a, b), std::max(a, b)}, std::uint32_t(mask) << (4u * state)});
+            };
+            std::vector<NameId> ids;
+            for (const auto &view : views)
+            {
+                for (std::uint64_t i = 0; i < view.cliques().size; ++i)
+                {
+                    const auto c = view.cliques().at(i);
+                    validated_plain_clique_names(view, i, ids);
+                    // Checks every local exception, even zero ones, without expanding the clique
+                    (void)BaseFactorCursor::clique(view, i);
+                    Clique cursor;
+                    cursor.mask = c.nontrivial_mask & base_mask;
+                    cursor.endpoints.reserve(ids.size());
+                    for (const auto id : ids)
+                        cursor.endpoints.push_back(lex(id));
+                    cursor.exceptions.reserve(c.exceptions_count);
+                    for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
+                    {
+                        const auto e = view.clique_exceptions().at(c.exceptions_begin + j);
+                        const auto a = cursor.endpoints.at(e.first_index);
+                        const auto b = cursor.endpoints.at(e.second_index);
+                        cursor.exceptions.push_back(
+                            {{std::min(a, b), std::max(a, b)},
+                             static_cast<std::uint8_t>(e.nontrivial_mask & base_mask)});
+                    }
+                    std::sort(cursor.endpoints.begin(), cursor.endpoints.end());
+                    std::sort(cursor.exceptions.begin(), cursor.exceptions.end(),
+                              [](const auto &a, const auto &b) { return a.key < b.key; });
+                    cliques.push_back(std::move(cursor));
+                }
+                // S nodes with three vertices give only three pairs, so expanding them is cheap
+                for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
+                {
+                    const auto s = view.query_small_s3().at(i);
+                    if (!(s.ranks[0] < s.ranks[1] && s.ranks[1] < s.ranks[2]))
+                        fail("stats site S3 endpoint order");
+                    for (unsigned j = 0; j < 3; ++j)
+                        (void)lex(s.ranks[j]);
+                    for (unsigned j = 0; j < 4; ++j)
+                    {
+                        const auto mask = s.mask(j);
+                        const unsigned topology = mask & 15u, nontrivial = mask >> 4u;
+                        if ((!j && !topology) || (nontrivial & ~topology) ||
+                            (topology && (!tv::valid_topology_masks(topology, nontrivial) ||
+                                          !(topology & tv::predicate_two_sep))) ||
+                            (j && (topology & ~(s.mask(0) & 15u))))
+                            fail("stats site S3 masks");
+                        if (!j)
+                            continue;
+                        const auto a = j == 3 ? 1u : 0u, b = j == 1 ? 1u : 2u;
+                        explicit_row({{s.ranks[a], s.ranks[b], false, false},
+                                      static_cast<std::uint8_t>(topology),
+                                      static_cast<std::uint8_t>(nontrivial)},
+                                     nontrivial & base_mask);
+                    }
+                }
+                auto pairs = BaseFactorCursor::pairs(view);
+                while (!pairs.empty())
+                {
+                    const auto row = pairs.value();
+                    explicit_row(row, row.nontrivial_mask & base_mask);
+                    pairs.advance();
+                }
+            }
+            OrientedStream oriented(views, cert);
+            while (!oriented.empty())
+            {
+                const auto row = oriented.value();
+                explicit_row(row, row.nontrivial_mask);
+                oriented.advance();
+            }
+            std::sort(explicit_rows.begin(), explicit_rows.end(),
+                      [](const auto &a, const auto &b) { return a.key < b.key; });
+            struct HeapEntry
+            {
+                Key key;
+                std::size_t cursor;
+            };
+            const auto greater = [](const HeapEntry &a, const HeapEntry &b)
+            { return a.key > b.key; };
+            std::priority_queue<HeapEntry, std::vector<HeapEntry>, decltype(greater)> heap(greater);
+            for (std::size_t i = 0; i < cliques.size(); ++i)
+                if (cliques[i].advance())
+                    heap.push({cliques[i].current.key, i});
+            std::size_t position = 0;
+            const auto explicit_cursor = cliques.size();
+            if (!explicit_rows.empty())
+                heap.push({explicit_rows[0].key, explicit_cursor});
+            while (!heap.empty())
+            {
+                const auto key = heap.top().key;
+                std::uint32_t packed = 0;
+                do
+                {
+                    const auto index = heap.top().cursor;
+                    heap.pop();
+                    if (index == explicit_cursor)
+                    {
+                        packed |= explicit_rows[position++].packed;
+                        if (position < explicit_rows.size())
+                            heap.push({explicit_rows[position].key, explicit_cursor});
+                    }
+                    else
+                    {
+                        auto &cursor = cliques[index];
+                        packed |= cursor.current.packed;
+                        if (cursor.advance())
+                            heap.push({cursor.current.key, index});
+                    }
+                } while (!heap.empty() && heap.top().key == key);
+                unsigned mask = 0, orientations = 0, occurrences = 0;
+                for (unsigned state = 0; state < 8; ++state)
+                {
+                    const auto m = (packed >> (4u * state)) & 15u;
+                    if (!m)
+                        continue;
+                    const auto ar = (state >> 1u) & 1u, br = state & 1u;
+                    const auto orientation = state & 4u ? 2u * br + ar : 2u * ar + br;
+                    if (orientations & (1u << orientation))
+                        fail("duplicate native oriented pair");
+                    orientations |= 1u << orientation;
+                    mask |= m;
+                    ++occurrences;
+                }
+                if (!occurrences)
+                    fail("stats site empty merged pair");
+                const auto &a = vertices.at(key.first);
+                const auto &b = vertices.at(key.second);
+                const auto hap = !a.group || !b.group ? "unknown"
+                                 : a.group == b.group ? "isobubbles"
+                                                      : "allobubbles";
+                put("[\"site\",");
+                json_string(a.name);
+                put(",");
+                json_string(b.name);
+                put(",");
+                number(mask);
+                put(",");
+                json_string(hap);
+                put(",");
+                number(occurrences);
+                put("]\n");
+                add(sites, 1u, "stats site count overflow");
+                add(oriented_rows, occurrences, "stats site oriented row count overflow");
+            }
+        }
+        put("[\"footer\",");
+        number(sites);
+        put(",");
+        number(oriented_rows);
+        put("]\n");
+        if (!buffer.empty())
+            write(buffer);
     }
 
     namespace
@@ -3925,6 +4831,7 @@ namespace haplobubble
             std::uint64_t node_count;
             std::uint64_t local_count;
             std::vector<RawSuperbubblePair> pairs;
+            std::vector<std::vector<std::uint64_t>> cliques;
             Sink(bool trivial, std::uint64_t count, std::uint64_t local)
                 : include_trivial(trivial), node_count(count), local_count(local)
             {
@@ -3934,6 +4841,16 @@ namespace haplobubble
             // Signed callbacks run first. They reuse the cached P node results and the small S node code
             bool accepts_known_p() const noexcept override { return true; }
             bool legacy_loop_triviality() const noexcept override { return true; }
+            bool wants_clique_occurrences() const noexcept override { return true; }
+            void push_snarl_clique(const st::SignedRawSnarlSide *sides, std::uint64_t size) override
+            {
+                for (std::uint64_t i = 0; i < size; ++i)
+                    if (sides[i].raw_node >= node_count || sides[i].local_node >= local_count)
+                        fail("signed snarl clique endpoint");
+                bubblefinder::io_detail::emit_signed_snarl_clique(
+                    sides, size, include_trivial,
+                    [&](auto factor) { cliques.push_back(std::move(factor)); });
+            }
             st::SignedRawSnarlSink *signed_snarl_sink() noexcept override { return this; }
             void push_snarl(std::uint64_t a, std::uint8_t sa, std::uint64_t b, std::uint8_t sb,
                             bool nontrivial, std::uint32_t local_a, std::uint32_t local_b) override
@@ -3951,7 +4868,12 @@ namespace haplobubble
                 pairs.push_back({a, b});
             }
         };
-        std::vector<std::vector<RawSuperbubblePair>> results;
+        struct ShardSnarls
+        {
+            std::vector<RawSuperbubblePair> pairs;
+            std::vector<std::vector<std::uint64_t>> cliques;
+        };
+        std::vector<ShardSnarls> results;
         results.reserve(mapped.shard_count());
         std::uint64_t count = 0u, tree_nodes = 0u;
         for (std::uint64_t shard = 0; shard < mapped.shard_count(); ++shard)
@@ -3993,13 +4915,21 @@ namespace haplobubble
                 {
                     sink.pairs.insert(sink.pairs.end(), lane.pairs.begin(), lane.pairs.end());
                     std::vector<RawSuperbubblePair>().swap(lane.pairs);
+                    for (auto &clique : lane.cliques)
+                        sink.cliques.push_back(std::move(clique));
                 }
                 add(tree_nodes, tree.tree_node_count(), "snarl tree node count");
             }
             std::sort(sink.pairs.begin(), sink.pairs.end());
             sink.pairs.erase(std::unique(sink.pairs.begin(), sink.pairs.end()), sink.pairs.end());
             add(count, sink.pairs.size(), "snarl output count");
-            results.push_back(std::move(sink.pairs));
+            for (auto &clique : sink.cliques)
+                std::sort(clique.begin(), clique.end());
+            std::sort(sink.cliques.begin(), sink.cliques.end());
+            sink.cliques.erase(std::unique(sink.cliques.begin(), sink.cliques.end()),
+                               sink.cliques.end());
+            add(count, sink.cliques.size(), "snarl clique output count");
+            results.push_back({std::move(sink.pairs), std::move(sink.cliques)});
         }
         const auto global_names = names;
         const auto write = [&](std::ostream &out)
@@ -4011,7 +4941,26 @@ namespace haplobubble
             for (std::size_t shard = 0; shard < results.size(); ++shard)
             {
                 const auto topology = mapped.bind_shard(shard).topology;
-                for (const auto &pair : results[shard])
+                for (const auto &clique : results[shard].cliques)
+                {
+                    for (std::size_t i = 0; i < clique.size(); ++i)
+                    {
+                        if (i)
+                            buffer.push_back(' ');
+                        std::array<char, 20> scratch{};
+                        const auto name =
+                            rendered_name(global_names.name(clique[i] >> 1u), scratch);
+                        buffer.append(name.data(), name.size());
+                        buffer.push_back((clique[i] & 1u) ? '-' : '+');
+                        if (buffer.size() >= (1u << 20u))
+                        {
+                            out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                            buffer.clear();
+                        }
+                    }
+                    buffer.push_back('\n');
+                }
+                for (const auto &pair : results[shard].pairs)
                 {
                     std::array<char, 20> sa{}, sb{};
                     auto a = rendered_name(

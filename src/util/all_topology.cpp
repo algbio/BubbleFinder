@@ -1429,7 +1429,7 @@ namespace haplobubble::spqr_topology
         std::uint64_t global_block, OwnedRawTopologyWorkspace &workspace,
         CanonicalTwoSepSink &two_sep_output, RawTopologySink &snarl_output,
         RawTopologySink &ultrabubble_topology_output, SignedRawUltrabubbleSink *ultrabubble_output,
-        const IntraRawOutputs *intra)
+        const IntraRawOutputs *intra, bool concurrent_policies)
     {
         if (workspace.impl_ == nullptr)
         {
@@ -1491,8 +1491,9 @@ namespace haplobubble::spqr_topology
                     << std::chrono::duration<double>(ProfileClock::now() - schedule_begin).count()
                     << '\n';
         }
-        const auto launch =
-            intra && intra->snarls.size() == 1u ? std::launch::deferred : std::launch::async;
+        const auto launch = !concurrent_policies || (intra && intra->snarls.size() == 1u)
+                                ? std::launch::deferred
+                                : std::launch::async;
         auto snarl_future =
             std::async(launch,
                        [&]()
@@ -1588,7 +1589,7 @@ namespace haplobubble::spqr_topology
         std::future<TwoSepInternalFactorCertificate> factor_future;
         if (separate_factors)
             factor_future =
-                std::async(std::launch::async,
+                std::async(launch,
                            [&]()
                            {
                                const auto started = profile_two_sep_phases
