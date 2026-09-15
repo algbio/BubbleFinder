@@ -1,40 +1,59 @@
 // Builds a .spqri index from a graph, one block at a time.
 // Only the part being built needs its SPQR trees in memory.
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cerrno>
-#include <chrono>
-#include <condition_variable>
-#include <cstddef>
-#include <cstdlib>
-#include <cstring>
-#include <functional>
-#include <future>
-#include <gbwtgraph/gbz.h>
-#include <iostream>
-#include <limits>
-#include <memory>
-#include <mutex>
-#include <numeric>
-#include <optional>
+#include <exception>
 #include <stdexcept>
-#include <streambuf>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <unordered_map>
-#include <utility>
-#include <vector>
 
 #include "util/spqri_builder.hpp"
 #include "util/run_reports.hpp"
-#include "io/gbz_partitioned_source.hpp"
+
+// Builds the .spqri index from a GFA or GBZ graph.
+// Each part of the graph gets its blocks and SPQR trees, and big parts use 64 bit ids.
+extern "C" void sp_compress_set_reduction_observer(void (*)(std::uint8_t));
+namespace
+{
+    bfcore::spqr_live::Writer *reduction_timeline_writer = nullptr;
+    extern "C" void creation_reduction_event(std::uint8_t entering) noexcept
+    {
+        // exceptions must not cross into Rust
+        try
+        {
+            reduction_timeline_writer->reduction_activity(entering != 0);
+        }
+        catch (...)
+        {
+            std::terminate();
+        }
+    }
+    struct CreationReductionTimeline
+    {
+        bool enabled;
+        explicit CreationReductionTimeline(bfcore::spqr_live::Writer *writer)
+            : enabled(writer && writer->records_work_intervals())
+        {
+            if (!enabled)
+                return;
+            if (reduction_timeline_writer)
+                throw std::logic_error("concurrent creation timeline");
+            reduction_timeline_writer = writer;
+            sp_compress_set_reduction_observer(creation_reduction_event);
+        }
+        ~CreationReductionTimeline()
+        {
+            if (!enabled)
+                return;
+            sp_compress_set_reduction_observer(nullptr);
+            reduction_timeline_writer = nullptr;
+        }
+    };
+}
+
+#include "io/gbz_parser.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/all_topology.hpp"
 #include "util/spqr_partition_views.hpp"
-#include "util/spqr_partition_embedded_gbwt.hpp"
 #include "util/top_view.hpp"
+
 #include "spqr_tree.h"
 #include "sp_compress.h"
 #include "util/spqr_partition_index.hpp"
@@ -42,12 +61,49 @@
 #include "util/spqr_index.hpp"
 #include "util/spqr64_bubbles.hpp"
 #include "util/spqr64_index_reader.hpp"
+
 #include "util/safe_files.hpp"
 
-// Builds the .spqri index from a GFA or GBZ graph.
-// Each part of the graph gets its blocks and SPQR trees, and big parts use 64 bit ids.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstddef>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <streambuf>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <unistd.h>
+#include <sys/stat.h>
+
 namespace spqr_index
 {
+    namespace
+    {
+        std::atomic<bool> construction_sp_reduction{true};
+    }
+    ScopedSpReductionPolicy::ScopedSpReductionPolicy(bool enabled)
+        : previous_(construction_sp_reduction.exchange(enabled))
+    {
+    }
+    ScopedSpReductionPolicy::~ScopedSpReductionPolicy()
+    {
+        construction_sp_reduction.store(previous_);
+    }
     namespace
     {
 
@@ -952,7 +1008,8 @@ namespace spqr_index
         {
             const std::uint32_t edge_count = checked_u32(
                 input_local_endpoints.size(), "too many SPQRVIEW compression input edges");
-            if (node_count < 3 || edge_count < 2)
+            if (!construction_sp_reduction.load(std::memory_order_relaxed) || node_count < 3 ||
+                edge_count < 2)
                 return {};
 
             const auto total_begin = std::chrono::steady_clock::now();
@@ -986,6 +1043,8 @@ namespace spqr_index
             }
             LocalSpReductionInput input =
                 prepare_local_sp_reduction_input(node_count, input_local_endpoints);
+            if (!construction_sp_reduction.load(std::memory_order_relaxed))
+                throw std::logic_error("compressed plan requested with SP reduction disabled");
             SpCompressLogicalPlan *plan = sp_compress_compact_logical_plan_ffi(
                 node_count, input.edges.empty() ? nullptr : input.edges.data(), edge_count,
                 edge_count - 1u, input.contractible.empty() ? nullptr : input.contractible.data(),
@@ -2105,7 +2164,8 @@ namespace spqr_index
             }
 
             data.flags |= topov::has_snarl_ready_node_metadata_flag;
-            data.flags |= topov::has_block_node_degree_codes_flag;
+            if (!drafts.empty())
+                data.flags |= topov::has_block_node_degree_codes_flag;
             for (auto &node_record : data.nodes)
             {
                 node_record.reserved = topov::node_snarl_ready_valid_mask;
@@ -3722,7 +3782,15 @@ namespace spqr_index
                 {
                     throw std::overflow_error(what);
                 }
-                values.reserve(values.size() + extra);
+                // grow by half, so many small appends don't copy the whole column each time
+                const auto required = values.size() + extra;
+                if (required > values.capacity())
+                {
+                    const auto growth = std::max<std::size_t>(values.capacity() / 2u, 1u);
+                    const auto grown =
+                        values.capacity() + std::min(growth, values.max_size() - values.capacity());
+                    values.reserve(std::max(required, grown));
+                }
             };
             reserve_extra(index.block_input_edges, draft.input_edges.size(),
                           "too many block input edges");
@@ -3753,7 +3821,14 @@ namespace spqr_index
                 {
                     throw std::overflow_error(what);
                 }
-                values.reserve(values.size() + extra);
+                const auto required = values.size() + extra;
+                if (required > values.capacity())
+                {
+                    const auto growth = std::max<std::size_t>(values.capacity() / 2u, 1u);
+                    const auto grown =
+                        values.capacity() + std::min(growth, values.max_size() - values.capacity());
+                    values.reserve(std::max(required, grown));
+                }
             };
 
             std::size_t tree_original_nodes_extra = 0;
@@ -3934,7 +4009,14 @@ namespace spqr_index
                 {
                     throw std::overflow_error(what);
                 }
-                values.reserve(values.size() + extra);
+                const auto required = values.size() + extra;
+                if (required > values.capacity())
+                {
+                    const auto growth = std::max<std::size_t>(values.capacity() / 2u, 1u);
+                    const auto grown =
+                        values.capacity() + std::min(growth, values.max_size() - values.capacity());
+                    values.reserve(std::max(required, grown));
+                }
             };
             std::size_t tree_original_nodes_extra = 0;
             std::size_t tree_real_edges_extra = 0;
@@ -4988,9 +5070,24 @@ namespace spqr_index
             }
             if (transient_dir_stream != nullptr)
             {
-                // experimental, so use it only with its env flag and only when no other pool is running
+                // one very big block gets all threads instead of building blocks in parallel
+                bool dominant_block = false;
+                if (threads > 1u && edge_count >= 100000u)
+                {
+                    for (std::uint32_t block = 0u; block < block_count; ++block)
+                    {
+                        std::uint32_t block_edges = 0u;
+                        spqr_bc_block_edges(bc.get(), block, &block_edges);
+                        if (block_edges > edge_count - edge_count / 10u)
+                        {
+                            dominant_block = true;
+                            break;
+                        }
+                    }
+                }
                 const bool parallel_compact =
-                    threads > 1u && env_flag_enabled("BF_ENABLE_PARALLEL_COMPACT_SUPERBUBBLES");
+                    threads > 1u && !env_flag_enabled("BF_DISABLE_PARALLEL_COMPACT_SUPERBUBBLES") &&
+                    (dominant_block || env_flag_enabled("BF_ENABLE_PARALLEL_COMPACT_SUPERBUBBLES"));
                 haplobubble::spqr_topology::OwnedSplitSuperbubbleComponentStream stream(
                     *transient_split_catalogue_out, *transient_dir_stream->raw_projection, 0u,
                     *transient_dir_stream->hook->workspace,
@@ -7266,7 +7363,7 @@ namespace spqr_index
     splitv::SplitViewData build_dir_spqr_component(
         const gfa_wide::Graph &graph, const gfa_wide::Partition &partition,
         std::size_t component_index, std::uint32_t threads, std::uint64_t shard_index,
-        std::uint64_t shard_offset, std::uint64_t shard_size, bool transient_compact_plans,
+        std::uint64_t shard_offset, std::uint64_t shard_size, bool requested_compact_plans,
         const LiveSpqrBlockObserver *live_spqr_observer = nullptr,
         const LiveTopologyPreparedObserver *live_topology_prepared_observer = nullptr,
         const topov::LiveTopologyLogicalBinding *live_topology_binding = nullptr,
@@ -7275,6 +7372,8 @@ namespace spqr_index
         const DirSpqrSuperbubbleHook *transient_dir_hook = nullptr,
         bool *transient_dir_streamed = nullptr)
     {
+        const bool transient_compact_plans =
+            requested_compact_plans && construction_sp_reduction.load(std::memory_order_relaxed);
         if (transient_dir_streamed != nullptr)
             *transient_dir_streamed = false;
         const auto dir_total_begin = std::chrono::steady_clock::now();
@@ -7776,7 +7875,11 @@ namespace spqr_index
             throw std::invalid_argument("invalid standalone ultrabubble consumer");
         if (synchronous_single_worker_sink && threads != 1u)
             throw std::invalid_argument("synchronous UB sink requires one worker");
-        auto graph = gfa_wide::read_mmap(path, threads, false);
+        auto graph = detail::ends_with_case_insensitive(path, ".gbz")
+                         ? GBZParser::parse_owned_wide_file(path, static_cast<int>(threads))
+                     : detail::ends_with_case_insensitive(path, ".gz")
+                         ? gfa_wide::read_gzip(path, threads)
+                         : gfa_wide::read_mmap(path, threads);
         apply_wide_spqr_profile(graph, "raw", threads);
         auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
         for (const auto &component : partition.components)
@@ -8427,43 +8530,7 @@ namespace spqr_index
         validate_dir_superbubble_configuration(view, build_dir_spqr, dir_sb_hook);
         if (dir_sb_hook != nullptr)
         {
-            throw std::invalid_argument("TOPVIEW owns its per-shard DIRSPQR hook");
-        }
-        const char *const spool = std::getenv("BUBBLEFINDER_TOPOLOGY_SPOOL_DIR");
-        if (spool != nullptr && spool[0] != '\0')
-        {
-            throw std::invalid_argument(
-                "TOPVIEW is incompatible with BUBBLEFINDER_TOPOLOGY_SPOOL_DIR");
-        }
-    }
-
-    class TopViewShardState final : public DirSpqrSuperbubbleCertificateSink
-    {
-      public:
-        TopViewShardState(const topvw::ValidatedCanonicalNameNamespaceView &names,
-                          std::uint64_t shard_index, std::uint64_t shard_node_count,
-                          std::uint32_t workers)
-            : names_(names), shard_index_(shard_index), shard_node_count_(shard_node_count),
-              worker_buffers_(names, workers)
-        {
-            if (shard_index_ > (std::numeric_limits<std::uint64_t>::max() >> 32u) ||
-                shard_node_count_ == 0u || workers == 0u)
-            {
-                throw std::invalid_argument("invalid TOPVIEW shard state");
-            }
-            raw_workspaces_.reserve(workers);
-            for (std::uint32_t worker = 0u; worker != workers; ++worker)
-            {
-                raw_workspaces_.emplace_back();
-            }
-            prepared_observer_ = [this](const topov::MappedTopologyView &topology)
-            { observe_prepared(topology); };
-            block_observer_ = [this](std::uint32_t worker_index, std::uint32_t block,
-                                     const spqrv::BorrowedSpqrTree *tree,
-                                     const topov::MappedTopologyView &topology)
-            { observe_block(worker_index, block, tree, topology); };
-            expect_dir_hook_ = topview_uses_dirspqr_superbubble_hook();
-            if (expect_dir_hook_)
+            for (const auto &component : partition.components)
             {
                 if (component.edge_count != 0u &&
                     (!component.uses_u32_local_ids || !component_supports_dirspqr(component)))
@@ -8652,10 +8719,29 @@ namespace spqr_index
                 topvw::ShardFactBuffer &snarl_sink = worker_buffers_.at_lane(worker_index, 1u);
                 topvw::ShardFactBuffer &ultrabubble_sink =
                     worker_buffers_.at_lane(worker_index, 2u);
+                // only a block with over half the edges (at most one) splits its work further
+                const bool use_intra =
+                    intra_workers_ > 1u && tree->tree_node_count() >= 100000u &&
+                    tree->input_edge_count() > topology.block_input_edge_ids().size / 2u &&
+                    std::getenv("BF_DISABLE_GFA_INTRA_SPQR") == nullptr;
+                haplobubble::spqr_topology::IntraRawOutputs outputs;
+                if (use_intra)
+                {
+                    for (std::uint32_t lane = 0u; lane < intra_workers_; ++lane)
+                    {
+                        outputs.snarls.push_back(&worker_buffers_.at_lane(worker_index, 1u + lane));
+                        auto &ub =
+                            worker_buffers_.at_lane(worker_index, 1u + intra_workers_ + lane);
+                        outputs.ultrabubbles.push_back(&ub);
+                        outputs.signed_ultrabubbles.push_back(&ub);
+                    }
+                }
                 return haplobubble::spqr_topology::run_owned_parallel_raw_block(
                     tree, topology, topology.blocks().at(block), names_.graph_nodes(), global_block,
                     raw_workspaces_.at(worker_index), sink, snarl_sink, ultrabubble_sink,
-                    &ultrabubble_sink);
+                    &ultrabubble_sink, use_intra ? &outputs : nullptr,
+                    // There are millions of small blocks, so do their extra work on this thread without starting new ones
+                    raw_workspaces_.size() > 1u && tree->tree_node_count() >= 100000u);
             }();
             if (certificate.global_block != global_block ||
                 (certificate.tree_backed != 0u) != (tree != nullptr))
@@ -8669,6 +8755,7 @@ namespace spqr_index
         topvw::ValidatedCanonicalNameNamespaceView names_;
         std::uint64_t shard_index_ = 0u;
         std::uint64_t shard_node_count_ = 0u;
+        std::uint32_t intra_workers_ = 1u;
         topvw::ShardWorkerBuffers worker_buffers_;
         std::vector<haplobubble::spqr_topology::OwnedRawTopologyWorkspace> raw_workspaces_;
         haplobubble::spqr_topology::SuperbubbleWorkspace dir_workspace_;
@@ -9448,11 +9535,13 @@ namespace spqr_index
     {
         happosts::PreparedProfileView profiles;
         std::unique_ptr<topvw::CanonicalNameNamespaceStorage> names;
+        std::unique_ptr<happosts::Prepared> retained_postings;
     };
 
     static PreparedGfaTopViewMetadata
     prepare_gfa_top_view_metadata_in_memory(const gfa_wide::Graph &graph,
-                                            const std::string &scratch_anchor_path)
+                                            const std::string &scratch_anchor_path,
+                                            bool retain_serialization_state = false)
     {
         const bool has_haplotypes = has_complete_gfa_haplotype_evidence(graph);
         spqr_partition_index::GlobalHaplotypes persisted;
@@ -9508,23 +9597,12 @@ namespace spqr_index
         writer.set_global_counts(global);
     }
 
-        PreparedGfaTopViewMetadata result;
-        result.profiles = postings.profile_view();
-        happosts::CanonicalNameNamespaceAuthority authority;
-        if (standalone_authority)
-        {
-            authority = std::move(*standalone_authority);
-        }
-        else
-        {
-            authority = std::move(postings).take_canonical_name_namespace_authority(*globnam);
-        }
-        if (!authority.valid() || authority.has_projection_binding())
-        {
-            throw std::logic_error("direct GFA TOPVIEW namespace authority binding changed");
-        }
-        result.names = std::make_unique<topvw::CanonicalNameNamespaceStorage>(std::move(authority));
-        return result;
+    static void write_graph_names(spqr_partition_index::Writer &writer,
+                                  const gfa_wide::Graph &graph)
+    {
+        writer.add_section(spqr_partition_index::global_node_names_section_type,
+                           [&](std::ostream &out)
+                           { spqr_partition_index::write_global_node_names(out, graph); });
     }
 
     struct NativeStructuralReady::Impl
@@ -9539,7 +9617,6 @@ namespace spqr_index
             std::optional<splitv::ValidatedSplitViewData> directed_validated;
         };
         gfa_wide::Graph names;
-        happosts::PreparedProfileView profiles;
         std::unique_ptr<topvw::CanonicalNameNamespaceStorage> canonical_names;
         std::vector<std::unique_ptr<Shard>> shards;
         NativeStructuralReadyCertificate certificate;
@@ -9609,6 +9686,50 @@ namespace spqr_index
         return splitv::SplitView::bind_owned(*owner.directed_validated);
     }
 
+    void NativeStructuralReady::write_partitioned(const std::string &path,
+                                                  std::uint32_t threads) const
+    {
+        const auto &owner = require_impl();
+        const auto &cert = owner.certificate;
+        if (!owner.retain_serialization_state || !cert.structural_bindings_validated ||
+            !cert.include_directed || threads == 0u)
+            throw std::logic_error(
+                "partitioned serialization requires retained complete raw/directed state");
+        spqr_partition_index::Writer writer(
+            path, {cert.graph_nodes, cert.graph_edges, cert.graph_components, cert.raw_blocks});
+        write_graph_names(writer, owner.names);
+        writer.add_section(topvw::canonical_names_section_type, [&](std::ostream &out)
+                           { owner.canonical_names->write_generic_index(out); });
+        for (std::size_t id = 0; id < owner.shards.size(); ++id)
+        {
+            const auto &shard = *owner.shards[id];
+            const auto counts = shard.topology->counts();
+            writer.add_shard({counts.nodes, counts.edges, counts.components, counts.blocks},
+                             shard.mapping, [](std::ostream &) {});
+            const auto &descriptor = writer.shards().back();
+            writer.add_section(spqrv::spqr_view_section_type,
+                               [&](std::ostream &out)
+                               {
+                                   spqrv::SpqrViewStreamWriter stream(out, id, descriptor.offset,
+                                                                      descriptor.size,
+                                                                      shard.trees.size());
+                                   for (const auto &tree : shard.trees)
+                                       stream.append(tree);
+                                   stream.finish();
+                               });
+            add_owned_validated_topology_view_section_for_last_shard(
+                writer, id, shard.topology_data, *shard.topology);
+            writer.add_section(splitv::dir_spqr_section_type,
+                               [&](std::ostream &out)
+                               {
+                                   splitv::write_split_tree_view_validated_bound(
+                                       out, *shard.directed_validated, descriptor.offset,
+                                       descriptor.size);
+                               });
+        }
+        writer.finish();
+    }
+
     NativeStructuralReady
     build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request)
     {
@@ -9621,10 +9742,12 @@ namespace spqr_index
         }
         if (!detail::ends_with_case_insensitive(request.input_path, ".gfa") &&
             !detail::ends_with_case_insensitive(request.input_path, ".gfa1") &&
-            !detail::ends_with_case_insensitive(request.input_path, ".gfa2"))
+            !detail::ends_with_case_insensitive(request.input_path, ".gfa2") &&
+            !(request.retain_serialization_state &&
+              detail::ends_with_case_insensitive(request.input_path, ".gbz")))
         {
             throw std::invalid_argument(
-                "native structural ready supports only uncompressed GFA input");
+                "native structural ready requires GFA (or GBZ for owned serialization)");
         }
         struct stat input_stat
         {
@@ -9641,8 +9764,14 @@ namespace spqr_index
         owner.retain_serialization_state = request.retain_serialization_state;
         certificate.include_directed = request.include_directed;
         {
-            auto graph = gfa_wide::read_mmap(request.input_path, request.threads,
-                                             request.include_haplotypes);
+            // on the heap so its address does not change
+            owner.names = detail::ends_with_case_insensitive(request.input_path, ".gbz")
+                              ? GBZParser::parse_owned_wide_file(request.input_path,
+                                                                 static_cast<int>(request.threads),
+                                                                 request.include_haplotypes)
+                              : gfa_wide::read_mmap(request.input_path, request.threads,
+                                                    request.include_haplotypes);
+            auto &graph = owner.names;
             if (graph.node_count() == 0u ||
                 graph.node_count() > std::numeric_limits<std::uint32_t>::max())
             {
@@ -9658,8 +9787,9 @@ namespace spqr_index
                 std::vector<std::uint8_t>().swap(graph.haplotype_steps.reverse);
             }
             // compute profile digests while paths and edges are both still here
-            auto metadata =
-                prepare_gfa_top_view_metadata_in_memory(graph, request.scratch_anchor_path);
+            auto metadata = prepare_gfa_top_view_metadata_in_memory(
+                graph, request.scratch_anchor_path, request.retain_serialization_state);
+            owner.retained_postings = std::move(metadata.retained_postings);
             owner.profiles = std::move(metadata.profiles);
             owner.canonical_names = std::move(metadata.names);
             if (!owner.profiles.valid() || !owner.canonical_names ||
@@ -9808,16 +9938,12 @@ namespace spqr_index
             if (shard_edges != certificate.graph_edges)
                 throw std::runtime_error("native structural shard edge coverage");
             graph.edges = gfa_wide::EdgeColumns{};
-            std::vector<gfa_wide::HaplotypePath>().swap(graph.haplotype_paths);
-            graph.haplotype_steps.nodes.clear();
-            std::vector<std::uint8_t>().swap(graph.haplotype_steps.reverse);
             std::vector<std::uint64_t>().swap(graph.node_bp_lengths);
             std::vector<std::uint8_t>().swap(graph.node_bp_length_known);
-            owner.names = std::move(graph);
-        } // source paths, edge arrays and build buffers are all freed by now
+        } // edge arrays and build scratch are freed before writing
         certificate.shards = owner.shards.size();
         certificate.structural_bindings_validated = true;
-        certificate.source_transients_released = true;
+        certificate.source_transients_released = !request.retain_serialization_state;
         return ready;
     }
 
@@ -10034,6 +10160,7 @@ namespace spqr_index
         { return std::chrono::duration<double>(Clock::now() - point).count(); };
 
         std::cerr << "[spqri] reading GFA with " << threads << " threads\n";
+        CreationReductionTimeline reduction_timeline(progress);
         if (progress)
             progress->set_phase_deferred("read_input");
         auto graph = gfa_wide::read_mmap(gfa_path, threads, retain_source_metadata);
@@ -10142,14 +10269,8 @@ namespace spqr_index
             throw std::invalid_argument(
                 "a partitioned GBZ index needs the raw graph profile");
         }
-        validate_top_view_configuration(view, build_dir_spqr, dir_sb_hook, build_top_view);
-
-        using Clock = std::chrono::steady_clock;
-        const auto started = Clock::now();
-        auto seconds_since = [](Clock::time_point point)
-        { return std::chrono::duration<double>(Clock::now() - point).count(); };
-
-        OutputSiblingScratch scratch(output_path);
+        validate_dir_superbubble_configuration(view, build_dir_spqr, dir_sb_hook);
+        CreationReductionTimeline reduction_timeline(progress);
         if (progress)
             progress->set_phase_deferred("read_input");
         std::cerr << "[spqri] reading GBZ once with " << threads << " threads\n";

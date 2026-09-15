@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bubblefinder::stats
@@ -15,17 +16,31 @@ namespace bubblefinder::stats
     {
         std::string input, report, label;
         std::uint32_t threads = 1;
-        bool haplotypes = false;
     };
     using ReadyRunner = std::function<std::string(const ReadyRequest &)>;
     int maybe_run_ready_cli(int argc, char **argv, const ReadyRunner &run);
     int maybe_run_backend_preparation_cli(int argc, char **argv);
 
+    class CompressionRequest
+    {
+      public:
+        static std::unique_ptr<CompressionRequest> parse(int argc, char **argv);
+        ~CompressionRequest();
+        std::vector<char *> &argv() { return argv_; }
+        void prepare(std::string_view actual_mode);
+        void finish();
+
+      private:
+        std::string input_, report_, mode_ = "on", input_sha_, binary_sha_, edge_counts_;
+        std::string temporary_output_;
+        std::vector<std::string> locks_, arguments_;
+        std::vector<char *> argv_;
+    };
+
     class ProductionBuildRequest
     {
       public:
         static std::unique_ptr<ProductionBuildRequest> parse(int argc, char **argv);
-        static bool source_carriers_requested() noexcept;
         ~ProductionBuildRequest();
         std::vector<char *> &argv() { return argv_; }
         void finish();
@@ -50,10 +65,6 @@ namespace bubblefinder::stats
         void (*output_end)() noexcept = nullptr;
     };
     inline QueryEndpointHooks query_endpoint_hooks{};
-
-    // Optional export of all pairs expanded from cliques. An output path does not filter them
-    inline bool query_expanded_pairs = false;
-    inline bool query_expanded_pair_output_completed = false;
 
     inline void query_endpoint_read_ready(const char *scope)
     {
@@ -104,7 +115,6 @@ namespace bubblefinder::stats
         std::string input_, output_, report_, analysis_, result_tmp_, report_tmp_;
         std::string compression_mode_;
         bool compression_collection_ = false;
-        bool expanded_pairs_ = false;
         std::vector<std::string> locks_, arguments_;
         std::vector<char *> argv_;
         std::uint32_t threads_ = 1;
