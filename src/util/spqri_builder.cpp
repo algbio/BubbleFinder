@@ -114,13 +114,7 @@ namespace spqr_index
 
         bool spqri_create_phase_marks_enabled()
         {
-            static const bool enabled = []()
-            {
-                const char *value = std::getenv("BF_SPQRI_CREATE_PHASE_MARKS");
-                return value != nullptr && value[0] != '\0' &&
-                       !(value[0] == '0' && value[1] == '\0');
-            }();
-            return enabled;
+            return false;
         }
 
         bool env_flag_enabled(const char *name)
@@ -146,90 +140,6 @@ namespace spqr_index
         double elapsed_seconds_since(std::chrono::steady_clock::time_point start)
         {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        }
-
-        std::uint64_t elapsed_nanoseconds_since(std::chrono::steady_clock::time_point start)
-        {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                  std::chrono::steady_clock::now() - start)
-                                                  .count());
-        }
-
-        struct SpReductionTelemetry
-        {
-            std::atomic<std::uint64_t> handle_calls{0};
-            std::atomic<std::uint64_t> snapshot_calls{0};
-            std::atomic<std::uint64_t> handle_total_ns{0};
-            std::atomic<std::uint64_t> handle_prepare_ns{0};
-            std::atomic<std::uint64_t> handle_backend_ns{0};
-            std::atomic<std::uint64_t> snapshot_total_ns{0};
-            std::atomic<std::uint64_t> input_nodes{0};
-            std::atomic<std::uint64_t> input_edges{0};
-            std::atomic<std::uint64_t> macros{0};
-            std::atomic<std::uint64_t> children{0};
-            std::atomic<std::uint64_t> core_nodes{0};
-            std::atomic<std::uint64_t> core_edges{0};
-        };
-
-        SpReductionTelemetry &sp_reduction_telemetry()
-        {
-            static SpReductionTelemetry telemetry;
-            return telemetry;
-        }
-
-        void record_sp_reduction_handle(std::uint64_t nodes, std::uint64_t edges,
-                                        std::uint64_t total_ns, std::uint64_t prepare_ns,
-                                        std::uint64_t backend_ns)
-        {
-            auto &t = sp_reduction_telemetry();
-            t.handle_calls.fetch_add(1u, std::memory_order_relaxed);
-            t.input_nodes.fetch_add(nodes, std::memory_order_relaxed);
-            t.input_edges.fetch_add(edges, std::memory_order_relaxed);
-            t.handle_total_ns.fetch_add(total_ns, std::memory_order_relaxed);
-            t.handle_prepare_ns.fetch_add(prepare_ns, std::memory_order_relaxed);
-            t.handle_backend_ns.fetch_add(backend_ns, std::memory_order_relaxed);
-        }
-
-        void record_sp_reduction_snapshot(std::uint64_t total_ns, std::uint64_t macro_count,
-                                          std::uint64_t child_count, std::uint64_t core_node_count,
-                                          std::uint64_t core_edge_count)
-        {
-            auto &t = sp_reduction_telemetry();
-            t.snapshot_calls.fetch_add(1u, std::memory_order_relaxed);
-            t.snapshot_total_ns.fetch_add(total_ns, std::memory_order_relaxed);
-            t.macros.fetch_add(macro_count, std::memory_order_relaxed);
-            t.children.fetch_add(child_count, std::memory_order_relaxed);
-            t.core_nodes.fetch_add(core_node_count, std::memory_order_relaxed);
-            t.core_edges.fetch_add(core_edge_count, std::memory_order_relaxed);
-        }
-
-        void print_sp_reduction_telemetry()
-        {
-            auto &t = sp_reduction_telemetry();
-            const std::uint64_t handles = t.handle_calls.load(std::memory_order_relaxed);
-            const std::uint64_t snapshots = t.snapshot_calls.load(std::memory_order_relaxed);
-            if (handles == 0u && snapshots == 0u)
-                return;
-            constexpr double ns_to_s = 1.0e-9;
-            std::cerr << "[spqri] SP-reduction aggregate: handles=" << handles
-                      << " snapshots=" << snapshots << " handle_total_s="
-                      << (static_cast<double>(t.handle_total_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " handle_prepare_s="
-                      << (static_cast<double>(t.handle_prepare_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " handle_backend_s="
-                      << (static_cast<double>(t.handle_backend_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " snapshot_copy_s="
-                      << (static_cast<double>(t.snapshot_total_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " input_nodes=" << t.input_nodes.load(std::memory_order_relaxed)
-                      << " input_edges=" << t.input_edges.load(std::memory_order_relaxed)
-                      << " macros=" << t.macros.load(std::memory_order_relaxed)
-                      << " children=" << t.children.load(std::memory_order_relaxed)
-                      << " core_nodes=" << t.core_nodes.load(std::memory_order_relaxed)
-                      << " core_edges=" << t.core_edges.load(std::memory_order_relaxed) << '\n';
         }
 
         class OptionalPhaseMemScope
@@ -1012,20 +922,13 @@ namespace spqr_index
                 edge_count < 2)
                 return {};
 
-            const auto total_begin = std::chrono::steady_clock::now();
             LocalSpReductionInput input =
                 prepare_local_sp_reduction_input(node_count, input_local_endpoints);
-            const std::uint64_t prepare_ns = elapsed_nanoseconds_since(total_begin);
 
-            const auto backend_begin = std::chrono::steady_clock::now();
             SpCompressHandle *raw = sp_compress_direct_input_edges_ffi(
                 node_count, input.edges.empty() ? nullptr : input.edges.data(), edge_count,
                 edge_count - 1u, input.contractible.empty() ? nullptr : input.contractible.data(),
                 node_count, 1);
-            const std::uint64_t backend_ns = elapsed_nanoseconds_since(backend_begin);
-            record_sp_reduction_handle(node_count, edge_count,
-                                       elapsed_nanoseconds_since(total_begin), prepare_ns,
-                                       backend_ns);
 
             return std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>(raw);
         }
@@ -1499,7 +1402,6 @@ namespace spqr_index
             const SpCompressHandle *handle)
         {
             OptionalPhaseMemScope phase_mark("spqri/create/sp_reduction_snapshot_total");
-            const auto snapshot_begin = std::chrono::steady_clock::now();
             const std::uint32_t edge_count =
                 checked_u32(input_edge_ids.size(), "too many SPQRVIEW compression input edges");
             if (node_count < 3 || edge_count < 2)
@@ -1736,16 +1638,7 @@ namespace spqr_index
                     throw std::runtime_error("SPQRVIEW compression core tree is missing");
                 }
                 copy_sp_reduction_core_tree32(data, core_tree);
-                record_sp_reduction_snapshot(
-                    elapsed_nanoseconds_since(snapshot_begin),
-                    pack_u31 ? (pack_nodes16 ? data.packed_sp_reduction_nodes16.size()
-                                             : data.packed_sp_reduction_nodes.size())
-                             : data.sp_reduction_nodes.size(),
-                    pack_u31 ? data.packed_sp_reduction_children.size()
-                             : data.sp_reduction_children.size(),
-                    data.sp_reduction_core_nodes.size(),
-                    pack_u31 ? data.packed_sp_reduction_core_edges.size()
-                             : data.sp_reduction_core_edges.size());
+
                 return true;
             }
 
@@ -1860,10 +1753,7 @@ namespace spqr_index
                 throw std::runtime_error("SPQRVIEW compression core tree is missing");
             }
             copy_sp_reduction_core_tree(data, core_tree);
-            record_sp_reduction_snapshot(
-                elapsed_nanoseconds_since(snapshot_begin), data.sp_reduction_nodes.size(),
-                data.sp_reduction_children.size(), data.sp_reduction_core_nodes.size(),
-                data.sp_reduction_core_edges.size());
+
             return true;
         }
 
@@ -2883,8 +2773,7 @@ namespace spqr_index
                  graph_profile_is_oriented_bidirected(canonical_profile));
             std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter> compression_handle;
             bool use_compression_bridge = false;
-            const bool trace_observed_spqr_block =
-                std::getenv("BF_PROFILE_SPQRI_OBSERVER") != nullptr && edge_count > 1000000u;
+            const bool trace_observed_spqr_block = false && edge_count > 1000000u;
             if (use_wide_sp_reduction)
             {
                 const auto compression_begin = std::chrono::steady_clock::now();
@@ -3358,8 +3247,7 @@ namespace spqr_index
                  graph_profile_is_oriented_bidirected(canonical_profile));
             std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter> compression_handle;
             bool use_compression_bridge = false;
-            const bool trace_observed_spqr_block =
-                std::getenv("BF_PROFILE_SPQRI_OBSERVER") != nullptr && edge_count > 1000000u;
+            const bool trace_observed_spqr_block = false && edge_count > 1000000u;
             if (use_wide_sp_reduction)
             {
                 const auto compression_begin = std::chrono::steady_clock::now();
@@ -8027,305 +7915,6 @@ namespace spqr_index
         }
     }
 
-    struct CompactBufferedDirectedSuperbubbleEvent
-    {
-        std::uint32_t source_raw_ordinal = 0;
-        std::uint32_t target_raw_ordinal = 0;
-        std::uint8_t flags = 0;
-        std::uint8_t origin = 0;
-        std::uint8_t kind = 0;
-        std::uint8_t reserved = 0;
-    };
-    static_assert(sizeof(CompactBufferedDirectedSuperbubbleEvent) == 12u,
-                  "async directed event buffer must remain compact");
-
-    inline constexpr std::uint8_t compact_directed_source_reverse = 1u << 0u;
-    inline constexpr std::uint8_t compact_directed_target_reverse = 1u << 1u;
-    inline constexpr std::uint8_t compact_directed_nontrivial = 1u << 2u;
-
-    class BufferedDirectedSuperbubbleSink final
-        : public haplobubble::spqr_topology::DirectedRawSuperbubbleSink
-    {
-      public:
-        explicit BufferedDirectedSuperbubbleSink(std::uint64_t raw_node_count)
-            : raw_node_count_(raw_node_count)
-        {
-            if (raw_node_count_ == 0u ||
-                raw_node_count_ > std::numeric_limits<std::uint32_t>::max())
-            {
-                throw std::invalid_argument("async directed event buffer requires u32 raw ids");
-            }
-        }
-
-        void push(const haplobubble::spqr_topology::DirectedRawSuperbubbleEvent &event) override
-        {
-            if (event.source_global_raw_ordinal == event.target_global_raw_ordinal ||
-                event.source_raw_ordinal >= raw_node_count_ ||
-                event.target_raw_ordinal >= raw_node_count_ ||
-                event.origin >
-                    haplobubble::spqr_topology::DirectedRawSuperbubbleOrigin::whole_block ||
-                event.kind > haplobubble::spqr_topology::DirectedRawSuperbubbleKind::whole_block)
-            {
-                throw std::runtime_error("invalid buffered directed superbubble event");
-            }
-            CompactBufferedDirectedSuperbubbleEvent compact{};
-            compact.source_raw_ordinal = static_cast<std::uint32_t>(event.source_raw_ordinal);
-            compact.target_raw_ordinal = static_cast<std::uint32_t>(event.target_raw_ordinal);
-            if (event.source_reverse)
-            {
-                compact.flags |= compact_directed_source_reverse;
-            }
-            if (event.target_reverse)
-            {
-                compact.flags |= compact_directed_target_reverse;
-            }
-            if (event.nontrivial)
-            {
-                compact.flags |= compact_directed_nontrivial;
-            }
-            compact.origin = static_cast<std::uint8_t>(event.origin);
-            compact.kind = static_cast<std::uint8_t>(event.kind);
-            events_.push_back(compact);
-        }
-
-        std::vector<CompactBufferedDirectedSuperbubbleEvent> &&release()
-        {
-            return std::move(events_);
-        }
-
-      private:
-        std::uint64_t raw_node_count_ = 0u;
-        std::vector<CompactBufferedDirectedSuperbubbleEvent> events_;
-    };
-
-    struct CompactBufferedDirectedCandidateProbe
-    {
-        std::uint32_t source_raw_ordinal = 0;
-        std::uint32_t target_raw_ordinal = 0;
-        std::uint32_t rejection_mask = 0;
-        std::uint8_t flags = 0;
-        std::uint8_t kind = 0;
-        std::uint16_t reserved = 0;
-    };
-    static_assert(sizeof(CompactBufferedDirectedCandidateProbe) == 16u,
-                  "async directed probe buffer must remain compact");
-
-    class BufferedDirectedCandidateProbeSink final
-        : public haplobubble::spqr_topology::DirectedSpqrCandidateProbeSink
-    {
-      public:
-        explicit BufferedDirectedCandidateProbeSink(std::uint64_t raw_node_count)
-            : raw_node_count_(raw_node_count)
-        {
-            if (raw_node_count_ == 0u ||
-                raw_node_count_ > std::numeric_limits<std::uint32_t>::max())
-            {
-                throw std::invalid_argument("async directed probe buffer requires u32 raw ids");
-            }
-        }
-
-        void
-        push(const haplobubble::spqr_topology::DirectedSpqrCandidateProbeRecord &record) override
-        {
-            const std::uint64_t source_raw = record.source_split / 2u;
-            const std::uint64_t target_raw = record.target_split / 2u;
-            if (source_raw >= raw_node_count_ || target_raw >= raw_node_count_ ||
-                record.kind > haplobubble::spqr_topology::DirectedSpqrCandidateProbeKind::p_node)
-            {
-                throw std::runtime_error("invalid buffered directed candidate probe");
-            }
-            CompactBufferedDirectedCandidateProbe compact{};
-            compact.source_raw_ordinal = static_cast<std::uint32_t>(source_raw);
-            compact.target_raw_ordinal = static_cast<std::uint32_t>(target_raw);
-            compact.rejection_mask = record.rejection_mask;
-            if ((record.source_split & 1u) != 0u)
-            {
-                compact.flags |= topvw::directed_probe_source_reverse;
-            }
-            if ((record.target_split & 1u) != 0u)
-            {
-                compact.flags |= topvw::directed_probe_target_reverse;
-            }
-            compact.kind = static_cast<std::uint8_t>(record.kind);
-            probes_.push_back(compact);
-        }
-
-        std::vector<CompactBufferedDirectedCandidateProbe> &&release()
-        {
-            return std::move(probes_);
-        }
-
-      private:
-        std::uint64_t raw_node_count_ = 0u;
-        std::vector<CompactBufferedDirectedCandidateProbe> probes_;
-    };
-
-    struct AsyncDirSpqrHookProduct
-    {
-        AsyncDirSpqrHookProduct() = default;
-        AsyncDirSpqrHookProduct(const AsyncDirSpqrHookProduct &) = delete;
-        AsyncDirSpqrHookProduct &operator=(const AsyncDirSpqrHookProduct &) = delete;
-        AsyncDirSpqrHookProduct(AsyncDirSpqrHookProduct &&) noexcept = default;
-        AsyncDirSpqrHookProduct &operator=(AsyncDirSpqrHookProduct &&) noexcept = default;
-
-        std::unique_ptr<splitv::SplitViewData> data;
-        std::optional<splitv::ValidatedSplitViewData> validated;
-        std::vector<CompactBufferedDirectedSuperbubbleEvent> events;
-        std::vector<CompactBufferedDirectedCandidateProbe> probes;
-        haplobubble::spqr_topology::SuperbubbleKernelCertificate certificate{};
-        double build_wait_seconds = 0.0;
-        double validate_seconds = 0.0;
-        double hook_seconds = 0.0;
-    };
-
-    class AsyncDirSpqrHookState final : public std::enable_shared_from_this<AsyncDirSpqrHookState>
-    {
-      public:
-        AsyncDirSpqrHookState(std::uint64_t shard_index, std::size_t component_index,
-                              std::uint64_t raw_node_count, std::uint64_t raw_edge_count)
-            : shard_index_(shard_index), component_index_(component_index),
-              raw_node_count_(raw_node_count), raw_edge_count_(raw_edge_count)
-        {
-        }
-
-        void set_build_future(std::future<splitv::SplitViewData> &&future)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!future.valid() || build_future_.valid() || started_)
-            {
-                throw std::logic_error("invalid async DIRSPQR hook future");
-            }
-            build_future_ = std::move(future);
-        }
-
-        void start_after_topology(const topov::MappedTopologyView &raw_projection)
-        {
-            std::future<splitv::SplitViewData> build_future;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (started_ || hook_future_.valid() || !build_future_.valid())
-                {
-                    throw std::logic_error("invalid async DIRSPQR hook start lifecycle");
-                }
-                if (!raw_projection.valid() || raw_projection.physical_binding() ||
-                    raw_projection.header().shard_index != shard_index_ ||
-                    raw_projection.counts().nodes != raw_node_count_ ||
-                    raw_projection.header().edge_count != raw_edge_count_)
-                {
-                    throw std::logic_error("invalid async DIRSPQR hook raw projection");
-                }
-                started_ = true;
-                build_future = std::move(build_future_);
-            }
-
-            auto self = shared_from_this();
-            topov::MappedTopologyView projection = raw_projection;
-            std::cerr << "[spqri-dirspqr] shard=" << shard_index_
-                      << " component=" << component_index_
-                      << " async directed hook armed after raw TOPOLOGY\n";
-            std::future<AsyncDirSpqrHookProduct> hook_future = std::async(
-                std::launch::async, [self, projection, future = std::move(build_future)]() mutable
-                { return self->run(std::move(future), projection); });
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                hook_future_ = std::move(hook_future);
-            }
-        }
-
-        bool started() const
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            return started_;
-        }
-
-        AsyncDirSpqrHookProduct finish_hook()
-        {
-            std::future<AsyncDirSpqrHookProduct> future;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!started_ || !hook_future_.valid())
-                {
-                    throw std::logic_error("async DIRSPQR hook was not started");
-                }
-                future = std::move(hook_future_);
-            }
-            return future.get();
-        }
-
-      private:
-        AsyncDirSpqrHookProduct run(std::future<splitv::SplitViewData> &&build_future,
-                                    const topov::MappedTopologyView &raw_projection)
-        {
-            AsyncDirSpqrHookProduct product;
-            const auto wait_begin = std::chrono::steady_clock::now();
-            product.data = std::make_unique<splitv::SplitViewData>(build_future.get());
-            product.build_wait_seconds = elapsed_seconds_since(wait_begin);
-            splitv::SplitViewData &data = *product.data;
-            if (data.graph.shard_index != shard_index_ || data.graph.shard_offset != 0u ||
-                data.graph.shard_size != 0u || data.graph.raw_node_count != raw_node_count_ ||
-                data.graph.raw_edge_count != raw_edge_count_ ||
-                data.graph.graph_profile != splitv::GraphProfile::oriented_bidirected ||
-                data.transient_compact_spqr_blocks.size() != 0u)
-            {
-                throw std::logic_error("async DIRSPQR hook prebuilt component binding changed");
-            }
-            if (raw_projection.header().node_count != data.graph.raw_node_count ||
-                raw_projection.counts().nodes != data.graph.raw_node_count ||
-                raw_projection.header().edge_count != data.graph.raw_edge_count ||
-                data.graph.raw_node_count > std::numeric_limits<std::uint64_t>::max() / 2u ||
-                data.graph.vertex_degrees.size() != data.graph.raw_node_count * 2u)
-            {
-                throw std::runtime_error("async DIRSPQR hook raw N / directed split 2N mismatch");
-            }
-
-            const auto validate_begin = std::chrono::steady_clock::now();
-            product.validated.emplace(splitv::validate_split_view_data_once(data));
-            if (&product.validated->data() != product.data.get())
-            {
-                throw std::logic_error("async DIRSPQR validated token owner mismatch");
-            }
-            product.validate_seconds = elapsed_seconds_since(validate_begin);
-
-            haplobubble::spqr_topology::SuperbubbleWorkspace workspace;
-            BufferedDirectedSuperbubbleSink sink(data.graph.raw_node_count);
-            const bool capture_probe = std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr;
-            const auto hook_begin = std::chrono::steady_clock::now();
-            if (capture_probe)
-            {
-                BufferedDirectedCandidateProbeSink probe_sink(data.graph.raw_node_count);
-                product.certificate =
-                    haplobubble::spqr_topology::run_owned_split_superbubble_component(
-                        *product.validated, raw_projection, 0u, workspace, sink, probe_sink);
-                product.probes = probe_sink.release();
-            }
-            else
-            {
-                product.certificate =
-                    haplobubble::spqr_topology::run_owned_split_superbubble_component(
-                        *product.validated, raw_projection, 0u, workspace, sink);
-            }
-            product.hook_seconds = elapsed_seconds_since(hook_begin);
-            product.events = sink.release();
-
-            std::cerr << "[spqri-dirspqr] shard=" << shard_index_
-                      << " component=" << component_index_ << " async directed hook finished"
-                      << " wait=" << product.build_wait_seconds
-                      << " validate=" << product.validate_seconds
-                      << " hook=" << product.hook_seconds << " events=" << product.events.size()
-                      << " probes=" << product.probes.size() << '\n';
-            return product;
-        }
-
-        std::uint64_t shard_index_ = 0u;
-        std::size_t component_index_ = 0u;
-        std::uint64_t raw_node_count_ = 0u;
-        std::uint64_t raw_edge_count_ = 0u;
-        mutable std::mutex mutex_;
-        std::future<splitv::SplitViewData> build_future_;
-        std::future<AsyncDirSpqrHookProduct> hook_future_;
-        bool started_ = false;
-    };
-
     void maybe_add_dir_spqr_section_for_last_shard(
         spqr_partition_index::Writer &writer, const gfa_wide::Graph &graph,
         const gfa_wide::Partition &partition, std::size_t component_index, std::uint32_t threads,
@@ -8509,23 +8098,14 @@ namespace spqr_index
         }
     }
 
-    bool topview_uses_dirspqr_superbubble_hook() noexcept
-    {
-        if (std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_DETAIL_HIST") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr)
-        {
-            return true;
-        }
-        return std::getenv("BF_TOPVIEW_FORCE_DIRSPQR_DIRECTED_HOOK") != nullptr ||
-               std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") != nullptr;
-    }
-
-    void validate_top_view_configuration(std::string_view profile, bool build_dir_spqr,
-                                         const DirSpqrSuperbubbleHook *dir_sb_hook,
-                                         bool build_top_view)
+    static void append_partition_body(
+        spqr_partition_index::Writer &writer, gfa_wide::Graph &graph,
+        gfa_wide::Partition &partition, spqr_partition_index::GlobalCounts &global,
+        std::uint64_t graph_edges, std::uint64_t largest_component_edges,
+        std::size_t last_wide_component, std::uint32_t threads, std::uint32_t max_component_workers,
+        const std::string &view, bool macro_tree_cache, bool build_dir_spqr,
+        const DirSpqrSuperbubbleHook *dir_sb_hook,
+        bfcore::spqr_live::Writer *progress = nullptr)
     {
         validate_dir_superbubble_configuration(view, build_dir_spqr, dir_sb_hook);
         if (dir_sb_hook != nullptr)
@@ -10090,7 +9670,7 @@ namespace spqr_index
                               max_component_workers, view, macro_tree_cache, build_dir_spqr,
                               dir_sb_hook, top_view_catalogue.get(),
                               MetadataEmission::AlreadyWritten, publication_mode, progress);
-        print_sp_reduction_telemetry();
+
         std::cerr << "[spqri] SPQR shard body emitted in " << seconds_since(body_started) << " s\n";
         if (direct_in_memory)
         {

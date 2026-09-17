@@ -5501,6 +5501,13 @@ namespace spqr_partition_index::split_view
 }
 
 // Reads an SPQR tree straight from a mapped file without copying it.
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#include <stdexcept>
+#include <string>
+
 namespace spqr_partition_index::spqr_view
 {
     namespace
@@ -5514,6 +5521,11 @@ namespace spqr_partition_index::spqr_view
         template <class T> BorrowedSpqrSpan<T> as_span(MappedColumn<T> column) noexcept
         {
             return {column.data, column.size};
+        }
+
+        BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> as_span(IndexedSpqrEdgeColumn column) noexcept
+        {
+            return {column.data, column.size, column.packed};
         }
 
         template <class T> BorrowedSpqrSpan<T> as_span(const std::vector<T> &values) noexcept
@@ -5549,6 +5561,51 @@ namespace spqr_partition_index::spqr_view
     {
         if (!block.valid() || block.empty())
             borrowed_fail("requires a non-empty block");
+#ifdef __linux__
+        // Optional prefetch of the first 2 MiB of each used tree column, never the whole file
+        if (std::getenv("BF_SPQRI_PREFETCH_PREFIX") != nullptr && block.tree_node_count() >= 65536u)
+        {
+            const auto page = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+            if (page != 0u && page != static_cast<std::uintptr_t>(-1))
+            {
+                const auto advise = [&](const void *data, std::uint64_t bytes)
+                {
+                    if (!data || !bytes)
+                        return;
+                    const auto address = reinterpret_cast<std::uintptr_t>(data);
+                    const auto base = address - address % page;
+                    const auto length =
+                        std::min<std::uint64_t>(bytes, 2u * 1024u * 1024u) + address - base;
+                    // Just a hint. Results do not depend on it
+                    (void)::madvise(reinterpret_cast<void *>(base),
+                                    static_cast<std::size_t>(length), MADV_WILLNEED);
+                };
+                const auto narrow = [&](const auto column)
+                { advise(column.data, column.size * sizeof(*column.data)); };
+                narrow(block.node_types());
+                narrow(block.node_parents());
+                narrow(block.traversal_preorder());
+                narrow(block.traversal_postorder());
+                narrow(block.parent_edge());
+                narrow(block.parent_twin_edge());
+                narrow(block.child_offsets());
+                narrow(block.children());
+                narrow(block.skeleton_offsets());
+                narrow(block.skeleton_node_counts());
+                narrow(block.mapping_offsets());
+                narrow(block.mappings());
+                narrow(block.skeleton_csr_ranges());
+                narrow(block.skeleton_csr_offsets());
+                narrow(block.skeleton_csr_incidences());
+                narrow(block.edge_to_tree_node());
+                narrow(block.s_membership_offsets());
+                narrow(block.s_membership_nodes());
+                const auto edges = block.skeleton_edges();
+                advise(edges.packed ? static_cast<const void *>(edges.packed) : edges.data,
+                       edges.size * (edges.packed ? sizeof(*edges.packed) : sizeof(*edges.data)));
+            }
+        }
+#endif
         const std::uint64_t tree_nodes = block.tree_node_count();
         if (tree_nodes > std::numeric_limits<std::uint32_t>::max())
         {
@@ -5557,6 +5614,7 @@ namespace spqr_partition_index::spqr_view
 
         BorrowedSpqrTree result;
         result.block_ = block;
+        result.implicit_sp_csr_ = block.has_implicit_sp_csr();
         result.block_id_ = block.block();
         result.root_ = block.root();
         result.tree_node_count_ = static_cast<std::uint32_t>(tree_nodes);
@@ -5574,6 +5632,16 @@ namespace spqr_partition_index::spqr_view
         result.skeleton_csr_offsets_ = as_span(block.skeleton_csr_offsets());
         result.skeleton_csr_incidences_ = as_span(block.skeleton_csr_incidences());
         result.edge_to_tree_node_ = as_span(block.edge_to_tree_node());
+        result.traversal_preorder_ = as_span(block.traversal_preorder());
+        result.traversal_postorder_ = as_span(block.traversal_postorder());
+        result.transient_parent_edge_ = as_span(block.parent_edge());
+        result.transient_parent_twin_edge_ = as_span(block.parent_twin_edge());
+        result.s_membership_offsets_ = as_span(block.s_membership_offsets());
+        result.s_membership_nodes_ = as_span(block.s_membership_nodes());
+        result.microtree_slots_ = as_span(block.microtree_slots());
+        result.microtree_roots_ = as_span(block.microtree_roots());
+        result.microtree_preorder_ = as_span(block.microtree_preorder());
+        result.microtree_postorder_ = as_span(block.microtree_postorder());
         result.validate_binding();
         return result;
     }
@@ -5587,6 +5655,7 @@ namespace spqr_partition_index::spqr_view
 
         BorrowedSpqrTree result;
         result.block_id_ = block.block;
+        result.implicit_sp_csr_ = block.implicit_sp_csr;
         result.root_ = block.root;
         result.tree_node_count_ = static_cast<std::uint32_t>(block.node_types.size());
         result.input_edge_count_ = block.input_edge_count;
@@ -5603,12 +5672,87 @@ namespace spqr_partition_index::spqr_view
         result.skeleton_csr_offsets_ = as_span(block.skeleton_csr_offsets);
         result.skeleton_csr_incidences_ = as_span(block.skeleton_csr_incidences);
         result.edge_to_tree_node_ = as_span(block.edge_to_tree_node);
+        result.traversal_preorder_ = as_span(block.traversal_preorder);
+        result.traversal_postorder_ = as_span(block.traversal_postorder);
+        result.transient_parent_edge_ = as_span(block.transient_parent_edge);
+        result.transient_parent_twin_edge_ = as_span(block.transient_parent_twin_edge);
+        result.s_membership_offsets_ = as_span(block.s_membership_offsets);
+        result.s_membership_nodes_ = as_span(block.s_membership_nodes);
+        result.microtree_slots_ = as_span(block.microtree_slots);
+        result.microtree_roots_ = as_span(block.microtree_roots);
+        result.microtree_preorder_ = as_span(block.microtree_preorder);
+        result.microtree_postorder_ = as_span(block.microtree_postorder);
         result.validate_binding();
+        return result;
+    }
+
+    BorrowedSpqrTree BorrowedSpqrTree::bind_compact(const CompactSpqrTree &tree)
+    {
+        if (!tree.valid())
+            borrowed_fail("requires a valid compact tree");
+        tree.prepare_readers();
+        const auto columns = tree.traversal_columns();
+        if (columns.node_count == 0u || columns.root >= columns.node_count ||
+            columns.parents == nullptr || columns.child_offsets == nullptr ||
+            columns.child_offsets_len != columns.node_count + 1u ||
+            (columns.children_len != 0u && columns.children == nullptr))
+        {
+            borrowed_fail("compact traversal columns");
+        }
+
+        BorrowedSpqrTree result;
+        result.compact_tree_ = &tree;
+        result.block_id_ = tree.block();
+        result.root_ = tree.root();
+        result.tree_node_count_ = tree.tree_node_count();
+        result.input_edge_count_ = tree.input_edge_count();
+        result.node_parents_ = {columns.parents, columns.node_count};
+        result.child_offsets_ = {columns.child_offsets, columns.child_offsets_len};
+        result.children_ = {columns.children, columns.children_len};
+        result.transient_parent_edge_ = tree.parent_edges();
+        result.transient_parent_twin_edge_ = tree.parent_twin_edges();
+        result.real_edge_s_memberships_ = tree.real_edge_s_memberships();
+        if (result.node_parents_.at(result.root_) != invalid_id ||
+            result.child_offsets_.at(0u) != 0u ||
+            result.child_offsets_.at(result.tree_node_count_) != result.children_.size())
+        {
+            borrowed_fail("compact traversal root/prefix");
+        }
+        return result;
+    }
+
+    BorrowedSpqrTree BorrowedSpqrTree::private_reader() const
+    {
+        if (!compact_tree_ || shared_sequential_reader_)
+            return *this;
+        auto owner = std::make_shared<CompactSpqrTree>(compact_tree_->make_reader());
+        auto result = bind_compact(*owner);
+        result.compact_reader_owner_ = std::move(owner);
+        return result;
+    }
+
+    BorrowedSpqrTree BorrowedSpqrTree::shared_sequential_reader() const
+    {
+        auto result = *this;
+        result.shared_sequential_reader_ = true;
         return result;
     }
 
     void BorrowedSpqrTree::validate_binding()
     {
+        if (!microtree_slots_.empty())
+        {
+            if (microtree_slots_.size() != tree_node_count_ ||
+                microtree_roots_.size() != tree_node_count_ || microtree_preorder_.empty() ||
+                microtree_preorder_.size() >= tree_node_count_ ||
+                microtree_postorder_.size() != microtree_preorder_.size())
+                borrowed_fail("microtree binding shape");
+        }
+        else if (!microtree_roots_.empty() || !microtree_preorder_.empty() ||
+                 !microtree_postorder_.empty())
+        {
+            borrowed_fail("microtree binding partial columns");
+        }
         const std::uint64_t tree_nodes = tree_node_count_;
         if (block_id_ == invalid_id || tree_nodes == 0 || root_ == invalid_id ||
             root_ >= tree_nodes)
@@ -5628,15 +5772,37 @@ namespace spqr_partition_index::spqr_view
         require_prefix(mapping_offsets_, prefix_count, mappings_.size(), "mapping offsets");
         require_prefix(skeleton_csr_ranges_, prefix_count, skeleton_csr_offsets_.size(),
                        "skeleton CSR ranges");
-        if (skeleton_csr_offsets_.empty() || skeleton_csr_offsets_.at(0) != 0 ||
-            skeleton_csr_offsets_.at(skeleton_csr_offsets_.size() - 1u) !=
-                skeleton_csr_incidences_.size())
+        if ((!implicit_sp_csr_ || !skeleton_csr_offsets_.empty()) &&
+            (skeleton_csr_offsets_.empty() || skeleton_csr_offsets_.at(0) != 0 ||
+             skeleton_csr_offsets_.at(skeleton_csr_offsets_.size() - 1u) !=
+                 skeleton_csr_incidences_.size()))
         {
             borrowed_fail("skeleton CSR offsets");
         }
+        if (skeleton_csr_offsets_.empty() && !skeleton_csr_incidences_.empty())
+            borrowed_fail("skeleton CSR incidences without offsets");
         if (node_parents_.at(root_) != invalid_id)
         {
             borrowed_fail("tree root parent");
+        }
+        if (!s_membership_offsets_.empty())
+        {
+            if (s_membership_offsets_.at(0u) != 0u ||
+                s_membership_offsets_.at(s_membership_offsets_.size() - 1u) !=
+                    s_membership_nodes_.size())
+                borrowed_fail("S membership prefix");
+        }
+        else if (!s_membership_nodes_.empty())
+        {
+            borrowed_fail("S memberships without prefix");
+        }
+        if ((!transient_parent_edge_.empty() || !transient_parent_twin_edge_.empty()) &&
+            (transient_parent_edge_.size() != tree_nodes ||
+             transient_parent_twin_edge_.size() != tree_nodes ||
+             transient_parent_edge_.at(root_) != invalid_id ||
+             transient_parent_twin_edge_.at(root_) != invalid_id))
+        {
+            borrowed_fail("transient parent-edge width/root");
         }
     }
 
@@ -5659,7 +5825,8 @@ namespace spqr_partition_index::spqr_view
     std::uint8_t BorrowedSpqrTree::node_type(std::uint32_t tree_node) const
     {
         require_tree_node(tree_node);
-        return node_types_.at(tree_node);
+        return compact_tree_ != nullptr ? compact_tree_->node_type(tree_node)
+                                        : node_types_.at(tree_node);
     }
 
     std::uint32_t BorrowedSpqrTree::raw_parent(std::uint32_t tree_node) const
@@ -5690,6 +5857,35 @@ namespace spqr_partition_index::spqr_view
                              "child range");
     }
 
+    std::uint32_t BorrowedSpqrTree::transient_parent_edge(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        if (!has_transient_parent_edges())
+            borrowed_fail("transient parent edges unavailable");
+        return transient_parent_edge_.at(tree_node);
+    }
+
+    std::uint32_t BorrowedSpqrTree::transient_parent_twin_edge(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        if (!has_transient_parent_edges())
+            borrowed_fail("transient parent edges unavailable");
+        return transient_parent_twin_edge_.at(tree_node);
+    }
+
+    BorrowedSpqrSpan<std::uint32_t>
+    BorrowedSpqrTree::s_memberships(std::uint32_t block_vertex) const
+    {
+        if (!has_s_memberships())
+            borrowed_fail("S memberships unavailable");
+        if (static_cast<std::uint64_t>(block_vertex) + 1u >= s_membership_offsets_.size())
+            return {};
+        return checked_slice(
+            s_membership_nodes_, s_membership_offsets_.at(block_vertex),
+            s_membership_offsets_.at(static_cast<std::uint64_t>(block_vertex) + 1u),
+            "S membership range");
+    }
+
     BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>
     BorrowedSpqrTree::skeleton_edges_for(std::uint32_t tree_node) const
     {
@@ -5707,9 +5903,34 @@ namespace spqr_partition_index::spqr_view
                              "mapping range");
     }
 
+    bool BorrowedSpqrTree::leaf_triangle(std::uint32_t tree_node,
+                                         std::array<std::uint32_t, 7> &recipe) const
+    {
+        require_tree_node(tree_node);
+        return compact_tree_ && compact_tree_->leaf_triangle(tree_node, recipe);
+    }
+
+    std::array<std::uint32_t, 2> BorrowedSpqrTree::parallel_poles(std::uint32_t tree_node) const
+    {
+        require_tree_node(tree_node);
+        if (node_type(tree_node) != 1u)
+            borrowed_fail("parallel poles require P node");
+        if (compact_tree_)
+            return compact_tree_->parallel_poles(tree_node);
+        const auto mapping = mapping_for(tree_node);
+        if (mapping.size() != 2u)
+            borrowed_fail("parallel mapping requires two poles");
+        // Keep the same pole order as trees built in memory or read from the index
+        return {{mapping.at(0u), mapping.at(1u)}};
+    }
+
     BorrowedSpqrSkeleton BorrowedSpqrTree::skeleton(std::uint32_t tree_node) const
     {
         require_tree_node(tree_node);
+        if (compact_tree_ != nullptr)
+        {
+            return compact_tree_->borrowed_skeleton(tree_node);
+        }
 
         const std::uint32_t node_count = skeleton_node_counts_.at(tree_node);
         const auto mapping = mapping_for(tree_node);
@@ -5719,6 +5940,19 @@ namespace spqr_partition_index::spqr_view
         const std::uint64_t csr_begin = skeleton_csr_ranges_.at(tree_node);
         const std::uint64_t csr_end =
             skeleton_csr_ranges_.at(static_cast<std::uint64_t>(tree_node) + 1u);
+        if (implicit_sp_csr_ && node_type(tree_node) <= 1u)
+        {
+            const auto kind = node_type(tree_node);
+            const auto edges = skeleton_edges_for(tree_node);
+            if (csr_end != csr_begin || (kind == 0u ? node_count < 2u || edges.size() != node_count
+                                                    : node_count != 2u || edges.size() == 0u))
+                borrowed_fail("implicit SP skeleton shape");
+            BorrowedSpqrSkeleton result{
+                tree_node, node_count,        edges,           mapping,         {},
+                {},        skeleton_offsets_, skeleton_edges_, tree_node_count_};
+            result.implicit_kind_ = kind + 1u;
+            return result;
+        }
         if (csr_end < csr_begin ||
             csr_end - csr_begin != static_cast<std::uint64_t>(node_count) + 1u)
         {
@@ -5766,6 +6000,10 @@ namespace spqr_partition_index::spqr_view
     {
         if (!valid() || input_edge >= input_edge_count_)
             borrowed_fail("input edge index");
+        if (compact_tree_ != nullptr)
+        {
+            return compact_tree_->edge_owner(static_cast<std::uint32_t>(input_edge));
+        }
         const std::uint32_t owner = edge_to_tree_node_.at(input_edge);
         if (owner != invalid_id && owner >= tree_node_count_)
             borrowed_fail("input edge owner");
@@ -5776,29 +6014,12 @@ namespace spqr_partition_index::spqr_view
     {
         if (!valid() || local_node >= node_count_)
             borrowed_fail("skeleton node index");
-        return mapping_.at(local_node);
+        return mapping().at(local_node);
     }
 
-    const SpqrSkeletonEdgeRecord &BorrowedSpqrSkeleton::edge(std::uint32_t local_edge) const
+    void BorrowedSpqrSkeleton::fail_unbound()
     {
-        if (!valid())
-            borrowed_fail("unbound skeleton");
-        return edges_.at(local_edge);
-    }
-
-    bool BorrowedSpqrSkeleton::is_virtual(std::uint32_t local_edge) const
-    {
-        return edge(local_edge).real_edge == invalid_id;
-    }
-
-    std::uint32_t BorrowedSpqrSkeleton::real_edge(std::uint32_t local_edge) const
-    {
-        return edge(local_edge).real_edge;
-    }
-
-    std::uint32_t BorrowedSpqrSkeleton::virtual_id(std::uint32_t local_edge) const
-    {
-        return edge(local_edge).virtual_id;
+        borrowed_fail("unbound skeleton");
     }
 
     BorrowedSpqrSkeleton::VirtualTwin BorrowedSpqrSkeleton::twin(std::uint32_t local_edge) const
@@ -5810,6 +6031,11 @@ namespace spqr_partition_index::spqr_view
             current.twin_edge_index == invalid_id)
         {
             borrowed_fail("virtual twin");
+        }
+
+        if (twin_reciprocity_prevalidated_)
+        {
+            return {current.twin_tree_node, current.twin_edge_index};
         }
 
         const std::uint64_t twin_begin = skeleton_offsets_.at(current.twin_tree_node);
@@ -5831,12 +6057,20 @@ namespace spqr_partition_index::spqr_view
         return {current.twin_tree_node, current.twin_edge_index};
     }
 
-    BorrowedSpqrSpan<std::uint32_t> BorrowedSpqrSkeleton::incidences(std::uint32_t local_node) const
+    SpqrIncidenceView BorrowedSpqrSkeleton::incidences(std::uint32_t local_node) const
     {
         if (!valid() || local_node >= node_count_)
             borrowed_fail("skeleton node index");
-        return checked_slice(csr_incidences_, csr_offsets_.at(local_node),
-                             csr_offsets_.at(static_cast<std::uint64_t>(local_node) + 1u),
+        if (implicit_kind_ == 2u || small_parallel())
+            return SpqrIncidenceView::parallel(edge_count());
+        if (has_cyclic_order())
+        {
+            const auto prev = local_node == 0u ? node_count_ - 1u : local_node - 1u;
+            // Same as the sorted CSR, including the start edge at vertex 0
+            return SpqrIncidenceView::cycle(std::min(prev, local_node), std::max(prev, local_node));
+        }
+        return checked_slice(local_.csr.incidences, local_.csr.offsets.at(local_node),
+                             local_.csr.offsets.at(static_cast<std::uint64_t>(local_node) + 1u),
                              "skeleton CSR incidence range");
     }
 

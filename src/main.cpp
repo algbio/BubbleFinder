@@ -250,7 +250,6 @@ inline void PHASE_RSS_UPDATE_LOGIC() { metrics::updateRSS(metrics::Phase::LOGIC)
 
 using namespace spqr_compat;
 
-static std::string g_report_json_path;
 static std::vector<std::string> g_process_argv;
 static std::unique_ptr<bfcore::spqr_live::Writer> g_spqr_command_live_progress;
 static bool g_spqri_progress_work = false;
@@ -548,7 +547,6 @@ static void usage(const char *prog, int exitCode)
         { "--canonicalize-root", nullptr,
           "Run SPQR root canonicalization even for snarls" },
 
-        { "--report-json", "<file>", "Write JSON metrics report" },
         { "--version", nullptr,       "Show version and exit" },
         { "-m", "<bytes>",           "Stack size in bytes" },
         { "-h, --help", nullptr,     "Show this help message and exit" }
@@ -1004,15 +1002,6 @@ void readArgs(int argc, char **argv)
                 std::exit(1);
             }
             C.doubledUltrabubbles = true;
-        }
-        else if (s == "--report-json")
-        {
-            g_report_json_path = nextArgOrDie(args, i, "--report-json");
-            if (g_report_json_path.empty() || g_report_json_path == "-")
-            {
-                std::cerr << "Error: --report-json requires a real output file path (not '-').\n";
-                std::exit(1);
-            }
         }
         else if (s == "--clsd-trees")
         {
@@ -11147,199 +11136,6 @@ namespace solver
                 C.fastSnarlPairs.push_back(key);
             }
 
-            inline void sortUniqueFastTwoSepPairs(std::vector<uint64_t>& pairs)
-            {
-                if (pairs.size() < 2u) return;
-                std::sort(pairs.begin(), pairs.end());
-                pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-            }
-
-            inline std::size_t nextFastTwoSepCompactThreshold(std::size_t size)
-            {
-                const std::size_t growth = std::max(kFastTwoSepLocalCompactMin, size / 2u);
-                if (size > std::numeric_limits<std::size_t>::max() - growth) {
-                    return std::numeric_limits<std::size_t>::max();
-                }
-                return size + growth;
-            }
-
-            inline void maybeCompactThreadLocalFastTwoSepPairs(std::vector<uint64_t>& local)
-            {
-                if (tls_fast_two_sep_next_compact == 0u) {
-                    tls_fast_two_sep_next_compact = kFastTwoSepLocalCompactMin;
-                }
-                if (local.size() < tls_fast_two_sep_next_compact) return;
-                sortUniqueFastTwoSepPairs(local);
-                tls_fast_two_sep_next_compact =
-                    nextFastTwoSepCompactThreshold(local.size());
-            }
-
-            inline void mergeSortedUniqueFastTwoSepPairs(std::vector<uint64_t>& dst,
-                                                         std::vector<uint64_t>& src)
-            {
-                if (src.empty()) return;
-                if (dst.empty()) {
-                    dst.swap(src);
-                    return;
-                }
-                if (dst.back() < src.front()) {
-                    dst.insert(dst.end(), src.begin(), src.end());
-                    src.clear();
-                    return;
-                }
-                if (src.back() < dst.front()) {
-                    dst.insert(dst.begin(), src.begin(), src.end());
-                    src.clear();
-                    return;
-                }
-                const std::size_t dst_size = dst.size();
-                dst.reserve(dst.size() + src.size());
-                dst.insert(dst.end(), src.begin(), src.end());
-                std::inplace_merge(dst.begin(), dst.begin() + dst_size, dst.end());
-                dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
-                src.clear();
-            }
-
-            inline void commitFastTwoSepPairKey(uint64_t key)
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled)
-                    return;
-                if (tls_fast_two_sep_pair_buffer) {
-                    tls_fast_two_sep_pair_buffer->push_back(key);
-                    maybeCompactThreadLocalFastTwoSepPairs(
-                        *tls_fast_two_sep_pair_buffer);
-                    return;
-                }
-                std::lock_guard<std::mutex> lk(g_snarls_mtx);
-                C.fastTwoSepPairs.push_back(key);
-                C.fastTwoSepPairsSortedUnique = false;
-            }
-
-            inline void reserveFastTwoSepPairsBulk(std::size_t extra)
-            {
-                if (extra == 0u) return;
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled) return;
-                if (tls_fast_two_sep_pair_buffer) {
-                    tls_fast_two_sep_pair_buffer->reserve(
-                        tls_fast_two_sep_pair_buffer->size() + extra);
-                    return;
-                }
-                std::lock_guard<std::mutex> lk(g_snarls_mtx);
-                C.fastTwoSepPairs.reserve(C.fastTwoSepPairs.size() + extra);
-            }
-
-            inline void commitFastTwoSepPairKeyBulk(uint64_t key)
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled) return;
-                if (tls_fast_two_sep_pair_buffer) {
-                    tls_fast_two_sep_pair_buffer->push_back(key);
-                    return;
-                }
-                std::lock_guard<std::mutex> lk(g_snarls_mtx);
-                C.fastTwoSepPairs.push_back(key);
-                C.fastTwoSepPairsSortedUnique = false;
-            }
-
-            inline bool addFastTwoSepPairOriginalNodesBulk(spqr_compat::node a,
-                                                           spqr_compat::node b)
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b)
-                    return false;
-                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
-                    return false;
-                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
-                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
-                    return false;
-                commitFastTwoSepPairKeyBulk(pack_fast_snarl_pair_key(
-                    static_cast<uint32_t>(a.idx), 0u,
-                    static_cast<uint32_t>(b.idx), 0u));
-                return true;
-            }
-
-            inline void addFastTwoSepPairOriginalNodes(spqr_compat::node a,
-                                                       spqr_compat::node b)
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b)
-                    return;
-                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
-                    return;
-                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
-                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
-                    return;
-                commitFastTwoSepPairKey(pack_fast_snarl_pair_key(
-                    static_cast<uint32_t>(a.idx), 0u,
-                    static_cast<uint32_t>(b.idx), 0u));
-            }
-
-            inline bool addFastTwoSepPairOriginalEndpoints(spqr_compat::node a,
-                                                          EdgePartType aSign,
-                                                          spqr_compat::node b,
-                                                          EdgePartType bSign)
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b ||
-                    aSign == EdgePartType::NONE || bSign == EdgePartType::NONE)
-                    return false;
-                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
-                    return false;
-                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
-                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
-                    return false;
-                commitFastTwoSepPairKey(pack_fast_snarl_pair_key(
-                    static_cast<uint32_t>(a.idx), endpoint_sign_bit(aSign),
-                    static_cast<uint32_t>(b.idx), endpoint_sign_bit(bSign)));
-                return true;
-            }
-
-            inline std::uint64_t seedFastTwoSepPairsFromSpqriVirtualEdges()
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled ||
-                    C.strictBubbleMode == Context::StrictBubbleMode::None ||
-                    C.inputFormat != Context::InputFormat::SpqrIndex ||
-                    C.spCompressMode == Context::SpCompressMode::Off ||
-                    !C.spqrIndexInputLoaded || !C.spqrIndex) {
-                    return 0u;
-                }
-                const auto &index = *C.spqrIndex;
-                const std::string view = spqr_index::canonical_graph_profile(
-                    C.spqrIndexInputGraphView.empty()
-                        ? index.graph_view
-                        : C.spqrIndexInputGraphView);
-                if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(view)) {
-                    return 0u;
-                }
-                const std::uint32_t graph_nodes = index.graph_node_count();
-                const std::uint32_t virtual_count = index.virtual_edge_count();
-                if (virtual_count != 0u) {
-                    C.fastTwoSepPairs.reserve(C.fastTwoSepPairs.size() + virtual_count);
-                }
-                std::uint64_t added = 0u;
-                for (std::uint32_t i = 0; i < virtual_count; ++i) {
-                    const auto ve = index.virtual_edge_at(i);
-                    if (ve.pole1 == spqr_index::invalid_id ||
-                        ve.pole2 == spqr_index::invalid_id ||
-                        ve.pole1 >= graph_nodes || ve.pole2 >= graph_nodes ||
-                        ve.pole1 == ve.pole2) {
-                        continue;
-                    }
-                    const std::size_t before = C.fastTwoSepPairs.size();
-                    addFastTwoSepPairOriginalNodes(spqr_compat::node{ve.pole1},
-                                                   spqr_compat::node{ve.pole2});
-                    if (C.fastTwoSepPairs.size() != before) ++added;
-                }
-                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr) {
-                    std::cerr << "[HAPLOBUBBLE_DETAIL] spqri_virtual_two_sep_pairs added="
-                              << added << " virtual_edges=" << virtual_count << "\n";
-                }
-                return added;
-            }
-
             inline bool tryCommitFastSnarlEndpoints(const char *tag,
                                                     const std::vector<SnarlEndpoint> &endpoints)
             {
@@ -13928,10 +13724,7 @@ namespace solver
                         ++added;
                     }
                 }
-                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr && added != 0u) {
-                    std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
-                              << added << " route=tcore\n";
-                }
+
                 return added;
             }
 
@@ -13990,10 +13783,7 @@ namespace solver
                     }
                 }
 
-                if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr && added != 0u) {
-                    std::cerr << "[HAPLOBUBBLE_DETAIL] macro_tree_side_two_sep_pairs added="
-                              << added << " route=direct_dp\n";
-                }
+
                 return added;
             }
 
@@ -17169,9 +16959,9 @@ namespace solver
                     const bool with_macro_series_s = !strict_two_sep_only_route;
                     const bool count_only = false;
                     const bool debugMacroPhases =
-                        std::getenv("BF_DEBUG_MACRO_PHASES") != nullptr;
+                        false;
                     const bool debugMacroPhasesAll =
-                        std::getenv("BF_DEBUG_MACRO_PHASES_ALL") != nullptr;
+                        false;
                     auto macroPhaseT0 = std::chrono::high_resolution_clock::now();
                     auto logMacroPhase = [&](const char* phase) {
                         if (!debugMacroPhases) return;
@@ -20580,34 +20370,6 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             return true;
         }
 
-        std::uint64_t addFastTwoSepFromBlockVirtualEdges(BlockData &blk)
-        {
-            if (!ctx().fastTwoSepPairsEnabled || !blk.spqr)
-                return 0u;
-
-            const auto &view = blk.spqr->flatView();
-            std::uint64_t added = 0u;
-            const std::uint32_t enumerated =
-                view.forEachTreeEdgeTwinPoles([&](const auto &pair) {
-                    const spqr_compat::node uBlk{pair.first_pole};
-                    const spqr_compat::node vBlk{pair.second_pole};
-                    if (!uBlk || !vBlk)
-                        return;
-                    addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
-                                                   blockNodeToOrig(blk, vBlk));
-                    ++added;
-                });
-
-            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr &&
-                enumerated != 0u)
-            {
-                std::cerr << "[HAPLOBUBBLE_DETAIL] virtual_edge_two_sep_pairs added="
-                          << added << " tree_edges=" << enumerated
-                          << " route=flat-twin-local\n";
-            }
-            return enumerated;
-        }
-
         void finishStaticBlockSpqrForDP(BlockData &blk)
         {
             SPQR_RUST_ASSERT(blk.spqr != nullptr);
@@ -20788,28 +20550,6 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             };
 
             auto &C = ctx();
-            const bool debugOffHotPath =
-                hEdgeCount >= static_cast<size_t>(1000000) &&
-                ((C.spCompressMode == Context::SpCompressMode::Off &&
-                  std::getenv("BF_DEBUG_OFF_HOTPATH") != nullptr) ||
-                 ((C.spCompressMode == Context::SpCompressMode::On ||
-                   C.spCompressMode == Context::SpCompressMode::MacroDirect) &&
-                  std::getenv("BF_DEBUG_ON_BUILD_BLOCKDATA") != nullptr));
-            const auto offHotPathStarted = std::chrono::high_resolution_clock::now();
-            auto logOffHotPath = [&](const char* phase, size_t processed) {
-                if (!debugOffHotPath) return;
-                const auto now = std::chrono::high_resolution_clock::now();
-                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now - offHotPathStarted).count();
-                std::cerr << "[off-hotpath] phase=" << phase
-                          << " bnode=" << blk.bNode.index()
-                          << " h_edges=" << hEdgeCount
-                          << " processed=" << processed
-                          << " block_nodes=" << blockNodeCount(blk)
-                          << " block_edges=" << blockEdgeCount(blk)
-                          << " elapsed_ms=" << elapsed_ms
-                          << '\n';
-            };
             const size_t flatEdgeThreshold =
                 (C.spCompressMode == Context::SpCompressMode::On)
                     ? static_cast<size_t>(65536)
@@ -21109,9 +20849,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 hEdgeCount >= 1000000 &&
                 C.spCompressMode != Context::SpCompressMode::MacroDirect)
             {
-                logOffHotPath("large_materialize_begin", 0);
+
                 spqr_compat::NodeArray<spqr_compat::node> cc_to_blk(*cc.Gcc, nullptr);
-                logOffHotPath("large_materialize_node_map_ready", 0);
+
                 auto getBlockNode = [&](spqr_compat::node vCc) -> spqr_compat::node {
                     spqr_compat::node vB = cc_to_blk[vCc];
                     if (!vB)
@@ -21156,7 +20896,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         hEdgeCount != 0 && rawHEdges != nullptr;
                     if (useBulkEndpoints)
                     {
-                        logOffHotPath("bulk_endpoints_begin", hEdgeCount);
+
                         bulkSrc.resize(hEdgeCount);
                         bulkDst.resize(hEdgeCount);
                         if (!spqr_graph_copy_edge_endpoints(
@@ -21169,7 +20909,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             throw std::runtime_error(
                                 "failed to bulk-copy component edge endpoints");
                         }
-                        logOffHotPath("bulk_endpoints_end", hEdgeCount);
+
                     }
 
                     for (size_t i = 0; i < hEdgeCount; ++i)
@@ -21185,13 +20925,10 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         const spqr_compat::node vB = getBlockNode(vC);
                         const spqr_compat::node uB = getBlockNode(uC);
                         addBlockEdge(eCc, uB, vB);
-                        if (debugOffHotPath &&
-                            ((i + 1u) & ((static_cast<size_t>(1u) << 22u) - 1u)) == 0u) {
-                            logOffHotPath("large_materialize_progress", i + 1u);
-                        }
+
                     }
                 }
-                logOffHotPath("large_materialize_end", hEdgeCount);
+
             }
             else if (!materializedFromMacroCacheOrder)
             {
@@ -21233,7 +20970,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         blk.flatEdges;
                     if (useDenseMacroDirectBlock)
                     {
-                        logOffHotPath("macro_dense_begin", 0);
+
                         std::vector<uint32_t> edgeSrc(hEdgeCount);
                         std::vector<uint32_t> edgeDst(hEdgeCount);
                         uint32_t maxNodeId = 0;
@@ -21250,7 +20987,6 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             if (u > maxNodeId) maxNodeId = u;
                             if (v > maxNodeId) maxNodeId = v;
                         }
-                        logOffHotPath("macro_dense_edges_scanned", hEdgeCount);
 
                         if (maxNodeId == std::numeric_limits<uint32_t>::max())
                             throw std::runtime_error(
@@ -21284,12 +21020,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             const spqr_compat::edge eCc =
                                 cc.bc->original(hEdgeAt(i));
                             addBlockEdge(eCc, uB, vB);
-                            if (debugOffHotPath &&
-                                ((i + 1u) & ((static_cast<size_t>(1u) << 22u) - 1u)) == 0u) {
-                                logOffHotPath("macro_dense_progress", i + 1u);
-                            }
+
                         }
-                        logOffHotPath("macro_dense_end", hEdgeCount);
+
                     }
                     else
                     {
@@ -21462,9 +21195,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 bool builtSpqr = false;
                 {
                     MARK_SCOPE_MEM("sn/build_block/build_spqr_or_compress");
-                    logOffHotPath("static_spqr_begin", hEdgeCount);
+
                     builtSpqr = buildBlockSpqr(blk);
-                    logOffHotPath("static_spqr_end", hEdgeCount);
+
                 }
                 if (!builtSpqr)
                 {
@@ -21473,9 +21206,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
 
                 {
                     MARK_SCOPE_MEM("sn/build_block/finish_static_spqr");
-                    logOffHotPath("finish_static_dp_begin", hEdgeCount);
+
                     finishStaticBlockSpqrForDP(blk);
-                    logOffHotPath("finish_static_dp_end", hEdgeCount);
+
                 }
             }
         }
@@ -21980,65 +21713,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             if (std::getenv("BF_DISABLE_DIRECT_INDEXED_BLOCK_PREP") != nullptr)
                 return false;
             const bool directPrepEligible = directIndexedSnarlBlocksEligible(work);
-            if (std::getenv("BF_DEBUG_DIRECT_PREP_ELIGIBILITY") != nullptr) {
-                auto& C_dbg = ctx();
-                namespace topov_dbg = spqr_partition_index::topology_view;
-                const auto* mappedTopologyDbg = activeMappedDirectBlockTopology();
-                const bool hasIndexDbg = work.directIndex != nullptr;
-                const bool hasSnarlReadyStructuralDbg =
-                    hasIndexDbg && directIndexedSnarlReadyStructuralReady(*work.directIndex);
-                const bool mappedTopologyProvidesSnarlPrepDbg =
-                    mappedTopologyDbg != nullptr &&
-                    ((mappedTopologyDbg->header().flags &
-                      (topov_dbg::has_snarl_ready_node_metadata_flag |
-                       topov_dbg::has_block_node_degree_codes_flag)) ==
-                     (topov_dbg::has_snarl_ready_node_metadata_flag |
-                      topov_dbg::has_block_node_degree_codes_flag));
-                const bool prepContractDbg =
-                    hasIndexDbg && directIndexedSnarlPreparationContractVerified(*work.directIndex);
-                const bool graphProfileReadyDbg =
-                    hasIndexDbg && spqr_index::graph_profile_is_raw_or_parallel_subdivided(
-                                      work.directIndex->graph_view);
-                const bool graphEdgeCountMatchDbg =
-                    hasIndexDbg && work.directIndex->graph_edge_record_count() ==
-                                      work.directIndex->graph_edge_count();
-                const bool edgeTypeCountMatchDbg =
-                    hasIndexDbg && directSpqrGraphEdgeTypePairCount(C_dbg) ==
-                                      work.directIndex->graph_edge_record_count();
-                const bool blockInputOrderReadyDbg =
-                    hasIndexDbg && directIndexedBlockInputOrderReady(*work.directIndex);
-                std::cerr << "[direct-prep-elig] eligible=" << directPrepEligible
-                          << " work_direct=" << work.directIndexed
-                          << " records=" << (work.records != nullptr)
-                          << " index=" << hasIndexDbg
-                          << " mapped_topology=" << (mappedTopologyDbg != nullptr)
-                          << " snarl_ready_struct=" << hasSnarlReadyStructuralDbg
-                          << " mapped_snarl_prep=" << mappedTopologyProvidesSnarlPrepDbg
-                          << " prep_contract=" << prepContractDbg
-                          << " graph_profile_ready=" << graphProfileReadyDbg
-                          << " graph_edge_count_match=" << graphEdgeCountMatchDbg
-                          << " edge_type_count_match=" << edgeTypeCountMatchDbg
-                          << " block_input_order_ready=" << blockInputOrderReadyDbg
-                          << " nodes_identity=" << work.nodesIdentity
-                          << " edges_identity=" << work.edgesIdentity
-                          << " input_format=" << static_cast<int>(C_dbg.inputFormat)
-                          << " index_loaded=" << C_dbg.spqrIndexInputLoaded
-                          << " bubble_type=" << static_cast<int>(C_dbg.bubbleType)
-                          << " strict=" << static_cast<int>(C_dbg.strictBubbleMode)
-                          << " include_trivial=" << C_dbg.includeTrivial
-                          << " closed=" << C_dbg.clsdTrees
-                          << " haplobubble=" << C_dbg.haplobubbleCandidateSink
-                          << " metrics=" << bfcore::native_metrics::active()
-                          << " sp_mode=" << static_cast<int>(C_dbg.spCompressMode);
-                if (hasIndexDbg) {
-                    std::cerr << " graph_view=" << work.directIndex->graph_view
-                              << " graph_edges=" << work.directIndex->graph_edge_record_count()
-                              << " graph_edge_count=" << work.directIndex->graph_edge_count()
-                              << " edge_types=" << directSpqrGraphEdgeTypePairCount(C_dbg)
-                              << " blocks=" << work.directIndex->block_count();
-                }
-                std::cerr << "\n";
-            }
+
             if (!directPrepEligible)
                 return false;
 
@@ -24712,17 +24387,6 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     rawDirectComponentPartition &&
                     (snarlReadyStructural || mappedTopologyProvidesSnarlPrepForPartition) &&
                     directComponentsMatchMaterializedGraph;
-                if (rawDirectComponentPartition && !directComponentPartition &&
-                    std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                    std::cerr << "[spqri-direct] ignoring indexed component partition"
-                              << " snarlReady=" << snarlReadyStructural
-                              << " countsMatch=" << directComponentsMatchMaterializedGraph
-                              << " materializedNodes=" << G.numberOfNodes()
-                              << " indexedNodes=" << directGraphNodeCount
-                              << " materializedEdges=" << G.numberOfEdges()
-                              << " indexedEdges=" << directGraphEdgeCount
-                              << "; recomputing CC from materialized graph\n";
-                }
 
                 if (directComponentPartition)
                 {
@@ -25052,7 +24716,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             {
                 PhaseSampler logic_sampler(g_stats_logic);
                 const bool debugLogicPhases =
-                    std::getenv("BF_DEBUG_LOGIC_PHASES") != nullptr;
+                    false;
                 auto logicPhaseT0 = std::chrono::high_resolution_clock::now();
                 auto logLogicPhase = [&](const char* phase) {
                     if (!debugLogicPhases) return;
@@ -25167,9 +24831,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         std::atomic<size_t> nextStreamBlock{0};
                         std::atomic<int> activeIntraTaskloops{0};
                         const bool debugStreamBlockPhases =
-                            std::getenv("BF_DEBUG_STREAM_BLOCK_PHASES") != nullptr;
+                            false;
                         const bool debugStreamBlockPhasesAll =
-                            std::getenv("BF_DEBUG_STREAM_BLOCK_PHASES_ALL") != nullptr;
+                            false;
                         auto logStreamBlockPhase = [&](const char* phase,
                                                        size_t bid,
                                                        const BlockData* blk_ptr,
@@ -28901,15 +28565,6 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
 
             std::cout << "Finding ultrabubbles (SPQR weak superbubbles)...\n";
             PROFILE_FUNCTION();
-            auto phaseBegin = std::chrono::steady_clock::now();
-            const auto phase = [&](const char* name) {
-                const auto now = std::chrono::steady_clock::now();
-                const auto seconds = std::chrono::duration<double>(now - phaseBegin).count();
-                phaseBegin = now;
-                if (std::getenv("BF_PROFILE_ULTRABUBBLE_PREP") != nullptr)
-                    std::cerr << "[ultrabubble-solve] phase=" << name << " seconds=" << seconds << '\n';
-            };
-
             const uint32_t N = C.ubNumNodes;
             const auto &names = C.ubNodeNames;
 
@@ -28931,20 +28586,13 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 if (persistedCuts->size() != N)
                     throw std::runtime_error("ultrabubble persisted cut namespace mismatch");
                 is_cut = *persistedCuts;
-                if (std::getenv("BF_VERIFY_ULTRABUBBLE_CUTS") != nullptr) {
-                    std::vector<bool> oracle;
-                    ultrabubble::computeCutVertices(C, N, oracle);
-                    if (oracle != is_cut)
-                        throw std::runtime_error("ultrabubble persisted articulation catalogue differs");
-                    std::cerr << "[ultrabubble-prep] exact_cut_catalogue_parity=PASS\n";
-                }
+
             } else {
                 ultrabubble::computeCutVertices(C, N, is_cut);
             }
             for (uint32_t v = 0; v < N; v++)
                 can_start[v] = is_tip_saved[v] || is_cut[v];
             { std::vector<bool>().swap(is_cut); }
-            phase("tips_and_cuts");
 
             std::vector<int> localId(N, -1);
             std::vector<std::vector<uint32_t>> comps;
@@ -29090,9 +28738,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     }
                 }
 	            };
-            phase("components_and_orientation");
-            if (std::getenv("BF_PROFILE_ULTRABUBBLE_PREP") != nullptr)
-                std::cerr << "[ultrabubble-solve] conflict_vertices=" << directed_node_count - N << '\n';
+
             const bool needGlobalGraph = !(C.weakSuperbubbles && !C.includeTrivial);
 
             std::vector<int> odeg(directed_node_count, 0);
@@ -29154,9 +28800,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             const bool oldWeak = C.weakSuperbubbles;
             C.weakSuperbubbles = true;
             superbubble::clearRiskyWeakSuperbubbles();
-            phase("directed_degrees");
+
             superbubble::solveStreamingPrecomputed(precomputedComponents);
-            phase("weak_spqr");
+
             C.weakSuperbubbles = oldWeak;
 
             std::vector<std::pair<uint32_t, uint32_t>> riskyPairs;
@@ -33882,7 +33528,7 @@ bool tryRunDirectIndexedStandardSpqriSnarls()
 {
     auto& C = ctx();
     const bool debugDirectIndexed =
-        std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr;
+        false;
     if (std::getenv("BF_DISABLE_DIRECT_INDEXED_SPQRI_SNARLS")) {
         if (debugDirectIndexed)
             std::cerr << "[spqri-direct-debug] standard skip: disabled by env\n";
@@ -34561,6 +34207,150 @@ static void initializeNodesOnlyIndexedSnarlContext(
     shard_context.spqrIndex = std::move(index);
 }
 
+bool tryRunNodesOnlyIndexedPartitionedSnarls(
+    const spqr_partition_index::Reader& reader,
+    const std::string& index_path,
+    const std::vector<std::uint8_t>& active_shards,
+    const std::string& directory)
+{
+    if (!spqri_snarl_contract::has_verified_direct_preparation_contract())
+        return false;
+    const Context& parent = ctx();
+    if (parent.bubbleType != Context::BubbleType::SNARL ||
+        parent.includeTrivial || parent.clsdTrees || parent.compactOutputChains ||
+        active_shards.size() != reader.shards().size()) {
+        return false;
+    }
+    if (parent.spCompressMode != Context::SpCompressMode::On &&
+        parent.spCompressMode != Context::SpCompressMode::Off) {
+        return false;
+    }
+
+    const std::size_t shard_count = reader.shards().size();
+    std::vector<std::uint64_t> counts(shard_count, 0u);
+    for (std::size_t shard_index = 0; shard_index < shard_count; ++shard_index) {
+        if (active_shards[shard_index] == 0) continue;
+        const auto& descriptor = reader.shards()[shard_index];
+        const ShardPayloadLocation payload =
+            readShardPayloadLocation(index_path, descriptor);
+        if (payload.offset > static_cast<std::uint64_t>(
+                std::numeric_limits<std::streamoff>::max())) {
+            throw std::runtime_error("direct SPQRI shard payload offset is too large");
+        }
+        std::ifstream probe(index_path, std::ios::binary);
+        if (!probe) throw std::runtime_error("cannot open direct SPQRI shard payload");
+        probe.seekg(static_cast<std::streamoff>(payload.offset), std::ios::beg);
+        if (!probe) throw std::runtime_error("cannot seek direct SPQRI shard payload");
+        if (spqr_partition_index::is_wide_spqr_payload(probe)) return false;
+        probe.close();
+
+        spqr_index::LoadOptions options;
+        options.load_graph_components = true;
+
+        options.skip_graph_node_degrees = true;
+        options.skip_macro_tree_cache =
+            parent.spCompressMode != Context::SpCompressMode::On;
+        const bool direct_block_prep_disabled =
+            std::getenv("BF_DISABLE_DIRECT_INDEXED_BLOCK_PREP") != nullptr;
+        options.load_snarl_ready = !direct_block_prep_disabled;
+        if (direct_block_prep_disabled) {
+            options.skip_spqr_tree_tables = true;
+            options.skip_block_input_edges = true;
+        }
+        auto index = std::make_unique<spqr_index::IndexedSpqrTree>(
+            spqr_index::IndexedSpqrTree::load_binary_region(
+                index_path, payload.offset, payload.size, options));
+        if (index->graph_node_count() != descriptor.counts.nodes ||
+            index->graph_edge_count() != descriptor.counts.edges ||
+            index->block_count() != descriptor.counts.blocks) {
+            throw std::runtime_error("direct SPQRI shard count mismatch");
+        }
+        if (!graph_index::fits_packed_endpoint_id(
+                static_cast<std::uint64_t>(index->graph_node_count()))) {
+            return false;
+        }
+
+        Context shard_context;
+        initializeNodesOnlyIndexedSnarlContext(
+            shard_context, std::move(index), parent);
+        const std::string shard_output =
+            directory + "/output_" + std::to_string(shard_index);
+        {
+            ContextOverride override(shard_context);
+            solver::snarls::solve();
+            const Context& solved_context = ctx();
+
+            std::ofstream shard_stream(shard_output);
+            if (!shard_stream) {
+                throw std::runtime_error("cannot open direct SPQRI standard shard output");
+            }
+            GraphIO::writeSuperbubbles(shard_stream);
+        }
+        {
+            std::ifstream count_stream(shard_output, std::ios::binary);
+            if (!count_stream) {
+                throw std::runtime_error("cannot reopen direct SPQRI standard shard output");
+            }
+            std::string header;
+            if (!std::getline(count_stream, header)) {
+                throw std::runtime_error("direct SPQRI standard shard output is empty");
+            }
+            std::uint64_t parsed = 0;
+            const auto parsed_result = std::from_chars(
+                header.data(), header.data() + header.size(), parsed);
+            const char* tail = parsed_result.ptr;
+            while (tail != header.data() + header.size() &&
+                   std::isspace(static_cast<unsigned char>(*tail))) {
+                ++tail;
+            }
+            if (parsed_result.ec != std::errc() ||
+                parsed_result.ptr == header.data() ||
+                tail != header.data() + header.size()) {
+                throw std::runtime_error(
+                    "direct SPQRI standard shard output has invalid count header: '" +
+                    header + "'");
+            }
+            counts[shard_index] = parsed;
+        }
+        shard_context.spqrIndex.reset();
+    }
+
+    std::uint64_t total = 0;
+    for (std::uint64_t count : counts) {
+        if (count > std::numeric_limits<std::uint64_t>::max() - total) {
+            throw std::runtime_error("too many direct partitioned snarl records");
+        }
+        total += count;
+    }
+
+    std::ofstream output_file;
+    std::ostream* output = &std::cout;
+    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
+        parent.outputPath, "nodes-only-partitioned-snarls",
+        "final-tsv-merge-including-temporary-shard-reads-and-close");
+    if (!parent.outputPath.empty()) {
+        output_file.open(parent.outputPath, std::ios::binary);
+        if (!output_file) throw std::runtime_error("cannot create direct partitioned output");
+        output = &output_file;
+    }
+    *output << total << '\n';
+    for (std::size_t shard_index = 0; shard_index < shard_count; ++shard_index) {
+        if (active_shards[shard_index] == 0) continue;
+        streamCountedShardOutput(
+            directory + "/output_" + std::to_string(shard_index),
+            counts[shard_index],
+            *output);
+    }
+    if (!*output) throw std::runtime_error("cannot write direct partitioned output");
+    if (output_file.is_open()) {
+        output_file.close();
+        if (!output_file) throw std::runtime_error("cannot finish direct partitioned output");
+    }
+    endpoint_output.finish();
+    std::cerr << "[spqri-direct] solved partitioned indexed snarls with nodes-only graph context\n";
+    std::cout << "Snarls found: " << total << std::endl;
+    return true;
+}
 
 bool tryRunDirectIndexedPartitionedSnarlsFromRegions(
     const spqr_partition_index::Reader& reader,
@@ -35445,16 +35235,7 @@ bool tryRunMappedPartitionedSpqrViewSnarls(
             ContextOverride override(shard_context);
             solver::snarls::solve();
             const Context& solved_context = ctx();
-            if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                std::cerr << "[spqri-mmap-debug] shard " << shard_index
-                          << " fast_pairs=" << solved_context.fastSnarlPairs.size()
-                          << " fast_cliques=" << solved_context.fastSnarlCliques.size()
-                          << " string_snarls=" << solved_context.snarls.size()
-                          << " fast_enabled=" << solved_context.fastSnarlPairsEnabled
-                          << " graph_edges=" << (solved_context.spqrIndex ? solved_context.spqrIndex->graph_edge_record_count() : 0u)
-                          << " edge_types=" << directSpqrGraphEdgeTypePairCount(solved_context)
-                          << "\n";
-            }
+
             std::ofstream shard_stream(shard_output);
             if (!shard_stream) {
                 throw std::runtime_error("cannot open mapped in-process shard output");
@@ -38116,41 +37897,12 @@ static int maybeRunSpqriCertificateCli(int argc, char **argv)
 }
 
 
-namespace {
-#ifdef __linux__
-void bfBacktraceSignalHandler(int sig)
-{
-    void* frames[96];
-    const int n = ::backtrace(frames, 96);
-    const char msg[] = "\n[bf-signal] fatal signal, backtrace follows\n";
-    (void)::write(STDERR_FILENO, msg, sizeof(msg) - 1);
-    ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
-    _exit(128 + sig);
-}
-#endif
-
-void installBacktraceSignalHandlerIfRequested()
-{
-#ifdef __linux__
-    if (std::getenv("BF_BACKTRACE_ON_SIGNAL") == nullptr) return;
-    struct sigaction sa {};
-    sa.sa_handler = bfBacktraceSignalHandler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;
-    (void)::sigaction(SIGSEGV, &sa, nullptr);
-    (void)::sigaction(SIGABRT, &sa, nullptr);
-    (void)::sigaction(SIGBUS, &sa, nullptr);
-#endif
-}
-}
-
 int main(int argc, char **argv)
 {
     // Free the progress writer before atexit cleanup, because it uses OpenSSL
     struct CommandProgressLifetime {
         ~CommandProgressLifetime() { g_spqr_command_live_progress.reset(); }
     } command_progress_lifetime;
-    installBacktraceSignalHandlerIfRequested();
     try
     {
     g_process_argv.clear();
@@ -38382,9 +38134,6 @@ int main(int argc, char **argv)
             g_spqr_command_live_progress.reset();
             stats_build->finish();
             stats_build.reset();
-        }
-        if (!g_report_json_path.empty()) {
-            mark::report_to_json(g_report_json_path);
         }
         if (stats_query) {
             stats_query->finish();

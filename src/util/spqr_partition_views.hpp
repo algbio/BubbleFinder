@@ -5,12 +5,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
 #include <iosfwd>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -3427,6 +3430,19 @@ namespace spqr_partition_index::spqr_view
 namespace haplobubble::spqr_topology
 {
 
+    // Read only tree arrays used to schedule the walk. They must outlive the walk order and every run
+    struct SpqrTraversalColumns
+    {
+        std::uint32_t block = spqr_partition_index::spqr_view::invalid_id;
+        std::uint32_t root = spqr_partition_index::spqr_view::invalid_id;
+        std::uint32_t node_count = 0u;
+        const std::uint32_t *parents = nullptr;
+        const std::uint32_t *child_offsets = nullptr;
+        std::uint32_t child_offsets_len = 0u;
+        const std::uint32_t *children = nullptr;
+        std::uint32_t children_len = 0u;
+    };
+
     class SpqrTraversalPlan
     {
       public:
@@ -3439,11 +3455,12 @@ namespace haplobubble::spqr_topology
         std::uint32_t root() const noexcept { return root_; }
         std::uint32_t tree_node_count() const noexcept
         {
-            return static_cast<std::uint32_t>(parents_.size());
+            return static_cast<std::uint32_t>(borrowed_parents_.empty() ? parents_.size()
+                                                                        : borrowed_parents_.size());
         }
         std::uint32_t tree_arc_count() const noexcept
         {
-            return static_cast<std::uint32_t>(children_.size());
+            return tree_node_count() == 0u ? 0u : tree_node_count() - 1u;
         }
 
         std::uint32_t parent(std::uint32_t tree_node) const;
@@ -3453,10 +3470,12 @@ namespace haplobubble::spqr_topology
 
         // A traversal plan only runs on the tree it was built from, even if another tree looks the same
         bool bound_to(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree) const;
+        bool bound_to(const SpqrTraversalColumns &columns) const;
 
       private:
         friend SpqrTraversalPlan
         build_spqr_traversal_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &);
+        friend SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &);
 
         std::uint32_t block_ = spqr_partition_index::spqr_view::invalid_id;
         std::uint32_t root_ = spqr_partition_index::spqr_view::invalid_id;
@@ -3467,17 +3486,40 @@ namespace haplobubble::spqr_topology
         std::vector<std::uint32_t> children_;
         std::vector<std::uint32_t> preorder_;
         std::vector<std::uint32_t> postorder_;
+        NodeSpan borrowed_parents_, borrowed_child_offsets_, borrowed_children_;
+        NodeSpan borrowed_preorder_, borrowed_postorder_;
     };
 
     // Copies only the tree order columns. The rest is read in place from the SPQR tree
     SpqrTraversalPlan
     build_spqr_traversal_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree);
+    SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &columns);
 
     // Fast check before each run. The full check is done once when building the plan
     void require_spqr_traversal_plan_binding(
         const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
         const SpqrTraversalPlan &plan);
+    void require_spqr_traversal_plan_binding(const SpqrTraversalColumns &columns,
+                                             const SpqrTraversalPlan &plan);
 
+    inline bool spqr_reroot_profile_enabled() noexcept
+    {
+        return false;
+    }
+
+    inline double spqr_reroot_elapsed_seconds(std::chrono::steady_clock::time_point begin) noexcept
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    }
+
+    inline void trace_spqr_reroot_phase(std::uint32_t block, const char *phase,
+                                        std::uint64_t visits, double seconds)
+    {
+        if (!spqr_reroot_profile_enabled())
+            return;
+        std::cerr << "[spqr-reroot-profile] block=" << block << " phase=" << phase
+                  << " visits=" << visits << " seconds=" << seconds << '\n';
+    }
     // One workspace per worker. reset() keeps capacity, and each node gets a fresh state
     template <class State> class SpqrRerootWorkspace
     {
@@ -3545,16 +3587,43 @@ namespace haplobubble::spqr_topology
         certificate.tree_nodes = plan.tree_node_count();
         certificate.tree_arcs = plan.tree_arc_count();
 
+        const bool profile = spqr_reroot_profile_enabled() && plan.tree_node_count() >= 1000000u;
+        const auto total_begin =
+            profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto phase_begin = total_begin;
+        std::uint64_t next_report = 1000000u;
         const SpqrTraversalPlan::NodeSpan postorder = plan.postorder();
         for (const std::uint32_t node : postorder)
         {
             policy.postorder(tree, plan, node, workspace, counted_sink);
             ++certificate.postorder_visits;
+            if (profile && certificate.postorder_visits >= next_report)
+            {
+                trace_spqr_reroot_phase(plan.block(), "postorder_progress",
+                                        certificate.postorder_visits,
+                                        spqr_reroot_elapsed_seconds(phase_begin));
+                next_report += 1000000u;
+            }
+        }
+        if (profile)
+        {
+            trace_spqr_reroot_phase(plan.block(), "postorder_done", certificate.postorder_visits,
+                                    spqr_reroot_elapsed_seconds(phase_begin));
         }
 
+        if (profile)
+            phase_begin = std::chrono::steady_clock::now();
         policy.begin_reroot(tree, plan, plan.root(), workspace, counted_sink);
         certificate.preorder_visits = 1;
+        if (profile)
+        {
+            trace_spqr_reroot_phase(plan.block(), "begin_reroot_done", 1u,
+                                    spqr_reroot_elapsed_seconds(phase_begin));
+        }
 
+        if (profile)
+            phase_begin = std::chrono::steady_clock::now();
+        next_report = 1000000u;
         const SpqrTraversalPlan::NodeSpan preorder = plan.preorder();
         for (std::uint64_t index = 1; index < preorder.size(); ++index)
         {
@@ -3563,6 +3632,106 @@ namespace haplobubble::spqr_topology
             policy.reroot(tree, plan, parent, child, workspace, counted_sink);
             ++certificate.preorder_visits;
             ++certificate.reroot_edges;
+            if (profile && certificate.preorder_visits >= next_report)
+            {
+                trace_spqr_reroot_phase(plan.block(), "preorder_progress",
+                                        certificate.preorder_visits,
+                                        spqr_reroot_elapsed_seconds(phase_begin));
+                next_report += 1000000u;
+            }
+        }
+        if (profile)
+        {
+            trace_spqr_reroot_phase(plan.block(), "preorder_done", certificate.preorder_visits,
+                                    spqr_reroot_elapsed_seconds(phase_begin));
+            trace_spqr_reroot_phase(plan.block(), "total_done",
+                                    certificate.postorder_visits + certificate.preorder_visits,
+                                    spqr_reroot_elapsed_seconds(total_begin));
+        }
+
+        certificate.pair_factors = counted_sink.pair_factors();
+        certificate.clique_factors = counted_sink.clique_factors();
+        certificate.clique_endpoints = counted_sink.clique_endpoints();
+        certificate.clique_exceptions = counted_sink.clique_exceptions();
+        certificate.trees = 1;
+        return certificate;
+    }
+
+    // Same engine for a compressed tree whose visit order columns are passed separately
+    template <class Tree, class State, class Policy>
+    SpqrTopologyCertificate
+    run_compact_spqr_reroot(const Tree &tree, const SpqrTraversalColumns &columns,
+                            const SpqrTraversalPlan &plan, SpqrRerootWorkspace<State> &workspace,
+                            RawTopologySink &sink, Policy &policy)
+    {
+        require_spqr_traversal_plan_binding(columns, plan);
+        workspace.reset(plan);
+
+        CountingRawTopologySink counted_sink(sink);
+        SpqrTopologyCertificate certificate;
+        certificate.tree_nodes = plan.tree_node_count();
+        certificate.tree_arcs = plan.tree_arc_count();
+
+        const bool profile = spqr_reroot_profile_enabled() && plan.tree_node_count() >= 1000000u;
+        const auto total_begin =
+            profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto phase_begin = total_begin;
+        std::uint64_t next_report = 1000000u;
+        const SpqrTraversalPlan::NodeSpan postorder = plan.postorder();
+        for (const std::uint32_t node : postorder)
+        {
+            policy.postorder(tree, plan, node, workspace, counted_sink);
+            ++certificate.postorder_visits;
+            if (profile && certificate.postorder_visits >= next_report)
+            {
+                trace_spqr_reroot_phase(plan.block(), "postorder_progress",
+                                        certificate.postorder_visits,
+                                        spqr_reroot_elapsed_seconds(phase_begin));
+                next_report += 1000000u;
+            }
+        }
+        if (profile)
+        {
+            trace_spqr_reroot_phase(plan.block(), "postorder_done", certificate.postorder_visits,
+                                    spqr_reroot_elapsed_seconds(phase_begin));
+        }
+
+        if (profile)
+            phase_begin = std::chrono::steady_clock::now();
+        policy.begin_reroot(tree, plan, plan.root(), workspace, counted_sink);
+        certificate.preorder_visits = 1;
+        if (profile)
+        {
+            trace_spqr_reroot_phase(plan.block(), "begin_reroot_done", 1u,
+                                    spqr_reroot_elapsed_seconds(phase_begin));
+        }
+
+        if (profile)
+            phase_begin = std::chrono::steady_clock::now();
+        next_report = 1000000u;
+        const SpqrTraversalPlan::NodeSpan preorder = plan.preorder();
+        for (std::uint64_t index = 1; index < preorder.size(); ++index)
+        {
+            const std::uint32_t child = preorder.at(index);
+            const std::uint32_t parent = plan.parent(child);
+            policy.reroot(tree, plan, parent, child, workspace, counted_sink);
+            ++certificate.preorder_visits;
+            ++certificate.reroot_edges;
+            if (profile && certificate.preorder_visits >= next_report)
+            {
+                trace_spqr_reroot_phase(plan.block(), "preorder_progress",
+                                        certificate.preorder_visits,
+                                        spqr_reroot_elapsed_seconds(phase_begin));
+                next_report += 1000000u;
+            }
+        }
+        if (profile)
+        {
+            trace_spqr_reroot_phase(plan.block(), "preorder_done", certificate.preorder_visits,
+                                    spqr_reroot_elapsed_seconds(phase_begin));
+            trace_spqr_reroot_phase(plan.block(), "total_done",
+                                    certificate.postorder_visits + certificate.preorder_visits,
+                                    spqr_reroot_elapsed_seconds(total_begin));
         }
 
         certificate.pair_factors = counted_sink.pair_factors();
@@ -3646,11 +3815,25 @@ namespace haplobubble::spqr_topology
       public:
         SpqrSubtreeSchedule(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
                             const SpqrTraversalPlan &plan, std::uint32_t workers)
+            : SpqrSubtreeSchedule(checked_plan(tree, plan), workers,
+                                  [&](std::uint32_t node) -> std::uint64_t
+                                  {
+                                      // Only a cost guess. Do not open S and P nodes to split tasks, and use edge counts for R nodes
+                                      if (tree.compact_backed() && tree.node_type(node) != 2u)
+                                          return 4u + 2u * tree.children(node).size();
+                                      return 1u + tree.skeleton(node).edge_count();
+                                  })
+        {
+        }
+
+        // A cheap node weight avoids a full pass just to split the work. Build the traversal order first
+        template <class NodeWeight>
+        SpqrSubtreeSchedule(const SpqrTraversalPlan &plan, std::uint32_t workers,
+                            NodeWeight &&node_weight)
             : plan_(plan), workers_(workers)
         {
-            require_spqr_traversal_plan_binding(tree, plan);
-            if (workers == 0 || tree.compact_backed())
-                throw std::invalid_argument("subtree executor requires immutable columns");
+            if (workers == 0 || !plan.valid())
+                throw std::invalid_argument("subtree executor requires a valid plan");
             // one worker uses the stored orders as is, with no tasks, atomics or threads
             if (workers == 1u)
                 return;
@@ -3660,7 +3843,7 @@ namespace haplobubble::spqr_topology
             std::vector<std::uint64_t> weight(n);
             for (auto node : plan.postorder())
             {
-                weight[node] += 1u + tree.skeleton(node).edge_count();
+                weight[node] += node_weight(node);
                 if (node != plan.root())
                 {
                     auto parent = plan.parent(node);
@@ -3782,6 +3965,18 @@ namespace haplobubble::spqr_topology
                          for (auto i = task * chunk; i < end; ++i)
                              fn(lane, i);
                      });
+        }
+
+      private:
+        static const SpqrTraversalPlan &
+        checked_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
+                     const SpqrTraversalPlan &plan)
+        {
+            require_spqr_traversal_plan_binding(tree, plan);
+            if (tree.compact_backed() && !tree.has_transient_parent_edges())
+                throw std::invalid_argument(
+                    "subtree executor requires prepared compact navigation");
+            return plan;
         }
     };
 

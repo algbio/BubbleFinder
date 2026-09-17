@@ -856,8 +856,8 @@ void buildSnarlGraphFromLinks(BiGraph& bg,
                               LinkAt link_at,
                               ReleaseLinks release_links) {
     auto &C = ctx();
-    const bool debugSnarlGraphBuild = std::getenv("BF_DEBUG_SNARL_GRAPH_BUILD") != nullptr;
-    auto snarlGraphPhaseT0 = std::chrono::high_resolution_clock::now();
+    const bool debugSnarlGraphBuild = false;
+    std::chrono::high_resolution_clock::time_point snarlGraphPhaseT0{};
     auto logSnarlGraphPhase = [&](const char* phase) {
         if (!debugSnarlGraphBuild) return;
         const auto t1 = std::chrono::high_resolution_clock::now();
@@ -1214,39 +1214,11 @@ static void buildUltrabubbleLightGraphLocal(BiGraph& bg)
 
 void buildUltrabubbleLightGraph(BiGraph& bg)
 {
-    const auto begin = std::chrono::steady_clock::now();
     const bool local = ctx().spqrWeakUltrabubbles &&
         bg.links.size() <= std::numeric_limits<std::uint32_t>::max() / 2u &&
         std::getenv("BF_LEGACY_ULTRABUBBLE_CSR") == nullptr;
-    const bool verify = local && std::getenv("BF_VERIFY_ULTRABUBBLE_CSR") != nullptr;
-    BiGraph oracle;
-    if (verify) {
-        if (bg.n_nodes > 250000u || bg.links.size() > 1000000u)
-            throw std::runtime_error("ultrabubble CSR oracle is limited to small fixtures");
-        oracle = bg;
-    }
     if (local) buildUltrabubbleLightGraphLocal(bg);
     else buildUltrabubbleLightGraphLegacy(bg);
-    const double seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - begin).count();
-    if (std::getenv("BF_PROFILE_ULTRABUBBLE_PREP") != nullptr)
-        std::cerr << "[ultrabubble-prep] local_csr=" << local << " seconds=" << seconds << '\n';
-    if (verify) {
-        auto offsets = ctx().ubOffset;
-        auto edges = ctx().ubEdges;
-        auto tips = ctx().ubIsTip;
-        auto names = ctx().ubNodeNames;
-        buildUltrabubbleLightGraphLegacy(oracle);
-        if (offsets != ctx().ubOffset || tips != ctx().ubIsTip || names != ctx().ubNodeNames ||
-            edges.size() != ctx().ubEdges.size())
-            throw std::runtime_error("ultrabubble CSR oracle differs in row catalogue");
-        for (std::size_t i = 0; i < edges.size(); ++i) {
-            const auto& a = edges[i]; const auto& b = ctx().ubEdges[i];
-            if (a.neighbor != b.neighbor || a.type_self != b.type_self || a.type_neigh != b.type_neigh)
-                throw std::runtime_error("ultrabubble CSR oracle differs in ordered incidence");
-        }
-        std::cerr << "[ultrabubble-prep] exact_ordered_csr_parity=PASS\n";
-    }
 }
 
 bool tryBuildUltrabubbleLightGraphDirectlyFromSpqrIndex(
@@ -1789,7 +1761,7 @@ void initializeSnarlNodesOnlyNameTablesFromSpqrIndex(
 bool tryBuildSnarlNodesOnlyGraphDirectlyFromSpqrIndex(
     spqr_index::IndexedSpqrTree &index)
 {
-    const bool debugDirect = std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr;
+    const bool debugDirect = false;
     if (std::getenv("BF_FORCE_NODES_ONLY_INDEXED_SPQRI_SNARLS") == nullptr ||
         std::getenv("BF_DISABLE_DIRECT_INDEXED_SPQRI_SNARLS") != nullptr) {
         if (debugDirect) {
@@ -3526,20 +3498,10 @@ std::optional<gfa_wide::Graph> readGraphDynamic() {
                 (C.spqrIndex &&
                  (!C.spqrIndex->snarl_ready_nodes.empty() ||
                   hasDirectSnarlReadySections(*C.spqrIndex, C.threads)));
-            if (std::getenv("BF_DEBUG_SPQRI_LOAD")) {
-                std::cerr << "[debug-spqri-load] stored-index decision"
-                          << " keep_for_stored_spqr=" << (keep_for_stored_spqr ? 1 : 0)
-                          << " sp_compress_mode=" << static_cast<int>(C.spCompressMode)
-                          << " macro_cache_blocks="
-                          << (C.spqrIndex ? C.spqrIndex->macro_cache_blocks.size() : 0)
-                          << " spqr_index_path_empty=" << (C.spqrIndexPath.empty() ? 1 : 0)
-                          << "\n";
-            }
+            
             if (!keep_for_stored_spqr) {
                 C.spqrIndex.reset();
-                if (std::getenv("BF_DEBUG_SPQRI_LOAD")) {
-                    std::cerr << "[debug-spqri-load] stored index reset\n";
-                }
+                
             }
         }
 
