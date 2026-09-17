@@ -45,34 +45,7 @@ namespace haplobubble::spqr_topology
 
         bool profile_snarl_reroot_for(std::uint64_t block) noexcept
         {
-            static const bool enabled = []
-            {
-                const char *value = std::getenv("BF_PROFILE_SNARL_REROOT");
-                return value != nullptr && value[0] != '\0' && value[0] != '0';
-            }();
-            if (!enabled)
-                return false;
-            struct TargetBlock
-            {
-                bool active = false;
-                std::uint64_t value = 0u;
-            };
-            static const TargetBlock target = []
-            {
-                TargetBlock result;
-                const char *value = std::getenv("BF_PROFILE_SNARL_REROOT_BLOCK");
-                if (value == nullptr || value[0] == '\0')
-                    return result;
-                char *end = nullptr;
-                const unsigned long long parsed = std::strtoull(value, &end, 10);
-                if (end != value && end != nullptr && *end == '\0')
-                {
-                    result.active = true;
-                    result.value = static_cast<std::uint64_t>(parsed);
-                }
-                return result;
-            }();
-            return !target.active || target.value == block;
+            return false;
         }
 
         double profile_elapsed_seconds(ProfileClock::time_point begin) noexcept
@@ -1734,7 +1707,7 @@ namespace haplobubble::spqr_topology
             known_p_owner = invalid32;
             local_s3_enabled = phase_barriers && std::getenv("BF_EXPERIMENTAL_J1_PIPELINE") &&
                                !std::getenv("BF_DISABLE_LOCAL_SNARL_S3");
-            profile_local_s3 = std::getenv("BF_PROFILE_ALL_TOPOLOGY") != nullptr;
+            profile_local_s3 = false;
             local_s3_nodes = 0u;
             require_spqr_traversal_plan_binding(borrowed_tree, traversal_plan);
             if (!mapped_topology.valid() || topology_block.block != borrowed_tree.block() ||
@@ -1764,7 +1737,7 @@ namespace haplobubble::spqr_topology
             input_endpoints = topology->block_input_endpoints();
             exact_degrees = topology->exact_block_degrees();
             const char *disable_outside = std::getenv("BF_DISABLE_SNARL_COMPLEMENT");
-            const char *verify = std::getenv("BF_VERIFY_SNARL_COMPLEMENT");
+            const char *verify = nullptr;
             derive_outside =
                 !exact_degrees.empty() && !(disable_outside && disable_outside[0] == '1');
             verify_outside = derive_outside && verify && verify[0] == '1';
@@ -1865,7 +1838,18 @@ namespace haplobubble::spqr_topology
             s_memberships.erase(std::unique(s_memberships.begin(), s_memberships.end()),
                                 s_memberships.end());
 
-            unique_neighbors.clear();
+            // clear() zeroes every bucket, which is slow for tiny blocks after a giant one,
+            // so reset the map when it is much bigger than this block needs
+            const auto neighbor_budget = std::max<std::uint64_t>(64u, 4u * block_node_count());
+            if (unique_neighbors.bucket_count() > neighbor_budget)
+            {
+                decltype(unique_neighbors) empty;
+                unique_neighbors.swap(empty);
+            }
+            else if (!unique_neighbors.empty())
+            {
+                unique_neighbors.clear();
+            }
             reroot_seen = 0;
             reroot_begun = false;
             is_finished = false;
@@ -5725,8 +5709,7 @@ namespace haplobubble::spqr_topology
                 return false;
 
             using ProfileClock = std::chrono::steady_clock;
-            const bool profile = std::getenv("BF_PROFILE_TOPVIEW_RELOAD") != nullptr ||
-                                 std::getenv("BF_PROFILE_SUPERBUBBLE_REROOT") != nullptr;
+            const bool profile = false || false;
             const auto schedule_begin = profile ? ProfileClock::now() : ProfileClock::time_point{};
             const auto schedule = [&]()
             {
@@ -6808,10 +6791,7 @@ namespace haplobubble::spqr_topology
         bool
         four_port_directed_details_enabled(const SignedRawUltrabubbleSink *signed_sink) noexcept
         {
-            if (std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr)
-            {
-                return true;
-            }
+
             if (signed_sink == nullptr)
                 return false;
             if (std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") != nullptr)
@@ -7140,7 +7120,7 @@ namespace haplobubble::spqr_topology
                 node_states.resize(n);
                 return;
             }
-            const bool profile = std::getenv("BF_PROFILE_ALL_TOPOLOGY") != nullptr;
+            const bool profile = false;
             const auto begin = profile ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
             if (!tree->microtree_slots().empty())
@@ -9761,8 +9741,7 @@ namespace haplobubble::spqr_topology
             use_structural_microtrees(tree) &&
             (schedule.workers() == 1u ||
              std::getenv("BF_DISABLE_PARALLEL_UB_MICROTREES") == nullptr);
-        const bool profile =
-            std::getenv("BF_PROFILE_ALL_TOPOLOGY") != nullptr && plan.tree_node_count() >= 100000u;
+        const bool profile = false && plan.tree_node_count() >= 100000u;
         const auto prepare_begin =
             profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         UltrabubblePolicy policy(topology, block, workspace, signed_outputs[0]);

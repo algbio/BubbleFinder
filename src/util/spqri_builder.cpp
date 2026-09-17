@@ -214,13 +214,7 @@ namespace spqr_index
 
         bool spqri_create_phase_marks_enabled()
         {
-            static const bool enabled = []()
-            {
-                const char *value = std::getenv("BF_SPQRI_CREATE_PHASE_MARKS");
-                return value != nullptr && value[0] != '\0' &&
-                       !(value[0] == '0' && value[1] == '\0');
-            }();
-            return enabled;
+            return false;
         }
 
         bool env_flag_enabled(const char *name)
@@ -246,90 +240,6 @@ namespace spqr_index
         double elapsed_seconds_since(std::chrono::steady_clock::time_point start)
         {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        }
-
-        std::uint64_t elapsed_nanoseconds_since(std::chrono::steady_clock::time_point start)
-        {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                  std::chrono::steady_clock::now() - start)
-                                                  .count());
-        }
-
-        struct SpReductionTelemetry
-        {
-            std::atomic<std::uint64_t> handle_calls{0};
-            std::atomic<std::uint64_t> snapshot_calls{0};
-            std::atomic<std::uint64_t> handle_total_ns{0};
-            std::atomic<std::uint64_t> handle_prepare_ns{0};
-            std::atomic<std::uint64_t> handle_backend_ns{0};
-            std::atomic<std::uint64_t> snapshot_total_ns{0};
-            std::atomic<std::uint64_t> input_nodes{0};
-            std::atomic<std::uint64_t> input_edges{0};
-            std::atomic<std::uint64_t> macros{0};
-            std::atomic<std::uint64_t> children{0};
-            std::atomic<std::uint64_t> core_nodes{0};
-            std::atomic<std::uint64_t> core_edges{0};
-        };
-
-        SpReductionTelemetry &sp_reduction_telemetry()
-        {
-            static SpReductionTelemetry telemetry;
-            return telemetry;
-        }
-
-        void record_sp_reduction_handle(std::uint64_t nodes, std::uint64_t edges,
-                                        std::uint64_t total_ns, std::uint64_t prepare_ns,
-                                        std::uint64_t backend_ns)
-        {
-            auto &t = sp_reduction_telemetry();
-            t.handle_calls.fetch_add(1u, std::memory_order_relaxed);
-            t.input_nodes.fetch_add(nodes, std::memory_order_relaxed);
-            t.input_edges.fetch_add(edges, std::memory_order_relaxed);
-            t.handle_total_ns.fetch_add(total_ns, std::memory_order_relaxed);
-            t.handle_prepare_ns.fetch_add(prepare_ns, std::memory_order_relaxed);
-            t.handle_backend_ns.fetch_add(backend_ns, std::memory_order_relaxed);
-        }
-
-        void record_sp_reduction_snapshot(std::uint64_t total_ns, std::uint64_t macro_count,
-                                          std::uint64_t child_count, std::uint64_t core_node_count,
-                                          std::uint64_t core_edge_count)
-        {
-            auto &t = sp_reduction_telemetry();
-            t.snapshot_calls.fetch_add(1u, std::memory_order_relaxed);
-            t.snapshot_total_ns.fetch_add(total_ns, std::memory_order_relaxed);
-            t.macros.fetch_add(macro_count, std::memory_order_relaxed);
-            t.children.fetch_add(child_count, std::memory_order_relaxed);
-            t.core_nodes.fetch_add(core_node_count, std::memory_order_relaxed);
-            t.core_edges.fetch_add(core_edge_count, std::memory_order_relaxed);
-        }
-
-        void print_sp_reduction_telemetry()
-        {
-            auto &t = sp_reduction_telemetry();
-            const std::uint64_t handles = t.handle_calls.load(std::memory_order_relaxed);
-            const std::uint64_t snapshots = t.snapshot_calls.load(std::memory_order_relaxed);
-            if (handles == 0u && snapshots == 0u)
-                return;
-            constexpr double ns_to_s = 1.0e-9;
-            std::cerr << "[spqri] SP-reduction aggregate: handles=" << handles
-                      << " snapshots=" << snapshots << " handle_total_s="
-                      << (static_cast<double>(t.handle_total_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " handle_prepare_s="
-                      << (static_cast<double>(t.handle_prepare_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " handle_backend_s="
-                      << (static_cast<double>(t.handle_backend_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " snapshot_copy_s="
-                      << (static_cast<double>(t.snapshot_total_ns.load(std::memory_order_relaxed)) *
-                          ns_to_s)
-                      << " input_nodes=" << t.input_nodes.load(std::memory_order_relaxed)
-                      << " input_edges=" << t.input_edges.load(std::memory_order_relaxed)
-                      << " macros=" << t.macros.load(std::memory_order_relaxed)
-                      << " children=" << t.children.load(std::memory_order_relaxed)
-                      << " core_nodes=" << t.core_nodes.load(std::memory_order_relaxed)
-                      << " core_edges=" << t.core_edges.load(std::memory_order_relaxed) << '\n';
         }
 
         class OptionalPhaseMemScope
@@ -1112,20 +1022,13 @@ namespace spqr_index
                 edge_count < 2)
                 return {};
 
-            const auto total_begin = std::chrono::steady_clock::now();
             LocalSpReductionInput input =
                 prepare_local_sp_reduction_input(node_count, input_local_endpoints);
-            const std::uint64_t prepare_ns = elapsed_nanoseconds_since(total_begin);
 
-            const auto backend_begin = std::chrono::steady_clock::now();
             SpCompressHandle *raw = sp_compress_direct_input_edges_ffi(
                 node_count, input.edges.empty() ? nullptr : input.edges.data(), edge_count,
                 edge_count - 1u, input.contractible.empty() ? nullptr : input.contractible.data(),
                 node_count, 1);
-            const std::uint64_t backend_ns = elapsed_nanoseconds_since(backend_begin);
-            record_sp_reduction_handle(node_count, edge_count,
-                                       elapsed_nanoseconds_since(total_begin), prepare_ns,
-                                       backend_ns);
 
             return std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>(raw);
         }
@@ -1599,7 +1502,6 @@ namespace spqr_index
             const SpCompressHandle *handle)
         {
             OptionalPhaseMemScope phase_mark("spqri/create/sp_reduction_snapshot_total");
-            const auto snapshot_begin = std::chrono::steady_clock::now();
             const std::uint32_t edge_count =
                 checked_u32(input_edge_ids.size(), "too many SPQRVIEW compression input edges");
             if (node_count < 3 || edge_count < 2)
@@ -1836,16 +1738,7 @@ namespace spqr_index
                     throw std::runtime_error("SPQRVIEW compression core tree is missing");
                 }
                 copy_sp_reduction_core_tree32(data, core_tree);
-                record_sp_reduction_snapshot(
-                    elapsed_nanoseconds_since(snapshot_begin),
-                    pack_u31 ? (pack_nodes16 ? data.packed_sp_reduction_nodes16.size()
-                                             : data.packed_sp_reduction_nodes.size())
-                             : data.sp_reduction_nodes.size(),
-                    pack_u31 ? data.packed_sp_reduction_children.size()
-                             : data.sp_reduction_children.size(),
-                    data.sp_reduction_core_nodes.size(),
-                    pack_u31 ? data.packed_sp_reduction_core_edges.size()
-                             : data.sp_reduction_core_edges.size());
+
                 return true;
             }
 
@@ -1960,10 +1853,7 @@ namespace spqr_index
                 throw std::runtime_error("SPQRVIEW compression core tree is missing");
             }
             copy_sp_reduction_core_tree(data, core_tree);
-            record_sp_reduction_snapshot(
-                elapsed_nanoseconds_since(snapshot_begin), data.sp_reduction_nodes.size(),
-                data.sp_reduction_children.size(), data.sp_reduction_core_nodes.size(),
-                data.sp_reduction_core_edges.size());
+
             return true;
         }
 
@@ -3004,8 +2894,7 @@ namespace spqr_index
                  graph_profile_is_oriented_bidirected(canonical_profile));
             std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter> compression_handle;
             bool use_compression_bridge = false;
-            const bool trace_observed_spqr_block =
-                std::getenv("BF_PROFILE_SPQRI_OBSERVER") != nullptr && edge_count > 1000000u;
+            const bool trace_observed_spqr_block = false && edge_count > 1000000u;
             if (use_wide_sp_reduction)
             {
                 const auto compression_begin = std::chrono::steady_clock::now();
@@ -3479,8 +3368,7 @@ namespace spqr_index
                  graph_profile_is_oriented_bidirected(canonical_profile));
             std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter> compression_handle;
             bool use_compression_bridge = false;
-            const bool trace_observed_spqr_block =
-                std::getenv("BF_PROFILE_SPQRI_OBSERVER") != nullptr && edge_count > 1000000u;
+            const bool trace_observed_spqr_block = false && edge_count > 1000000u;
             if (use_wide_sp_reduction)
             {
                 const auto compression_begin = std::chrono::steady_clock::now();
@@ -8409,7 +8297,7 @@ namespace spqr_index
 
             haplobubble::spqr_topology::SuperbubbleWorkspace workspace;
             BufferedDirectedSuperbubbleSink sink(data.graph.raw_node_count);
-            const bool capture_probe = std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr;
+            const bool capture_probe = false;
             const auto hook_begin = std::chrono::steady_clock::now();
             if (capture_probe)
             {
@@ -8822,14 +8710,7 @@ namespace spqr_index
 
     bool topview_uses_dirspqr_superbubble_hook() noexcept
     {
-        if (std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_DETAIL_HIST") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr)
-        {
-            return true;
-        }
+
         return std::getenv("BF_TOPVIEW_FORCE_DIRSPQR_DIRECTED_HOOK") != nullptr ||
                std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") != nullptr;
     }
@@ -10614,7 +10495,7 @@ namespace spqr_index
                               max_component_workers, view, macro_tree_cache, build_dir_spqr,
                               dir_sb_hook, top_view_catalogue.get(),
                               MetadataEmission::AlreadyWritten, publication_mode, progress);
-        print_sp_reduction_telemetry();
+
         std::cerr << "[spqri] SPQR shard body emitted in " << seconds_since(body_started) << " s\n";
         if (direct_in_memory)
         {
