@@ -51,29 +51,9 @@ namespace haplobubble
         namespace tv = spqr_partition_index::top_view;
         namespace hp = spqr_partition_index::haplotype_postings;
 
-        class ReloadPhaseTimer
+        struct ReloadPhaseTimer
         {
-          public:
-            ReloadPhaseTimer()
-                : enabled_(std::getenv("BF_PROFILE_TOPVIEW_RELOAD") != nullptr),
-                  previous_(enabled_ ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{})
-            {
-            }
-
-            void mark(const char *phase)
-            {
-                if (!enabled_)
-                    return;
-                const auto now = std::chrono::steady_clock::now();
-                std::fprintf(stderr, "[topview-reload] phase=%s seconds=%.6f\n", phase,
-                             std::chrono::duration<double>(now - previous_).count());
-                previous_ = now;
-            }
-
-          private:
-            bool enabled_;
-            std::chrono::steady_clock::time_point previous_;
+            void mark(const char *) const noexcept {}
         };
 
         [[noreturn]] void fail(const std::string &detail)
@@ -3496,6 +3476,7 @@ namespace haplobubble
                                   const std::string &output_path, CompactSelection selection,
                                   bool include_trivial, std::uint32_t workers)
     {
+        ReloadPhaseTimer timer;
         if (!mapped.valid() || mapped.index().path().empty() ||
             mapped.index().path() == output_path || workers == 0u)
             fail("generic SPQR input/output/workers");
@@ -4169,88 +4150,8 @@ namespace haplobubble
         // Development probe only and not a superbubble finder, so it can miss cases
         bool experimental_four_port_superbubbles(std::uint32_t threads)
         {
-            const char *value = std::getenv("BF_EXPERIMENTAL_FOUR_PORT_SUPERBUBBLES");
-            if (value == nullptr)
-                return false;
-            if (std::string_view(value) != "1" || threads != 1u)
-                fail("four-port superbubble probe requires value=1 and -j1");
-            if (std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") != nullptr)
-                fail("four-port superbubble probe requires directed details enabled");
-            std::cerr << "[four-port-superbubble-probe] experimental_only=1 "
-                         "commit_reproduced=0 complete_candidate_coverage=0 "
-                         "persisted_bubble_sections_read=0\n";
-            return true;
-        }
-
-        class SuperbubbleEventReport final : public spqr_topology::DirectedRawSuperbubbleSink
-        {
-            spqr_topology::DirectedRawSuperbubbleSink &output_;
-            std::FILE *report_ = nullptr;
-
-          public:
-            SuperbubbleEventReport(spqr_topology::DirectedRawSuperbubbleSink &output,
-                                   const std::string &path)
-                : output_(output)
-            {
-                // new file only (O_EXCL), so an input is never overwritten, even via a hard link
-                const int fd = path.empty() ? -1
-                                            : ::open(path.c_str(),
-                                                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-                if (fd < 0)
-                    fail("superbubble event report must be a new writable file");
-                report_ = ::fdopen(fd, "wb");
-                if (!report_)
-                {
-                    ::close(fd);
-                    fail("cannot open superbubble event stream");
-                }
-                if (std::fputs("source_global target_global source_reverse target_reverse "
-                               "nontrivial origin kind\n",
-                               report_) < 0)
-                {
-                    std::fclose(report_);
-                    report_ = nullptr;
-                    fail("cannot write superbubble event header");
-                }
-            }
-            ~SuperbubbleEventReport() override
-            {
-                if (report_)
-                    std::fclose(report_);
-            }
-            void push(const spqr_topology::DirectedRawSuperbubbleEvent &e) override
-            {
-                if (std::fprintf(report_, "%llu %llu %u %u %u %u %u\n",
-                                 static_cast<unsigned long long>(e.source_global_raw_ordinal),
-                                 static_cast<unsigned long long>(e.target_global_raw_ordinal),
-                                 unsigned(e.source_reverse), unsigned(e.target_reverse),
-                                 unsigned(e.nontrivial), unsigned(e.origin), unsigned(e.kind)) < 0)
-                    fail("cannot write superbubble event report");
-                output_.push(e);
-            }
-            void finish()
-            {
-                if (report_ == nullptr)
-                    fail("superbubble report already closed");
-                const int result = std::fclose(report_);
-                report_ = nullptr;
-                if (result != 0)
-                    fail("cannot close superbubble event report");
-            }
-        };
-
-        std::unique_ptr<SuperbubbleEventReport>
-        make_superbubble_event_report(spqr_topology::DirectedRawSuperbubbleSink &sink,
-                                      const std::string &input, const std::string &output)
-        {
-            const char *path = std::getenv("BF_SUPERBUBBLE_EVENT_REPORT");
-            if (path == nullptr)
-                return {};
-            const auto report = std::filesystem::weakly_canonical(path);
-            if (report == std::filesystem::weakly_canonical(input) ||
-                (!output.empty() && report == std::filesystem::weakly_canonical(output)))
-                fail("superbubble event report must differ from input and output");
-            return std::make_unique<SuperbubbleEventReport>(sink, path);
+            // Unfinished, so always off
+            return false;
         }
 
         void report_four_port_probe(const spqr_topology::FourPortSuperbubbleProbeSink &probe)
@@ -4537,13 +4438,12 @@ namespace haplobubble
                                                                  const std::string &output_path,
                                                                  bool include_trivial)
     {
+        ReloadPhaseTimer timer;
         if (path == output_path)
             fail("superbubble input/output path");
         const bool four_port = experimental_four_port_superbubbles(threads);
         RawSuperbubbleSink sink(include_trivial);
-        auto report = make_superbubble_event_report(sink, path, output_path);
-        spqr_topology::DirectedRawSuperbubbleSink &output =
-            report ? static_cast<spqr_topology::DirectedRawSuperbubbleSink &>(*report) : sink;
+        spqr_topology::DirectedRawSuperbubbleSink &output = sink;
         std::uint64_t count = 0u;
         const auto consume_names = [&](const gfa_wide::Graph &graph)
         {
@@ -4563,8 +4463,6 @@ namespace haplobubble
         {
             consumed = spqr_index::compute_gfa_superbubbles(path, threads, output, consume_names);
         }
-        if (report)
-            report->finish();
         if (four_port && !consumed)
             fail("four-port probe does not support this input width");
         return consumed ? std::optional<std::uint64_t>(count) : std::nullopt;
@@ -5096,9 +4994,7 @@ namespace haplobubble
                 }
             }
             RawSuperbubbleSink sink(include_trivial);
-            auto report = make_superbubble_event_report(sink, path, output_path);
-            st::DirectedRawSuperbubbleSink &output =
-                report ? static_cast<st::DirectedRawSuperbubbleSink &>(*report) : sink;
+            st::DirectedRawSuperbubbleSink &output = sink;
             st::FourPortSuperbubbleProbeSink probe(output);
             probe.enable_experimental_directed_mini_channel();
             struct Discard final : st::RawTopologySink
@@ -5132,8 +5028,6 @@ namespace haplobubble
                 }
             }
             workspace = st::UltrabubbleBlockWorkspace{};
-            if (report)
-                report->finish();
             report_four_port_probe(probe);
             std::cerr << "[four-port-superbubble-probe] source=SPQRVIEW+TOPOLOGY "
                          "spqr_builds=0 snapshot_reconstructions=0 tree_nodes="
@@ -5155,13 +5049,8 @@ namespace haplobubble
         spqr_topology::DirectedRawSuperbubbleSink &selected_sink =
             ranked_sink ? static_cast<spqr_topology::DirectedRawSuperbubbleSink &>(*ranked_sink)
                         : static_cast<spqr_topology::DirectedRawSuperbubbleSink &>(raw_sink);
-        auto report = make_superbubble_event_report(selected_sink, path, output_path);
-        spqr_topology::DirectedRawSuperbubbleSink &sink =
-            report ? static_cast<spqr_topology::DirectedRawSuperbubbleSink &>(*report)
-                   : selected_sink;
+        spqr_topology::DirectedRawSuperbubbleSink &sink = selected_sink;
         visit(sink);
-        if (report)
-            report->finish();
         timer.mark("superbubble_compute");
         const auto count =
             ranked_sink != nullptr

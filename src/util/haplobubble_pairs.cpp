@@ -3271,7 +3271,7 @@ namespace haplobubble
 
         bool haplobubble_detail_timing_enabled()
         {
-            return std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr;
+            return false;
         }
 
         std::chrono::steady_clock::time_point haplobubble_now()
@@ -4320,13 +4320,6 @@ namespace haplobubble
                     unique_two_sep_storage.end());
                 unique_two_sep_pairs = &unique_two_sep_storage;
             }
-            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr)
-            {
-                std::cerr << "[HAPLOBUBBLE_DETAIL] two_sep_candidates raw="
-                          << context.fastTwoSepPairs.size()
-                          << " unique=" << unique_two_sep_pairs->size()
-                          << " presorted=" << (context.fastTwoSepPairsSortedUnique ? 1 : 0) << "\n";
-            }
         }
         const std::size_t fast_two_sep_pair_count =
             unique_two_sep_pairs == nullptr ? 0u : unique_two_sep_pairs->size();
@@ -4449,15 +4442,6 @@ namespace haplobubble
                 std::unique(snarl_nontrivial_pair_node_keys.begin(),
                             snarl_nontrivial_pair_node_keys.end()),
                 snarl_nontrivial_pair_node_keys.end());
-            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING") != nullptr)
-            {
-                std::cerr << "[HAPLOBUBBLE_DETAIL] snarl_pair_node_keys unique="
-                          << snarl_pair_node_keys.size()
-                          << " nontrivial=" << snarl_nontrivial_pair_node_keys.size()
-                          << " two_sep_keys=" << two_sep_node_keys.size()
-                          << " from_pairs=" << context.fastSnarlPairs.size()
-                          << " from_cliques=" << fast_clique_count << "\n";
-            }
         }
 
         if (!use_two_sep_universe)
@@ -4616,8 +4600,7 @@ namespace haplobubble
 
         bool haplobubble_debug_timing_enabled()
         {
-            const char *value = std::getenv("BF_DEBUG_HAPLOBUBBLE_TIMING");
-            return value != nullptr && value[0] != '\0' && value[0] != '0';
+            return false;
         }
 
         bool haplobubble_async_gfa_evidence_enabled()
@@ -4632,8 +4615,7 @@ namespace haplobubble
         {
           public:
             explicit ScopedHaplobubbleTimer(const char *label)
-                : label_(label), enabled_(haplobubble_debug_timing_enabled()),
-                  start_(std::chrono::steady_clock::now())
+                : label_(label), enabled_(haplobubble_debug_timing_enabled()), start_{}
             {
                 if (enabled_)
                     std::cerr << "[HAPLOBUBBLE_TIMING] start " << label_ << "\n";

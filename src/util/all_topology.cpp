@@ -86,41 +86,9 @@ namespace haplobubble::spqr_topology
                    block.input_edge_end - block.input_edge_begin >= 2u;
         }
 
-        bool profile_owned_raw_block() noexcept
-        {
-            static const bool enabled = []
-            {
-                const char *value = std::getenv("BF_PROFILE_ALL_TOPOLOGY");
-                return value != nullptr && value[0] != '\0' && value[0] != '0';
-            }();
-            return enabled;
-        }
-
         bool profile_owned_raw_block_for(std::uint64_t global_block) noexcept
         {
-            if (!profile_owned_raw_block())
-                return false;
-            struct TargetBlock
-            {
-                bool active = false;
-                std::uint64_t value = 0u;
-            };
-            static const TargetBlock target = []
-            {
-                TargetBlock result;
-                const char *value = std::getenv("BF_PROFILE_ALL_TOPOLOGY_BLOCK");
-                if (value == nullptr || value[0] == '\0')
-                    return result;
-                char *end = nullptr;
-                const unsigned long long parsed = std::strtoull(value, &end, 10);
-                if (end != value && end != nullptr && *end == '\0')
-                {
-                    result.active = true;
-                    result.value = static_cast<std::uint64_t>(parsed);
-                }
-                return result;
-            }();
-            return !target.active || target.value == global_block;
+            return false;
         }
 
         using ProfileClock = std::chrono::steady_clock;

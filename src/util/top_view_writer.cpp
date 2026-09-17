@@ -1083,7 +1083,7 @@ namespace spqr_partition_index::top_view::writer
 
         bool profile_topview_finalize() noexcept
         {
-            return std::getenv("BF_PROFILE_TOPVIEW_FINALIZE") != nullptr;
+            return false;
         }
 
         double seconds_since(std::chrono::steady_clock::time_point begin)
@@ -1170,14 +1170,7 @@ namespace spqr_partition_index::top_view::writer
 
         bool four_port_directed_production_enabled() noexcept
         {
-            if (std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr ||
-                std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr ||
-                std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr ||
-                std::getenv("BF_SHADOW_FOUR_PORT_DETAIL_HIST") != nullptr ||
-                std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr)
-            {
-                return false;
-            }
+
             return std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") == nullptr &&
                    std::getenv("BF_TOPVIEW_FORCE_DIRSPQR_DIRECTED_HOOK") == nullptr;
         }
@@ -2342,12 +2335,7 @@ namespace spqr_partition_index::top_view::writer
         {
             return false;
         }
-        if (std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr ||
-            std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr)
-        {
-            fail("online directed join is incompatible with four-port shadow diagnostics");
-        }
+
         if (buffers_.empty())
             fail("online directed join has no worker buffers");
         std::size_t total_ub = 0u;
@@ -2702,13 +2690,11 @@ namespace spqr_partition_index::top_view::writer
         std::vector<CliqueExceptionRecord> ranked_clique_exceptions;
         std::vector<ShardFactBuffer::RankedRelation> relations;
         const bool profile_finalize = profile_topview_finalize();
-        const bool shadow_four_port_relations =
-            std::getenv("BF_SHADOW_FOUR_PORT_RELATIONS") != nullptr;
-        const bool shadow_four_port_details = std::getenv("BF_SHADOW_FOUR_PORT_DETAILS") != nullptr;
-        const bool shadow_four_port_predict = std::getenv("BF_SHADOW_FOUR_PORT_PREDICT") != nullptr;
-        const bool shadow_four_port_detail_hist =
-            std::getenv("BF_SHADOW_FOUR_PORT_DETAIL_HIST") != nullptr;
-        const bool shadow_four_port_probe = std::getenv("BF_SHADOW_FOUR_PORT_PROBE") != nullptr;
+        const bool shadow_four_port_relations = false;
+        const bool shadow_four_port_details = false;
+        const bool shadow_four_port_predict = false;
+        const bool shadow_four_port_detail_hist = false;
+        const bool shadow_four_port_probe = false;
         const auto finalize_begin = profile_finalize ? std::chrono::steady_clock::now()
                                                      : std::chrono::steady_clock::time_point{};
         auto log_finalize =

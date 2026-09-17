@@ -1771,19 +1771,7 @@ void readSpqrIndexGraph()
         C.strictBubbleMode != Context::StrictBubbleMode::None
             ? spqr_index::IndexedSpqrTree::load_binary(C.graphPath, loadOptions)
             : spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
-    if (std::getenv("BF_DEBUG_SPQRI_LOAD")) {
-        std::cerr << "[debug-spqri-load] after load"
-                  << " graph_only=" << (loadOptions.graph_only ? 1 : 0)
-                  << " skip_macro_tree_cache=" << (loadOptions.skip_macro_tree_cache ? 1 : 0)
-                  << " load_snarl_ready=" << (loadOptions.load_snarl_ready ? 1 : 0)
-                  << " macro_cache_blocks=" << loaded->macro_cache_blocks.size()
-                  << " macro_cache_nodes=" << loaded->macro_cache_nodes.size()
-                  << " macro_cache_core_edges=" << loaded->macro_cache_core_edges.size()
-                  << " snarl_ready_nodes=" << loaded->snarl_ready_nodes.size()
-                  << " graph_edges=" << loaded->graph_edges.size()
-                  << " block_input_edges=" << loaded->block_input_edges.size()
-                  << "\n";
-    }
+    
     const std::string loadedProfile =
         spqr_index::canonical_graph_profile(loaded->graph_view);
     if (C.strictBubbleMode != Context::StrictBubbleMode::None) {

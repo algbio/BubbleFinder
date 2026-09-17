@@ -15499,7 +15499,7 @@ namespace solver
                 C.statsProvenanceRawPairs.insert(C.statsProvenanceRawPairs.end(),
                     local.begin(), local.end());
             }
-            if (std::getenv("BF_DEBUG_HAPLOBUBBLE_PAIR_SPAM") != nullptr &&
+            if (false &&
                 (kept != 0u || view.factors_len != 0u))
             {
                 const auto raw_factor_t1 = std::chrono::high_resolution_clock::now();
@@ -16468,11 +16468,7 @@ namespace solver
                     const std::uint32_t mapped_dst = view.input_endpoints_ptr[2u * edge_id + 1u];
                     if (blk.flatEdgeSrc[static_cast<std::size_t>(edge_id)] != mapped_src ||
                         blk.flatEdgeDst[static_cast<std::size_t>(edge_id)] != mapped_dst) {
-                        if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                            std::cerr << "[spqri-mmap-debug] block " << directIndexBlock
-                                      << " keeps flat endpoint arrays; mapped DirectMacroTree "
-                                      << "input endpoints differ at edge " << edge_id << "\n";
-                        }
+
                         return;
                     }
                 }
@@ -16590,10 +16586,7 @@ namespace solver
                             bind_error);
                     }
                     if (!has_sp_reduction_snapshot) {
-                        if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                            std::cerr << "[spqri-mmap-debug] block " << prep.directIndexBlock
-                                      << " has no SP-reduction snapshot; using stored SPQRVIEW tree\n";
-                        }
+
                     } else {
                     if (mapped_snapshot.tree.stats.input_nodes != blockNodeCount(blk) ||
                         mapped_snapshot.tree.stats.input_edges != blockEdgeCount(blk)) {
@@ -16628,43 +16621,7 @@ namespace solver
                         return MappedPartitionedBlockSpqrResult::DirectMacroTree;
                     }
 
-                    if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                        std::uint64_t same_endpoints = 0;
-                        std::uint64_t reversed_endpoints = 0;
-                        std::uint64_t mismatched_endpoints = 0;
-                        const std::uint64_t edge_count = blockEdgeCount(blk);
-                        const bool have_snapshot_endpoints =
-                            mapped_snapshot.tree.input_endpoints_ptr != nullptr &&
-                            mapped_snapshot.tree.input_endpoints_len >= 2u * edge_count;
-                        if (have_snapshot_endpoints) {
-                            for (std::uint64_t edge_id = 0; edge_id < edge_count; ++edge_id) {
-                                const std::uint32_t su = mapped_snapshot.tree.input_endpoints_ptr[2u * edge_id];
-                                const std::uint32_t sv = mapped_snapshot.tree.input_endpoints_ptr[2u * edge_id + 1u];
-                                const std::uint32_t ru = static_cast<std::uint32_t>(
-                                    blockEdgeSource(blk, spqr_compat::edge{static_cast<std::uint32_t>(edge_id)}).idx);
-                                const std::uint32_t rv = static_cast<std::uint32_t>(
-                                    blockEdgeTarget(blk, spqr_compat::edge{static_cast<std::uint32_t>(edge_id)}).idx);
-                                if (su == ru && sv == rv) {
-                                    ++same_endpoints;
-                                } else if (su == rv && sv == ru) {
-                                    ++reversed_endpoints;
-                                } else {
-                                    ++mismatched_endpoints;
-                                }
-                            }
-                        } else {
-                            mismatched_endpoints = edge_count;
-                        }
-                        std::cerr << "[spqri-mmap-debug] block " << prep.directIndexBlock
-                                  << " snapshot_endpoint_same=" << same_endpoints
-                                  << " reversed=" << reversed_endpoints
-                                  << " mismatched=" << mismatched_endpoints
-                                  << " edges=" << edge_count
-                                  << " macros=" << mapped_snapshot.tree.macros_len
-                                  << " core_edges=" << mapped_snapshot.tree.core_edges_len
-                                  << " fully_sp=" << static_cast<unsigned>(mapped_snapshot.tree.stats.fully_sp_reducible)
-                                  << "\n";
-                    }
+
 
                     blk.spCompressHandle.reset();
                     blk.directMacroTreeView = true;
@@ -16747,16 +16704,8 @@ namespace solver
                         blk.mappedSpReductionSnapshot = std::move(mapped_snapshot_owner);
                         return MappedPartitionedBlockSpqrResult::DirectMacroTree;
                     }
-                    if (directCoreAvailable && std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                        std::cerr << "[spqri-mmap-debug] block " << prep.directIndexBlock
-                                  << " direct core snapshot failed local validation"
-                                  << (directCoreRejectReason.empty() ? "" : std::string(" reason=") + directCoreRejectReason)
-                                  << "; using stored SPQRVIEW tree\n";
-                    }
-                    if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                        std::cerr << "[spqri-mmap-debug] block " << prep.directIndexBlock
-                                  << " uses stored SPQRVIEW tree; SP-reduction snapshot has no effective macro/core shortcut\n";
-                    }
+
+
                     blk.directMacroTreeView = false;
                     blk.macroTreeView = SpCompressTreeView{};
                     blk.coreSpqrTree = nullptr;
@@ -24072,163 +24021,6 @@ static std::uint64_t writeDirectIndexedShardPairs(
     return pairs.size();
 }
 
-bool tryRunNodesOnlyIndexedPartitionedSnarls(
-    const spqr_partition_index::Reader& reader,
-    const std::string& index_path,
-    const std::vector<std::uint8_t>& active_shards,
-    const std::string& directory)
-{
-    if (!spqri_snarl_contract::has_verified_direct_preparation_contract())
-        return false;
-    const Context& parent = ctx();
-    if (parent.bubbleType != Context::BubbleType::SNARL ||
-        parent.includeTrivial || parent.clsdTrees || parent.compactOutputChains ||
-        parent.strictBubbleMode != Context::StrictBubbleMode::None ||
-        parent.haplobubbleCandidateSink ||
-        active_shards.size() != reader.shards().size()) {
-        return false;
-    }
-    if (parent.spCompressMode != Context::SpCompressMode::On &&
-        parent.spCompressMode != Context::SpCompressMode::Off) {
-        return false;
-    }
-
-    const std::size_t shard_count = reader.shards().size();
-    std::vector<std::uint64_t> counts(shard_count, 0u);
-    for (std::size_t shard_index = 0; shard_index < shard_count; ++shard_index) {
-        if (active_shards[shard_index] == 0) continue;
-        const auto& descriptor = reader.shards()[shard_index];
-        const ShardPayloadLocation payload =
-            readShardPayloadLocation(index_path, descriptor);
-        if (payload.offset > static_cast<std::uint64_t>(
-                std::numeric_limits<std::streamoff>::max())) {
-            throw std::runtime_error("direct SPQRI shard payload offset is too large");
-        }
-        std::ifstream probe(index_path, std::ios::binary);
-        if (!probe) throw std::runtime_error("cannot open direct SPQRI shard payload");
-        probe.seekg(static_cast<std::streamoff>(payload.offset), std::ios::beg);
-        if (!probe) throw std::runtime_error("cannot seek direct SPQRI shard payload");
-        if (spqr_partition_index::is_wide_spqr_payload(probe)) return false;
-        probe.close();
-
-        spqr_index::LoadOptions options;
-        options.load_graph_components = true;
-        options.load_haplotypes = false;
-        options.skip_graph_node_degrees = true;
-        options.skip_macro_tree_cache =
-            parent.spCompressMode != Context::SpCompressMode::On;
-        const bool direct_block_prep_disabled =
-            std::getenv("BF_DISABLE_DIRECT_INDEXED_BLOCK_PREP") != nullptr;
-        options.load_snarl_ready = !direct_block_prep_disabled;
-        if (direct_block_prep_disabled) {
-            options.skip_spqr_tree_tables = true;
-            options.skip_block_input_edges = true;
-        }
-        auto index = std::make_unique<spqr_index::IndexedSpqrTree>(
-            spqr_index::IndexedSpqrTree::load_binary_region(
-                index_path, payload.offset, payload.size, options));
-        if (index->graph_node_count() != descriptor.counts.nodes ||
-            index->graph_edge_count() != descriptor.counts.edges ||
-            index->block_count() != descriptor.counts.blocks) {
-            throw std::runtime_error("direct SPQRI shard count mismatch");
-        }
-        if (!graph_index::fits_packed_endpoint_id(
-                static_cast<std::uint64_t>(index->graph_node_count()))) {
-            return false;
-        }
-
-        Context shard_context;
-        initializeNodesOnlyIndexedSnarlContext(
-            shard_context, std::move(index), parent);
-        const std::string shard_output =
-            directory + "/output_" + std::to_string(shard_index);
-        {
-            ContextOverride override(shard_context);
-            solver::snarls::solve();
-            const Context& solved_context = ctx();
-            if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI") != nullptr) {
-                std::cerr << "[spqri-mmap-debug] shard " << shard_index
-                          << " fast_pairs=" << solved_context.fastSnarlPairs.size()
-                          << " fast_cliques=" << solved_context.fastSnarlCliques.size()
-                          << " string_snarls=" << solved_context.snarls.size()
-                          << " fast_enabled=" << solved_context.fastSnarlPairsEnabled
-                          << " graph_edges=" << (solved_context.spqrIndex ? solved_context.spqrIndex->graph_edge_record_count() : 0u)
-                          << " edge_types=" << directSpqrGraphEdgeTypePairCount(solved_context)
-                          << "\n";
-            }
-            std::ofstream shard_stream(shard_output);
-            if (!shard_stream) {
-                throw std::runtime_error("cannot open direct SPQRI standard shard output");
-            }
-            GraphIO::writeSuperbubbles(shard_stream);
-        }
-        {
-            std::ifstream count_stream(shard_output, std::ios::binary);
-            if (!count_stream) {
-                throw std::runtime_error("cannot reopen direct SPQRI standard shard output");
-            }
-            std::string header;
-            if (!std::getline(count_stream, header)) {
-                throw std::runtime_error("direct SPQRI standard shard output is empty");
-            }
-            std::uint64_t parsed = 0;
-            const auto parsed_result = std::from_chars(
-                header.data(), header.data() + header.size(), parsed);
-            const char* tail = parsed_result.ptr;
-            while (tail != header.data() + header.size() &&
-                   std::isspace(static_cast<unsigned char>(*tail))) {
-                ++tail;
-            }
-            if (parsed_result.ec != std::errc() ||
-                parsed_result.ptr == header.data() ||
-                tail != header.data() + header.size()) {
-                throw std::runtime_error(
-                    "direct SPQRI standard shard output has invalid count header: '" +
-                    header + "'");
-            }
-            counts[shard_index] = parsed;
-        }
-        shard_context.spqrIndex.reset();
-    }
-
-    std::uint64_t total = 0;
-    for (std::uint64_t count : counts) {
-        if (count > std::numeric_limits<std::uint64_t>::max() - total) {
-            throw std::runtime_error("too many direct partitioned snarl records");
-        }
-        total += count;
-    }
-
-    std::ofstream output_file;
-    std::ostream* output = &std::cout;
-    bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
-        parent.outputPath, "nodes-only-partitioned-snarls",
-        "final-tsv-merge-including-temporary-shard-reads-and-close");
-    if (!parent.outputPath.empty()) {
-        output_file.open(parent.outputPath, std::ios::binary);
-        if (!output_file) throw std::runtime_error("cannot create direct partitioned output");
-        output = &output_file;
-    }
-    *output << total << '\n';
-    for (std::size_t shard_index = 0; shard_index < shard_count; ++shard_index) {
-        if (active_shards[shard_index] == 0) continue;
-        streamCountedShardOutput(
-            directory + "/output_" + std::to_string(shard_index),
-            counts[shard_index],
-            *output);
-    }
-    if (!*output) throw std::runtime_error("cannot write direct partitioned output");
-    if (output_file.is_open()) {
-        output_file.close();
-        if (!output_file) throw std::runtime_error("cannot finish direct partitioned output");
-    }
-    endpoint_output.finish();
-    std::cerr << "[spqri-direct] solved partitioned indexed snarls with nodes-only graph context\n";
-    std::cout << "Snarls found: " << total << std::endl;
-    return true;
-}
-
-
 std::unique_ptr<spqr_index::IndexedSpqrTree> makeMinimalIndexFromMappedViews(
     const spqr_partition_index::MappedPartitionViews::ShardViews& views,
     const spqr_partition_index::GlobalNodeNames& global_names,
@@ -25098,11 +24890,7 @@ static void runPartitionedSpqrInput(int argc,
         std::size_t count;
         ~Cleanup()
         {
-            if (std::getenv("BF_KEEP_PARTITIONED_TMP") != nullptr) {
-                std::cerr << "[spqri] keeping partitioned temp dir "
-                          << dir << " because BF_KEEP_PARTITIONED_TMP is set\n";
-                return;
-            }
+
             for (std::size_t i = 0; i < count; ++i) {
                 std::remove((dir + "/input_" + std::to_string(i) + ".spqri").c_str());
                 std::remove((dir + "/output_" + std::to_string(i)).c_str());
@@ -25141,17 +24929,7 @@ static void runPartitionedSpqrInput(int argc,
             return;
         }
     }
-    if (std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI")) {
-        std::cerr << "[spqri-direct-debug] partitioned flags: strict=" << strict
-                  << " is_snarl=" << (C.bubbleType == Context::BubbleType::SNARL)
-                  << " include_trivial=" << C.includeTrivial
-                  << " clsd=" << C.clsdTrees
-                  << " manifest=" << static_cast<bool>(manifest)
-                  << " wide_sections=" << wide_sections.size()
-                  << " oriented_shards=" << static_cast<bool>(oriented_shards)
-                  << " residual_graph=" << residualGraph
-                  << " eligible=" << directIndexedSnarlsEligible << "\n";
-    }
+
     const bool mappedInprocessHasGlobalNames =
         directIndexedSnarlsEligible &&
         static_cast<bool>(partitioned_snarls::readGlobalNodeNames(reader, index_path));
@@ -25212,10 +24990,7 @@ static void runPartitionedSpqrInput(int argc,
         useMappedInprocessSpqrView =
             partitioned_snarls::partitionedSpqrViewHasVerifiedMappedSnarlContract(
                 index_path, active_shards, &missing_snapshot_detail);
-        if (!useMappedInprocessSpqrView && std::getenv("BF_DEBUG_DIRECT_INDEXED_SPQRI")) {
-            std::cerr << "[spqri-mmap] automatic direct mmap route not selected: "
-                      << missing_snapshot_detail << "\n";
-        }
+
     }
     if (forceMappedInprocessSpqrView && !useMappedInprocessSpqrView) {
         throw std::runtime_error(
@@ -26833,23 +26608,6 @@ int main(int argc, char **argv)
                               "optional SPQR index", ctx().spqrIndexPath)) ||
                  rejectAlias("CLSD trees file", ctx().clsdTreesPath,
                              "output file", ctx().outputPath)))
-            {
-                return 1;
-            }
-            if (!g_report_json_path.empty() &&
-                (rejectAlias("report JSON file", g_report_json_path,
-                             "input graph file", ctx().graphPath) ||
-                 (!ctx().spqrIndexPath.empty() &&
-                  rejectAlias("report JSON file", g_report_json_path,
-                              "optional SPQR index", ctx().spqrIndexPath)) ||
-                 rejectAlias("report JSON file", g_report_json_path,
-                             "output file", ctx().outputPath) ||
-                 (visibleOutputPathForAlias != ctx().outputPath &&
-                  rejectAlias("report JSON file", g_report_json_path,
-                              "visible output file", visibleOutputPathForAlias)) ||
-                 (ctx().clsdTrees &&
-                  rejectAlias("report JSON file", g_report_json_path,
-                              "CLSD trees file", ctx().clsdTreesPath))))
             {
                 return 1;
             }
