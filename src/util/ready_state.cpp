@@ -413,6 +413,33 @@ namespace bfcore::ready_state
         return state;
     }
 
+    ReadyState finish_native_partitioned(std::unique_ptr<spqr_index::NativeStructuralReady> index,
+                                         NativeBuildWindow window)
+    {
+        const auto t1 = Clock::now();
+        if (!window.started_ || !window.request_.generic_contract ||
+            !window.request_.allow_partitioned_native || !index || !index->valid())
+            throw std::logic_error("invalid partitioned native ready state");
+        const auto &cert = index->certificate();
+        if (!cert.structural_bindings_validated || !cert.source_transients_released ||
+            cert.serialized_index_bytes != 0 || cert.bubble_kernel_calls != 0 ||
+            cert.include_haplotypes != window.request_.include_haplotypes)
+            throw std::runtime_error("partitioned ready ownership/preparation contract");
+        ReadyState state;
+        state.measurement = finish_measurement(window.t0_, t1, window.current_rss_bytes_before_t0_,
+                                               window.peak_rss_bytes_before_t0_);
+        if (window.rss_monitor_)
+        {
+            state.measurement.sampled_peak_current_rss_bytes = window.rss_monitor_->finish();
+            state.measurement.current_rss_monitored = true;
+        }
+        state.request = std::move(window.request_);
+        state.route = Route::NativeSource;
+        state.partitioned_index = std::move(index);
+        state.source_transients_released_before_t1 = true;
+        return state;
+    }
+
     ReadyState load_spqri(ReadyStateRequest request)
     {
         require_request(request);
@@ -471,6 +498,42 @@ namespace bfcore::ready_state
 
     std::string receipt_json(const ReadyState &state)
     {
+        if (state.partitioned_index)
+        {
+            if (state.index || !state.request.generic_contract ||
+                !state.request.allow_partitioned_native || !state.partitioned_index->valid())
+                throw std::logic_error("ambiguous partitioned ready ownership");
+            const auto &c = state.partitioned_index->certificate();
+            std::ostringstream out;
+            out << "{\"schema\":\"bubblefinder-stats-native-partitioned-ready/1\","
+                << "\"completed\":true,\"route\":\"native_source\",\"input_path\":"
+                << json_string(state.request.input_path) << ",\"threads\":" << state.request.threads
+                << ",\"metrics\":{\"wall_ns\":" << state.measurement.wall_ns
+                << ",\"current_rss_bytes_before_t0\":"
+                << state.measurement.current_rss_bytes_before_t0
+                << ",\"current_rss_bytes_after_t1\":"
+                << state.measurement.current_rss_bytes_after_t1
+                << ",\"sampled_peak_current_rss_bytes\":"
+                << state.measurement.sampled_peak_current_rss_bytes
+                << ",\"peak_rss_bytes_after_t1\":" << state.measurement.peak_rss_bytes_after_t1
+                << "},\"measurement_contract\":{\"timed_operation\":"
+                   "\"read_source__build_partitioned_raw_owners__release_source_transients\","
+                   "\"structural_validation_inside_timed_window\":true,"
+                   "\"serialized_inside_timed_window\":false,\"bubble_kernel_calls\":0},"
+                   "\"ready_state_contract\":{\"object_type\":\"spqr_index::NativeStructuralReady\","
+                   "\"graph_profile\":\"raw\",\"haplotypes_loaded\":"
+                << (c.include_haplotypes ? "true" : "false")
+                << ",\"source_transients_released_before_t1\":true,"
+                   "\"structural_bindings_validated\":true},\"counts\":{\"nodes\":"
+                << c.graph_nodes << ",\"edges\":" << c.graph_edges
+                << ",\"components\":" << c.graph_components << ",\"shards\":" << c.shards
+                << ",\"blocks\":" << c.raw_blocks << ",\"tree_nodes\":" << c.raw_tree_nodes
+                << ",\"wide_components\":" << c.wide_components
+                << ",\"wide_blocks\":" << c.wide_blocks << ",\"profiles\":" << c.profile_count
+                << "},\"post_t1_checks\":{\"complete_ready_state_hash_computed\":false,"
+                   "\"canonical_certificate_computed\":false}}\n";
+            return out.str();
+        }
         if (!state.index)
         {
             throw std::logic_error("cannot certify an empty ready state");
