@@ -15,6 +15,7 @@
 #include "util/spqr_bubbles.hpp"
 #include "util/top_view.hpp"
 #include "util/spqr64_index_reader.hpp"
+#include "util/all_topology.hpp"
 
 // Builds partitioned SPQR index files from GFA or GBZ graphs.
 struct SpqrGraphFFI64;
@@ -46,6 +47,32 @@ namespace spqr_partition_index
 namespace spqr_index
 {
 
+    // Set before block workers start and restored after they finish. Reading is not affected
+    class ScopedSpReductionPolicy final
+    {
+      public:
+        explicit ScopedSpReductionPolicy(bool enabled);
+        ~ScopedSpReductionPolicy();
+        ScopedSpReductionPolicy(const ScopedSpReductionPolicy &) = delete;
+        ScopedSpReductionPolicy &operator=(const ScopedSpReductionPolicy &) = delete;
+
+      private:
+        bool previous_;
+    };
+
+    // Set before workers start, restored after they all finish
+    class ScopedMacroSnarlRunner final
+    {
+      public:
+        explicit ScopedMacroSnarlRunner(haplobubble::spqr_topology::MacroSnarlRunner runner);
+        ~ScopedMacroSnarlRunner();
+        ScopedMacroSnarlRunner(const ScopedMacroSnarlRunner &) = delete;
+        ScopedMacroSnarlRunner &operator=(const ScopedMacroSnarlRunner &) = delete;
+
+      private:
+        haplobubble::spqr_topology::MacroSnarlRunner previous_;
+    };
+
     struct NativeStructuralReadyRequest
     {
         std::string input_path;
@@ -53,6 +80,10 @@ namespace spqr_index
         std::string scratch_anchor_path;
         std::uint32_t threads = 1u;
         bool include_directed = false;
+        // Keep the graph data needed to write the index.
+        bool retain_serialization_state = false;
+        // Stats only. Allows components with 64 bit ids, which other callers do not support
+        bool allow_wide_components = false;
     };
 
     struct NativeStructuralReadyCertificate
@@ -70,6 +101,8 @@ namespace spqr_index
         std::uint64_t directed_tree_nodes = 0u;
         std::uint64_t canonical_names = 0u;
         std::uint64_t raw_observer_calls = 0u;
+        std::uint64_t wide_components = 0u;
+        std::uint64_t wide_blocks = 0u;
         bool include_haplotypes = false;
         bool include_directed = false;
         bool structural_bindings_validated = false;
@@ -91,11 +124,17 @@ namespace spqr_index
         NativeStructuralReady &operator=(const NativeStructuralReady &) = delete;
 
         bool valid() const noexcept;
+        // writes the full index from ready data, closes the file but does not fsync
+        void write_partitioned(const std::string &path, std::uint32_t threads) const;
         const NativeStructuralReadyCertificate &certificate() const;
         const gfa_wide::Graph &graph_names() const;
         const spqr_partition_index::top_view::writer::CanonicalNameNamespaceStorage &
         canonical_names() const;
         std::size_t shard_count() const;
+        std::size_t wide_component_count() const;
+        std::size_t wide_block_count(std::size_t component) const;
+        const spqr_partition_index::WideSpqrPayload &wide_block(std::size_t component,
+                                                                std::size_t block) const;
         const spqr_partition_index::topology_view::MappedTopologyView &
         topology(std::size_t shard) const;
         // An invalid tree means a trivial block
@@ -109,13 +148,15 @@ namespace spqr_index
         std::unique_ptr<Impl> impl_;
         const Impl &require_impl() const;
         friend NativeStructuralReady
-        build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request);
+        build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request,
+                                          std::unique_ptr<gfa_wide::Graph> parsed_graph);
     };
 
     // plain uncompressed GFA only and ids must fit 32 bits, and other input throws
     // builds the SPQR blocks but runs no bubble code and writes no file
     NativeStructuralReady
-    build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request);
+    build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request,
+                                      std::unique_ptr<gfa_wide::Graph> parsed_graph = nullptr);
 
     class DirSpqrSuperbubbleCertificateSink
     {

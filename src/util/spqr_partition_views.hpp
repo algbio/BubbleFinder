@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -3119,21 +3120,54 @@ namespace spqr_partition_index::spqr_view
       public:
         BorrowedSpqrSpan() noexcept = default;
         BorrowedSpqrSpan(const SpqrSkeletonEdgeRecord *data, std::uint64_t size,
-                         const PackedSpqrSkeletonEdgeRecord *packed = nullptr) noexcept
-            : column_{data, size, packed}
+                         const PackedSpqrSkeletonEdgeRecord *packed = nullptr,
+                         const std::uint32_t *triangle = nullptr, std::uint32_t triangle_begin = 0u,
+                         std::uint32_t parallel_node = invalid_id) noexcept
+            : column_{data, size, packed}, triangle_(triangle), triangle_begin_(triangle_begin),
+              parallel_node_(parallel_node)
         {
         }
         const SpqrSkeletonEdgeRecord *data() const noexcept { return column_.data; }
         const PackedSpqrSkeletonEdgeRecord *packed_data() const noexcept { return column_.packed; }
         std::uint64_t size() const noexcept { return column_.size; }
         bool empty() const noexcept { return column_.empty(); }
-        SpqrSkeletonEdgeRecord at(std::uint64_t index) const { return column_.at(index); }
+        SpqrSkeletonEdgeRecord at(std::uint64_t index) const
+        {
+            if (!triangle_)
+                return column_.at(index);
+            if (index >= size())
+                throw std::out_of_range("macro triangle edge");
+            if (triangle_begin_ & parallel_recipe_flag)
+                return parallel_edge(triangle_, parallel_node_, (triangle_begin_ >> 29u) & 3u,
+                                     (triangle_begin_ & ((1u << 29u) - 1u)) + index);
+            const auto edge = triangle_begin_ + index;
+            if (edge < 2u)
+                return {static_cast<std::uint32_t>(edge),
+                        static_cast<std::uint32_t>(edge + 1u),
+                        triangle_[3u + edge],
+                        invalid_id,
+                        invalid_id,
+                        invalid_id};
+            return {0u, 2u, invalid_id, triangle_[7], triangle_[5], triangle_[6]};
+        }
         BorrowedSpqrSpan subspan(std::uint64_t begin, std::uint64_t end) const
         {
             if (begin > end || end > size())
                 throw std::out_of_range("indexed SPQR edge span");
-            return {column_.data ? column_.data + begin : nullptr, end - begin,
-                    column_.packed ? column_.packed + begin : nullptr};
+            return {column_.data ? column_.data + begin : nullptr,       end - begin,
+                    column_.packed ? column_.packed + begin : nullptr,   triangle_,
+                    static_cast<std::uint32_t>(triangle_begin_ + begin), parallel_node_};
+        }
+        static constexpr std::uint32_t parallel_recipe_flag = 1u << 31u;
+        static SpqrSkeletonEdgeRecord parallel_edge(const std::uint32_t *recipe, std::uint32_t node,
+                                                    std::uint32_t parent_edge, std::uint64_t edge)
+        {
+            if (edge >= 3u)
+                throw std::out_of_range("three-edge parallel macro index");
+            const auto neighbor = recipe[2u + 2u * edge], detail = recipe[3u + 2u * edge];
+            if (neighbor == invalid_id)
+                return {0u, 1u, detail, invalid_id, invalid_id, invalid_id};
+            return {0u, 1u, invalid_id, edge == parent_edge ? node : neighbor, neighbor, detail};
         }
         struct Iterator
         {
@@ -3152,6 +3186,10 @@ namespace spqr_partition_index::spqr_view
 
       private:
         IndexedSpqrEdgeColumn column_{};
+        const std::uint32_t *triangle_ = nullptr;
+        std::uint32_t triangle_begin_ = 0u;
+        // fits in tail padding, so the struct does not grow
+        std::uint32_t parallel_node_ = invalid_id;
     };
 
     class BorrowedSpqrSkeleton;
@@ -3229,12 +3267,26 @@ namespace spqr_partition_index::spqr_view
         static BorrowedSpqrTree bind_owned(const SpqrTreeBlockData &block);
         // Reads a compressed SP tree in place. The tree and its scratch space must outlive every use
         static BorrowedSpqrTree bind_compact(const CompactSpqrTree &tree);
+        // Returns a copy for one reader. A compact tree gets its own small scratch space
+        BorrowedSpqrTree private_reader() const;
+        // Shares scratch memory with the tree it came from, so use it from one thread only
+        BorrowedSpqrTree shared_sequential_reader() const;
 
         bool valid() const noexcept;
         bool compact_backed() const noexcept { return compact_tree_ != nullptr; }
+        const CompactSpqrTree *compact_owner() const noexcept { return compact_tree_; }
         // Only trees read from a mapped file have a block_view(). Trees built in memory leave it invalid
         const SpqrBlockView &block_view() const noexcept { return block_; }
         std::uint32_t block() const noexcept;
+        // Only changes the block id for this query. The caller must check again that it matches the graph
+        BorrowedSpqrTree with_query_block_id(std::uint32_t id) const
+        {
+            if (!valid() || id == invalid_id || compact_backed())
+                throw std::invalid_argument("unsupported logical SPQR block rebinding");
+            auto result = *this;
+            result.block_id_ = id;
+            return result;
+        }
         std::uint32_t root() const noexcept { return root_; }
         std::uint32_t tree_node_count() const noexcept { return tree_node_count_; }
         std::uint64_t input_edge_count() const noexcept { return input_edge_count_; }
@@ -3251,6 +3303,10 @@ namespace spqr_partition_index::spqr_view
         BorrowedSpqrSpan<std::uint32_t> child_offsets() const noexcept { return child_offsets_; }
         BorrowedSpqrSpan<std::uint32_t> children_flat() const noexcept { return children_; }
         BorrowedSpqrSkeleton skeleton(std::uint32_t tree_node) const;
+        std::array<std::uint32_t, 2> parallel_poles(std::uint32_t tree_node) const;
+        // Gives a triangle S leaf as 7 words (3 cycle vertices, 2 inputs, parent, twin)
+        // Returns false when the caller must fall back
+        bool leaf_triangle(std::uint32_t tree_node, std::array<std::uint32_t, 7> &recipe) const;
         BorrowedSpqrSpan<std::uint32_t> traversal_preorder() const noexcept
         {
             return traversal_preorder_;
@@ -3281,6 +3337,10 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t transient_parent_edge(std::uint32_t tree_node) const;
         std::uint32_t transient_parent_twin_edge(std::uint32_t tree_node) const;
         bool has_s_memberships() const noexcept { return !s_membership_offsets_.empty(); }
+        BorrowedSpqrSpan<std::uint8_t> real_edge_s_memberships() const noexcept
+        {
+            return real_edge_s_memberships_;
+        }
         BorrowedSpqrSpan<std::uint32_t> s_memberships(std::uint32_t block_vertex) const;
 
         // invalid TreeArc if the two nodes are not adjacent
@@ -3306,6 +3366,8 @@ namespace spqr_partition_index::spqr_view
         BorrowedSpqrSpan<std::uint32_t> microtree_slots_, microtree_preorder_, microtree_postorder_;
         BorrowedSpqrSpan<std::uint8_t> microtree_roots_;
         const CompactSpqrTree *compact_tree_ = nullptr;
+        std::shared_ptr<CompactSpqrTree> compact_reader_owner_;
+        bool shared_sequential_reader_ = false;
         std::uint32_t block_id_ = invalid_id;
         std::uint32_t root_ = invalid_id;
         std::uint32_t tree_node_count_ = 0;
@@ -3328,6 +3390,7 @@ namespace spqr_partition_index::spqr_view
         BorrowedSpqrSpan<std::uint32_t> transient_parent_twin_edge_{};
         BorrowedSpqrSpan<std::uint32_t> s_membership_offsets_{};
         BorrowedSpqrSpan<std::uint32_t> s_membership_nodes_{};
+        BorrowedSpqrSpan<std::uint8_t> real_edge_s_memberships_{};
     };
 
     // One skeleton. Adjacency entries are local edge ids, and self loop entries are not merged
@@ -3352,27 +3415,64 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t node_count() const noexcept { return node_count_; }
         std::uint32_t edge_count() const noexcept
         {
-            return static_cast<std::uint32_t>(edges_.size());
+            return implicit_kind_ == 3u || small_parallel()
+                       ? 3u
+                       : static_cast<std::uint32_t>(edges_.size());
         }
 
-        BorrowedSpqrSpan<std::uint32_t> mapping() const noexcept { return mapping_; }
+        BorrowedSpqrSpan<std::uint32_t> mapping() const noexcept
+        {
+            if (implicit_kind_ == 3u)
+                return {local_.triangle, 3u};
+            return small_parallel() ? BorrowedSpqrSpan<std::uint32_t>{local_.triangle, 2u}
+                                    : mapping_;
+        }
         std::uint32_t original(std::uint32_t local_node) const;
 
-        BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> edges() const noexcept { return edges_; }
+        BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> edges() const noexcept
+        {
+            if (small_parallel())
+                return {nullptr,
+                        3u,
+                        nullptr,
+                        local_.triangle,
+                        BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>::parallel_recipe_flag |
+                            (std::uint32_t(implicit_kind_ >> 3u) << 29u),
+                        tree_node_};
+            return implicit_kind_ == 3u
+                       ? BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>{nullptr, 3u, nullptr,
+                                                                  local_.triangle}
+                       : edges_;
+        }
         // kept inline so reading one field doesn't return the whole 24 byte record
         SpqrSkeletonEdgeRecord edge(std::uint32_t local_edge) const
         {
             if (!valid())
                 fail_unbound();
-            return edges_.at(local_edge);
+            if (small_parallel())
+                return BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>::parallel_edge(
+                    local_.triangle, tree_node_, implicit_kind_ >> 3u, local_edge);
+            if (implicit_kind_ != 3u)
+                return edges_.at(local_edge);
+            require_triangle_edge(local_edge);
+            if (local_edge < 2u)
+                return {local_edge, local_edge + 1u, local_.triangle[3u + local_edge],
+                        invalid_id, invalid_id,      invalid_id};
+            return {0u, 2u, invalid_id, local_.triangle[7], local_.triangle[5], local_.triangle[6]};
         }
         bool is_virtual(std::uint32_t local_edge) const
         {
-            return edge(local_edge).real_edge == invalid_id;
+            if (implicit_kind_ != 3u)
+                return edge(local_edge).real_edge == invalid_id;
+            require_triangle_edge(local_edge);
+            return local_edge == 2u;
         }
         std::uint32_t real_edge(std::uint32_t local_edge) const
         {
-            return edge(local_edge).real_edge;
+            if (implicit_kind_ != 3u)
+                return edge(local_edge).real_edge;
+            require_triangle_edge(local_edge);
+            return local_edge < 2u ? local_.triangle[3u + local_edge] : invalid_id;
         }
         std::uint32_t virtual_id(std::uint32_t local_edge) const
         {
@@ -3383,7 +3483,16 @@ namespace spqr_partition_index::spqr_view
         VirtualTwin twin(std::uint32_t local_edge) const;
         VirtualTwin virtual_twin(std::uint32_t local_edge) const { return twin(local_edge); }
 
-        bool has_cyclic_order() const noexcept { return implicit_kind_ == 1u; }
+        bool has_cyclic_order() const noexcept
+        {
+            return implicit_kind_ == 1u || implicit_kind_ == 3u;
+        }
+        // series leaf of two real edges closed by its parent edge
+        // the layout is a, middle, b, input0, input1, parent, twin_edge, virtual_id
+        const std::uint32_t *leaf_series_recipe() const noexcept
+        {
+            return implicit_kind_ == 3u ? local_.triangle : nullptr;
+        }
 
         SpqrIncidenceView incidences(std::uint32_t local_node) const;
 
@@ -3392,6 +3501,12 @@ namespace spqr_partition_index::spqr_view
         friend class CompactSpqrTree;
 
         [[noreturn]] static void fail_unbound();
+        bool small_parallel() const noexcept { return (implicit_kind_ & 7u) == 4u; }
+        static void require_triangle_edge(std::uint32_t edge)
+        {
+            if (edge >= 3u)
+                throw std::out_of_range("macro triangle edge");
+        }
 
         BorrowedSpqrSkeleton(std::uint32_t tree_node, std::uint32_t node_count,
                              BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> edges,
@@ -3403,9 +3518,8 @@ namespace spqr_partition_index::spqr_view
                              std::uint32_t tree_node_count,
                              bool twin_reciprocity_prevalidated = false) noexcept
             : tree_node_(tree_node), node_count_(node_count), edges_(edges), mapping_(mapping),
-              csr_offsets_(csr_offsets), csr_incidences_(csr_incidences),
-              skeleton_offsets_(skeleton_offsets), all_skeleton_edges_(all_skeleton_edges),
-              tree_node_count_(tree_node_count),
+              local_(csr_offsets, csr_incidences), skeleton_offsets_(skeleton_offsets),
+              all_skeleton_edges_(all_skeleton_edges), tree_node_count_(tree_node_count),
               twin_reciprocity_prevalidated_(twin_reciprocity_prevalidated)
         {
         }
@@ -3414,14 +3528,32 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t node_count_ = 0;
         BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> edges_{};
         BorrowedSpqrSpan<std::uint32_t> mapping_{};
-        BorrowedSpqrSpan<std::uint32_t> csr_offsets_{};
-        BorrowedSpqrSpan<std::uint32_t> csr_incidences_{};
+        struct CsrColumns
+        {
+            BorrowedSpqrSpan<std::uint32_t> offsets, incidences;
+        };
+        // CSR columns and a triangle recipe are never both used, so they share memory
+        union LocalStorage
+        {
+            CsrColumns csr;
+            std::uint32_t triangle[8];
+            LocalStorage() : csr{} {}
+            LocalStorage(BorrowedSpqrSpan<std::uint32_t> offsets,
+                         BorrowedSpqrSpan<std::uint32_t> incidences)
+                : csr{offsets, incidences}
+            {
+            }
+            explicit LocalStorage(bool) : triangle{} {}
+        } local_;
         BorrowedSpqrSpan<std::uint32_t> skeleton_offsets_{};
         BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> all_skeleton_edges_{};
         std::uint32_t tree_node_count_ = 0;
         bool twin_reciprocity_prevalidated_ = false;
-        // 0 explicit, 1 implicit S, 2 implicit P
+        // 0 explicit, 1 implicit S, 2 implicit P, 3 direct S3,
+        // 4 in the low bits is direct P3, with the parent local edge in bits 3..4 (3 = no parent)
         std::uint8_t implicit_kind_ = 0u;
+        // Compressed trees keep their current scratch alive here. Trees read from a mapped file leave it empty
+        std::shared_ptr<const void> scratch_owner_;
     };
 
 }
@@ -4128,9 +4260,20 @@ namespace spqr_partition_index::spqr_view
         static CompactSpqrTree bind_plan(std::uint32_t block_id, std::uint32_t input_edge_count,
                                          SpCompressLogicalPlan *plan);
         static CompactSpqrTree bind_owned(std::uint32_t block_id, const SpqrTreeBlockData &block);
+        static CompactSpqrTree bind_owned(std::uint32_t block_id, const SpqrTreeBlockData &block,
+                                          const SpReductionInputCatalogView &input_catalog);
         static CompactSpqrTree bind_mapped(const SpqrBlockView &block);
+        static CompactSpqrTree bind_mapped(const SpqrBlockView &block,
+                                           const SpReductionInputCatalogView &input_catalog);
 
         bool valid() const noexcept;
+        // Points into the reduction data, which plan_ keeps alive, so nothing is copied
+        const SpCompressNativeMacroView *native_macro_view() const noexcept
+        {
+            return native_macro_view_.tree.input_endpoints_ptr ? &native_macro_view_ : nullptr;
+        }
+        const SpqrTree *native_core_tree() const noexcept { return native_macro_view_.core_spqr; }
+        std::vector<std::uint32_t> native_macro_p_owners() const;
         std::uint32_t block() const noexcept { return block_id_; }
         std::uint32_t input_edge_count() const noexcept { return input_edge_count_; }
         std::uint32_t root() const noexcept { return view_.root; }
@@ -4138,13 +4281,32 @@ namespace spqr_partition_index::spqr_view
         std::uint8_t node_type(std::uint32_t tree_node) const;
         haplobubble::spqr_topology::SpqrTraversalColumns traversal_columns() const;
         CompactSpqrSkeleton skeleton(std::uint32_t tree_node) const;
+        std::array<std::uint32_t, 2> parallel_poles(std::uint32_t tree_node) const;
+        bool leaf_triangle(std::uint32_t tree_node, std::array<std::uint32_t, 7> &recipe) const;
+        // Call before sharing the tree between threads. Readers only hold scratch,
+        // and the shared SP compression data outlives them all
+        void prepare_readers() const;
+        CompactSpqrTree make_reader() const;
+        BorrowedSpqrSpan<std::uint32_t> parent_edges() const;
+        BorrowedSpqrSpan<std::uint32_t> parent_twin_edges() const;
+        BorrowedSpqrSpan<std::uint8_t> real_edge_s_memberships() const;
+        // Builds one skeleton in reusable scratch, without expanding the whole tree
+        BorrowedSpqrSkeleton borrowed_skeleton(std::uint32_t tree_node) const;
+        // Lazy O(E) table, built on first call. Hot paths avoid it
+        std::uint32_t edge_owner(std::uint32_t input_edge) const;
+        void validate_virtual_twins() const;
 
       private:
         struct PlanDeleter
         {
             void operator()(SpCompressLogicalPlan *plan) const noexcept;
         };
-        using PlanPtr = std::unique_ptr<SpCompressLogicalPlan, PlanDeleter>;
+        using PlanPtr = std::shared_ptr<SpCompressLogicalPlan>;
+        struct ReaderDeleter
+        {
+            void operator()(SpCompressLogicalReader *reader) const noexcept;
+        };
+        using ReaderPtr = std::unique_ptr<SpCompressLogicalReader, ReaderDeleter>;
 
         static CompactSpqrTree bind_snapshot(std::uint32_t block_id, std::uint32_t input_edge_count,
                                              const SpCompressSnapshotView &snapshot);
@@ -4153,7 +4315,35 @@ namespace spqr_partition_index::spqr_view
         std::uint32_t block_id_ = invalid_id;
         std::uint32_t input_edge_count_ = 0u;
         PlanPtr plan_{};
+        SpCompressNativeMacroView native_macro_view_{};
+        mutable ReaderPtr reader_{};
         SpCompressLogicalPlanView view_{};
+        mutable std::uint32_t cached_skeleton_node_ = invalid_id;
+        mutable SpCompressLogicalSkeletonView cached_skeleton_{};
+        mutable std::uint32_t cached_triangle_node_ = invalid_id;
+        mutable std::array<std::uint32_t, 8> cached_triangle_{};
+
+        struct BorrowedStorage
+        {
+            std::uint32_t node = invalid_id;
+            std::uint8_t implicit_kind = 0u;
+            std::vector<std::uint32_t> mapping, offsets, incidences, cursor;
+            std::vector<SpqrSkeletonEdgeRecord> edges;
+        };
+        struct SharedCoreCache
+        {
+            std::mutex mutex;
+            // Only R node data is cached here. S and P node data is small and lives in each reader's scratch
+            std::unordered_map<std::uint32_t, std::shared_ptr<BorrowedStorage>> cores;
+            std::array<std::shared_ptr<BorrowedStorage>, 2> large_series;
+            std::array<std::atomic<std::uint32_t>, 2> large_series_nodes{{invalid_id, invalid_id}};
+        };
+        std::shared_ptr<SharedCoreCache> core_cache_ = std::make_shared<SharedCoreCache>();
+        mutable std::array<std::shared_ptr<BorrowedStorage>, 2> borrowed_slots_;
+        void fill_borrowed_storage(std::uint32_t node, BorrowedStorage &storage) const;
+        void retain_large_series(const std::shared_ptr<BorrowedStorage> &storage) const;
+        BorrowedSpqrSkeleton storage_view(const std::shared_ptr<BorrowedStorage> &storage) const;
+        mutable std::vector<std::uint32_t> edge_owners_;
     };
 
 }
@@ -4246,10 +4436,18 @@ namespace spqr_partition_index
         find_section_for_shard(const SectionType &type, std::uint64_t shard_index,
                                const SectionShardIndexCallback &read_shard_index) const;
 
+        // Optional cache for section types read with one decoder per part. Headers are checked once
+        // All callers of a section type must decode it the same way
+        const MappedSection *
+        find_indexed_section_for_shard(const SectionType &type, std::uint64_t shard_index,
+                                       const SectionShardIndexCallback &read_shard_index) const;
+
         static std::uint32_t read_u32(ByteSpan bytes, std::uint64_t offset, const char *context);
         static std::uint64_t read_u64(ByteSpan bytes, std::uint64_t offset, const char *context);
 
       private:
+        struct SectionLookupCache;
+        std::shared_ptr<SectionLookupCache> section_lookup_cache_;
         void parse_outer_v4();
         void require_open() const;
         ByteSpan span_at(std::uint64_t offset, std::uint64_t size) const;

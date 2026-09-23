@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -4192,6 +4193,33 @@ namespace spqr_partition_index::split_view
                    profile == GraphProfile::oriented_directed;
         }
 
+        bool has_all_superbubbles_capabilities(const SplitViewHeaderDisk &header) noexcept
+        {
+            return (header.capabilities & all_superbubbles_capabilities) ==
+                   all_superbubbles_capabilities;
+        }
+
+        bool has_tree_traversal_capabilities(const SplitViewHeaderDisk &header) noexcept
+        {
+            return has_all_superbubbles_capabilities(header) ||
+                   ((header.capabilities & tree_traversal_capabilities) ==
+                    tree_traversal_capabilities) ||
+                   ((header.capabilities & block_arc_tree_traversal_capabilities) ==
+                    block_arc_tree_traversal_capabilities) ||
+                   ((header.capabilities & legacy_tree_traversal_capabilities) ==
+                    legacy_tree_traversal_capabilities);
+        }
+
+        bool block_arcs_are_authoritative(const SplitViewHeaderDisk &header) noexcept
+        {
+            return (header.capabilities & block_arcs_authoritative_capability) != 0u;
+        }
+
+        bool compact_block_records(const SplitViewHeaderDisk &header) noexcept
+        {
+            return (header.capabilities & compact_block_records_capability) != 0u;
+        }
+
         std::uint64_t output_offset(std::ostream &out)
         {
             const std::streampos position = out.tellp();
@@ -4239,7 +4267,7 @@ namespace spqr_partition_index::split_view
             }
         }
 
-        std::uint64_t element_size(SplitViewArray array)
+        std::uint64_t element_size(SplitViewArray array, bool compact_blocks = false)
         {
             switch (array)
             {
@@ -4254,9 +4282,11 @@ namespace spqr_partition_index::split_view
             case SplitViewArray::blocks:
                 return sizeof(SplitBlockRecord);
             case SplitViewArray::block_vertices:
-                return sizeof(SplitBlockVertexRecord);
+                return compact_blocks ? sizeof(CompactSplitBlockVertexRecordDisk)
+                                      : sizeof(SplitBlockVertexRecord);
             case SplitViewArray::block_arcs:
-                return sizeof(SplitBlockArcRecord);
+                return compact_blocks ? sizeof(CompactSplitBlockArcRecordDisk)
+                                      : sizeof(SplitBlockArcRecord);
             case SplitViewArray::embedded_spqr_view:
                 return sizeof(std::uint8_t);
             case SplitViewArray::count:
@@ -4265,7 +4295,7 @@ namespace spqr_partition_index::split_view
             fail("unknown array kind");
         }
 
-        std::size_t element_alignment(SplitViewArray array)
+        std::size_t element_alignment(SplitViewArray array, bool compact_blocks = false)
         {
             switch (array)
             {
@@ -4280,9 +4310,11 @@ namespace spqr_partition_index::split_view
             case SplitViewArray::blocks:
                 return alignof(SplitBlockRecord);
             case SplitViewArray::block_vertices:
-                return alignof(SplitBlockVertexRecord);
+                return compact_blocks ? alignof(CompactSplitBlockVertexRecordDisk)
+                                      : alignof(SplitBlockVertexRecord);
             case SplitViewArray::block_arcs:
-                return alignof(SplitBlockArcRecord);
+                return compact_blocks ? alignof(CompactSplitBlockArcRecordDisk)
+                                      : alignof(SplitBlockArcRecord);
             case SplitViewArray::embedded_spqr_view:
                 return alignof(std::uint8_t);
             case SplitViewArray::count:
@@ -4306,13 +4338,69 @@ namespace spqr_partition_index::split_view
                     as_count(values.size(), "column count")};
         }
 
+        void write_raw_column(std::ostream &out, const RawColumn &column, bool compact_blocks)
+        {
+            if (column.count == 0u)
+                return;
+            if (!compact_blocks || (column.array != SplitViewArray::block_vertices &&
+                                    column.array != SplitViewArray::block_arcs))
+            {
+                write_bytes(out, column.data,
+                            checked_multiply(column.count,
+                                             element_size(column.array, compact_blocks),
+                                             "column write bytes"));
+                return;
+            }
+            constexpr std::size_t chunk_records = 4096u;
+            if (column.array == SplitViewArray::block_vertices)
+            {
+                const auto *source = static_cast<const SplitBlockVertexRecord *>(column.data);
+                std::array<CompactSplitBlockVertexRecordDisk, chunk_records> buffer{};
+                for (std::uint64_t begin = 0u; begin != column.count;)
+                {
+                    const std::uint64_t count =
+                        std::min<std::uint64_t>(chunk_records, column.count - begin);
+                    for (std::uint64_t i = 0u; i != count; ++i)
+                    {
+                        buffer[static_cast<std::size_t>(i)].split_vertex =
+                            source[static_cast<std::size_t>(begin + i)].split_vertex;
+                    }
+                    write_bytes(out, buffer.data(),
+                                count * sizeof(CompactSplitBlockVertexRecordDisk));
+                    begin += count;
+                }
+                return;
+            }
+            const auto *source = static_cast<const SplitBlockArcRecord *>(column.data);
+            std::array<CompactSplitBlockArcRecordDisk, chunk_records> buffer{};
+            for (std::uint64_t begin = 0u; begin != column.count;)
+            {
+                const std::uint64_t count =
+                    std::min<std::uint64_t>(chunk_records, column.count - begin);
+                for (std::uint64_t i = 0u; i != count; ++i)
+                {
+                    const auto &input = source[static_cast<std::size_t>(begin + i)];
+                    buffer[static_cast<std::size_t>(i)] = {input.source, input.target};
+                }
+                write_bytes(out, buffer.data(), count * sizeof(CompactSplitBlockArcRecordDisk));
+                begin += count;
+            }
+        }
+
         using GraphColumns = std::array<RawColumn, split_view_array_count - 1u>;
 
-        GraphColumns graph_columns(const SplitGraphData &data)
+        GraphColumns graph_columns(const SplitGraphData &data, SplitViewWriteMode mode)
         {
-            return {{raw_column(SplitViewArray::vertex_degrees, data.vertex_degrees),
-                     raw_column(SplitViewArray::out_offsets, data.out_offsets),
-                     raw_column(SplitViewArray::arcs, data.arcs),
+            const std::vector<SplitVertexDegreeRecord> empty_degrees;
+            const std::vector<std::uint64_t> empty_offsets;
+            const std::vector<SplitArcRecord> empty_arcs;
+            const bool tree_only = mode == SplitViewWriteMode::tree_traversal_only;
+            return {{tree_only ? raw_column(SplitViewArray::vertex_degrees, empty_degrees)
+                               : raw_column(SplitViewArray::vertex_degrees, data.vertex_degrees),
+                     tree_only ? raw_column(SplitViewArray::out_offsets, empty_offsets)
+                               : raw_column(SplitViewArray::out_offsets, data.out_offsets),
+                     tree_only ? raw_column(SplitViewArray::arcs, empty_arcs)
+                               : raw_column(SplitViewArray::arcs, data.arcs),
                      raw_column(SplitViewArray::components, data.components),
                      raw_column(SplitViewArray::blocks, data.blocks),
                      raw_column(SplitViewArray::block_vertices, data.block_vertices),
@@ -4331,7 +4419,11 @@ namespace spqr_partition_index::split_view
             const std::uint64_t block_vertices = block.vertex_end - block.vertex_begin;
             const std::uint64_t block_arcs = block.arc_end - block.arc_begin;
             const bool has_static_tree = !tree.node_types.empty();
-            if (!has_static_tree)
+            const bool has_snapshot_tree = !tree.sp_reduction_stats.empty() ||
+                                           !tree.sp_reduction_nodes.empty() ||
+                                           !tree.sp_reduction_core_edges.empty() ||
+                                           !tree.sp_reduction_core_tree_header.empty();
+            if (!has_static_tree && !has_snapshot_tree)
             {
                 if (block_vertices >= 3u)
                     fail("missing nontrivial SPQR tree");
@@ -4340,6 +4432,10 @@ namespace spqr_partition_index::split_view
             if (tree.input_edge_count != block_arcs)
             {
                 fail("SPQR input-edge binding");
+            }
+            if (!has_static_tree)
+            {
+                return;
             }
             if (tree.mapping_offsets.size() != tree.node_types.size() + 1u ||
                 tree.skeleton_offsets.size() != tree.node_types.size() + 1u ||
@@ -4420,13 +4516,18 @@ namespace spqr_partition_index::split_view
             {
                 fail("unknown capabilities");
             }
+            if (!has_all_superbubbles_capabilities(header) &&
+                !has_tree_traversal_capabilities(header))
+            {
+                fail("missing DIRSPQR capability set");
+            }
         }
 
         void validate_ref(const SplitViewArrayRefDisk &ref, SplitViewArray array,
-                          std::uint64_t total_bytes)
+                          std::uint64_t total_bytes, bool compact_blocks)
         {
-            const std::uint64_t stride = element_size(array);
-            const std::size_t alignment = element_alignment(array);
+            const std::uint64_t stride = element_size(array, compact_blocks);
+            const std::size_t alignment = element_alignment(array, compact_blocks);
             if (ref.offset > total_bytes || ref.offset % kAlignment != 0 ||
                 ref.offset % alignment != 0 || ref.count > (total_bytes - ref.offset) / stride)
             {
@@ -4436,18 +4537,21 @@ namespace spqr_partition_index::split_view
 
         void validate_physical_layout(const SplitViewHeaderDisk &header)
         {
+            const bool compact_blocks = compact_block_records(header);
             std::uint64_t cursor = align_up(sizeof(SplitViewHeaderDisk), "header layout");
             for (std::size_t i = 0; i != split_view_array_count; ++i)
             {
                 const auto array = static_cast<SplitViewArray>(i);
                 const auto &ref = header.arrays[i];
-                validate_ref(ref, array, header.total_bytes);
+                validate_ref(ref, array, header.total_bytes, compact_blocks);
                 cursor = align_up(cursor, "array layout");
                 if (ref.offset != cursor)
                     fail("non-canonical array placement");
-                cursor = checked_add(
-                    ref.offset, checked_multiply(ref.count, element_size(array), "array byte size"),
-                    "array end");
+                cursor =
+                    checked_add(ref.offset,
+                                checked_multiply(ref.count, element_size(array, compact_blocks),
+                                                 "array byte size"),
+                                "array end");
             }
             if (cursor != header.total_bytes)
                 fail("section trailing bytes");
@@ -4462,6 +4566,214 @@ namespace spqr_partition_index::split_view
             T value{};
             std::memcpy(&value, bytes + static_cast<std::size_t>(offset), sizeof(value));
             return value;
+        }
+
+        void validate_mapped_tree_payload(const SplitView &view)
+        {
+            const auto &header = view.header();
+            const auto graph_arcs = view.arcs();
+            const bool compact_arc_catalogue = block_arcs_are_authoritative(header);
+            const auto components = view.components();
+            const auto blocks = view.blocks();
+            const auto block_vertices = view.block_vertices();
+            const auto block_arcs = view.block_arcs();
+
+            if ((compact_arc_catalogue ? graph_arcs.size != 0u
+                                       : graph_arcs.size != header.arc_count) ||
+                components.size != header.component_count || blocks.size != header.block_count ||
+                block_arcs.size != header.arc_count)
+            {
+                fail("tree-only column widths");
+            }
+
+            for (std::uint64_t arc_id = 0; arc_id != graph_arcs.size; ++arc_id)
+            {
+                const auto &arc = graph_arcs.at(arc_id);
+                if (arc.target >= header.split_vertex_count ||
+                    arc.raw_edge >= header.raw_edge_count ||
+                    (arc.flags & ~allowed_arc_flags) != 0 ||
+                    arc.reserved != std::array<std::uint8_t, 3>{})
+                {
+                    fail("tree-only arc record");
+                }
+                if (header.graph_profile == GraphProfile::oriented_directed &&
+                    (arc.flags & reverse_complement_arc_flag) != 0)
+                {
+                    fail("tree-only directed profile reverse arc");
+                }
+            }
+
+            std::uint64_t previous_vertex = 0;
+            std::uint64_t previous_arc = 0;
+            std::uint64_t previous_block = 0;
+            for (std::uint64_t component_id = 0; component_id != components.size; ++component_id)
+            {
+                const auto &component = components.at(component_id);
+                if (component.vertex_begin != previous_vertex ||
+                    component.arc_begin != previous_arc ||
+                    component.block_begin != previous_block ||
+                    component.vertex_begin > component.vertex_end ||
+                    component.vertex_end > header.split_vertex_count ||
+                    component.arc_begin > component.arc_end ||
+                    component.arc_end > header.arc_count ||
+                    component.block_begin > component.block_end ||
+                    component.block_end > header.block_count ||
+                    (component.vertex_begin & 1u) != 0 || (component.vertex_end & 1u) != 0)
+                {
+                    fail("tree-only component ranges");
+                }
+                previous_vertex = component.vertex_end;
+                previous_arc = component.arc_end;
+                previous_block = component.block_end;
+            }
+            if (previous_vertex != header.split_vertex_count || previous_arc != header.arc_count ||
+                previous_block != header.block_count)
+            {
+                fail("tree-only component coverage");
+            }
+
+            std::vector<std::uint8_t> seen_arcs(as_size(header.arc_count, "arc count"), 0u);
+            std::uint64_t previous_block_vertex = 0;
+            std::uint64_t previous_block_arc = 0;
+            for (std::uint64_t block_id = 0; block_id != blocks.size; ++block_id)
+            {
+                const auto &block = blocks.at(block_id);
+                if (block.component >= components.size || block.spqr_block != block_id ||
+                    block.vertex_begin != previous_block_vertex ||
+                    block.arc_begin != previous_block_arc ||
+                    block.vertex_begin >= block.vertex_end ||
+                    block.vertex_end > block_vertices.size || block.arc_begin >= block.arc_end ||
+                    block.arc_end > block_arcs.size)
+                {
+                    fail("tree-only block ranges");
+                }
+                const auto &component = components.at(block.component);
+                if (block_id < component.block_begin || block_id >= component.block_end)
+                {
+                    fail("tree-only block component binding");
+                }
+
+                const std::uint64_t vertex_count = block.vertex_end - block.vertex_begin;
+                std::vector<std::uint32_t> local_in(as_size(vertex_count, "block vertices"), 0u);
+                std::vector<std::uint32_t> local_out(as_size(vertex_count, "block vertices"), 0u);
+                std::vector<std::uint32_t> unique_vertices;
+                unique_vertices.reserve(as_size(vertex_count, "block vertices"));
+                for (std::uint64_t local = 0; local != vertex_count; ++local)
+                {
+                    const auto &vertex = block_vertices.at(block.vertex_begin + local);
+                    if (vertex.split_vertex < component.vertex_begin ||
+                        vertex.split_vertex >= component.vertex_end)
+                    {
+                        fail("tree-only block vertex component");
+                    }
+                    unique_vertices.push_back(vertex.split_vertex);
+                }
+                std::sort(unique_vertices.begin(), unique_vertices.end());
+                if (std::adjacent_find(unique_vertices.begin(), unique_vertices.end()) !=
+                    unique_vertices.end())
+                {
+                    fail("tree-only duplicate block vertex");
+                }
+                for (std::uint64_t input = block.arc_begin; input != block.arc_end; ++input)
+                {
+                    const auto &arc = block_arcs.at(input);
+                    if (arc.source >= vertex_count || arc.target >= vertex_count ||
+                        arc.arc >= header.arc_count || seen_arcs[arc.arc] != 0)
+                    {
+                        fail("tree-only block arc");
+                    }
+                    seen_arcs[arc.arc] = 1;
+                    if (local_out[arc.source] == invalid_id || local_in[arc.target] == invalid_id)
+                    {
+                        fail("tree-only block degree overflow");
+                    }
+                    ++local_out[arc.source];
+                    ++local_in[arc.target];
+                }
+                for (std::uint64_t local = 0; local != vertex_count; ++local)
+                {
+                    const auto vertex = block_vertices.at(block.vertex_begin + local);
+                    const std::uint32_t derived_in = local_in[static_cast<std::size_t>(local)];
+                    const std::uint32_t derived_out = local_out[static_cast<std::size_t>(local)];
+                    if ((derived_in == 0u && derived_out == 0u) ||
+                        (!compact_arc_catalogue &&
+                         (vertex.local_in != derived_in || vertex.local_out != derived_out)))
+                    {
+                        fail("tree-only block local degrees");
+                    }
+                }
+
+                const auto tree = view.spqr_view().find_block(block.spqr_block);
+                if (!tree.valid())
+                    fail("tree-only missing embedded SPQR block");
+                if (tree.empty())
+                {
+                    if (vertex_count >= 3u)
+                        fail("tree-only missing nontrivial embedded SPQR tree");
+                }
+                else
+                {
+                    if (tree.input_edge_count() != block.arc_end - block.arc_begin)
+                    {
+                        fail("tree-only embedded SPQR input-edge binding");
+                    }
+                    const auto types = tree.node_types();
+                    const auto skeleton_counts = tree.skeleton_node_counts();
+                    const auto skeleton_offsets = tree.skeleton_offsets();
+                    const auto skeleton_edges = tree.skeleton_edges();
+                    const auto mapping_offsets = tree.mapping_offsets();
+                    const auto mappings = tree.mappings();
+                    for (std::uint64_t node = 0; node != types.size; ++node)
+                    {
+                        if (types.at(node) > 2u)
+                            fail("tree-only embedded SPQR node type");
+                        const std::uint64_t mapping_begin = mapping_offsets.at(node);
+                        const std::uint64_t mapping_end = mapping_offsets.at(node + 1u);
+                        if (mapping_end - mapping_begin != skeleton_counts.at(node))
+                        {
+                            fail("tree-only embedded SPQR mapping width");
+                        }
+                        for (std::uint64_t mapping = mapping_begin; mapping != mapping_end;
+                             ++mapping)
+                        {
+                            if (mappings.at(mapping) >= vertex_count)
+                            {
+                                fail("tree-only embedded SPQR mapping");
+                            }
+                        }
+                        const std::uint64_t skeleton_begin = skeleton_offsets.at(node);
+                        const std::uint64_t skeleton_end = skeleton_offsets.at(node + 1u);
+                        for (std::uint64_t edge_id = skeleton_begin; edge_id != skeleton_end;
+                             ++edge_id)
+                        {
+                            const auto &edge = skeleton_edges.at(edge_id);
+                            if (edge.real_edge == spqr_view::invalid_id)
+                                continue;
+                            const auto &directed = block_arcs.at(block.arc_begin + edge.real_edge);
+                            const std::uint32_t source = mappings.at(mapping_begin + edge.source);
+                            const std::uint32_t target = mappings.at(mapping_begin + edge.target);
+                            if (!same_undirected_endpoints(source, target, directed.source,
+                                                           directed.target))
+                            {
+                                fail("tree-only embedded SPQR real-edge incidence");
+                            }
+                        }
+                    }
+                }
+
+                previous_block_vertex = block.vertex_end;
+                previous_block_arc = block.arc_end;
+            }
+            if (previous_block_vertex != block_vertices.size ||
+                previous_block_arc != block_arcs.size)
+            {
+                fail("tree-only block coverage");
+            }
+            for (std::uint8_t seen : seen_arcs)
+            {
+                if (seen != 1u)
+                    fail("tree-only arc block ownership");
+            }
         }
 
         void validate_mapped_payload(const SplitView &view)
@@ -4929,15 +5241,58 @@ namespace spqr_partition_index::split_view
     ValidatedSplitViewData validate_split_view_data_once(const SplitViewData &data)
     {
         validate_split_graph_data(data.graph);
-        if (data.spqr_blocks.size() != data.graph.blocks.size())
+        const bool stored = !data.spqr_blocks.empty();
+        const bool transient = !data.transient_compact_spqr_blocks.empty();
+        if (data.graph.blocks.empty())
         {
-            fail("SPQR block count");
+            if (stored || transient)
+            {
+                fail("unexpected SPQR representation for empty block catalogue");
+            }
+            return ValidatedSplitViewData(data);
         }
-        spqr_view::validate_spqr_tree_blocks(data.graph.shard_index, data.spqr_blocks);
-        for (std::uint64_t block = 0; block != data.spqr_blocks.size(); ++block)
+        if (stored == transient)
         {
-            require_tree_binding(data.graph, block,
-                                 data.spqr_blocks[static_cast<std::size_t>(block)]);
+            fail("exactly one SPQR block representation is required");
+        }
+        if (stored)
+        {
+            if (data.spqr_blocks.size() != data.graph.blocks.size())
+            {
+                fail("SPQR block count");
+            }
+            spqr_view::validate_spqr_tree_blocks(data.graph.shard_index, data.spqr_blocks);
+            for (std::uint64_t block = 0; block != data.spqr_blocks.size(); ++block)
+            {
+                require_tree_binding(data.graph, block,
+                                     data.spqr_blocks[static_cast<std::size_t>(block)]);
+            }
+        }
+        else
+        {
+            if (data.transient_compact_spqr_blocks.size() != data.graph.blocks.size())
+            {
+                fail("transient compact SPQR block count");
+            }
+            for (std::uint64_t block = 0; block != data.transient_compact_spqr_blocks.size();
+                 ++block)
+            {
+                const auto &record = data.graph.blocks[static_cast<std::size_t>(block)];
+                const auto &tree =
+                    data.transient_compact_spqr_blocks[static_cast<std::size_t>(block)];
+                const std::uint64_t vertex_count = record.vertex_end - record.vertex_begin;
+                const std::uint64_t arc_count = record.arc_end - record.arc_begin;
+                if (vertex_count < 3u)
+                {
+                    if (tree.valid())
+                        fail("unexpected trivial compact SPQR tree");
+                }
+                else if (!tree.valid() || tree.block() != record.spqr_block ||
+                         tree.input_edge_count() != arc_count)
+                {
+                    fail("transient compact SPQR block binding");
+                }
+            }
         }
         return ValidatedSplitViewData(data);
     }
@@ -4947,19 +5302,37 @@ namespace spqr_partition_index::split_view
         (void)validate_split_view_data_once(data);
     }
 
+    const SplitGraphData &persistent_graph_for_writer(const ValidatedSplitViewData &validated)
+    {
+        const SplitViewData &data = validated.data();
+        if (!data.transient_compact_spqr_blocks.empty())
+        {
+            fail("transient compact SPQR plans cannot be serialized");
+        }
+        return data.graph;
+    }
+
     SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph)
-        : SplitViewStreamWriter(out, graph, false)
+        : SplitViewStreamWriter(out, graph, false, SplitViewWriteMode::full_all_superbubbles)
     {
     }
 
     SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out,
                                                  const ValidatedSplitViewData &validated)
-        : SplitViewStreamWriter(out, validated.data().graph, true)
+        : SplitViewStreamWriter(out, persistent_graph_for_writer(validated), true,
+                                SplitViewWriteMode::full_all_superbubbles)
+    {
+    }
+
+    SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out,
+                                                 const ValidatedSplitViewData &validated,
+                                                 SplitViewWriteMode mode)
+        : SplitViewStreamWriter(out, persistent_graph_for_writer(validated), true, mode)
     {
     }
 
     SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph,
-                                                 bool graph_is_validated)
+                                                 bool graph_is_validated, SplitViewWriteMode mode)
         : out_(&out), graph_(&graph)
     {
         if (!graph_is_validated)
@@ -4986,25 +5359,30 @@ namespace spqr_partition_index::split_view
         header_.shard_index = graph.shard_index;
         header_.shard_offset = graph.shard_offset;
         header_.shard_size = graph.shard_size;
-        header_.capabilities = all_superbubbles_capabilities;
+        header_.capabilities = mode == SplitViewWriteMode::tree_traversal_only
+                                   ? tree_traversal_capabilities
+                                   : all_superbubbles_capabilities;
         header_.semantic_version = semantic_version;
         header_.graph_profile = graph.graph_profile;
         header_.raw_node_count = graph.raw_node_count;
         header_.raw_edge_count = graph.raw_edge_count;
-        header_.split_vertex_count = graph.vertex_degrees.size();
-        header_.arc_count = graph.arcs.size();
+        header_.split_vertex_count = as_count(graph.vertex_degrees.size(), "split vertex count");
+        header_.arc_count = as_count(graph.arcs.size(), "arc count");
         header_.component_count = graph.components.size();
         header_.block_count = graph.blocks.size();
 
-        const auto columns = graph_columns(graph);
+        const auto columns = graph_columns(graph, mode);
+        const bool compact_blocks = mode == SplitViewWriteMode::tree_traversal_only;
         std::uint64_t cursor = align_up(sizeof(SplitViewHeaderDisk), "header layout");
         for (const auto &column : columns)
         {
             cursor = align_up(cursor, "column alignment");
             header_.arrays[static_cast<std::size_t>(column.array)] = {cursor, column.count};
-            cursor = checked_add(
-                cursor, checked_multiply(column.count, element_size(column.array), "column bytes"),
-                "column end");
+            cursor = checked_add(cursor,
+                                 checked_multiply(column.count,
+                                                  element_size(column.array, compact_blocks),
+                                                  "column bytes"),
+                                 "column end");
         }
         cursor = align_up(cursor, "embedded SPQRVIEW alignment");
         header_.arrays[static_cast<std::size_t>(SplitViewArray::embedded_spqr_view)] = {cursor, 0};
@@ -5021,10 +5399,10 @@ namespace spqr_partition_index::split_view
             if (ref.offset < written)
                 fail("column order");
             write_zeroes(out, ref.offset - written);
-            const std::uint64_t bytes =
-                checked_multiply(column.count, element_size(column.array), "column write bytes");
-            if (bytes != 0)
-                write_bytes(out, column.data, bytes);
+            const std::uint64_t bytes = checked_multiply(
+                column.count, element_size(column.array, compact_blocks), "column write bytes");
+            if (bytes != 0u)
+                write_raw_column(out, column, compact_blocks);
             written = ref.offset + bytes;
         }
         if (cursor < written)
@@ -5131,6 +5509,47 @@ namespace spqr_partition_index::split_view
         stream.finish();
     }
 
+    void write_split_tree_view_validated(std::ostream &out, const ValidatedSplitViewData &validated)
+    {
+        const SplitViewData &data = validated.data();
+        SplitViewStreamWriter stream(out, validated, SplitViewWriteMode::tree_traversal_only);
+        for (std::size_t block = 0; block != data.spqr_blocks.size(); ++block)
+        {
+            stream.append_validated(validated);
+        }
+        stream.finish();
+    }
+
+    void write_split_tree_view_validated_bound(std::ostream &out,
+                                               const ValidatedSplitViewData &validated,
+                                               std::uint64_t shard_offset, std::uint64_t shard_size)
+    {
+        const SplitViewData &data = validated.data();
+        if (data.graph.shard_offset != 0u || data.graph.shard_size != 0u)
+        {
+            fail("validated split tree view is already physically bound");
+        }
+
+        SplitViewStreamWriter stream(out, validated, SplitViewWriteMode::tree_traversal_only);
+        for (std::size_t block = 0; block != data.spqr_blocks.size(); ++block)
+        {
+            stream.append_validated(validated);
+        }
+        stream.finish();
+
+        const std::uint64_t end = output_offset(out);
+        const SplitViewHeaderDisk bound_split_header =
+            stream.bound_header(shard_offset, shard_size);
+        const spqr_view::SpqrViewHeaderDisk bound_spqr_header =
+            stream.bound_spqr_header(shard_offset, shard_size);
+
+        seek_output(out, stream.header_file_offset());
+        write_bytes(out, &bound_split_header, sizeof(bound_split_header));
+        seek_output(out, stream.spqr_header_file_offset());
+        write_bytes(out, &bound_spqr_header, sizeof(bound_spqr_header));
+        seek_output(out, end);
+    }
+
     SplitView SplitView::bind_owned(const SplitViewData &data)
     {
         return bind_owned(validate_split_view_data_once(data));
@@ -5139,26 +5558,32 @@ namespace spqr_partition_index::split_view
     SplitView SplitView::bind_owned(const ValidatedSplitViewData &validated)
     {
         const SplitViewData &data = validated.data();
-
-        SplitView result;
+        SplitView result = bind_owned_graph_for_streaming(data.graph);
         result.owned_ = &data;
+        result.require_all_superbubbles(data.graph.graph_profile);
+        return result;
+    }
+
+    SplitView SplitView::bind_owned_graph_for_streaming(const SplitGraphData &graph)
+    {
+        SplitView result;
+        result.owned_graph_ = &graph;
         auto &header = result.header_storage_;
         header.magic = magic;
         header.version = format_version;
         header.header_bytes = sizeof(SplitViewHeaderDisk);
-        header.shard_index = data.graph.shard_index;
-        header.shard_offset = data.graph.shard_offset;
-        header.shard_size = data.graph.shard_size;
+        header.shard_index = graph.shard_index;
+        header.shard_offset = graph.shard_offset;
+        header.shard_size = graph.shard_size;
         header.capabilities = all_superbubbles_capabilities;
         header.semantic_version = semantic_version;
-        header.graph_profile = data.graph.graph_profile;
-        header.raw_node_count = data.graph.raw_node_count;
-        header.raw_edge_count = data.graph.raw_edge_count;
-        header.split_vertex_count = data.graph.vertex_degrees.size();
-        header.arc_count = data.graph.arcs.size();
-        header.component_count = data.graph.components.size();
-        header.block_count = data.graph.blocks.size();
-        result.require_all_superbubbles(data.graph.graph_profile);
+        header.graph_profile = graph.graph_profile;
+        header.raw_node_count = graph.raw_node_count;
+        header.raw_edge_count = graph.raw_edge_count;
+        header.split_vertex_count = graph.vertex_degrees.size();
+        header.arc_count = graph.arcs.size();
+        header.component_count = graph.components.size();
+        header.block_count = graph.blocks.size();
         return result;
     }
 
@@ -5179,6 +5604,15 @@ namespace spqr_partition_index::split_view
     {
         SplitView result = bind_impl(section_bytes, section_size, full_validate);
         result.require_all_superbubbles(expected_profile);
+        return result;
+    }
+
+    SplitView SplitView::bind_for_tree_traversal(const void *section_bytes,
+                                                 std::uint64_t section_size,
+                                                 GraphProfile expected_profile, bool full_validate)
+    {
+        SplitView result = bind_impl(section_bytes, section_size, full_validate);
+        result.require_tree_traversal(expected_profile);
         return result;
     }
 
@@ -5220,23 +5654,41 @@ namespace spqr_partition_index::split_view
 
         const std::uint64_t expected_split =
             checked_multiply(header->raw_node_count, 2u, "split vertex count");
+        const auto count_of = [&](SplitViewArray array) -> std::uint64_t
+        { return header->arrays[static_cast<std::size_t>(array)].count; };
         if (expected_split != header->split_vertex_count ||
             header->split_vertex_count > invalid_id || header->raw_edge_count > invalid_id ||
             header->arc_count > invalid_id ||
-            header->arrays[static_cast<std::size_t>(SplitViewArray::vertex_degrees)].count !=
-                header->split_vertex_count ||
-            header->arrays[static_cast<std::size_t>(SplitViewArray::out_offsets)].count !=
-                header->split_vertex_count + 1u ||
-            header->arrays[static_cast<std::size_t>(SplitViewArray::arcs)].count !=
-                header->arc_count ||
-            header->arrays[static_cast<std::size_t>(SplitViewArray::components)].count !=
-                header->component_count ||
-            header->arrays[static_cast<std::size_t>(SplitViewArray::blocks)].count !=
-                header->block_count ||
-            header->arrays[static_cast<std::size_t>(SplitViewArray::block_arcs)].count !=
-                header->arc_count)
+            count_of(SplitViewArray::components) != header->component_count ||
+            count_of(SplitViewArray::blocks) != header->block_count)
         {
             fail("header/column counts");
+        }
+        if (has_all_superbubbles_capabilities(*header))
+        {
+            if (count_of(SplitViewArray::vertex_degrees) != header->split_vertex_count ||
+                count_of(SplitViewArray::out_offsets) != header->split_vertex_count + 1u ||
+                count_of(SplitViewArray::arcs) != header->arc_count ||
+                count_of(SplitViewArray::block_arcs) != header->arc_count)
+            {
+                fail("all-superbubbles column counts");
+            }
+        }
+        else if (has_tree_traversal_capabilities(*header))
+        {
+            const bool compact_arc_catalogue = block_arcs_are_authoritative(*header);
+            if (count_of(SplitViewArray::vertex_degrees) != 0 ||
+                count_of(SplitViewArray::out_offsets) != 0 ||
+                count_of(SplitViewArray::arcs) !=
+                    (compact_arc_catalogue ? 0u : header->arc_count) ||
+                count_of(SplitViewArray::block_arcs) != header->arc_count)
+            {
+                fail("tree-traversal column counts");
+            }
+        }
+        else
+        {
+            fail("unsupported capability set");
         }
         const auto &embedded_ref =
             header->arrays[static_cast<std::size_t>(SplitViewArray::embedded_spqr_view)];
@@ -5250,7 +5702,7 @@ namespace spqr_partition_index::split_view
                           : spqr_view::SpqrView::bind_shallow(header_bytes + embedded_ref.offset,
                                                               embedded_ref.count);
         const auto &embedded_header = embedded.header();
-        if (embedded_header.version != spqr_view::current_format_version ||
+        if (embedded_header.version != spqr_view::format_version ||
             embedded_header.shard_index != header->shard_index ||
             embedded_header.shard_offset != header->shard_offset ||
             embedded_header.shard_size != header->shard_size ||
@@ -5277,13 +5729,22 @@ namespace spqr_partition_index::split_view
         result.header_ = header;
         result.spqr_ = embedded;
         if (full_validate)
-            validate_mapped_payload(result);
+        {
+            if (has_all_superbubbles_capabilities(*header))
+            {
+                validate_mapped_payload(result);
+            }
+            else
+            {
+                validate_mapped_tree_payload(result);
+            }
+        }
         return result;
     }
 
     const SplitViewHeaderDisk &SplitView::header() const
     {
-        if (owned_ != nullptr)
+        if (owned_graph_ != nullptr)
             return header_storage_;
         if (header_ == nullptr)
             fail("view is not bound");
@@ -5315,14 +5776,49 @@ namespace spqr_partition_index::split_view
         return column<SplitBlockRecord>(SplitViewArray::blocks);
     }
 
-    MappedColumn<SplitBlockVertexRecord> SplitView::block_vertices() const
+    SplitBlockVertexColumn SplitView::block_vertices() const
     {
-        return column<SplitBlockVertexRecord>(SplitViewArray::block_vertices);
+        if (owned_graph_ != nullptr)
+        {
+            return {owned_graph_->block_vertices.empty() ? nullptr
+                                                         : owned_graph_->block_vertices.data(),
+                    nullptr, static_cast<std::uint64_t>(owned_graph_->block_vertices.size())};
+        }
+        const auto &checked = header();
+        const auto &ref = checked.arrays[static_cast<std::size_t>(SplitViewArray::block_vertices)];
+        if (ref.count == 0u)
+            return {};
+        if (compact_block_records(checked))
+        {
+            return {nullptr,
+                    reinterpret_cast<const CompactSplitBlockVertexRecordDisk *>(header_bytes_ +
+                                                                                ref.offset),
+                    ref.count};
+        }
+        return {reinterpret_cast<const SplitBlockVertexRecord *>(header_bytes_ + ref.offset),
+                nullptr, ref.count};
     }
 
-    MappedColumn<SplitBlockArcRecord> SplitView::block_arcs() const
+    SplitBlockArcColumn SplitView::block_arcs() const
     {
-        return column<SplitBlockArcRecord>(SplitViewArray::block_arcs);
+        if (owned_graph_ != nullptr)
+        {
+            return {owned_graph_->block_arcs.empty() ? nullptr : owned_graph_->block_arcs.data(),
+                    nullptr, static_cast<std::uint64_t>(owned_graph_->block_arcs.size()), 0u};
+        }
+        const auto &checked = header();
+        const auto &ref = checked.arrays[static_cast<std::size_t>(SplitViewArray::block_arcs)];
+        if (ref.count == 0u)
+            return {};
+        if (compact_block_records(checked))
+        {
+            return {nullptr,
+                    reinterpret_cast<const CompactSplitBlockArcRecordDisk *>(header_bytes_ +
+                                                                             ref.offset),
+                    ref.count, 0u};
+        }
+        return {reinterpret_cast<const SplitBlockArcRecord *>(header_bytes_ + ref.offset), nullptr,
+                ref.count, 0u};
     }
 
     RawProjection SplitView::projection(std::uint32_t split_vertex) const
@@ -5341,6 +5837,10 @@ namespace spqr_partition_index::split_view
             throw std::out_of_range("DIRSPQR outgoing vertex");
         }
         const auto offsets = out_offsets();
+        if (offsets.empty())
+        {
+            fail("outgoing() requires full DIRSPQR CSR, not tree-only DIRSPQR");
+        }
         return arcs().subspan(offsets.at(split_vertex), offsets.at(split_vertex + 1u));
     }
 
@@ -5349,6 +5849,10 @@ namespace spqr_partition_index::split_view
         if (arc >= header().arc_count)
             throw std::out_of_range("DIRSPQR arc source");
         const auto offsets = out_offsets();
+        if (offsets.empty())
+        {
+            fail("arc_source() requires full DIRSPQR CSR, not tree-only DIRSPQR");
+        }
         const auto *found = std::upper_bound(offsets.data, offsets.data + offsets.size,
                                              static_cast<std::uint64_t>(arc));
         if (found == offsets.data || found == offsets.data + offsets.size)
@@ -5378,20 +5882,52 @@ namespace spqr_partition_index::split_view
         {
             fail("all route graph profile mismatch");
         }
-        if ((checked.capabilities & all_superbubbles_capabilities) != all_superbubbles_capabilities)
+        if (!has_all_superbubbles_capabilities(checked))
         {
             fail("missing all-superbubbles capability");
         }
         if (owned_ != nullptr)
         {
-            if (owned_->spqr_blocks.size() != checked.block_count)
+            const std::uint64_t block_count = owned_->spqr_blocks.empty()
+                                                  ? owned_->transient_compact_spqr_blocks.size()
+                                                  : owned_->spqr_blocks.size();
+            if (block_count != checked.block_count)
             {
                 fail("owned SPQR block count");
             }
         }
-        else if (spqr_view().header().version != spqr_view::current_format_version)
+        else if (owned_graph_ == nullptr &&
+                 spqr_view().header().version != spqr_view::format_version)
         {
             fail("all route requires embedded SPQRVIEW v2");
+        }
+    }
+
+    void SplitView::require_tree_traversal(GraphProfile expected_profile) const
+    {
+        const auto &checked = header();
+        if (!supported_profile(expected_profile) || checked.graph_profile != expected_profile)
+        {
+            fail("tree traversal graph profile mismatch");
+        }
+        if (!has_tree_traversal_capabilities(checked))
+        {
+            fail("missing tree-traversal capability");
+        }
+        if (owned_ != nullptr)
+        {
+            const std::uint64_t block_count = owned_->spqr_blocks.empty()
+                                                  ? owned_->transient_compact_spqr_blocks.size()
+                                                  : owned_->spqr_blocks.size();
+            if (block_count != checked.block_count)
+            {
+                fail("owned SPQR block count");
+            }
+        }
+        else if (owned_graph_ == nullptr &&
+                 spqr_view().header().version != spqr_view::format_version)
+        {
+            fail("tree traversal requires embedded SPQRVIEW v2");
         }
     }
 
@@ -5402,13 +5938,13 @@ namespace spqr_partition_index::split_view
         return owner_->blocks().at(index_);
     }
 
-    MappedColumn<SplitBlockVertexRecord> SplitBlockView::vertices() const
+    SplitBlockVertexColumn SplitBlockView::vertices() const
     {
         const auto &checked = record();
         return owner_->block_vertices().subspan(checked.vertex_begin, checked.vertex_end);
     }
 
-    MappedColumn<SplitBlockArcRecord> SplitBlockView::arcs() const
+    SplitBlockArcColumn SplitBlockView::arcs() const
     {
         const auto &checked = record();
         return owner_->block_arcs().subspan(checked.arc_begin, checked.arc_end);
@@ -5433,10 +5969,20 @@ namespace spqr_partition_index::split_view
         return &owner_->owned_->spqr_blocks[static_cast<std::size_t>(index_)];
     }
 
+    const spqr_view::CompactSpqrTree *SplitBlockView::owned_compact_spqr_block() const noexcept
+    {
+        if (owner_ == nullptr || owner_->owned_ == nullptr ||
+            index_ >= owner_->owned_->transient_compact_spqr_blocks.size())
+        {
+            return nullptr;
+        }
+        return &owner_->owned_->transient_compact_spqr_blocks[static_cast<std::size_t>(index_)];
+    }
+
     const MappedOuterV4Index::MappedSection *find_dir_spqr_section(const MappedOuterV4Index &index,
                                                                    std::uint64_t shard_index)
     {
-        return index.find_section_for_shard(
+        return index.find_indexed_section_for_shard(
             dir_spqr_section_type, shard_index,
             [](const MappedOuterV4Index::MappedSection &section,
                MappedOuterV4Index::ByteSpan payload, std::uint64_t &section_shard)
@@ -5471,6 +6017,30 @@ namespace spqr_partition_index::split_view
         return view;
     }
 
+    SplitView bind_dir_spqr_tree_for_shard(const MappedOuterV4Index &index,
+                                           std::uint64_t shard_index, GraphProfile expected_profile,
+                                           bool full_validate)
+    {
+        const auto &shard = index.shard(shard_index);
+        const MappedOuterV4Index::MappedSection *section =
+            find_dir_spqr_section(index, shard_index);
+        if (section == nullptr)
+            fail("missing DIRSPQR section for shard");
+        const auto payload = index.section_payload(*section);
+        SplitView view = SplitView::bind_for_tree_traversal(payload.data, payload.size,
+                                                            expected_profile, full_validate);
+        const auto &header = view.header();
+        const auto &descriptor = shard.descriptor;
+        if (header.shard_index != shard_index || header.shard_offset != descriptor.offset ||
+            header.shard_size != descriptor.size ||
+            header.raw_node_count != descriptor.counts.nodes ||
+            header.raw_edge_count != descriptor.counts.edges)
+        {
+            fail("outer shard binding/count mismatch");
+        }
+        return view;
+    }
+
     SplitView bind_dir_spqr_for_shard(const MappedOuterV4Index &index, std::uint64_t shard_index,
                                       const topology_view::MappedTopologyView &topology,
                                       GraphProfile expected_profile, bool full_validate)
@@ -5479,6 +6049,34 @@ namespace spqr_partition_index::split_view
             fail("TOPOLOGY binding is missing");
         SplitView view =
             bind_dir_spqr_for_shard(index, shard_index, expected_profile, full_validate);
+        const auto &shard = index.shard(shard_index).descriptor;
+        const auto &topology_header = topology.header();
+        const auto &topology_counts = topology.counts();
+        const auto &header = view.header();
+        if (topology_header.shard_index != shard_index ||
+            topology_counts.nodes != shard.counts.nodes ||
+            topology_counts.edges != shard.counts.edges ||
+            header.raw_node_count != topology_header.node_count ||
+            header.raw_edge_count != topology_header.edge_count ||
+            (topology.physical_binding() &&
+             (topology_header.shard_offset != shard.offset ||
+              topology_header.shard_size != shard.size || topology.shard().offset != shard.offset ||
+              topology.shard().size != shard.size)))
+        {
+            fail("TOPOLOGY shard projection/count mismatch");
+        }
+        return view;
+    }
+
+    SplitView bind_dir_spqr_tree_for_shard(const MappedOuterV4Index &index,
+                                           std::uint64_t shard_index,
+                                           const topology_view::MappedTopologyView &topology,
+                                           GraphProfile expected_profile, bool full_validate)
+    {
+        if (!topology.valid())
+            fail("TOPOLOGY binding is missing");
+        SplitView view =
+            bind_dir_spqr_tree_for_shard(index, shard_index, expected_profile, full_validate);
         const auto &shard = index.shard(shard_index).descriptor;
         const auto &topology_header = topology.header();
         const auto &topology_counts = topology.counts();
@@ -6117,14 +6715,34 @@ namespace spqr_partition_index::spqr_view
         const auto &value = edge(local_edge);
         if (value.neighbor_tree_node == invalid_id)
             return {};
-        // only the neighbor node is needed, so the reverse edge is left as 0
-        return {value.neighbor_tree_node, 0u};
+        if (value.neighbor_edge_index == invalid_id)
+        {
+            compact_fail("compact SPQR virtual twin edge index missing");
+        }
+        return {value.neighbor_tree_node, value.neighbor_edge_index};
     }
 
     void CompactSpqrTree::PlanDeleter::operator()(SpCompressLogicalPlan *plan) const noexcept
     {
         if (plan != nullptr)
             sp_compress_logical_plan_free(plan);
+    }
+
+    void CompactSpqrTree::ReaderDeleter::operator()(SpCompressLogicalReader *reader) const noexcept
+    {
+        if (reader != nullptr)
+            sp_compress_logical_reader_free_ffi(reader);
+    }
+
+    std::vector<std::uint32_t> CompactSpqrTree::native_macro_p_owners() const
+    {
+        const auto n = native_macro_view_.tree.macros_len;
+        if (!valid() || n > std::numeric_limits<std::uint32_t>::max())
+            compact_fail("native macro owner domain");
+        std::vector<std::uint32_t> result(n);
+        if (!sp_compress_logical_macro_p_owners_ffi(plan_.get(), result.data(), result.size()))
+            compact_fail("native macro P ownership");
+        return result;
     }
 
     CompactSpqrTree CompactSpqrTree::bind_snapshot(std::uint32_t block_id,
@@ -6134,7 +6752,8 @@ namespace spqr_partition_index::spqr_view
         CompactSpqrTree result;
         result.block_id_ = block_id;
         result.input_edge_count_ = input_edge_count;
-        result.plan_.reset(sp_compress_logical_plan_from_snapshot_ffi(&snapshot));
+        result.plan_ =
+            PlanPtr(sp_compress_logical_plan_from_snapshot_ffi(&snapshot), PlanDeleter{});
         if (!result.plan_)
         {
             compact_fail("cannot construct compact SPQR plan from reduction snapshot");
@@ -6151,12 +6770,15 @@ namespace spqr_partition_index::spqr_view
         CompactSpqrTree result;
         result.block_id_ = block_id;
         result.input_edge_count_ = input_edge_count;
-        result.plan_.reset(sp_compress_handle_into_logical_plan_ffi(handle));
+        result.plan_ = PlanPtr(sp_compress_handle_into_logical_plan_ffi(handle), PlanDeleter{});
         if (!result.plan_)
         {
             compact_fail("cannot construct compact SPQR plan from reduction handle");
         }
         result.view_ = sp_compress_logical_plan_get_view(result.plan_.get());
+        if (!sp_compress_logical_plan_native_macro_view_ffi(result.plan_.get(),
+                                                            &result.native_macro_view_))
+            compact_fail("cannot bind native macro columns");
         result.validate_binding();
         return result;
     }
@@ -6168,12 +6790,15 @@ namespace spqr_partition_index::spqr_view
         CompactSpqrTree result;
         result.block_id_ = block_id;
         result.input_edge_count_ = input_edge_count;
-        result.plan_.reset(plan);
+        result.plan_ = PlanPtr(plan, PlanDeleter{});
         if (!result.plan_)
         {
             compact_fail("cannot bind transient compact SPQR logical plan");
         }
         result.view_ = sp_compress_logical_plan_get_view(result.plan_.get());
+        if (!sp_compress_logical_plan_native_macro_view_ffi(result.plan_.get(),
+                                                            &result.native_macro_view_))
+            compact_fail("cannot bind native macro columns");
         result.validate_binding();
         return result;
     }
@@ -6181,9 +6806,16 @@ namespace spqr_partition_index::spqr_view
     CompactSpqrTree CompactSpqrTree::bind_owned(std::uint32_t block_id,
                                                 const SpqrTreeBlockData &block)
     {
+        return bind_owned(block_id, block, SpReductionInputCatalogView{});
+    }
+
+    CompactSpqrTree CompactSpqrTree::bind_owned(std::uint32_t block_id,
+                                                const SpqrTreeBlockData &block,
+                                                const SpReductionInputCatalogView &input_catalog)
+    {
         MappedSpReductionSnapshot bound;
         std::string error;
-        if (!bind_owned_sp_reduction_snapshot(block, bound, &error))
+        if (!bind_owned_sp_reduction_snapshot(block, input_catalog, bound, &error, false))
         {
             throw std::runtime_error("cannot bind owned SP-reduction snapshot: " + error);
         }
@@ -6192,9 +6824,15 @@ namespace spqr_partition_index::spqr_view
 
     CompactSpqrTree CompactSpqrTree::bind_mapped(const SpqrBlockView &block)
     {
+        return bind_mapped(block, SpReductionInputCatalogView{});
+    }
+
+    CompactSpqrTree CompactSpqrTree::bind_mapped(const SpqrBlockView &block,
+                                                 const SpReductionInputCatalogView &input_catalog)
+    {
         MappedSpReductionSnapshot bound;
         std::string error;
-        if (!bind_mapped_sp_reduction_snapshot(block, bound, &error))
+        if (!bind_mapped_sp_reduction_snapshot(block, input_catalog, bound, &error, false))
         {
             throw std::runtime_error("cannot bind mapped SP-reduction snapshot: " + error);
         }
@@ -6239,6 +6877,75 @@ namespace spqr_partition_index::spqr_view
         {
             compact_fail("compact SPQR logical plan is not a tree");
         }
+        if (view_.node_parents_ptr[view_.root] != invalid_id || view_.child_offsets_ptr[0] != 0u ||
+            view_.child_offsets_ptr[view_.node_count] != view_.children_len)
+        {
+            compact_fail("compact SPQR root or child prefix is invalid");
+        }
+
+        std::vector<std::uint8_t> seen_child(view_.node_count, 0u);
+        for (std::uint32_t node = 0; node != view_.node_count; ++node)
+        {
+            if (view_.node_types_ptr[node] > 2u)
+            {
+                compact_fail("compact SPQR node type is invalid");
+            }
+            const std::uint32_t parent = view_.node_parents_ptr[node];
+            if (node != view_.root &&
+                (parent == invalid_id || parent >= view_.node_count || parent == node))
+            {
+                compact_fail("compact SPQR parent is invalid");
+            }
+            const std::uint32_t begin = view_.child_offsets_ptr[node];
+            const std::uint32_t end = view_.child_offsets_ptr[node + 1u];
+            if (begin > end || end > view_.children_len)
+            {
+                compact_fail("compact SPQR child range is invalid");
+            }
+            for (std::uint32_t at = begin; at != end; ++at)
+            {
+                const std::uint32_t child = view_.children_ptr[at];
+                if (child >= view_.node_count || child == view_.root || child == node ||
+                    view_.node_parents_ptr[child] != node || seen_child[child] != 0u)
+                {
+                    compact_fail("compact SPQR child binding is invalid");
+                }
+                seen_child[child] = 1u;
+            }
+        }
+        for (std::uint32_t node = 0; node != view_.node_count; ++node)
+        {
+            if ((node == view_.root && seen_child[node] != 0u) ||
+                (node != view_.root && seen_child[node] != 1u))
+            {
+                compact_fail("compact SPQR child coverage is invalid");
+            }
+        }
+
+        std::vector<std::uint8_t> reachable(view_.node_count, 0u);
+        std::vector<std::uint32_t> stack{view_.root};
+        std::uint32_t reached = 0u;
+        while (!stack.empty())
+        {
+            const std::uint32_t node = stack.back();
+            stack.pop_back();
+            if (reachable[node] != 0u)
+            {
+                compact_fail("compact SPQR traversal contains a cycle");
+            }
+            reachable[node] = 1u;
+            ++reached;
+            const std::uint32_t begin = view_.child_offsets_ptr[node];
+            const std::uint32_t end = view_.child_offsets_ptr[node + 1u];
+            for (std::uint32_t at = begin; at != end; ++at)
+            {
+                stack.push_back(view_.children_ptr[at]);
+            }
+        }
+        if (reached != view_.node_count)
+        {
+            compact_fail("compact SPQR traversal is disconnected");
+        }
     }
 
     std::uint8_t CompactSpqrTree::node_type(std::uint32_t tree_node) const
@@ -6252,7 +6959,9 @@ namespace spqr_partition_index::spqr_view
 
     haplobubble::spqr_topology::SpqrTraversalColumns CompactSpqrTree::traversal_columns() const
     {
-        validate_binding();
+        // Checked once at bind, and readers share it, so no O(T) rescan per worker
+        if (!valid())
+            compact_fail("unbound compact traversal");
         return {block_id_,
                 view_.root,
                 view_.node_count,
@@ -6269,15 +6978,587 @@ namespace spqr_partition_index::spqr_view
         {
             throw std::out_of_range("compact SPQR tree-node index");
         }
-        const SpCompressLogicalSkeletonView skeleton =
-            sp_compress_logical_plan_materialize_skeleton_ffi(plan_.get(), tree_node);
+        if (cached_skeleton_node_ != tree_node)
+        {
+            cached_skeleton_ =
+                reader_ ? sp_compress_logical_reader_materialize_skeleton_ffi(
+                              plan_.get(), reader_.get(), tree_node)
+                        : sp_compress_logical_plan_materialize_skeleton_ffi(plan_.get(), tree_node);
+            cached_skeleton_node_ = tree_node;
+        }
+        const SpCompressLogicalSkeletonView skeleton = cached_skeleton_;
         if (skeleton.node_count == 0u || skeleton.mapping_len != skeleton.node_count ||
             (skeleton.mapping_len != 0u && skeleton.mapping_ptr == nullptr) ||
             (skeleton.edges_len != 0u && skeleton.edges_ptr == nullptr))
         {
+            cached_skeleton_node_ = invalid_id;
             compact_fail("cannot materialize compact SPQR skeleton");
         }
         return {tree_node, skeleton};
+    }
+
+    void CompactSpqrTree::prepare_readers() const
+    {
+        if (reader_)
+            return;
+        if (!valid() || !sp_compress_logical_plan_prepare_readers_ffi(plan_.get()))
+        {
+            compact_fail("cannot prepare immutable compact SPQR readers");
+        }
+        reader_.reset(sp_compress_logical_reader_create_ffi());
+        if (!reader_)
+            compact_fail("cannot allocate compact SPQR reader");
+        // Reads here use their own scratch. The shared tree data never changes once built
+        cached_skeleton_node_ = invalid_id;
+        cached_skeleton_ = {};
+    }
+
+    CompactSpqrTree CompactSpqrTree::make_reader() const
+    {
+        if (!valid() || !reader_)
+        {
+            compact_fail("compact SPQR readers require exclusive preparation");
+        }
+        CompactSpqrTree result;
+        result.block_id_ = block_id_;
+        result.input_edge_count_ = input_edge_count_;
+        result.plan_ = plan_;
+        result.native_macro_view_ = native_macro_view_;
+        result.view_ = view_;
+        result.core_cache_ = core_cache_;
+        result.reader_.reset(sp_compress_logical_reader_create_ffi());
+        if (!result.reader_)
+            compact_fail("cannot allocate compact SPQR reader");
+        // The source tree was already checked, so no O(T) check or setup per thread
+        return result;
+    }
+
+    bool CompactSpqrTree::leaf_triangle(std::uint32_t tree_node,
+                                        std::array<std::uint32_t, 7> &recipe) const
+    {
+        if (tree_node >= view_.node_count)
+            throw std::out_of_range("compact SPQR tree-node index");
+        return reader_ &&
+               sp_compress_logical_leaf_triangle_ffi(plan_.get(), tree_node, recipe.data());
+    }
+
+    std::array<std::uint32_t, 2> CompactSpqrTree::parallel_poles(std::uint32_t tree_node) const
+    {
+        std::array<std::uint32_t, 2> poles{};
+        if (!sp_compress_logical_parallel_poles_ffi(plan_.get(), tree_node, poles.data()))
+            compact_fail("compact parallel poles unavailable");
+        return poles;
+    }
+
+    BorrowedSpqrSkeleton CompactSpqrTree::borrowed_skeleton(std::uint32_t tree_node) const
+    {
+        if (tree_node >= view_.node_count)
+        {
+            throw std::out_of_range("compact SPQR tree-node index");
+        }
+        if (node_type(tree_node) == 0u && reader_)
+        {
+            BorrowedSpqrSkeleton result;
+            result.local_ = BorrowedSpqrSkeleton::LocalStorage(true);
+            const bool cached = cached_triangle_node_ == tree_node;
+            if (cached || sp_compress_logical_leaf_triangle_ffi(plan_.get(), tree_node,
+                                                                result.local_.triangle))
+            {
+                result.tree_node_ = tree_node;
+                result.node_count_ = 3u;
+                result.tree_node_count_ = view_.node_count;
+                result.twin_reciprocity_prevalidated_ = true;
+                result.implicit_kind_ = 3u;
+                if (cached)
+                {
+                    std::copy(cached_triangle_.begin(), cached_triangle_.end(),
+                              result.local_.triangle);
+                }
+                else
+                {
+                    const auto neighbor = result.local_.triangle[5];
+                    result.local_.triangle[7] =
+                        view_.node_parents_ptr[tree_node] == neighbor ? tree_node : neighbor;
+                    std::copy_n(result.local_.triangle, 8u, cached_triangle_.begin());
+                    cached_triangle_node_ = tree_node;
+                }
+                return result;
+            }
+        }
+        if (node_type(tree_node) == 1u && reader_ &&
+            view_.child_offsets_ptr[tree_node + 1u] - view_.child_offsets_ptr[tree_node] +
+                    std::uint32_t(view_.node_parents_ptr[tree_node] != invalid_id) <=
+                3u)
+        {
+            BorrowedSpqrSkeleton result;
+            result.local_ = BorrowedSpqrSkeleton::LocalStorage(true);
+            const auto parent = sp_compress_logical_parallel_three_ffi(plan_.get(), tree_node,
+                                                                       result.local_.triangle);
+            if (parent != 0u)
+            {
+                result.tree_node_ = tree_node;
+                result.node_count_ = 2u;
+                result.tree_node_count_ = view_.node_count;
+                result.twin_reciprocity_prevalidated_ = true;
+                result.implicit_kind_ = 4u | ((parent - 1u) << 3u);
+                return result;
+            }
+        }
+        if (core_cache_->large_series_nodes[0].load(std::memory_order_relaxed) == tree_node ||
+            core_cache_->large_series_nodes[1].load(std::memory_order_relaxed) == tree_node)
+        {
+            std::lock_guard<std::mutex> lock(core_cache_->mutex);
+            for (const auto &slot : core_cache_->large_series)
+                if (slot && slot->node == tree_node)
+                    return storage_view(slot);
+        }
+        if (node_type(tree_node) == 2u)
+        {
+            std::lock_guard<std::mutex> lock(core_cache_->mutex);
+            auto &storage = core_cache_->cores[tree_node];
+            if (!storage)
+            {
+                auto next = std::make_shared<BorrowedStorage>();
+                fill_borrowed_storage(tree_node, *next);
+                storage = std::move(next);
+            }
+            return storage_view(storage);
+        }
+        for (const auto &slot : borrowed_slots_)
+            if (slot && slot->node == tree_node)
+                return storage_view(slot);
+        // Reuse only free slots, because an old skeleton may still be in use.
+        // At most two stay loaded
+        for (auto &slot : borrowed_slots_)
+        {
+            if (!slot || slot.use_count() == 1)
+            {
+                if (!slot)
+                    slot = std::make_shared<BorrowedStorage>();
+                fill_borrowed_storage(tree_node, *slot);
+                retain_large_series(slot);
+                return storage_view(slot);
+            }
+        }
+        auto next = std::make_shared<BorrowedStorage>();
+        fill_borrowed_storage(tree_node, *next);
+        retain_large_series(next);
+        borrowed_slots_[0] = std::move(next);
+        return storage_view(borrowed_slots_[0]);
+    }
+
+    void CompactSpqrTree::retain_large_series(const std::shared_ptr<BorrowedStorage> &storage) const
+    {
+        if (storage->mapping.size() < 4096u || node_type(storage->node) != 0u)
+            return;
+        std::lock_guard<std::mutex> lock(core_cache_->mutex);
+        for (const auto &slot : core_cache_->large_series)
+            if (slot && slot->node == storage->node)
+                return;
+        // Keep the two largest cycles, so a small one cannot push out a huge one
+        const auto weight = [&](std::size_t i) {
+            return core_cache_->large_series[i] ? core_cache_->large_series[i]->mapping.size() : 0u;
+        };
+        const auto index = weight(0u) <= weight(1u) ? 0u : 1u;
+        if (weight(index) >= storage->mapping.size())
+            return;
+        core_cache_->large_series[index] = storage;
+        core_cache_->large_series_nodes[index].store(storage->node, std::memory_order_relaxed);
+    }
+
+    BorrowedSpqrSpan<std::uint32_t> CompactSpqrTree::parent_edges() const
+    {
+        if (!reader_)
+            return {};
+        std::uint32_t count = 0;
+        const auto *values = sp_compress_logical_plan_parent_edges_ffi(plan_.get(), false, &count);
+        if (!values || count != view_.node_count)
+            compact_fail("compact parent-edge columns unavailable");
+        return {values, count};
+    }
+
+    BorrowedSpqrSpan<std::uint32_t> CompactSpqrTree::parent_twin_edges() const
+    {
+        if (!reader_)
+            return {};
+        std::uint32_t count = 0;
+        const auto *values = sp_compress_logical_plan_parent_edges_ffi(plan_.get(), true, &count);
+        if (!values || count != view_.node_count)
+            compact_fail("compact parent-twin columns unavailable");
+        return {values, count};
+    }
+
+    BorrowedSpqrSpan<std::uint8_t> CompactSpqrTree::real_edge_s_memberships() const
+    {
+        if (!reader_)
+            return {};
+        std::uint32_t count = 0;
+        const auto *values = sp_compress_logical_real_edge_s_memberships_ffi(plan_.get(), &count);
+        if (!values || count != input_edge_count_)
+            compact_fail("compact input-edge S membership unavailable");
+        return {values, count};
+    }
+
+    void CompactSpqrTree::fill_borrowed_storage(std::uint32_t tree_node,
+                                                BorrowedStorage &storage) const
+    {
+        storage.node = invalid_id;
+        storage.implicit_kind = 0u;
+        auto &borrowed_mapping_ = storage.mapping;
+        auto &borrowed_edges_ = storage.edges;
+        auto &borrowed_degree_ = storage.cursor;
+        auto &borrowed_csr_offsets_ = storage.offsets;
+        auto &borrowed_csr_incidences_ = storage.incidences;
+        {
+            const CompactSpqrSkeleton source = [&]
+            {
+                if (reader_ && node_type(tree_node) == 0u)
+                {
+                    // Read the stored cycle directly, so no graph needs to be built or sorted
+                    cached_skeleton_node_ = invalid_id;
+                    cached_skeleton_ = {};
+                    const auto cycle = sp_compress_logical_reader_series_cycle_ffi(
+                        plan_.get(), reader_.get(), tree_node);
+                    if (cycle.node_count != 0u)
+                        return CompactSpqrSkeleton(tree_node, cycle);
+                }
+                return skeleton(tree_node);
+            }();
+            const auto mapping = source.mapping();
+            borrowed_mapping_.assign(mapping.begin(), mapping.end());
+            borrowed_edges_.clear();
+            borrowed_edges_.reserve(source.edge_count());
+
+            for (std::uint32_t local_edge = 0u; local_edge != source.edge_count(); ++local_edge)
+            {
+                const auto &edge = source.edge(local_edge);
+                if (edge.source >= source.node_count() || edge.target >= source.node_count())
+                {
+                    compact_fail("compact SPQR skeleton endpoint is invalid");
+                }
+                const bool is_virtual = edge.neighbor_tree_node != invalid_id;
+                const bool is_real = edge.real_edge != invalid_id;
+                if (is_virtual == is_real)
+                {
+                    compact_fail("compact SPQR skeleton edge kind is invalid");
+                }
+
+                std::uint32_t virtual_id = invalid_id;
+                if (is_virtual)
+                {
+                    if (edge.neighbor_tree_node >= view_.node_count ||
+                        edge.neighbor_edge_index == invalid_id)
+                    {
+                        compact_fail("compact SPQR virtual edge metadata is invalid");
+                    }
+                    if (view_.node_parents_ptr[tree_node] == edge.neighbor_tree_node)
+                    {
+                        virtual_id = tree_node;
+                    }
+                    else if (view_.node_parents_ptr[edge.neighbor_tree_node] == tree_node)
+                    {
+                        virtual_id = edge.neighbor_tree_node;
+                    }
+                    else
+                    {
+                        compact_fail("compact SPQR virtual edge is not a tree adjacency");
+                    }
+                }
+                else if (edge.real_edge >= input_edge_count_)
+                {
+                    compact_fail("compact SPQR real edge is outside input range");
+                }
+
+                borrowed_edges_.push_back({edge.source, edge.target, edge.real_edge, virtual_id,
+                                           edge.neighbor_tree_node, edge.neighbor_edge_index});
+            }
+
+            // Triangles renumber vertices only, and edge ids and twins stay the same
+            if (node_type(tree_node) == 0u && borrowed_mapping_.size() == 3u &&
+                borrowed_edges_.size() == 3u)
+            {
+                const auto first = borrowed_edges_[0];
+                const auto second = borrowed_edges_[1];
+                const auto last = borrowed_edges_[2];
+                const auto middle = first.source == second.source || first.source == second.target
+                                        ? first.source
+                                        : first.target;
+                const auto left = first.source == middle ? first.target : first.source;
+                const auto right = second.source == middle ? second.target : second.source;
+                if (left != middle && right != middle && left != right &&
+                    (second.source == middle || second.target == middle) &&
+                    ((last.source == left && last.target == right) ||
+                     (last.source == right && last.target == left)))
+                {
+                    const std::array<std::uint32_t, 3> mapping{borrowed_mapping_[left],
+                                                               borrowed_mapping_[middle],
+                                                               borrowed_mapping_[right]};
+                    std::copy(mapping.begin(), mapping.end(), borrowed_mapping_.begin());
+                    borrowed_edges_[0].source = 0u;
+                    borrowed_edges_[0].target = 1u;
+                    borrowed_edges_[1].source = 1u;
+                    borrowed_edges_[1].target = 2u;
+                    borrowed_edges_[2].source = 0u;
+                    borrowed_edges_[2].target = 2u;
+                }
+            }
+
+            // Treat as a cycle only if the edge order is already standard, and never reorder edges
+            bool implicit_p = node_type(tree_node) == 1u && source.node_count() == 2u;
+            bool implicit_s = node_type(tree_node) == 0u && source.node_count() >= 3u &&
+                              source.edge_count() == source.node_count();
+            for (std::uint32_t i = 0; i < borrowed_edges_.size(); ++i)
+            {
+                const auto &edge = borrowed_edges_[i];
+                implicit_p &= edge.source == 0u && edge.target == 1u;
+                const auto next = (i + 1u) % source.node_count();
+                implicit_s &= edge.source == std::min(i, next) && edge.target == std::max(i, next);
+            }
+            if (implicit_p || implicit_s)
+            {
+                storage.implicit_kind = implicit_p ? 2u : 1u;
+                borrowed_csr_offsets_.clear();
+                borrowed_csr_incidences_.clear();
+                storage.node = tree_node;
+                return;
+            }
+            borrowed_degree_.assign(source.node_count(), 0u);
+            for (const auto &edge : borrowed_edges_)
+            {
+                if (borrowed_degree_[edge.source] == std::numeric_limits<std::uint32_t>::max() ||
+                    borrowed_degree_[edge.target] == std::numeric_limits<std::uint32_t>::max())
+                {
+                    compact_fail("compact SPQR skeleton incidence count overflow");
+                }
+                ++borrowed_degree_[edge.source];
+                ++borrowed_degree_[edge.target];
+            }
+
+            borrowed_csr_offsets_.assign(static_cast<std::size_t>(source.node_count()) + 1u, 0u);
+            std::uint64_t total = 0u;
+            for (std::uint32_t node = 0u; node != source.node_count(); ++node)
+            {
+                total += borrowed_degree_[node];
+                if (total > std::numeric_limits<std::uint32_t>::max())
+                {
+                    compact_fail("compact SPQR skeleton CSR exceeds u32");
+                }
+                borrowed_csr_offsets_[static_cast<std::size_t>(node) + 1u] =
+                    static_cast<std::uint32_t>(total);
+            }
+            borrowed_csr_incidences_.assign(static_cast<std::size_t>(total), invalid_id);
+            borrowed_degree_.assign(borrowed_csr_offsets_.begin(),
+                                    borrowed_csr_offsets_.end() - 1u);
+            for (std::uint32_t local_edge = 0u; local_edge != borrowed_edges_.size(); ++local_edge)
+            {
+                const auto &edge = borrowed_edges_[local_edge];
+                borrowed_csr_incidences_[borrowed_degree_[edge.source]++] = local_edge;
+                borrowed_csr_incidences_[borrowed_degree_[edge.target]++] = local_edge;
+            }
+            storage.node = tree_node;
+        }
+    }
+
+    BorrowedSpqrSkeleton
+    CompactSpqrTree::storage_view(const std::shared_ptr<BorrowedStorage> &storage) const
+    {
+        const auto &borrowed_mapping_ = storage->mapping;
+        const auto &borrowed_edges_ = storage->edges;
+        const auto &borrowed_csr_offsets_ = storage->offsets;
+        const auto &borrowed_csr_incidences_ = storage->incidences;
+        auto result = BorrowedSpqrSkeleton(
+            storage->node, static_cast<std::uint32_t>(borrowed_mapping_.size()),
+            {borrowed_edges_.empty() ? nullptr : borrowed_edges_.data(),
+             static_cast<std::uint64_t>(borrowed_edges_.size())},
+            {borrowed_mapping_.empty() ? nullptr : borrowed_mapping_.data(),
+             static_cast<std::uint64_t>(borrowed_mapping_.size())},
+            {borrowed_csr_offsets_.empty() ? nullptr : borrowed_csr_offsets_.data(),
+             static_cast<std::uint64_t>(borrowed_csr_offsets_.size())},
+            {borrowed_csr_incidences_.empty() ? nullptr : borrowed_csr_incidences_.data(),
+             static_cast<std::uint64_t>(borrowed_csr_incidences_.size())},
+            {}, {}, view_.node_count, true);
+        result.implicit_kind_ = storage->implicit_kind;
+        result.scratch_owner_ = storage;
+        return result;
+    }
+
+    std::uint32_t CompactSpqrTree::edge_owner(std::uint32_t input_edge) const
+    {
+        if (input_edge >= input_edge_count_)
+        {
+            throw std::out_of_range("compact SPQR input-edge index");
+        }
+        if (edge_owners_.size() != input_edge_count_)
+        {
+            edge_owners_.assign(input_edge_count_, invalid_id);
+            for (std::uint32_t tree_node = 0u; tree_node != view_.node_count; ++tree_node)
+            {
+                const CompactSpqrSkeleton current = skeleton(tree_node);
+                for (std::uint32_t local_edge = 0u; local_edge != current.edge_count();
+                     ++local_edge)
+                {
+                    if (current.is_virtual(local_edge))
+                        continue;
+                    const std::uint32_t edge = current.real_edge(local_edge);
+                    if (edge >= input_edge_count_ || edge_owners_[edge] != invalid_id)
+                    {
+                        compact_fail("compact SPQR real-edge ownership is invalid");
+                    }
+                    edge_owners_[edge] = tree_node;
+                }
+            }
+            for (const std::uint32_t owner : edge_owners_)
+            {
+                if (owner == invalid_id)
+                {
+                    compact_fail("compact SPQR real-edge ownership is incomplete");
+                }
+            }
+        }
+        return edge_owners_[input_edge];
+    }
+
+    void CompactSpqrTree::validate_virtual_twins() const
+    {
+        validate_binding();
+
+        struct TreeAdjacency
+        {
+            std::uint32_t child_edge = invalid_id;
+            std::uint32_t parent_edge = invalid_id;
+            std::uint32_t child_claimed_parent_edge = invalid_id;
+            std::uint32_t parent_claimed_child_edge = invalid_id;
+            std::uint32_t child_source = invalid_id;
+            std::uint32_t child_target = invalid_id;
+            std::uint32_t parent_source = invalid_id;
+            std::uint32_t parent_target = invalid_id;
+        };
+
+        std::vector<TreeAdjacency> adjacency(view_.node_count);
+        std::vector<std::uint32_t> skeleton_edge_counts(view_.node_count, 0u);
+        std::vector<std::uint8_t> seen_real_edges(input_edge_count_, 0u);
+        std::uint64_t virtual_incidences = 0u;
+
+        const auto store_endpoints =
+            [](TreeAdjacency &target, bool child_side, std::uint32_t source, std::uint32_t sink)
+        {
+            if (child_side)
+            {
+                target.child_source = source;
+                target.child_target = sink;
+            }
+            else
+            {
+                target.parent_source = source;
+                target.parent_target = sink;
+            }
+        };
+
+        // Each skeleton reuses one scratch buffer. Copy what is needed before the next one
+        for (std::uint32_t tree_node = 0; tree_node != view_.node_count; ++tree_node)
+        {
+            const auto current = skeleton(tree_node);
+            skeleton_edge_counts[tree_node] = current.edge_count();
+
+            for (std::uint32_t edge_index = 0; edge_index != current.edge_count(); ++edge_index)
+            {
+                const auto edge = current.edge(edge_index);
+                if (edge.source >= current.node_count() || edge.target >= current.node_count())
+                {
+                    compact_fail("compact SPQR skeleton endpoint is invalid");
+                }
+                const bool is_virtual = edge.neighbor_tree_node != invalid_id;
+                const bool is_real = edge.real_edge != invalid_id;
+                if (is_virtual == is_real)
+                {
+                    compact_fail("compact SPQR edge kind is invalid");
+                }
+                if (is_real)
+                {
+                    if (edge.real_edge >= input_edge_count_ ||
+                        edge.neighbor_edge_index != invalid_id ||
+                        seen_real_edges[edge.real_edge] != 0u)
+                    {
+                        compact_fail("compact SPQR real-edge ownership is invalid");
+                    }
+                    seen_real_edges[edge.real_edge] = 1u;
+                    continue;
+                }
+
+                ++virtual_incidences;
+                const auto twin = current.twin(edge_index);
+                if (!twin.valid() || twin.tree_node >= view_.node_count)
+                {
+                    compact_fail("compact SPQR virtual twin target is invalid");
+                }
+                const std::uint32_t source = current.original(edge.source);
+                const std::uint32_t target = current.original(edge.target);
+                if (view_.node_parents_ptr[tree_node] == twin.tree_node)
+                {
+                    auto &record = adjacency[tree_node];
+                    if (record.child_edge != invalid_id)
+                    {
+                        compact_fail("compact SPQR child has multiple parent incidences");
+                    }
+                    record.child_edge = edge_index;
+                    record.child_claimed_parent_edge = twin.edge_index;
+                    store_endpoints(record, true, source, target);
+                }
+                else if (view_.node_parents_ptr[twin.tree_node] == tree_node)
+                {
+                    auto &record = adjacency[twin.tree_node];
+                    if (record.parent_edge != invalid_id)
+                    {
+                        compact_fail("compact SPQR parent has duplicate child incidence");
+                    }
+                    record.parent_edge = edge_index;
+                    record.parent_claimed_child_edge = twin.edge_index;
+                    store_endpoints(record, false, source, target);
+                }
+                else
+                {
+                    compact_fail("compact SPQR virtual edge is not a tree adjacency");
+                }
+            }
+        }
+
+        for (std::uint8_t seen : seen_real_edges)
+        {
+            if (seen != 1u)
+                compact_fail("compact SPQR real-edge coverage is incomplete");
+        }
+        const std::uint64_t expected_virtual_incidences =
+            2u * static_cast<std::uint64_t>(view_.node_count - 1u);
+        if (virtual_incidences != expected_virtual_incidences)
+        {
+            compact_fail("compact SPQR virtual-incidence count is invalid");
+        }
+
+        const auto same_undirected_endpoints =
+            [](std::uint32_t first_source, std::uint32_t first_target, std::uint32_t second_source,
+               std::uint32_t second_target) noexcept
+        {
+            return (first_source == second_source && first_target == second_target) ||
+                   (first_source == second_target && first_target == second_source);
+        };
+        for (std::uint32_t child = 0; child != view_.node_count; ++child)
+        {
+            if (child == view_.root)
+                continue;
+            const std::uint32_t parent = view_.node_parents_ptr[child];
+            const auto &record = adjacency[child];
+            if (parent >= view_.node_count || record.child_edge == invalid_id ||
+                record.parent_edge == invalid_id ||
+                record.child_claimed_parent_edge != record.parent_edge ||
+                record.parent_claimed_child_edge != record.child_edge ||
+                record.child_claimed_parent_edge >= skeleton_edge_counts[parent] ||
+                record.parent_claimed_child_edge >= skeleton_edge_counts[child] ||
+                !same_undirected_endpoints(record.child_source, record.child_target,
+                                           record.parent_source, record.parent_target))
+            {
+                compact_fail("compact SPQR virtual twin is not reciprocal");
+            }
+        }
     }
 
     // Gives the tree code access to the saved SP compression data of one part of the index,
@@ -7443,6 +8724,7 @@ namespace spqr_partition_index
             const auto preamble =
                 load_pod<TopologyViewPreambleDisk>(payload, 0, path, "TOPOLOGY preamble bounds");
             const bool supported_version = preamble.version == topology_view::format_version ||
+                                           preamble.version == topology_view::format_version_v3 ||
                                            preamble.version == topology_view::format_version_v1;
             if (preamble.magic != magic || !supported_version)
             {
@@ -7467,7 +8749,8 @@ namespace spqr_partition_index
             {
                 throw mapped_views_error(path, "TOPOLOGY header");
             }
-            if (preamble.version == topology_view::format_version &&
+            if ((preamble.version == topology_view::format_version ||
+                 preamble.version == topology_view::format_version_v3) &&
                 header.header_bytes != sizeof(TopologyViewHeaderDisk))
             {
                 throw mapped_views_error(path, "TOPOLOGY header");
@@ -7527,7 +8810,19 @@ namespace spqr_partition_index
         return value;
     }
 
-    MappedOuterV4Index::MappedOuterV4Index(const std::string &path) : path_(path)
+    struct MappedOuterV4Index::SectionLookupCache
+    {
+        struct Entry
+        {
+            SectionType type;
+            std::vector<std::size_t> ordinals;
+        };
+        std::mutex mutex;
+        std::vector<Entry> entries;
+    };
+
+    MappedOuterV4Index::MappedOuterV4Index(const std::string &path)
+        : section_lookup_cache_(std::make_shared<SectionLookupCache>()), path_(path)
     {
         if (!is_little_endian())
         {
@@ -7608,6 +8903,7 @@ namespace spqr_partition_index
         global_counts_ = other.global_counts_;
         shards_ = std::move(other.shards_);
         sections_ = std::move(other.sections_);
+        section_lookup_cache_ = std::move(other.section_lookup_cache_);
 
         other.fd_ = -1;
         other.data_ = nullptr;
@@ -7631,6 +8927,7 @@ namespace spqr_partition_index
         global_counts_ = {};
         shards_.clear();
         sections_.clear();
+        section_lookup_cache_.reset();
         if (fd_ != -1)
         {
             ::close(fd_);
@@ -7722,40 +9019,44 @@ namespace spqr_partition_index
         return found;
     }
 
-    const MappedOuterV4Index::MappedSection *MappedOuterV4Index::find_section_for_shard(
+    const MappedOuterV4Index::MappedSection *MappedOuterV4Index::find_indexed_section_for_shard(
         const SectionType &type, std::uint64_t shard_index,
         const SectionShardIndexCallback &read_shard_index) const
     {
+        require_open();
         if (!read_shard_index)
-        {
             throw std::invalid_argument("mapped outer-v4 section shard-index callback is empty");
-        }
         if (shard_index >= shards_.size())
-        {
             throw error(path_, "requested section shard index is outside shard table");
-        }
-
-        const MappedSection *found = nullptr;
-        for (const MappedSection &section : sections_)
+        // the cache lives as long as the mapping, and close and reopen clears it
+        std::lock_guard<std::mutex> lock(section_lookup_cache_->mutex);
+        constexpr auto absent = std::numeric_limits<std::size_t>::max();
+        for (const auto &entry : section_lookup_cache_->entries)
         {
+            if (entry.type != type)
+                continue;
+            const auto ordinal = entry.ordinals[shard_index];
+            return ordinal == absent ? nullptr : &sections_[ordinal];
+        }
+        SectionLookupCache::Entry entry{type, std::vector<std::size_t>(shards_.size(), absent)};
+        for (std::size_t ordinal = 0; ordinal != sections_.size(); ++ordinal)
+        {
+            const auto &section = sections_[ordinal];
             if (section.descriptor.type != type)
                 continue;
-            std::uint64_t section_shard = 0;
-            if (!read_shard_index(section, section_payload(section), section_shard))
+            std::uint64_t owner = 0;
+            if (!read_shard_index(section, section_payload(section), owner))
                 continue;
-            if (section_shard >= shards_.size())
-            {
+            if (owner >= shards_.size())
                 throw error(path_, "partition index section shard index is outside shard table");
-            }
-            if (section_shard != shard_index)
-                continue;
-            if (found != nullptr)
-            {
+            if (entry.ordinals[owner] != absent)
                 throw error(path_, "partition index has duplicate section for shard");
-            }
-            found = &section;
+            entry.ordinals[owner] = ordinal;
         }
-        return found;
+        // only add the entry after decoding worked
+        const auto ordinal = entry.ordinals[shard_index];
+        section_lookup_cache_->entries.push_back(std::move(entry));
+        return ordinal == absent ? nullptr : &sections_[ordinal];
     }
 
     std::uint32_t MappedOuterV4Index::read_u32(ByteSpan bytes, std::uint64_t offset,
@@ -8033,7 +9334,7 @@ namespace spqr_partition_index
     const MappedOuterV4Index::MappedSection *
     MappedPartitionViews::find_spqr_view_section(std::uint64_t shard_index) const
     {
-        return index_.find_section_for_shard(
+        return index_.find_indexed_section_for_shard(
             spqr_view::spqr_view_section_type, shard_index,
             [this](const MappedOuterV4Index::MappedSection &section,
                    MappedOuterV4Index::ByteSpan section_payload, std::uint64_t &section_shard) {
@@ -8045,7 +9346,7 @@ namespace spqr_partition_index
     const MappedOuterV4Index::MappedSection *
     MappedPartitionViews::find_topology_section(std::uint64_t shard_index) const
     {
-        return index_.find_section_for_shard(
+        return index_.find_indexed_section_for_shard(
             topology_view::topology_section_type, shard_index,
             [this](const MappedOuterV4Index::MappedSection &section,
                    MappedOuterV4Index::ByteSpan section_payload, std::uint64_t &section_shard) {

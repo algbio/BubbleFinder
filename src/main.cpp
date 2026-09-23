@@ -541,7 +541,7 @@ static void usage(const char *prog, int exitCode)
           "Maximum components built concurrently in forced partitioned mode (default: min(8, threads))" },
 
         { "--sp-compress", "<mode>",
-          "Snarls SPQR compression mode: off, on, macro-direct (default: on for snarls)" },
+          "Graph SPQR compression: on (default), off, macro-direct; snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -880,6 +880,7 @@ void readArgs(int argc, char **argv)
     {
         C.bubbleType = Context::BubbleType::SUPERBUBBLE;
         C.directedSuperbubbles = false;  // bidirected by default
+        C.spCompressMode = Context::SpCompressMode::On;
     }
     else if (cmd == "directed-superbubbles")
     {
@@ -1258,6 +1259,7 @@ void readArgs(int argc, char **argv)
 
         else if (s == "--sp-compress")
         {
+            sp_compress_explicit = true;
             const std::string v = nextArgOrDie(args, i, "--sp-compress");
             if (v == "on" || v == "1" || v == "true")
             {
@@ -1277,10 +1279,12 @@ void readArgs(int argc, char **argv)
                              "or 'macro-direct', got '" << v << "'.\n";
                 std::exit(1);
             }
-            if (C.bubbleType != Context::BubbleType::SNARL && cmd != "spqri-create")
+            if (C.bubbleType != Context::BubbleType::SNARL &&
+                C.bubbleType != Context::BubbleType::SUPERBUBBLE &&
+                C.bubbleType != Context::BubbleType::ULTRABUBBLE && cmd != "spqri-create")
             {
-                std::cerr << "Warning: --sp-compress only affects the 'snarls' and "
-                             "'spqri-create' commands; ignored for the current command.\n";
+                std::cerr << "Warning: --sp-compress applies to SPQR graph queries "
+                             "and spqri-create, not the current command.\n";
             }
         }
         else if (s == "--no-canonicalize-root")
@@ -11211,16 +11215,17 @@ namespace solver
                                                 spqr_compat::node a,
                                                 EdgePartType aSign,
                                                 spqr_compat::node b,
-                                                EdgePartType bSign,
-                                                const bubblefinder::stats::provenance::RegionAtomEvidence *evidence = nullptr,
-                                                bool provenance_already_observed = false)
+                                                EdgePartType bSign)
             {
-                if (ctx().statsProvenanceExport && !provenance_already_observed)
-                    notifyStatsNativePair(tag, {a, aSign}, {b, bSign}, evidence);
-                if (strictTwoSepOnlyOutputActive() &&
-                    !strictOffSnarlTopologyPassActive()) {
+                if (native_factor_output) {
+                    if (!a || !b || aSign == EdgePartType::NONE || bSign == EdgePartType::NONE) return;
+                    auto& out = *native_factor_output;
+                    out.workspace.emit_native_pair(a.idx, aSign == EdgePartType::MINUS,
+                        b.idx, bSign == EdgePartType::MINUS, tag[0] == 'P',
+                        out.next_factor++, out.sink);
                     return;
                 }
+
                 auto &C = ctx();
                 if (C.fastSnarlPairsEnabled &&
                     a && b && aSign != EdgePartType::NONE && bSign != EdgePartType::NONE &&
@@ -11458,6 +11463,9 @@ namespace solver
             bool verifySmallSnarlComponentDirect(uint64_t leftKey,
                                                  uint64_t rightKey)
             {
+                if (native_factor_output)
+                    return native_factor_output->workspace.native_verify_small_component(
+                        leftKey >> 1u, leftKey & 1u, rightKey >> 1u, rightKey & 1u);
                 constexpr size_t maxTouchedNodes = 1024;
                 auto &C = ctx();
                 const uint32_t leftIdx = static_cast<uint32_t>(leftKey >> 1);
@@ -11968,7 +11976,7 @@ namespace solver
                 mappedSpReductionSnapshot;
             std::unique_ptr<spqr_compat::StaticSPQRTree> spqr;
             std::unique_ptr<SpCompressHandle, SpCompressHandleDeleter> spCompressHandle;
-            SpCompressTreeView macroTreeView{};
+            SnarlMacroTreeView macroTreeView{};
             const SpqrTree *coreSpqrTree{nullptr};
             const uint32_t *coreNodeInv{nullptr};
             uint32_t coreNodeInvLen{0};
@@ -12467,6 +12475,31 @@ namespace solver
                 int localMinusS{0};
             };
 
+            struct NativeMacroOwnerScope {
+                NativeFactorOutput* out = native_factor_output;
+                std::array<std::uint32_t,3> previous{};
+                NativeMacroOwnerScope(std::uint32_t macro, const SnarlMacroTreeView& view, const BlockData& blk) {
+                    if (!out) return;
+                    previous = out->owner_binding;
+                    auto owner = out->macro_owners && macro < out->macro_owners->size()
+                        ? (*out->macro_owners)[macro] : SPQR_INVALID;
+                    auto a = 0u, b = 0u;
+                    if (owner != SPQR_INVALID) {
+                        const auto m = view.macros_ptr[macro];
+                        a = blockNodeToOrig(blk, spqr_compat::node{m.left}).idx;
+                        b = blockNodeToOrig(blk, spqr_compat::node{m.right}).idx;
+                    }
+                    out->owner_binding = {{owner,a,b}};
+                    out->workspace.bind_native_p_owner(owner,a,b);
+                }
+                ~NativeMacroOwnerScope() {
+                    if (!out) return;
+                    out->owner_binding = previous;
+                    out->workspace.bind_native_p_owner(previous[0],previous[1],previous[2]);
+                }
+                NativeMacroOwnerScope(const NativeMacroOwnerScope&) = delete;
+            };
+
             inline void merge_block_edge_into_state(
                 EdgeDPState& state,
                 spqr_compat::node pole0Blk,
@@ -12534,7 +12567,7 @@ namespace solver
             }
 
             inline std::vector<EdgeDPState> compute_all_macro_dp_states(
-                const SpCompressTreeView &m_view,
+                const SnarlMacroTreeView &m_view,
                 BlockData &blk)
             {
                 const uint32_t M = m_view.macros_len;
@@ -12587,7 +12620,7 @@ namespace solver
 
             inline GccCutLast3 compute_macro_series_GccCuts_last3_one(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const CcData& cc,
                 uint32_t m_id)
@@ -12677,7 +12710,7 @@ namespace solver
 
             struct MacroSeriesGccCutsCache {
                 const std::vector<EdgeDPState>& macro_states;
-                const SpCompressTreeView& m_view;
+                const SnarlMacroTreeView& m_view;
                 BlockData& blk;
                 const CcData& cc;
                 std::unordered_map<uint32_t, GccCutLast3> cuts;
@@ -12687,7 +12720,7 @@ namespace solver
 
                 MacroSeriesGccCutsCache(
                     const std::vector<EdgeDPState>& states,
-                    const SpCompressTreeView& view,
+                    const SnarlMacroTreeView& view,
                     BlockData& block,
                     const CcData& component)
                     : macro_states(states),
@@ -12732,7 +12765,7 @@ namespace solver
             };
 
             inline MacroSeriesPathCache build_macro_series_path_cache(
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const std::vector<uint32_t>& parent_macro,
                 const std::vector<uint32_t>& parent_child_idx,
@@ -12999,7 +13032,7 @@ namespace solver
             inline uint32_t emit_macro_snarls_parallel(
                 uint32_t macro_id,
                 const std::vector<EdgeDPState> &states,
-                const SpCompressTreeView &m_view,
+                const SnarlMacroTreeView &m_view,
                 BlockData &blk,
                 const CcData &cc,
 	                std::vector<SnarlEndpointPair> *out_snarls,
@@ -13016,6 +13049,7 @@ namespace solver
             {
                 const SpCompressNode &m = m_view.macros_ptr[macro_id];
                 if (m.kind != SP_COMPRESS_KIND_PARALLEL) return 0;
+                NativeMacroOwnerScope native_owner(macro_id, m_view, blk);
 
                 spqr_compat::node pole0Blk{m.left};
                 spqr_compat::node pole1Blk{m.right};
@@ -13309,7 +13343,7 @@ namespace solver
 
             inline uint32_t emit_all_parallel_macro_snarls(
                 const std::vector<EdgeDPState> &states,
-                const SpCompressTreeView &m_view,
+                const SnarlMacroTreeView &m_view,
                 BlockData &blk,
                 const CcData &cc,
                 std::vector<SnarlEndpointPair> *out_snarls,
@@ -13467,50 +13501,6 @@ namespace solver
                 if (plus > 0 && minus == 0) return EdgePartType::PLUS;
                 if (minus > 0 && plus == 0) return EdgePartType::MINUS;
                 return EdgePartType::NONE;
-            }
-
-            inline bool addFastTwoSepPairFromState(BlockData& blk,
-                                                   const EdgeDPState& state)
-            {
-                if (!state.s || !state.t || state.s == state.t) return false;
-                const spqr_compat::node sOrig = blockNodeToOrig(blk, state.s);
-                const spqr_compat::node tOrig = blockNodeToOrig(blk, state.t);
-                if (strictTwoSepOnlyOutputActive()) {
-                    // Plain endpoints only, because signed variants get merged later and would just add work
-                    return addFastTwoSepPairOriginalNodesBulk(sOrig, tOrig);
-                }
-                const EdgePartType sSign = sign_from_counts(
-                    state.localPlusS, state.localMinusS);
-                const EdgePartType tSign = sign_from_counts(
-                    state.localPlusT, state.localMinusT);
-                if (sSign == EdgePartType::NONE || tSign == EdgePartType::NONE) {
-                    return addFastTwoSepPairOriginalNodesBulk(sOrig, tOrig);
-                }
-                return addFastTwoSepPairOriginalEndpoints(sOrig, sSign, tOrig, tSign);
-            }
-
-            inline std::uint64_t addFastTwoSepFromMacroPolesStrict(
-                const SpCompressTreeView& m_view,
-                BlockData& blk)
-            {
-                if (!strictTwoSepOnlyOutputActive() ||
-                    m_view.macros_ptr == nullptr || m_view.macros_len == 0u) {
-                    return 0u;
-                }
-
-                // Each compressed series parallel part gives only its two poles s and t,
-                // so its children are not scanned
-                reserveFastTwoSepPairsBulk(m_view.macros_len);
-                std::uint64_t added = 0u;
-                for (std::uint32_t macro_id = 0u;
-                     macro_id < m_view.macros_len; ++macro_id) {
-                    const SpCompressNode& macro = m_view.macros_ptr[macro_id];
-                    EdgeDPState poles;
-                    poles.s = spqr_compat::node{macro.left};
-                    poles.t = spqr_compat::node{macro.right};
-                    if (addFastTwoSepPairFromState(blk, poles)) ++added;
-                }
-                return added;
             }
 
             inline EdgePartType state_sign_at_block_node(
@@ -13688,108 +13678,9 @@ namespace solver
                 return tctx.core_node_inv[core_id];
             }
 
-
-            inline std::uint64_t addFastTwoSepFromTCoreVirtualEdges(
-                const TCoreContext& tctx,
-                BlockData& blk)
-            {
-                auto &C = ctx();
-                if (!C.fastTwoSepPairsEnabled || tctx.T_len == 0u ||
-                    tctx.skel_offsets == nullptr || tctx.skel_edges == nullptr ||
-                    tctx.node_mapping_offsets == nullptr ||
-                    tctx.node_mapping == nullptr || tctx.core_node_inv == nullptr) {
-                    return 0u;
-                }
-
-                std::uint64_t added = 0u;
-                for (std::uint32_t tn = 0u; tn < tctx.T_len; ++tn) {
-                    const std::uint32_t skel_begin = tctx.skel_offsets[tn];
-                    const std::uint32_t skel_end = tctx.skel_offsets[tn + 1u];
-                    const std::uint32_t map_begin = tctx.node_mapping_offsets[tn];
-                    const std::uint32_t map_end = tctx.node_mapping_offsets[tn + 1u];
-                    if (map_end < map_begin) {
-                        throw std::runtime_error("invalid SPQR core node mapping offsets");
-                    }
-                    const std::uint32_t local_node_count = map_end - map_begin;
-                    for (std::uint32_t i = skel_begin; i < skel_end; ++i) {
-                        const SkeletonEdge& se = tctx.skel_edges[i];
-                        if (se.real_edge != SPQR_INVALID) continue;
-                        if (se.twin_tree_node >= tctx.T_len || tn >= se.twin_tree_node) continue;
-                        if (se.src >= local_node_count || se.dst >= local_node_count) continue;
-                        const std::uint32_t left_block_id = tcore_local_to_block_id(tctx, tn, se.src);
-                        const std::uint32_t right_block_id = tcore_local_to_block_id(tctx, tn, se.dst);
-                        addFastTwoSepPairOriginalNodes(
-                            blockNodeToOrig(blk, spqr_compat::node{left_block_id}),
-                            blockNodeToOrig(blk, spqr_compat::node{right_block_id}));
-                        ++added;
-                    }
-                }
-
-                return added;
-            }
-
-            inline std::uint64_t addFastTwoSepFromMacroTreeSides(
-                const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
-                BlockData& blk,
-                const MacroDownContext* macro_down_context)
-            {
-                auto &C = ctx();
-                const uint32_t M = m_view.macros_len;
-                if (!C.fastTwoSepPairsEnabled || M == 0u ||
-                    m_view.macros_ptr == nullptr || m_view.children_ptr == nullptr ||
-                    macro_states.size() < M) {
-                    return 0u;
-                }
-
-                std::vector<uint8_t> has_macro_parent(M, 0u);
-                for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
-                    const SpCompressNode& parent = m_view.macros_ptr[parent_id];
-                    for (uint32_t i = 0; i < parent.children_count; ++i) {
-                        const SpCompressChildRef cref =
-                            m_view.children_ptr[parent.children_offset + i];
-                        if (!SP_COMPRESS_CHILD_IS_MACRO(cref)) continue;
-                        const uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
-                        if (sub_id < M) has_macro_parent[sub_id] = 1u;
-                    }
-                }
-
-                std::uint64_t added = 0u;
-                auto add_state = [&](const EdgeDPState& state) {
-                    if (addFastTwoSepPairFromState(blk, state)) ++added;
-                };
-
-                for (uint32_t macro_id = 0; macro_id < M; ++macro_id) {
-                    if (has_macro_parent[macro_id] != 0u) continue;
-                    const EdgeDPState* outside = macro_down_context
-                        ? macro_down_context->state_ptr(macro_id) : nullptr;
-                    if (!outside) continue;
-                    add_state(macro_states[macro_id]);
-                    add_state(*outside);
-                }
-
-                for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
-                    const SpCompressNode& parent = m_view.macros_ptr[parent_id];
-                    for (uint32_t i = 0; i < parent.children_count; ++i) {
-                        const SpCompressChildRef cref =
-                            m_view.children_ptr[parent.children_offset + i];
-                        if (!SP_COMPRESS_CHILD_IS_MACRO(cref)) continue;
-                        const uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
-                        if (sub_id >= M) continue;
-                        add_state(macro_states[sub_id]);
-                        const EdgeDPState* outside = macro_down_context
-                            ? macro_down_context->state_ptr(sub_id) : nullptr;
-                        if (outside) add_state(*outside);
-                    }
-                }
-
-
-                return added;
-            }
-
             inline std::vector<EdgeDPState> compute_T_core_up_states(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const TCoreContext& tctx)
             {
@@ -13854,7 +13745,7 @@ namespace solver
             inline std::vector<EdgeDPState> compute_T_core_down_states(
                 const std::vector<EdgeDPState>& up_states,
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const TCoreContext& tctx)
             {
@@ -13965,7 +13856,7 @@ namespace solver
                 const std::vector<EdgeDPState>& tcore_up_states,
                 const std::vector<EdgeDPState>& tcore_down_states,
                 const TCoreContext& tctx,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 EdgeDPState& state)
             {
@@ -14006,7 +13897,7 @@ namespace solver
 
             inline MacroDownContext compute_root_macro_tcore_contexts(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const TCoreContext& tctx,
                 const std::vector<EdgeDPState>& tcore_up_states,
@@ -14167,7 +14058,7 @@ namespace solver
 
             inline MacroDownContext compute_macro_down_states(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const TCoreContext* tctx = nullptr,
                 const std::vector<EdgeDPState>* tcore_up_states = nullptr,
@@ -14502,7 +14393,7 @@ namespace solver
 
             inline uint32_t extend_root_parallel_series_contexts(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const std::vector<uint8_t>& target_filter,
                 MacroDownContext& context)
@@ -14584,7 +14475,7 @@ namespace solver
                 const std::vector<EdgeDPState> &down_states,
                 const std::vector<uint8_t>& absorbed_by_tcore,
                 const TCoreContext &tctx,
-                const SpCompressTreeView &m_view,
+                const SnarlMacroTreeView &m_view,
                 BlockData &blk,
 	                const CcData &cc,
 	                std::vector<SnarlEndpointPair> *out_snarls,
@@ -14774,7 +14665,7 @@ namespace solver
                 const std::vector<EdgeDPState> &up_states,
                 const std::vector<EdgeDPState> &down_states,
                 const TCoreContext &tctx,
-                const SpCompressTreeView &m_view,
+                const SnarlMacroTreeView &m_view,
                 BlockData &blk,
                 const CcData &cc,
                 std::vector<GccCutLast3> &tcore_s_gcc_cuts,
@@ -15178,7 +15069,7 @@ namespace solver
             }
 
             inline std::vector<uint8_t> compute_macro_absorption_by_tcore(
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 const TCoreContext& tctx)
             {
                 std::vector<uint8_t> absorbed(m_view.macros_len, 0);
@@ -15218,7 +15109,7 @@ namespace solver
             }
 
             inline std::vector<uint8_t> compute_series_inlined_in_tcore_s(
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 const TCoreContext& tctx)
             {
                 std::vector<uint8_t> inlined(m_view.macros_len, 0);
@@ -15249,7 +15140,7 @@ namespace solver
 
             inline std::vector<uint8_t> compute_macro_series_s_targets(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const CcData& cc,
                 uint32_t& target_count)
@@ -15384,7 +15275,7 @@ namespace solver
 
             inline uint32_t emit_macro_series_s_snarls_range(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const CcData& cc,
                 const std::vector<uint8_t>& targets,
@@ -15395,7 +15286,8 @@ namespace solver
                 uint32_t begin_m_id,
                 uint32_t end_m_id,
                 std::vector<SnarlEndpointPair>* out_snarls,
-                const MacroDownContext* macro_down_context = nullptr)
+                const MacroDownContext* macro_down_context = nullptr,
+                std::vector<std::uint32_t>* out_macro_ids = nullptr)
             {
                 const uint32_t M = m_view.macros_len;
                 end_m_id = std::min(end_m_id, M);
@@ -15554,10 +15446,12 @@ namespace solver
                            child_order.size() == k;
                 };
 
+                std::uint32_t emitted_macro = SPQR_INVALID;
                 auto emit_s_macro_pair = [&](const SnarlEndpoint& first,
                                              const SnarlEndpoint& second) {
                     if (out_snarls) {
                         out_snarls->push_back({first, second});
+                        if (out_macro_ids) out_macro_ids->push_back(emitted_macro);
                     } else {
                         addSnarlTaggedPairNodes(
                             "S:macro",
@@ -15581,6 +15475,9 @@ namespace solver
                     const SpCompressNode& m = m_view.macros_ptr[m_id];
                     if (m.kind != SP_COMPRESS_KIND_SERIES) continue;
                     if (m.children_count < 2) continue;
+
+                    emitted_macro = m_id;
+                    NativeMacroOwnerScope native_owner(m_id, m_view, blk);
 
                     if (!build_series_path(m)) {
                         continue;
@@ -15746,7 +15643,7 @@ namespace solver
 
             inline uint32_t emit_macro_series_s_snarls(
                 const std::vector<EdgeDPState>& macro_states,
-                const SpCompressTreeView& m_view,
+                const SnarlMacroTreeView& m_view,
                 BlockData& blk,
                 const CcData& cc,
                 const std::vector<uint8_t>& targets,
@@ -15797,7 +15694,8 @@ namespace solver
                             macro_states, m_view, blk, cc, targets,
                             macro_down_states, macro_down_has_state,
                             count_only, inlined_in_tcore_s,
-                            begin, end, out, macro_down_context);
+                            begin, end, out, macro_down_context,
+                            native ? &local_macro_ids[tid] : nullptr);
                     });
                 }
                 for (auto& t : threads) {
@@ -15808,6 +15706,7 @@ namespace solver
                 for (size_t tid = 0; tid < workers; ++tid) {
                     emitted += local_counts[tid];
                     if (!count_only) {
+                        std::size_t ordinal = 0u;
                         for (const auto& p : local_snarls[tid]) {
                             const auto mid = native_factor_output ? local_macro_ids[tid].at(ordinal) : SPQR_INVALID;
                             NativeMacroOwnerScope native_owner(mid, m_view, blk);
@@ -16906,25 +16805,6 @@ namespace solver
             void solveSPQR(BlockData &blk, const CcData &cc, IntraPlan &plan)
             {
                 PROFILE_FUNCTION();
-                namespace prov = bubblefinder::stats::provenance;
-                const bool collect_provenance = ctx().statsProvenanceExport;
-                std::vector<std::string> provenance_all_atoms;
-                if (collect_provenance) {
-                    forEachBlockEdge(blk, [&](spqr_compat::edge edge) {
-                        provenance_all_atoms.push_back(prov::stable_graph_edge_atom(
-                            blockEdgeToOrig(blk, edge).idx));
-                    });
-                    std::sort(provenance_all_atoms.begin(), provenance_all_atoms.end());
-                    provenance_all_atoms.erase(std::unique(provenance_all_atoms.begin(),
-                        provenance_all_atoms.end()), provenance_all_atoms.end());
-                }
-                const auto edge_provenance = [&](spqr_compat::edge edge, bool flipped) {
-                    std::vector<std::string> atoms{prov::stable_graph_edge_atom(
-                        blockEdgeToOrig(blk, edge).idx)};
-                    if (flipped) atoms = prov::atom_difference(provenance_all_atoms, atoms);
-                    return prov::complete_region_evidence("E", std::move(atoms));
-                };
-
                 // A block with 2 nodes and 2 edges is a cycle, so apply the S node rule directly without a skeleton
                 if (blockNodeCount(blk) == 2u && blockEdgeCount(blk) == 2u) {
                     const spqr_compat::node a{0u}, b{1u};
@@ -17004,7 +16884,8 @@ namespace solver
 		                    std::vector<SnarlEndpointPair> psnarls;
 		                    size_t macro_psnarls_end = 0;
 		                    auto *psnarls_out = count_only ? nullptr : &psnarls;
-                            const bool direct_emit_p_pairs = !count_only && ctx().fastSnarlPairsEnabled;
+                            const bool direct_emit_p_pairs = !count_only &&
+                                (native_factor_output || ctx().fastSnarlPairsEnabled);
                             if (direct_emit_p_pairs) {
                                 psnarls_out = nullptr;
                             }
@@ -17275,6 +17156,48 @@ namespace solver
                             int oP = totPlus - 1;
                             return (oP == 0 && oM > 0);
                         };
+
+                        // Reuse edge_shared_s, already built by `all`, instead of new tables
+                        // Output goes by input edge, original orientation before the flipped one
+                        if (native_factor_output && plan.numThreads == 1 &&
+                            blk.flatEdges && !native_factor_output->edge_shared_s.empty()) {
+                            const auto shared_s = native_factor_output->edge_shared_s;
+                            if (shared_s.size() != blk.flatEdgeCount)
+                                throw std::logic_error("native E structural binding");
+                            for (uint32_t i = 0; i < blk.flatEdgeCount; ++i) {
+                                const spqr_compat::edge eB{i};
+                                const auto uB = blockEdgeSource(blk, eB);
+                                const auto vB = blockEdgeTarget(blk, eB);
+                                const auto uGcc = blockNodeToCc(blk, uB);
+                                const auto vGcc = blockNodeToCc(blk, vB);
+                                if (!uGcc || !vGcc) continue;
+                                const auto uG = ccNodeToOrig(cc, uGcc);
+                                const auto vG = ccNodeToOrig(cc, vGcc);
+                                if (ccIsTip(cc, uGcc) || ccIsTip(cc, vGcc) ||
+                                    hasDanglingOutside_prescan_md(uGcc) ||
+                                    hasDanglingOutside_prescan_md(vGcc)) continue;
+                                const auto signU = getBlockNodeEdgeType(blk, uB, eB);
+                                const auto signV = getBlockNodeEdgeType(blk, vB, eB);
+                                const auto flipU = flipSign_prescan_md(signU);
+                                const auto flipV = flipSign_prescan_md(signV);
+                                const bool original =
+                                    check_one_vertex_prescan_md(uB, signU, signU) &&
+                                    check_one_vertex_prescan_md(vB, signV, signV);
+                                const bool flipped =
+                                    check_one_vertex_prescan_md(uB, flipU, signU) &&
+                                    check_one_vertex_prescan_md(vB, flipV, signV);
+                                if ((!original && !flipped) || isTrashOriginalNode(uG) ||
+                                    isTrashOriginalNode(vG)) continue;
+                                if (!count_only) {
+                                    if (original)
+                                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV);
+                                    if (flipped && shared_s.at(i) == 0u)
+                                        addSnarlTaggedPairNodes("E", uG, flipU, vG, flipV);
+                                }
+                            }
+                            logMacroPhase("emit_edge_cases");
+                            return;
+                        }
 
                         std::vector<spqr_compat::edge> edge_prescan_md;
                         if (!blk.flatEdges)
@@ -20122,10 +20045,11 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     metrics.spqr_edges = stats.core_edges_count;
                     metrics.largest_block_nodes = blockNodeCount(blk);
                     metrics.largest_block_edges = blockEdgeCount(blk);
+                    const SpCompressTreeView stats_view = blk.macroTreeView;
                     bfcore::native_metrics::record_compressed_block_metrics(
                         metrics, stats.core_nodes, stats.core_edges_count,
                         stats.macro_count, stats.series_reductions,
-                        stats.parallel_reductions, &blk.macroTreeView);
+                        stats.parallel_reductions, &stats_view);
                 }
                 if (blk.flatEdges)
                 {
@@ -20259,10 +20183,11 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     metrics.spqr_edges = stats.core_edges_count;
                     metrics.largest_block_nodes = blockNodeCount(blk);
                     metrics.largest_block_edges = blockEdgeCount(blk);
+                    const SpCompressTreeView stats_view = blk.macroTreeView;
                     bfcore::native_metrics::record_compressed_block_metrics(
                         metrics, stats.core_nodes, stats.core_edges_count,
                         stats.macro_count, stats.series_reductions,
-                        stats.parallel_reductions, &blk.macroTreeView);
+                        stats.parallel_reductions, &stats_view);
                 }
 
                 if (directOnAccepted && blk.flatEdges &&
@@ -37533,6 +37458,7 @@ static bfcore::ready_state::ReadyState buildNativeReadyState(
     if (request.generic_contract) ::spqr_set_thread_count(request.threads);
     bfcore::ready_state::NativeBuildWindow window(request);
     std::unique_ptr<spqr_index::IndexedSpqrTree> retained_index;
+    std::unique_ptr<spqr_index::NativeStructuralReady> retained_partitioned;
     {
         Context native_context;
         native_context.graphPath = request.input_path;
@@ -37554,20 +37480,32 @@ static bfcore::ready_state::ReadyState buildNativeReadyState(
         bfcore::ready_state::begin_native(window);
         auto wide_graph = ::GraphIO::readGraphDynamic();
         if (wide_graph) {
-            throw std::runtime_error(
+            if (!request.generic_contract || !request.allow_partitioned_native) {
+                throw std::runtime_error(
                 "native ready state requires a monolithic u32 IndexedSpqrTree; "
                 "wide input is not supported by this retained-state adapter");
+            }
+            retained_partitioned = std::make_unique<spqr_index::NativeStructuralReady>(
+                spqr_index::build_native_gfa_structural_ready(
+                    {request.input_path, request.report_path, request.threads,
+                     false, false, true},
+                    std::make_unique<gfa_wide::Graph>(std::move(*wide_graph))));
+        } else {
+            solveCurrentGraph();
+            if (!native_context.spqrIndex)
+                throw std::runtime_error("native ready builder returned no index");
+            bfcore::ready_state::materialize_native_ready_sections(*native_context.spqrIndex);
+            retained_index = native_context.takeUniqueSpqrIndex();
         }
-        solveCurrentGraph();
-        if (!native_context.spqrIndex)
-            throw std::runtime_error("native ready builder returned no index");
-        bfcore::ready_state::materialize_native_ready_sections(*native_context.spqrIndex);
-        retained_index = native_context.takeUniqueSpqrIndex();
     }
+    if (retained_partitioned)
+        return bfcore::ready_state::finish_native_partitioned(
+            std::move(retained_partitioned), std::move(window));
     return bfcore::ready_state::finish_native(std::move(retained_index), std::move(window));
 }
 
-static bfcore::ready_state::ReadyState buildStatsReady(const bubblefinder::stats::ReadyRequest& options)
+static bfcore::ready_state::ReadyState buildStatsReady(const bubblefinder::stats::ReadyRequest& options,
+                                                    bool allow_partitioned_native = false)
 {
     std::string extension;
     const auto compression = detectCompressionAndCoreExt(options.input, extension);
@@ -37577,7 +37515,8 @@ static bfcore::ready_state::ReadyState buildStatsReady(const bubblefinder::stats
     request.report_path = options.report;
     request.threads = options.threads;
     request.generic_contract = true;
-    request.include_haplotypes = options.haplotypes;
+    request.allow_partitioned_native = allow_partitioned_native;
+
     if (extension == "spqri") {
         if (compression != Context::Compression::None)
             throw std::runtime_error("stats ready: .spqri must be uncompressed");
@@ -37596,7 +37535,7 @@ static bfcore::ready_state::ReadyState buildStatsReady(const bubblefinder::stats
 
 static std::string runStatsReady(const bubblefinder::stats::ReadyRequest& options)
 {
-    auto state = buildStatsReady(options);
+    auto state = buildStatsReady(options, true);
     return bfcore::ready_state::receipt_json(state);
 }
 
@@ -37943,7 +37882,9 @@ int main(int argc, char **argv)
         return status;
     if (const int status = bubblefinder::stats::maybe_run_ready_cli(argc, argv, runStatsReady); status >= 0)
         return status;
-    if (const int status = bubblefinder::stats::maybe_run_native_artifact_cli(argc, argv, buildStatsReady, [] { solveCurrentGraph(); }); status >= 0)
+    if (const int status = bubblefinder::stats::maybe_run_native_artifact_cli(argc, argv,
+            [](const bubblefinder::stats::ReadyRequest& options) { return buildStatsReady(options); },
+            [] { solveCurrentGraph(); }); status >= 0)
         return status;
     auto stats_query = bubblefinder::stats::QueryRequest::parse(argc, argv);
     if (stats_query) {

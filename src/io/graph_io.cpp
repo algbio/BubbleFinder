@@ -2935,6 +2935,9 @@ std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
                 : gfa_wide::read_mmap(path, threads);
         logger::info("GFA parser: topology-only backend: {} segments, {} links",
                      graph_only.node_count(), graph_only.edge_count());
+        if (gfa_wide::needs_wide_ids(graph_only.node_count(), graph_only.edge_count())) {
+            return graph_only;
+        }
         if (direct_exact_snarl_graph && graph_only.node_count() != 0u) {
             const std::uint64_t nodes = graph_only.node_count();
             const std::uint64_t edges = graph_only.edge_count();

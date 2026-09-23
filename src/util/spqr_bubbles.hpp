@@ -275,11 +275,35 @@ namespace haplobubble::spqr_topology
 
         std::uint64_t scratch_bytes() const noexcept;
 
+        // Only attaches the graph arrays. No tree, DP or skeleton is built
+        void
+        bind_native_factors(const spqr_partition_index::topology_view::MappedTopologyView &topology,
+                            const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+                            bool dense_cache = false);
+        // Blocks with only two nodes have no tree. Two edges use the S rule, more edges use the P rule
+        void emit_native_two_pole_block(
+            const spqr_partition_index::topology_view::MappedTopologyView &topology,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+            RawTopologySink &output);
+        void emit_native_pair(std::uint32_t first, bool first_minus, std::uint32_t second,
+                              bool second_minus, bool p_factor, std::uint64_t factor_id,
+                              RawTopologySink &output);
+        bool native_mixed_self_loop(std::uint32_t node);
+        void bind_native_p_owner(std::uint32_t owner, std::uint32_t first, std::uint32_t second);
+        bool native_verify_small_component(std::uint32_t first, bool first_minus,
+                                           std::uint32_t second, bool second_minus);
+
       private:
         struct Impl;
         std::unique_ptr<Impl> impl_;
 
         friend class SnarlRerootPolicy;
+        friend SpqrTopologyCertificate run_parallel_spqr_snarl_kernel(
+            const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            const SpqrTraversalPlan &, const SpqrSubtreeSchedule &, SnarlWorkspace &,
+            const std::vector<RawTopologySink *> &);
         friend SpqrTopologyCertificate
         emit_cut_snarl_factors(const spqr_partition_index::topology_view::MappedTopologyView &,
                                const spqr_partition_index::topology_view::TopologyComponentRecord &,
@@ -334,6 +358,13 @@ namespace haplobubble::spqr_topology
                           const SpqrTraversalPlan &plan, SnarlWorkspace &workspace,
                           RawTopologySink &sink);
 
+    SpqrTopologyCertificate
+    run_parallel_spqr_snarl_kernel(const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+                                   const spqr_partition_index::topology_view::MappedTopologyView &,
+                                   const spqr_partition_index::topology_view::TopologyBlockRecord &,
+                                   const SpqrTraversalPlan &, const SpqrSubtreeSchedule &,
+                                   SnarlWorkspace &, const std::vector<RawTopologySink *> &);
+
 }
 
 // SPQR ultrabubble kernel (arXiv 2604.08071, Sections 6.2 and 6.3)
@@ -360,8 +391,16 @@ namespace haplobubble
 namespace haplobubble::spqr_topology
 {
 
-    // topology_node ids are local to one part of the index, and the other node ids are global
-    // Sign 0 means plus, 1 means minus
+    enum class SignedRawUltrabubbleOrigin : std::uint8_t
+    {
+        trivial = 0u,
+        whole_block = 1u,
+        p_node = 2u,
+        r_expansion = 3u,
+    };
+
+    // A signed ultrabubble, kept before the sides are dropped. Sign 0 is '+', 1 is '-'.
+    // Topology node ids are local to the index part, the other node ids are global.
     struct SignedRawUltrabubbleEvent
     {
         std::uint32_t first_topology_node = 0;
@@ -372,13 +411,28 @@ namespace haplobubble::spqr_topology
         std::uint8_t second_sign = 0;
         std::uint8_t topology_mask = 0;
         std::uint8_t nontrivial_topology_mask = 0;
+        SignedRawUltrabubbleOrigin origin = SignedRawUltrabubbleOrigin::trivial;
+        // Debug only. For a P node, the selected real, selected virtual and opposite real branches
+        // For an R node, the direction (1 down, 2 up), parent type and child type
+        std::uint8_t origin_detail0 = 0u;
+        std::uint8_t origin_detail1 = 0u;
+        std::uint8_t origin_detail2 = 0u;
     };
+    static_assert(sizeof(SignedRawUltrabubbleEvent) == 32,
+                  "signed UB diagnostics must reuse existing transient padding");
+
+    class DirectedRawSuperbubbleSink;
 
     class SignedRawUltrabubbleSink
     {
       public:
         virtual ~SignedRawUltrabubbleSink() = default;
         virtual void push(const SignedRawUltrabubbleEvent &event) = 0;
+        virtual bool wants_directed_details() const noexcept { return true; }
+        virtual DirectedRawSuperbubbleSink *experimental_directed_mini_sink() noexcept
+        {
+            return nullptr;
+        }
     };
 
     class UltrabubblePolicy;
@@ -400,11 +454,24 @@ namespace haplobubble::spqr_topology
         void clear() noexcept;
         std::uint64_t scratch_bytes() const noexcept;
 
+        // Call on new workspaces before workers start. Only cut vertex data is shared
+        void share_shard_cache_from(
+            UltrabubbleBlockWorkspace &owner,
+            const spqr_partition_index::topology_view::MappedTopologyView &topology,
+            bool directed_details = true);
+
       private:
         struct Impl;
         std::unique_ptr<Impl> impl_;
 
         friend class UltrabubblePolicy;
+        friend SpqrTopologyCertificate run_parallel_spqr_ultrabubble_kernel(
+            const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            const SpqrTraversalPlan &, const SpqrSubtreeSchedule &, UltrabubbleBlockWorkspace &,
+            const std::vector<RawTopologySink *> &,
+            const std::vector<SignedRawUltrabubbleSink *> &);
         friend SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
             const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
             const spqr_partition_index::topology_view::MappedTopologyView &,
@@ -491,6 +558,13 @@ namespace haplobubble::spqr_topology
         const spqr_partition_index::topology_view::TopologyBlockRecord &block,
         UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
         SignedRawUltrabubbleSink *signed_sink = nullptr);
+
+    SpqrTopologyCertificate run_parallel_spqr_ultrabubble_kernel(
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+        const spqr_partition_index::topology_view::MappedTopologyView &,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &, const SpqrTraversalPlan &,
+        const SpqrSubtreeSchedule &, UltrabubbleBlockWorkspace &,
+        const std::vector<RawTopologySink *> &, const std::vector<SignedRawUltrabubbleSink *> &);
 
 }
 

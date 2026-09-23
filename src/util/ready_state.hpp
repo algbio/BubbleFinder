@@ -3,6 +3,7 @@
 #pragma once
 
 #include "util/spqr_index.hpp"
+#include "util/spqri_builder.hpp"
 #include "stats/current_rss_monitor.hpp"
 
 #include <chrono>
@@ -36,7 +37,8 @@ namespace bfcore::ready_state
         InputFormat input_format = InputFormat::Gfa;
         // Generic stats callers get the format from the input, not a dataset ID
         bool generic_contract = false;
-        bool include_haplotypes = true;
+        // Only generic stats may set this
+        bool allow_partitioned_native = false;
     };
 
     struct Measurement
@@ -69,6 +71,9 @@ namespace bfcore::ready_state
         friend struct ReadyState;
         friend ReadyState finish_native(std::unique_ptr<spqr_index::IndexedSpqrTree> index,
                                         NativeBuildWindow window);
+        friend ReadyState
+        finish_native_partitioned(std::unique_ptr<spqr_index::NativeStructuralReady> index,
+                                  NativeBuildWindow window);
 
         ReadyStateRequest request_;
         std::chrono::steady_clock::time_point t0_{};
@@ -84,6 +89,7 @@ namespace bfcore::ready_state
         Route route = Route::NativeSource;
         Measurement measurement;
         std::unique_ptr<spqr_index::IndexedSpqrTree> index;
+        std::unique_ptr<spqr_index::NativeStructuralReady> partitioned_index;
         bool source_transients_released_before_t1 = false;
     };
 
@@ -95,7 +101,10 @@ namespace bfcore::ready_state
     ReadyState finish_native(std::unique_ptr<spqr_index::IndexedSpqrTree> index,
                              NativeBuildWindow window);
 
-    // Loads the index with graph components, haplotypes and all standard sections
+    ReadyState finish_native_partitioned(std::unique_ptr<spqr_index::NativeStructuralReady> index,
+                                         NativeBuildWindow window);
+
+    // Loads the index with graph components and SPQR data.
     ReadyState load_spqri(ReadyStateRequest request);
 
     // Hash the whole state while streaming it, then write the result file. Never overwrites a file.

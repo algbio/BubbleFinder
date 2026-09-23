@@ -3,12 +3,15 @@
 // which parts need 64 bit ids.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iosfwd>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -242,6 +245,108 @@ namespace spqr_partition_index
                                          const std::vector<BlockCutBlock> &blocks,
                                          std::uint64_t cut_count, std::uint64_t incidence_count);
 
+    // Reads and checks only the header of the stored SPQR data of a big block, without loading the rest.
+
+    // checks only the directory and header. No graph rebuild or allocation
+    struct WideSpqrEnvelope
+    {
+        std::uint64_t source_nodes, source_edges, nodes, root, tree_nodes;
+    };
+
+    inline WideSpqrEnvelope bind_wide_spqr_envelope(const std::uint8_t *bytes, std::uint64_t size)
+    {
+        const auto fail = []() { throw std::invalid_argument("invalid wide SPQR envelope"); };
+        std::uint64_t position = 0;
+        const auto skip = [&](std::uint64_t count, std::uint64_t width)
+        {
+            if (position > size || (width && count > (size - position) / width))
+                fail();
+            position += count * width;
+        };
+        const auto number = [&](unsigned width)
+        {
+            if (position > size || width > size - position)
+                fail();
+            std::uint64_t result = 0;
+            for (unsigned i = 0; i < width; ++i)
+                result |= std::uint64_t(bytes[position++]) << (8 * i);
+            return result;
+        };
+        const auto vector = [&](std::uint64_t width)
+        {
+            const auto count = number(8);
+            skip(count, width);
+            return count;
+        };
+        const auto packed = [&](std::uint64_t count)
+        {
+            if (!number(4))
+                fail();
+            // A chunk is just an array of low u32 parts and an array of high u8 parts, with no header
+            skip(count, 5);
+        };
+        if (!bytes || size < 48 || std::memcmp(bytes, "BFWSPQR\0", 8))
+            fail();
+        position = 8;
+        if (number(4) != 3 || number(4) != 1)
+            fail();
+        WideSpqrEnvelope out{number(8), number(8), number(8), number(8), 0};
+        if (out.source_nodes > out.nodes)
+            fail();
+        const auto edges = number(8), graph_encoding = number(1);
+        if (out.source_edges > edges || out.nodes - out.source_nodes != edges - out.source_edges)
+            fail();
+        if (graph_encoding == 0)
+            skip(edges, 16);
+        else if (graph_encoding == 1)
+        {
+            if (edges > std::numeric_limits<std::uint64_t>::max() / 2)
+                fail();
+            packed(edges * 2);
+        }
+        else
+            fail();
+        if (vector(1) != edges)
+            fail();
+        out.tree_nodes = vector(1);
+        if (!out.tree_nodes || out.tree_nodes == std::numeric_limits<std::uint64_t>::max() ||
+            out.root >= out.tree_nodes)
+            fail();
+        if (vector(8) != out.tree_nodes || vector(8) != out.tree_nodes + 1)
+            fail();
+        const auto children = vector(8);
+        if (children != (out.tree_nodes ? out.tree_nodes - 1 : 0))
+            fail();
+        if (vector(8) != out.tree_nodes + 1 || vector(8) != out.tree_nodes)
+            fail();
+        const auto skeleton_edges = number(8), skeleton_encoding = number(1);
+        if (skeleton_encoding == 0)
+            skip(skeleton_edges, 48);
+        else if (skeleton_encoding == 1)
+        {
+            const auto first = number(8), pairs = number(8);
+            constexpr auto maximum = (std::uint64_t{1} << 40) - 1;
+            if (first > maximum || pairs > maximum - first)
+                fail();
+            for (unsigned i = 0; i < 4; ++i)
+                packed(pairs);
+            skip(skeleton_edges, 16);
+        }
+        else
+            fail();
+        if (vector(8) != out.tree_nodes + 1)
+            fail();
+        const auto mappings = number(8), mapping_encoding = number(1);
+        if (mapping_encoding == 0)
+            skip(mappings, 8);
+        else if (mapping_encoding == 1)
+            packed(mappings);
+        else
+            fail();
+        if (position != size)
+            fail();
+        return out;
+    }
 }
 
 // Tells if a node name was made by BubbleFinder as a placeholder name.
@@ -272,4 +377,148 @@ namespace spqr_generated_name
         return true;
     }
 
+}
+
+// Puts numeric names in sorted text order.
+namespace haplobubble::detail
+{
+    // numbers in [base, base+count) in decimal text order. Skips prefixes outside the range
+    inline void append_numeric_name_order(std::uint64_t base, std::uint64_t count,
+                                          std::vector<std::uint64_t> &order)
+    {
+        if (!count)
+            return;
+        const auto max = std::numeric_limits<std::uint64_t>::max();
+        if (base > max - (count - 1u))
+            throw std::overflow_error("numeric name range");
+        const auto last = base + count - 1u;
+        const auto intersects = [&](std::uint64_t prefix)
+        {
+            auto lo = prefix, hi = prefix;
+            while (lo <= last)
+            {
+                if (hi >= base)
+                    return true;
+                if (lo > last / 10u)
+                    break;
+                lo *= 10u;
+                hi = hi > (max - 9u) / 10u ? max : hi * 10u + 9u;
+            }
+            return false;
+        };
+        const auto visit = [&](const auto &self, std::uint64_t prefix) -> void
+        {
+            if (!intersects(prefix))
+                return;
+            if (prefix >= base)
+                order.push_back(prefix - base);
+            if (prefix > last / 10u)
+                return;
+            const auto child = prefix * 10u;
+            const auto digits = std::min<std::uint64_t>(9u, last - child);
+            for (std::uint64_t d = 0u; d <= digits; ++d)
+                self(self, child + d);
+        };
+        if (!base)
+            order.push_back(0u);
+        for (std::uint64_t digit = 1u; digit <= 9u; ++digit)
+            visit(visit, digit);
+    }
+
+    // Sorts names fast, using a cached first 8 bytes of each name.
+    inline std::uint64_t canonical_name_prefix(std::string_view name) noexcept
+    {
+        std::uint64_t key = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            key = (key << 8u) | (i < name.size() ? static_cast<unsigned char>(name[i]) : 0u);
+        return key;
+    }
+
+    // Compare the cached prefix first, and equal prefixes use the full comparator
+    template <class Prefix, class Less>
+    void sort_cached_name_order(std::vector<std::uint64_t> &order, unsigned workers, Prefix prefix,
+                                Less less)
+    {
+        const auto n = order.size();
+        if (n < 4096u)
+        {
+            std::sort(order.begin(), order.end(), less);
+            return;
+        }
+        std::vector<std::uint64_t> keys(n), scratch(n);
+        for (std::size_t i = 0; i < n; ++i)
+            keys[i] = prefix(i);
+        for (unsigned shift = 0; shift < 64; shift += 8)
+        {
+            std::array<std::size_t, 256> offsets{};
+            for (auto raw : order)
+                ++offsets[(keys[raw] >> shift) & 255u];
+            if (std::find(offsets.begin(), offsets.end(), n) != offsets.end())
+                continue;
+            std::size_t total = 0;
+            for (auto &count : offsets)
+            {
+                const auto old = count;
+                count = total;
+                total += old;
+            }
+            for (auto raw : order)
+                scratch[offsets[(keys[raw] >> shift) & 255u]++] = raw;
+            order.swap(scratch);
+        }
+        std::vector<std::uint64_t>().swap(scratch);
+        workers = std::max(1u, workers);
+        const auto lanes = static_cast<unsigned>(
+            std::min<std::size_t>(workers, std::max<std::size_t>(1, n / 65536u)));
+        std::vector<std::size_t> boundaries(lanes + 1u);
+        boundaries.back() = n;
+        // Find all boundaries before sorting, so workers never race on the order
+        for (unsigned lane = 1; lane < lanes; ++lane)
+        {
+            const auto target = n * lane / lanes;
+            const auto key = keys[order[target]];
+            boundaries[lane] = std::upper_bound(order.begin() + target, order.end(), key,
+                                                [&](std::uint64_t value, std::uint64_t raw)
+                                                { return value < keys[raw]; }) -
+                               order.begin();
+        }
+        std::vector<std::exception_ptr> failures(lanes);
+        const auto run = [&](unsigned lane)
+        {
+            try
+            {
+                for (auto begin = boundaries[lane]; begin < boundaries[lane + 1];)
+                {
+                    auto end = begin + 1;
+                    while (end < boundaries[lane + 1] && keys[order[end]] == keys[order[begin]])
+                        ++end;
+                    if (end - begin > 1)
+                        std::sort(order.begin() + begin, order.begin() + end, less);
+                    begin = end;
+                }
+            }
+            catch (...)
+            {
+                failures[lane] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> threads;
+        try
+        {
+            for (unsigned lane = 1; lane < lanes; ++lane)
+                threads.emplace_back(run, lane);
+            run(0);
+        }
+        catch (...)
+        {
+            for (auto &thread : threads)
+                thread.join();
+            throw;
+        }
+        for (auto &thread : threads)
+            thread.join();
+        for (auto &failure : failures)
+            if (failure)
+                std::rethrow_exception(failure);
+    }
 }
