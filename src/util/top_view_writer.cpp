@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -22,11 +23,18 @@
 
 #include "util/top_view.hpp"
 #include "util/haplobubble.hpp"
+#include "util/spqr_partition_views.hpp"
 
 // Reads and checks the in memory table of bubble results built from the SPQR trees.
 // It holds single nodes, node pairs and cliques of bubble ends.
 namespace spqr_partition_index::top_view
 {
+    AtomRecord query_atom(const writer::CanonicalNameNamespaceStorage *owner, std::uint32_t rank)
+    {
+        if (!owner)
+            throw std::runtime_error("missing query atom authority");
+        return owner->query_singleton_atom(rank);
+    }
     namespace
     {
 
@@ -88,8 +96,11 @@ namespace spqr_partition_index::top_view
             return value;
         }
 
-        std::uint64_t element_size(TopViewArray array)
+        std::uint64_t element_size(TopViewArray array, std::uint64_t capabilities = 0)
         {
+            if (array == TopViewArray::clique_exceptions &&
+                (capabilities & packed_exception_blocks_capability) != 0)
+                return 1u;
             switch (array)
             {
             case TopViewArray::atoms:
@@ -144,13 +155,6 @@ namespace spqr_partition_index::top_view
             fail("array element alignment");
         }
 
-        std::uint64_t atom_rank(const TopViewData &data, std::uint32_t atom)
-        {
-            if (atom >= data.atoms.size())
-                fail("atom reference");
-            return data.atoms[atom].canonical_name_rank;
-        }
-
         template <class T> void write_vector(std::ostream &out, const std::vector<T> &values)
         {
             if (values.empty())
@@ -183,18 +187,27 @@ namespace spqr_partition_index::top_view
 
         auto relation_key(const TopViewData &data, const OrientedRelationRecord &relation)
         {
-            return std::tuple<std::uint64_t, std::uint8_t, std::uint64_t, std::uint8_t>{
-                atom_rank(data, relation.first_atom), relation.first_reverse,
-                atom_rank(data, relation.second_atom), relation.second_reverse};
+            if (relation.first_atom >= data.endpoint_domain_size() ||
+                relation.second_atom >= data.endpoint_domain_size())
+            {
+                fail("atom reference");
+            }
+            // Atoms (node names) are stored in name rank order, so atom ids sort like ranks and no AtomRecord is read
+            return std::tuple<std::uint32_t, std::uint8_t, std::uint32_t, std::uint8_t>{
+                relation.first_atom, relation.first_reverse, relation.second_atom,
+                relation.second_reverse};
         }
 
         auto reverse_complement_key(const TopViewData &data, const OrientedRelationRecord &relation)
         {
-            return std::tuple<std::uint64_t, std::uint8_t, std::uint64_t, std::uint8_t>{
-                atom_rank(data, relation.second_atom),
-                static_cast<std::uint8_t>(1u - relation.second_reverse),
-                atom_rank(data, relation.first_atom),
-                static_cast<std::uint8_t>(1u - relation.first_reverse)};
+            if (relation.first_atom >= data.endpoint_domain_size() ||
+                relation.second_atom >= data.endpoint_domain_size())
+            {
+                fail("atom reference");
+            }
+            return std::tuple<std::uint32_t, std::uint8_t, std::uint32_t, std::uint8_t>{
+                relation.second_atom, static_cast<std::uint8_t>(1u - relation.second_reverse),
+                relation.first_atom, static_cast<std::uint8_t>(1u - relation.first_reverse)};
         }
 
         auto relation_group_key(const TopViewData &data, const OrientedRelationRecord &relation)
@@ -209,10 +222,10 @@ namespace spqr_partition_index::top_view
                 std::min<std::uint64_t>(left.endpoints_count, right.endpoints_count);
             for (std::uint64_t i = 0u; i != common; ++i)
             {
-                const std::uint64_t l = atom_rank(
-                    data, data.clique_endpoints.at(native_size(left.endpoints_begin + i)));
-                const std::uint64_t r = atom_rank(
-                    data, data.clique_endpoints.at(native_size(right.endpoints_begin + i)));
+                const std::uint32_t l =
+                    data.clique_endpoints.at(native_size(left.endpoints_begin + i));
+                const std::uint32_t r =
+                    data.clique_endpoints.at(native_size(right.endpoints_begin + i));
                 if (l < r)
                     return -1;
                 if (r < l)
@@ -227,8 +240,8 @@ namespace spqr_partition_index::top_view
 
         void validate_relation(const TopViewData &data, const OrientedRelationRecord &relation)
         {
-            if (relation.first_atom >= data.atoms.size() ||
-                relation.second_atom >= data.atoms.size() ||
+            if (relation.first_atom >= data.endpoint_domain_size() ||
+                relation.second_atom >= data.endpoint_domain_size() ||
                 relation.first_atom == relation.second_atom || relation.first_reverse > 1u ||
                 relation.second_reverse > 1u || relation.reserved != 0u ||
                 (relation.flags & ~allowed_oriented_relation_flags) != 0u ||
@@ -287,10 +300,15 @@ namespace spqr_partition_index::top_view
     bool pair_factor_semantic_less(const TopViewData &data, const PairFactorRecord &left,
                                    const PairFactorRecord &right)
     {
-        return std::pair<std::uint64_t, std::uint64_t>{atom_rank(data, left.first_atom),
-                                                       atom_rank(data, left.second_atom)} <
-               std::pair<std::uint64_t, std::uint64_t>{atom_rank(data, right.first_atom),
-                                                       atom_rank(data, right.second_atom)};
+        if (left.first_atom >= data.endpoint_domain_size() ||
+            left.second_atom >= data.endpoint_domain_size() ||
+            right.first_atom >= data.endpoint_domain_size() ||
+            right.second_atom >= data.endpoint_domain_size())
+        {
+            fail("atom reference");
+        }
+        return std::pair<std::uint32_t, std::uint32_t>{left.first_atom, left.second_atom} <
+               std::pair<std::uint32_t, std::uint32_t>{right.first_atom, right.second_atom};
     }
 
     bool same_pair_factor_key(const TopViewData &data, const PairFactorRecord &left,
@@ -331,14 +349,36 @@ namespace spqr_partition_index::top_view
         return relation_group_key(data, left) < relation_group_key(data, right);
     }
 
-    void validate_top_view_data(const TopViewData &data)
+    static void validate_top_view_data_binding(const TopViewData &data, bool logical_unbound)
     {
         if (!little_endian())
             fail("big-endian host");
-        if (data.shard_index == invalid_u64 || data.shard_size == 0u ||
+        if (!data.pending_oriented_groups.empty())
+        {
+            fail("unfinalized oriented relation groups");
+        }
+        for (std::size_t i = 0; i < data.query_small_s3.size(); ++i)
+        {
+            const auto &small = data.query_small_s3[i];
+            if (small.ranks[0] >= small.ranks[1] || small.ranks[1] >= small.ranks[2] ||
+                small.ranks[2] >= data.canonical_name_count ||
+                (i && data.query_small_s3[i - 1].ranks >= small.ranks))
+                fail("query S3 rank/order");
+            for (unsigned q = 0; q < 4u; ++q)
+            {
+                const auto packed = small.mask(q);
+                if ((packed != 0u && !valid_topology_masks(packed & 15u, packed >> 4u)) ||
+                    (q == 0u && (packed & predicate_two_sep) == 0u) ||
+                    ((packed & 15u) & ~(small.mask(0) & 15u)))
+                    fail("query S3 masks");
+            }
+        }
+        if (data.shard_index == invalid_u64 ||
+            (logical_unbound ? (data.shard_size != 0u || data.shard_offset != 0u)
+                             : data.shard_size == 0u) ||
             data.global_node_count == 0u || data.shard_node_count == 0u ||
             data.shard_node_count > data.global_node_count || data.canonical_name_count == 0u ||
-            data.capabilities != required_capabilities ||
+            !supported_capabilities(data.capabilities) ||
             !fingerprint_is_nonzero(data.node_namespace_fingerprint))
         {
             fail("header binding");
@@ -348,20 +388,53 @@ namespace spqr_partition_index::top_view
         (void)add(data.global_relation_begin, count(data.oriented_relations.size()),
                   "global relation ordinal");
 
-        if (data.alias_offsets.size() != data.atoms.size() + 1u || data.alias_offsets.empty() ||
-            data.alias_offsets.front() != 0u || data.alias_offsets.back() != data.alias_raws.size())
+        if (data.query_atom_authority)
+        {
+            if (!data.query_rank_endpoints || !data.implicit_singleton_aliases() ||
+                !data.atoms.empty() || data.canonical_name_count != data.global_node_count ||
+                data.query_rank_membership.size() != (data.canonical_name_count + 63u) / 64u)
+                fail("query atom authority binding");
+            std::size_t ordinal = 0;
+            for (std::size_t w = 0; w < data.query_rank_membership.size(); ++w)
+            {
+                auto bits = data.query_rank_membership[w];
+                while (bits)
+                {
+                    const auto rank = std::uint64_t{w} * 64u + __builtin_ctzll(bits);
+                    if (rank >= data.canonical_name_count ||
+                        ordinal >= data.query_atom_ranks.size() ||
+                        data.query_atom_ranks[ordinal++] != rank)
+                        fail("query rank membership coverage");
+                    bits &= bits - 1u;
+                }
+            }
+            if (ordinal != data.query_atom_ranks.size())
+                fail("query rank membership tail");
+        }
+        else if (!data.query_atom_ranks.empty() || !data.query_rank_membership.empty())
+            fail("query atom columns lack authority");
+        if (data.implicit_singleton_aliases())
+        {
+            if (!data.alias_offsets.empty() || !data.alias_raws.empty())
+                fail("implicit aliases have physical columns");
+        }
+        else if (data.alias_offsets.size() != data.atoms.size() + 1u ||
+                 data.alias_offsets.empty() || data.alias_offsets.front() != 0u ||
+                 data.alias_offsets.back() != data.alias_raws.size())
         {
             fail("alias offsets");
         }
-        for (std::size_t i = 0u; i != data.atoms.size(); ++i)
+        for (std::size_t i = 0u; i != data.atom_count(); ++i)
         {
-            const AtomRecord &atom = data.atoms[i];
+            const auto atom = data.atom_at(i);
             if (atom.reserved != 0u || atom.canonical_name_rank >= data.canonical_name_count ||
                 atom.representative_global_raw >= data.global_node_count ||
-                (i != 0u && !atom_semantic_less(data.atoms[i - 1u], atom)))
+                (i != 0u && !atom_semantic_less(data.atom_at(i - 1u), atom)))
             {
                 fail("atom order or binding");
             }
+            if (data.implicit_singleton_aliases())
+                continue;
             const std::uint64_t begin = data.alias_offsets[i];
             const std::uint64_t end = data.alias_offsets[i + 1u];
             if (begin >= end || end > data.alias_raws.size() ||
@@ -380,10 +453,31 @@ namespace spqr_partition_index::top_view
             }
         }
 
+        // Check that the ranks used are really present, with a small bitmap instead of binary searches
+        std::vector<std::uint64_t> referenced_ranks;
+        if (data.query_rank_endpoints && !data.query_atom_authority)
+        {
+            referenced_ranks.resize((data.canonical_name_count + 63u) / 64u);
+            for (const auto &atom : data.atoms)
+                referenced_ranks[atom.canonical_name_rank / 64u] |=
+                    std::uint64_t{1} << (atom.canonical_name_rank % 64u);
+        }
+        const auto &membership =
+            data.query_atom_authority ? data.query_rank_membership : referenced_ranks;
+        const auto require_endpoint = [&](std::uint32_t endpoint)
+        {
+            if (endpoint >= data.endpoint_domain_size() ||
+                (data.query_rank_endpoints &&
+                 !(membership[endpoint / 64u] & (std::uint64_t{1} << (endpoint % 64u)))))
+                fail("factor references an absent endpoint");
+        };
         for (std::size_t i = 0u; i != data.pair_factors.size(); ++i)
         {
             const PairFactorRecord &pair = data.pair_factors[i];
-            if (pair.first_atom >= data.atoms.size() || pair.second_atom >= data.atoms.size() ||
+            require_endpoint(pair.first_atom);
+            require_endpoint(pair.second_atom);
+            if (pair.first_atom >= data.endpoint_domain_size() ||
+                pair.second_atom >= data.endpoint_domain_size() ||
                 pair.first_atom >= pair.second_atom || pair.flags != 0u || pair.reserved != 0u ||
                 !valid_topology_masks(pair.topology_mask, pair.nontrivial_mask) ||
                 (pair.topology_mask & predicate_two_sep) == 0u ||
@@ -398,9 +492,10 @@ namespace spqr_partition_index::top_view
         for (std::size_t i = 0u; i != data.cliques.size(); ++i)
         {
             const CliqueFactorRecord &clique = data.cliques[i];
-            if (clique.endpoints_begin != endpoint_cursor ||
-                clique.exceptions_begin != exception_cursor || clique.endpoints_count < 2u ||
-                clique.flags != 0u || clique.reserved != 0u ||
+            if ((data.query_clique_storage_order.empty() &&
+                 (clique.endpoints_begin != endpoint_cursor ||
+                  clique.exceptions_begin != exception_cursor)) ||
+                clique.endpoints_count < 2u || clique.flags != 0u || clique.reserved != 0u ||
                 !valid_topology_masks(clique.topology_mask, clique.nontrivial_mask) ||
                 (clique.topology_mask & predicate_two_sep) == 0u)
             {
@@ -410,7 +505,11 @@ namespace spqr_partition_index::top_view
             exception_cursor =
                 add(exception_cursor, clique.exceptions_count, "clique exception range");
             if (endpoint_cursor > data.clique_endpoints.size() ||
-                exception_cursor > data.clique_exceptions.size())
+                exception_cursor > data.clique_exceptions.size() ||
+                clique.endpoints_begin > data.clique_endpoints.size() ||
+                clique.endpoints_count > data.clique_endpoints.size() - clique.endpoints_begin ||
+                clique.exceptions_begin > data.clique_exceptions.size() ||
+                clique.exceptions_count > data.clique_exceptions.size() - clique.exceptions_begin)
             {
                 fail("clique range");
             }
@@ -418,7 +517,8 @@ namespace spqr_partition_index::top_view
             {
                 const std::uint32_t atom =
                     data.clique_endpoints[native_size(clique.endpoints_begin + j)];
-                if (atom >= data.atoms.size() ||
+                require_endpoint(atom);
+                if (atom >= data.endpoint_domain_size() ||
                     (j != 0u &&
                      data.clique_endpoints[native_size(clique.endpoints_begin + j - 1u)] >= atom))
                 {
@@ -455,36 +555,69 @@ namespace spqr_partition_index::top_view
         {
             fail("unowned clique columns");
         }
+        if (!data.query_clique_storage_order.empty())
+        {
+            if (!data.query_rank_endpoints ||
+                data.query_clique_storage_order.size() != data.cliques.size())
+                fail("query clique storage permutation count");
+            endpoint_cursor = exception_cursor = 0u;
+            for (auto ordinal : data.query_clique_storage_order)
+            {
+                if (ordinal >= data.cliques.size())
+                    fail("query clique storage ordinal");
+                const auto &clique = data.cliques[ordinal];
+                if (clique.endpoints_begin != endpoint_cursor ||
+                    clique.exceptions_begin != exception_cursor)
+                    fail("query clique storage overlap or gap");
+                endpoint_cursor += clique.endpoints_count;
+                exception_cursor += clique.exceptions_count;
+            }
+            if (endpoint_cursor != data.clique_endpoints.size() ||
+                exception_cursor != data.clique_exceptions.size())
+                fail("query clique storage incomplete");
+        }
 
+        if ((!data.query_relation_order.empty() &&
+             (!data.query_rank_endpoints ||
+              data.query_relation_order.size() != data.oriented_relations.size())) ||
+            (data.query_rc_identity &&
+             (!data.query_rank_endpoints || !data.oriented_rc_order.empty() ||
+              !data.query_relation_order.empty())))
+            fail("query relation ordering binding");
         for (std::size_t i = 0u; i != data.oriented_relations.size(); ++i)
         {
-            validate_relation(data, data.oriented_relations[i]);
-            if (i != 0u && !oriented_relation_semantic_less(data, data.oriented_relations[i - 1u],
-                                                            data.oriented_relations[i]))
+            require_endpoint(data.relation_at(i).first_atom);
+            require_endpoint(data.relation_at(i).second_atom);
+            validate_relation(data, data.relation_at(i));
+            if (i != 0u && !oriented_relation_semantic_less(data, data.relation_at(i - 1u),
+                                                            data.relation_at(i)))
             {
                 fail("oriented relations are not globally reduced/output ordered");
             }
         }
-        if (data.oriented_rc_order.size() != data.oriented_relations.size())
+        const auto rc_count =
+            data.query_rc_identity ? data.oriented_relations.size() : data.oriented_rc_order.size();
+        if (rc_count != data.oriented_relations.size())
         {
             fail("oriented RC permutation count");
         }
         bool group_has_directed = false;
         bool group_has_ultrabubble = false;
-        for (std::size_t i = 0u; i != data.oriented_rc_order.size(); ++i)
+        for (std::size_t i = 0u; i != rc_count; ++i)
         {
-            const std::uint64_t index = data.oriented_rc_order[i];
+            const std::uint64_t index = data.query_rc_identity ? i : data.oriented_rc_order[i];
             if (index >= data.oriented_relations.size())
             {
                 fail("oriented RC permutation index");
             }
-            const auto &relation = data.oriented_relations[native_size(index)];
+            const auto &relation = data.relation_at(native_size(index));
             const auto group = relation_group_key(data, relation);
             if (i != 0u)
             {
-                const std::uint64_t previous_index = data.oriented_rc_order[i - 1u];
+                const std::uint64_t previous_index =
+                    data.query_rc_identity ? i - 1u : data.oriented_rc_order[i - 1u];
                 const auto previous_group =
-                    relation_group_key(data, data.oriented_relations[native_size(previous_index)]);
+                    relation_group_key(data, data.relation_at(native_size(previous_index)));
                 if (group < previous_group)
                 {
                     fail("oriented RC groups are not sorted");
@@ -514,29 +647,122 @@ namespace spqr_partition_index::top_view
         }
     }
 
-    void write_top_view(std::ostream &out, const TopViewData &data)
+    void validate_top_view_data(const TopViewData &data)
     {
-        validate_top_view_data(data);
+        validate_top_view_data_binding(data, false);
+    }
+
+    void validate_logical_top_view_data(const TopViewData &data)
+    {
+        validate_top_view_data_binding(data, true);
+    }
+
+    // Keeps only a tiny block list, never a second copy of the exceptions
+    static std::vector<std::uint64_t> plan_exception_blocks(const TopViewData &data)
+    {
+        const std::uint64_t n = data.clique_exceptions.size();
+        if (n < exception_block_size)
+            return {};
+        const auto blocks = n / exception_block_size + (n % exception_block_size != 0);
+        std::vector<std::uint64_t> directory(native_size(blocks + 1u));
+        std::uint64_t offset = multiply(blocks + 1u, 8u, "exception directory bytes");
+        for (std::uint64_t block = 0; block != blocks; ++block)
+        {
+            const auto begin = block * exception_block_size;
+            const auto end = std::min(n, begin + exception_block_size);
+            std::uint32_t maximum = 0;
+            for (auto i = begin; i != end; ++i)
+            {
+                const auto &e = data.clique_exceptions[native_size(i)];
+                maximum = std::max(maximum, std::max(e.first_index, e.second_index));
+            }
+            const std::uint64_t code = maximum <= UINT8_MAX ? 0 : maximum <= UINT16_MAX ? 1 : 2;
+            if (offset > exception_offset_mask)
+                return {};
+            directory[native_size(block)] = offset | (code << 62);
+            offset =
+                add(offset, (end - begin) * (2u * (1u << code) + 4u), "exception packed bytes");
+        }
+        if (offset > exception_offset_mask ||
+            offset >= multiply(n, sizeof(CliqueExceptionRecord), "exception wide bytes"))
+            return {};
+        directory.back() = offset;
+        return directory;
+    }
+
+    static void write_exception_blocks(std::ostream &out, const TopViewData &data,
+                                       const std::vector<std::uint64_t> &directory)
+    {
+        write_vector(out, directory);
+        // Write through a 64 KiB buffer, not one ostream call per item
+        std::array<std::uint8_t, 65536u> buffer{};
+        std::size_t used = 0;
+        const auto flush = [&]()
+        {
+            out.write(reinterpret_cast<const char *>(buffer.data()),
+                      static_cast<std::streamsize>(used));
+            if (!out)
+                fail("packed exception write");
+            used = 0;
+        };
+        for (std::size_t i = 0; i != data.clique_exceptions.size(); ++i)
+        {
+            const auto width = std::size_t(1u) << (directory[i / exception_block_size] >> 62);
+            const auto stride = 2u * width + 4u;
+            if (used + stride > buffer.size())
+                flush();
+            const auto &e = data.clique_exceptions[i];
+            auto *p = buffer.data() + used;
+            std::memcpy(p, &e.first_index, width);
+            std::memcpy(p + width, &e.second_index, width);
+            p[2u * width] = e.topology_override;
+            p[2u * width + 1u] = e.nontrivial_mask;
+            std::memcpy(p + 2u * width + 2u, &e.flags, 2u);
+            used += stride;
+        }
+        if (used)
+            flush();
+    }
+
+    void write_validated_top_view(std::ostream &out, const TopViewData &data)
+    {
+        if (data.query_rank_endpoints)
+            fail("query rank endpoints must never be persisted");
+        if (data.query_atom_authority || !data.query_atom_ranks.empty() ||
+            !data.query_rank_membership.empty())
+            fail("query atom views must never be persisted");
+        if (data.query_rc_identity || !data.query_relation_order.empty())
+            fail("query relation views must never be persisted");
+        if (!data.query_clique_storage_order.empty())
+            fail("query clique arenas must never be persisted");
+        if (data.shard_size == 0u)
+            fail("logical-unbound query data must never be persisted");
+        if (!data.query_small_s3.empty())
+            fail("query-only S3 factors must never be persisted");
+        const auto exception_directory = plan_exception_blocks(data);
+        const bool packed_exceptions = !exception_directory.empty();
+        const auto capabilities = (data.capabilities & ~packed_exception_blocks_capability) |
+                                  (packed_exceptions ? packed_exception_blocks_capability : 0u);
         TopViewPreambleDisk preamble;
         preamble.magic = magic;
-        preamble.version = format_version;
+        preamble.version = physical_version(capabilities);
         preamble.header_offset = sizeof(TopViewPreambleDisk);
 
         TopViewHeaderDisk header;
         header.magic = magic;
-        header.version = format_version;
+        header.version = preamble.version;
         header.header_bytes = sizeof(TopViewHeaderDisk);
         header.shard_index = data.shard_index;
         header.shard_offset = data.shard_offset;
         header.shard_size = data.shard_size;
-        header.capabilities = data.capabilities;
+        header.capabilities = capabilities;
         header.semantic_version = semantic_version;
         header.predicate_schema_version = predicate_schema_version;
         header.global_node_count = data.global_node_count;
         header.shard_node_count = data.shard_node_count;
         header.canonical_name_count = data.canonical_name_count;
         header.atom_count = count(data.atoms.size());
-        header.alias_raw_count = count(data.alias_raws.size());
+        header.alias_raw_count = data.logical_alias_count();
         header.pair_factor_count = count(data.pair_factors.size());
         header.clique_count = count(data.cliques.size());
         header.clique_endpoint_count = count(data.clique_endpoints.size());
@@ -555,7 +781,7 @@ namespace spqr_partition_index::top_view
             count(data.pair_factors.size()),
             count(data.cliques.size()),
             count(data.clique_endpoints.size()),
-            count(data.clique_exceptions.size()),
+            packed_exceptions ? exception_directory.back() : count(data.clique_exceptions.size()),
             count(data.oriented_relations.size()),
             count(data.oriented_rc_order.size())};
         std::uint64_t cursor = aligned(sizeof(TopViewHeaderDisk));
@@ -564,7 +790,8 @@ namespace spqr_partition_index::top_view
             header.arrays[i] = {cursor, counts[i]};
             cursor = aligned(
                 add(cursor,
-                    multiply(counts[i], element_size(static_cast<TopViewArray>(i)), "array bytes"),
+                    multiply(counts[i], element_size(static_cast<TopViewArray>(i), capabilities),
+                             "array bytes"),
                     "array end"));
         }
         header.total_bytes = add(preamble.header_offset, cursor, "TOPVIEW total bytes");
@@ -581,10 +808,14 @@ namespace spqr_partition_index::top_view
             const auto &ref = header.arrays[array_index(id)];
             if (written_from_header != ref.offset)
                 fail("writer column offset");
-            write_vector(out, values);
-            written_from_header = add(written_from_header,
-                                      multiply(ref.count, element_size(id), "writer column bytes"),
-                                      "writer column end");
+            if (id == TopViewArray::clique_exceptions && packed_exceptions)
+                write_exception_blocks(out, data, exception_directory);
+            else
+                write_vector(out, values);
+            written_from_header =
+                add(written_from_header,
+                    multiply(ref.count, element_size(id, capabilities), "writer column bytes"),
+                    "writer column end");
             const std::uint64_t next = aligned(written_from_header);
             write_zeroes(out, next - written_from_header);
             written_from_header = next;
@@ -602,6 +833,12 @@ namespace spqr_partition_index::top_view
             fail("writer total bytes");
     }
 
+    void write_top_view(std::ostream &out, const TopViewData &data)
+    {
+        validate_top_view_data(data);
+        write_validated_top_view(out, data);
+    }
+
     TopViewHeaderDisk peek_header(ByteSpan section_bytes)
     {
         if (!little_endian() || section_bytes.data == nullptr ||
@@ -611,7 +848,8 @@ namespace spqr_partition_index::top_view
         }
         TopViewPreambleDisk preamble;
         std::memcpy(&preamble, section_bytes.data, sizeof(preamble));
-        if (preamble.magic != magic || preamble.version != format_version ||
+        if (preamble.magic != magic ||
+            (preamble.version != legacy_format_version && preamble.version != format_version) ||
             preamble.header_offset < sizeof(preamble) ||
             preamble.header_offset % section_alignment != 0u ||
             add(preamble.header_offset, sizeof(TopViewHeaderDisk), "mapped header bounds") >
@@ -621,14 +859,18 @@ namespace spqr_partition_index::top_view
         }
         TopViewHeaderDisk header;
         std::memcpy(&header, section_bytes.data + preamble.header_offset, sizeof(header));
-        if (header.magic != magic || header.version != format_version ||
+        if (header.magic != magic || header.version != preamble.version ||
+            header.version != physical_version(header.capabilities) ||
             header.header_bytes != sizeof(TopViewHeaderDisk) ||
             header.total_bytes != section_bytes.size ||
             header.semantic_version != semantic_version ||
             header.predicate_schema_version != predicate_schema_version ||
-            header.capabilities != required_capabilities || header.shard_index == invalid_u64 ||
-            header.shard_size == 0u || header.global_node_count == 0u ||
-            header.shard_node_count == 0u || header.shard_node_count > header.global_node_count ||
+            !supported_capabilities(header.capabilities) ||
+            ((header.capabilities & implicit_singleton_aliases_capability) != 0 &&
+             header.alias_raw_count != header.atom_count) ||
+            header.shard_index == invalid_u64 || header.shard_size == 0u ||
+            header.global_node_count == 0u || header.shard_node_count == 0u ||
+            header.shard_node_count > header.global_node_count ||
             header.canonical_name_count == 0u ||
             !fingerprint_is_nonzero(header.node_namespace_fingerprint))
         {
@@ -673,7 +915,8 @@ namespace spqr_partition_index::top_view
             {static_cast<const std::uint8_t *>(section_bytes), section_size});
         TopViewPreambleDisk preamble;
         std::memcpy(&preamble, section_bytes, sizeof(preamble));
-        if (preamble.magic != magic || preamble.version != format_version ||
+        if (preamble.magic != magic ||
+            (preamble.version != legacy_format_version && preamble.version != format_version) ||
             preamble.header_offset < sizeof(preamble) || preamble.header_offset % alignment != 0u ||
             add(preamble.header_offset, sizeof(TopViewHeaderDisk), "mapped header bounds") >
                 section_size)
@@ -686,7 +929,8 @@ namespace spqr_partition_index::top_view
         result.header_bytes_ = result.section_bytes_ + preamble.header_offset;
         std::memcpy(&result.header_, result.header_bytes_, sizeof(result.header_));
         const auto &header = result.header_;
-        if (header.magic != magic || header.version != format_version ||
+        if (header.magic != magic || header.version != preamble.version ||
+            header.version != physical_version(header.capabilities) ||
             header.header_bytes != sizeof(TopViewHeaderDisk) ||
             header.total_bytes != section_size || header.shard_index != expected_shard_index ||
             header.shard_offset != expected_shard_offset ||
@@ -694,7 +938,7 @@ namespace spqr_partition_index::top_view
             header.global_node_count != expected_global_node_count ||
             header.shard_node_count != expected_shard_node_count ||
             header.canonical_name_count != expected_canonical_name_count ||
-            header.capabilities != required_capabilities ||
+            !supported_capabilities(header.capabilities) ||
             header.semantic_version != semantic_version ||
             header.predicate_schema_version != predicate_schema_version ||
             !fingerprint_is_nonzero(expected_namespace_fingerprint) ||
@@ -702,14 +946,17 @@ namespace spqr_partition_index::top_view
         {
             fail("mapped header binding");
         }
+        const bool implicit = (header.capabilities & implicit_singleton_aliases_capability) != 0;
+        const bool packed = (header.capabilities & packed_exception_blocks_capability) != 0;
         const std::array<std::uint64_t, top_view_array_count> counts = {
             header.atom_count,
-            add(header.atom_count, 1u, "alias offset count"),
-            header.alias_raw_count,
+            implicit ? 0u : add(header.atom_count, 1u, "alias offset count"),
+            implicit ? 0u : header.alias_raw_count,
             header.pair_factor_count,
             header.clique_count,
             header.clique_endpoint_count,
-            header.clique_exception_count,
+            packed ? header.arrays[array_index(TopViewArray::clique_exceptions)].count
+                   : header.clique_exception_count,
             header.oriented_relation_count,
             header.oriented_rc_order_count};
         std::uint64_t cursor = aligned(sizeof(TopViewHeaderDisk));
@@ -730,11 +977,11 @@ namespace spqr_partition_index::top_view
                     fail("mapped array pointer alignment");
                 }
             }
-            const std::uint64_t end =
-                add(ref.offset,
-                    multiply(ref.count, element_size(static_cast<TopViewArray>(i)),
-                             "mapped array bytes"),
-                    "mapped array end");
+            const std::uint64_t end = add(
+                ref.offset,
+                multiply(ref.count, element_size(static_cast<TopViewArray>(i), header.capabilities),
+                         "mapped array bytes"),
+                "mapped array end");
             if (end > bytes_after_header)
                 fail("mapped array bounds");
             cursor = aligned(end);
@@ -748,6 +995,20 @@ namespace spqr_partition_index::top_view
                 "mapped relation ordinal") < header.global_relation_begin)
         {
             fail("mapped totals");
+        }
+        if (packed)
+        {
+            const auto &ref = header.arrays[array_index(TopViewArray::clique_exceptions)];
+            const auto n = header.clique_exception_count;
+            const auto blocks = n / exception_block_size + (n % exception_block_size != 0);
+            if (!n || ref.count > exception_offset_mask || blocks >= ref.count / 8u)
+                fail("packed exception directory bounds");
+            std::uint64_t first = 0, last = 0;
+            const auto *base = result.header_bytes_ + ref.offset;
+            std::memcpy(&first, base, 8u);
+            std::memcpy(&last, base + blocks * 8u, 8u);
+            if ((first & exception_offset_mask) != (blocks + 1u) * 8u || last != ref.count)
+                fail("packed exception directory endpoints");
         }
         result.valid_ = true;
         result.validate_full();
@@ -768,16 +1029,35 @@ namespace spqr_partition_index::top_view
     }
 
     BF_TOPVIEW_COLUMN(atoms, AtomRecord, atoms)
-    BF_TOPVIEW_COLUMN(alias_offsets, std::uint64_t, alias_offsets)
-    BF_TOPVIEW_COLUMN(alias_raws, std::uint64_t, alias_raws)
     BF_TOPVIEW_COLUMN(pair_factors, PairFactorRecord, pair_factors)
     BF_TOPVIEW_COLUMN(cliques, CliqueFactorRecord, cliques)
     BF_TOPVIEW_COLUMN(clique_endpoints, std::uint32_t, clique_endpoints)
-    BF_TOPVIEW_COLUMN(clique_exceptions, CliqueExceptionRecord, clique_exceptions)
     BF_TOPVIEW_COLUMN(oriented_relations, OrientedRelationRecord, oriented_relations)
     BF_TOPVIEW_COLUMN(oriented_rc_order, std::uint64_t, oriented_rc_order)
 
 #undef BF_TOPVIEW_COLUMN
+
+    MappedColumn<CliqueExceptionRecord> MappedTopView::clique_exceptions() const
+    {
+        if ((header().capabilities & packed_exception_blocks_capability) == 0)
+            return column<CliqueExceptionRecord>(TopViewArray::clique_exceptions);
+        const auto &ref = header_.arrays[array_index(TopViewArray::clique_exceptions)];
+        return {nullptr, header_.clique_exception_count, header_bytes_ + ref.offset, ref.count};
+    }
+
+    MappedColumn<std::uint64_t> MappedTopView::alias_offsets() const
+    {
+        if ((header().capabilities & implicit_singleton_aliases_capability) != 0)
+            return {nullptr, header_.atom_count + 1u, nullptr, true};
+        return column<std::uint64_t>(TopViewArray::alias_offsets);
+    }
+
+    MappedColumn<std::uint64_t> MappedTopView::alias_raws() const
+    {
+        if ((header().capabilities & implicit_singleton_aliases_capability) != 0)
+            return {nullptr, header_.alias_raw_count, atoms().data, false};
+        return column<std::uint64_t>(TopViewArray::alias_raws);
+    }
 
     PairFactorCursor MappedTopView::pair_cursor() const
     {
@@ -926,7 +1206,7 @@ namespace spqr_partition_index::top_view
                     fail("mapped clique endpoint order");
                 }
             }
-            const CliqueExceptionRecord *previous = nullptr;
+            CliqueExceptionRecord previous{};
             for (std::uint64_t j = 0u; j != clique.exceptions_count; ++j)
             {
                 const auto &exception = exception_column.at(clique.exceptions_begin + j);
@@ -937,13 +1217,12 @@ namespace spqr_partition_index::top_view
                     exception.second_index >= clique.endpoints_count || exception.flags != 0u ||
                     (effective & static_cast<std::uint8_t>(~clique.topology_mask)) != 0u ||
                     (exception.nontrivial_mask & static_cast<std::uint8_t>(~effective)) != 0u ||
-                    (previous != nullptr &&
-                     std::pair{previous->first_index, previous->second_index} >=
-                         std::pair{exception.first_index, exception.second_index}))
+                    (j != 0u && std::pair{previous.first_index, previous.second_index} >=
+                                    std::pair{exception.first_index, exception.second_index}))
                 {
                     fail("mapped clique exceptions");
                 }
-                previous = &exception;
+                previous = exception;
             }
             if (i != 0u && compare_cliques(clique_column.at(i - 1u), clique) >= 0)
             {
@@ -1044,6 +1323,166 @@ namespace spqr_partition_index::top_view
             previous_group = group;
             have_previous_group = true;
         }
+    }
+
+    namespace
+    {
+
+        template <class T> MappedColumn<T> owned_column(const std::vector<T> &values) noexcept
+        {
+            return {values.empty() ? nullptr : values.data(),
+                    static_cast<std::uint64_t>(values.size())};
+        }
+
+    }
+
+    TopViewRef TopViewRef::borrow(const MappedTopView &view)
+    {
+        if (!view.valid())
+            throw std::runtime_error("TOPVIEW mmap view is not bound");
+        TopViewRef result;
+        result.header_ = view.header();
+        result.atoms_ = view.atoms();
+        result.alias_offsets_ = view.alias_offsets();
+        result.alias_raws_ = view.alias_raws();
+        result.pair_factors_ = view.pair_factors();
+        result.cliques_ = view.cliques();
+        result.clique_endpoints_ = view.clique_endpoints();
+        result.clique_exceptions_ = view.clique_exceptions();
+        result.oriented_relations_ = view.oriented_relations();
+        result.oriented_rc_order_ = view.oriented_rc_order();
+        result.valid_ = true;
+        return result;
+    }
+
+    TopViewRef TopViewRef::borrow(const TopViewData &data)
+    {
+        return borrow_owned(data, false);
+    }
+
+    TopViewRef TopViewRef::borrow_logical(const TopViewData &data)
+    {
+        return borrow_owned(data, true);
+    }
+
+    TopViewRef TopViewRef::borrow_owned(const TopViewData &data, bool logical_unbound)
+    {
+        validate_top_view_data_binding(data, logical_unbound);
+        TopViewRef result;
+        result.logical_unbound_ = logical_unbound;
+        result.query_rank_endpoints_ = data.query_rank_endpoints;
+        result.header_.magic = magic;
+        result.header_.version = physical_version(data.capabilities);
+        result.header_.header_bytes = sizeof(TopViewHeaderDisk);
+        result.header_.shard_index = data.shard_index;
+        result.header_.shard_offset = data.shard_offset;
+        result.header_.shard_size = data.shard_size;
+        result.header_.capabilities = data.capabilities;
+        result.header_.semantic_version = semantic_version;
+        result.header_.predicate_schema_version = predicate_schema_version;
+        result.header_.global_node_count = data.global_node_count;
+        result.header_.shard_node_count = data.shard_node_count;
+        result.header_.canonical_name_count = data.canonical_name_count;
+        result.header_.atom_count = data.atom_count();
+        result.header_.alias_raw_count = data.logical_alias_count();
+        result.header_.pair_factor_count = data.pair_factors.size();
+        result.header_.clique_count = data.cliques.size();
+        result.header_.clique_endpoint_count = data.clique_endpoints.size();
+        result.header_.clique_exception_count = data.clique_exceptions.size();
+        result.header_.oriented_relation_count = data.oriented_relations.size();
+        result.header_.oriented_rc_order_count =
+            data.query_rc_identity ? data.oriented_relations.size() : data.oriented_rc_order.size();
+        result.header_.global_pair_begin = data.global_pair_begin;
+        result.header_.global_clique_begin = data.global_clique_begin;
+        result.header_.global_relation_begin = data.global_relation_begin;
+        result.header_.node_namespace_fingerprint = data.node_namespace_fingerprint;
+        result.atoms_ = owned_column(data.atoms);
+        if (data.query_atom_authority)
+            result.atoms_ = {nullptr, data.atom_count(), data.query_atom_ranks.data(),
+                             data.query_atom_authority};
+        result.alias_offsets_ = owned_column(data.alias_offsets);
+        result.alias_raws_ = owned_column(data.alias_raws);
+        if (data.implicit_singleton_aliases())
+        {
+            result.alias_offsets_ = {nullptr, data.atom_count() + 1u, nullptr, true};
+            result.alias_raws_ = {nullptr,
+                                  data.atom_count(),
+                                  data.atoms.data(),
+                                  false,
+                                  data.query_atom_authority ? data.query_atom_ranks.data()
+                                                            : nullptr,
+                                  data.query_atom_authority};
+        }
+        result.pair_factors_ = owned_column(data.pair_factors);
+        result.cliques_ = owned_column(data.cliques);
+        result.clique_endpoints_ = owned_column(data.clique_endpoints);
+        result.clique_exceptions_ = owned_column(data.clique_exceptions);
+        result.oriented_relations_ = owned_column(data.oriented_relations);
+        if (!data.query_relation_order.empty())
+            result.oriented_relations_.order = data.query_relation_order.data();
+        result.oriented_rc_order_ = owned_column(data.oriented_rc_order);
+        if (data.query_rc_identity)
+            result.oriented_rc_order_ = {nullptr, data.oriented_relations.size(), nullptr, true};
+        result.query_small_s3_ = owned_column(data.query_small_s3);
+        result.valid_ = true;
+        return result;
+    }
+
+    const TopViewHeaderDisk &TopViewRef::header() const
+    {
+        if (!valid_)
+            throw std::runtime_error("TOPVIEW reference is not bound");
+        return header_;
+    }
+
+    MappedColumn<AtomRecord> TopViewRef::atoms() const
+    {
+        return atoms_;
+    }
+    MappedColumn<std::uint64_t> TopViewRef::alias_offsets() const
+    {
+        return alias_offsets_;
+    }
+    MappedColumn<std::uint64_t> TopViewRef::alias_raws() const
+    {
+        return alias_raws_;
+    }
+    MappedColumn<PairFactorRecord> TopViewRef::pair_factors() const
+    {
+        return pair_factors_;
+    }
+    MappedColumn<CliqueFactorRecord> TopViewRef::cliques() const
+    {
+        return cliques_;
+    }
+    MappedColumn<std::uint32_t> TopViewRef::clique_endpoints() const
+    {
+        return clique_endpoints_;
+    }
+    MappedColumn<CliqueExceptionRecord> TopViewRef::clique_exceptions() const
+    {
+        return clique_exceptions_;
+    }
+    MappedColumn<OrientedRelationRecord> TopViewRef::oriented_relations() const
+    {
+        return oriented_relations_;
+    }
+    MappedColumn<std::uint64_t> TopViewRef::oriented_rc_order() const
+    {
+        return oriented_rc_order_;
+    }
+
+    PairFactorCursor TopViewRef::pair_cursor() const
+    {
+        return {pair_factors(), header().global_pair_begin};
+    }
+    CliqueFactorCursor TopViewRef::clique_cursor() const
+    {
+        return {cliques(), header().global_clique_begin};
+    }
+    OrientedRelationCursor TopViewRef::oriented_relation_cursor() const
+    {
+        return {oriented_relations(), header().global_relation_begin};
     }
 
 }
@@ -1461,6 +1900,28 @@ namespace spqr_partition_index::top_view::writer
                         fail("atom lookup capacity overflow");
                     capacity *= 2u;
                 }
+                // A sparse set can still be big enough that a bitmap is smaller than a hash table
+                const auto words =
+                    native_size(canonical_name_count / 64u + (canonical_name_count % 64u != 0u));
+                if (used.size() >= 262144u && static_cast<std::uint64_t>(words) * 12u <
+                                                  static_cast<std::uint64_t>(capacity) * 8u)
+                {
+                    mode_ = Mode::Bitmap;
+                    bitmap_domain_ = static_cast<std::uint32_t>(canonical_name_count);
+                    bitmap_.assign(words, 0u);
+                    bitmap_prefix_.resize(words);
+                    for (const auto rank : used)
+                        bitmap_[rank / 64u] |= std::uint64_t{1} << (rank % 64u);
+                    std::uint32_t count = 0u;
+                    for (std::size_t word = 0u; word != words; ++word)
+                    {
+                        bitmap_prefix_[word] = count;
+                        count += static_cast<std::uint32_t>(__builtin_popcountll(bitmap_[word]));
+                    }
+                    if (count != used.size())
+                        fail("atom bitmap population mismatch");
+                    return;
+                }
                 keys_.assign(capacity, invalid_id);
                 values_.assign(capacity, invalid_id);
                 mask_ = capacity - 1u;
@@ -1490,6 +1951,18 @@ namespace spqr_partition_index::top_view::writer
                     }
                     return dense_[rank];
                 }
+                if (mode_ == Mode::Bitmap)
+                {
+                    if (rank >= bitmap_domain_)
+                        fail("unbound atom rank");
+                    const auto word = static_cast<std::size_t>(rank / 64u);
+                    const auto bit = std::uint64_t{1} << (rank % 64u);
+                    const auto bits = bitmap_[word];
+                    if ((bits & bit) == 0u)
+                        fail("unbound atom rank");
+                    return bitmap_prefix_[word] +
+                           static_cast<std::uint32_t>(__builtin_popcountll(bits & (bit - 1u)));
+                }
                 std::size_t slot = hash(rank) & mask_;
                 for (;;)
                 {
@@ -1516,11 +1989,15 @@ namespace spqr_partition_index::top_view::writer
             {
                 Identity,
                 Dense,
+                Bitmap,
                 Hash
             };
             Mode mode_ = Mode::Hash;
             std::uint32_t identity_size_ = 0u;
             std::vector<std::uint32_t> dense_;
+            std::uint32_t bitmap_domain_ = 0u;
+            std::vector<std::uint64_t> bitmap_;
+            std::vector<std::uint32_t> bitmap_prefix_;
             std::vector<std::uint32_t> keys_;
             std::vector<std::uint32_t> values_;
             std::size_t mask_ = 0u;
@@ -1558,6 +2035,7 @@ namespace spqr_partition_index::top_view::writer
         std::uint32_t exceptions_count = 0u;
         std::uint8_t topology = 0;
         std::uint8_t nontrivial = 0;
+        std::uint32_t storage_ordinal = invalid_id;
 
         CliqueArenaRange<std::uint32_t> endpoints(std::vector<std::uint32_t> &arena) const noexcept
         {
@@ -1681,7 +2159,19 @@ namespace spqr_partition_index::top_view::writer
                 payload_.large.~vector();
         }
         std::size_t size() const noexcept { return mode_ == 4u ? payload_.large.size() : mode_; }
+        std::size_t heap_bytes() const noexcept
+        {
+            return mode_ == 4u ? payload_.large.capacity() * sizeof(T) : 0u;
+        }
         bool empty() const noexcept { return size() == 0u; }
+        // Keep the vector memory for reuse. Inline values only reset the size
+        void clear() noexcept
+        {
+            if (mode_ == 4u)
+                payload_.large.clear();
+            else
+                mode_ = 0u;
+        }
         T operator[](std::size_t i) const
         {
             return mode_ == 4u ? payload_.large[i] : Codec::decode(payload_.small[i]);
@@ -2209,6 +2699,32 @@ namespace spqr_partition_index::top_view::writer
         return result;
     }
 
+    AtomRecord CanonicalNameNamespaceStorage::query_singleton_atom(std::uint32_t rank) const
+    {
+        if (rank >= canonical_name_count_)
+            fail("query atom canonical rank out of range");
+        const auto begin =
+            mapped_ranks_
+                ? (mapped_singletons_ ? std::uint64_t{rank} : unaligned_u32(mapped_offsets_, rank))
+                : alias_offsets_[rank];
+        const auto end =
+            mapped_ranks_
+                ? (mapped_singletons_ ? std::uint64_t{rank} + 1u
+                                      : unaligned_u32(mapped_offsets_, std::uint64_t{rank} + 1u))
+                : alias_offsets_[std::uint64_t{rank} + 1u];
+        if (begin >= end || end > global_node_count_ || end - begin != 1u)
+            fail("query atom requires valid singleton alias");
+        const auto raw =
+            mapped_ranks_ ? std::uint64_t{unaligned_u32(mapped_raws_, begin)} : alias_raws_[begin];
+        if (raw >= global_node_count_)
+            fail("query atom raw endpoint out of range");
+        const auto inverse =
+            mapped_ranks_ ? unaligned_u32(mapped_ranks_, raw) : canonical_rank_by_global_raw_[raw];
+        if (inverse != rank)
+            fail("query atom inverse mismatch");
+        return {rank, 0u, raw};
+    }
+
     void ValidatedCanonicalNameNamespaceView::require_bound() const
     {
         if (storage_ == nullptr || global_node_count != storage_->global_node_count_ ||
@@ -2327,7 +2843,43 @@ namespace spqr_partition_index::top_view::writer
         return buffers_[static_cast<std::size_t>(lane) * workers_ + worker_index];
     }
 
-    bool ShardWorkerBuffers::prepare_directed_join()
+    bool ShardWorkerBuffers::fits_overlap_payload(std::uint64_t limit) const noexcept
+    {
+        const auto consume = [&](std::uint64_t bytes)
+        {
+            if (bytes > limit)
+                return false;
+            limit -= bytes;
+            return true;
+        };
+        const auto vector_fits = [&](const auto &values)
+        {
+            using Value = typename std::decay_t<decltype(values)>::value_type;
+            if (values.capacity() > limit / sizeof(Value))
+                return false;
+            return consume(values.capacity() * sizeof(Value));
+        };
+        if (!vector_fits(buffers_))
+            return false;
+        for (const auto &b : buffers_)
+        {
+            if (b.known_p_ || b.directed_join_)
+                return false;
+            if (!vector_fits(b.universe_pairs_) || !vector_fits(b.known_p_pairs_) ||
+                !vector_fits(b.query_small_s3_) || !vector_fits(b.universe_cliques_) ||
+                !vector_fits(b.overlay_pairs_) || !vector_fits(b.overlay_cliques_) ||
+                !vector_fits(b.ultrabubble_events_) || !vector_fits(b.superbubble_events_) ||
+                !vector_fits(b.directed_candidate_probes_))
+                return false;
+            for (const auto *cliques : {&b.universe_cliques_, &b.overlay_cliques_})
+                for (const auto &c : *cliques)
+                    if (!consume(c.endpoints.heap_bytes()) || !consume(c.exceptions.heap_bytes()))
+                        return false;
+        }
+        return true;
+    }
+
+    bool ShardWorkerBuffers::prepare_directed_join(std::uint32_t workers)
     {
         // Group ultrabubble and superbubble events in the directed pass, to avoid sorting 3 times more data
         // The env var turns it off for tests and debugging
@@ -2353,6 +2905,73 @@ namespace spqr_partition_index::top_view::writer
             total_ub += worker.ultrabubble_events_.size();
         }
 
+        // Optional. Split the events across threads, each joining its own share with no shared writes
+        const auto lanes = static_cast<std::uint32_t>(std::min<std::size_t>(
+            {workers, buffers_.size(), std::max<std::size_t>(1u, total_ub / 65536u)}));
+        if (lanes > 1u)
+        {
+            std::vector<std::exception_ptr> errors(lanes);
+            std::vector<std::thread> pool;
+            const auto reduce = [&](std::uint32_t lane)
+            {
+                try
+                {
+                    const auto begin =
+                        total_ub / lanes * lane + std::min<std::size_t>(lane, total_ub % lanes);
+                    const auto end = total_ub / lanes * (lane + 1u) +
+                                     std::min<std::size_t>(lane + 1u, total_ub % lanes);
+                    auto join = std::make_unique<ShardFactBuffer::DirectedJoinState>();
+                    join->reset(end - begin);
+                    const bool four_port = four_port_directed_production_enabled();
+                    std::size_t offset = 0u;
+                    for (const auto &source : buffers_)
+                    {
+                        const auto next = offset + source.ultrabubble_events_.size();
+                        if (begin < next && end > offset)
+                        {
+                            const auto lo = std::max(begin, offset) - offset;
+                            const auto hi = std::min(end, next) - offset;
+                            for (auto i = lo; i < hi; ++i)
+                            {
+                                const auto &event = source.ultrabubble_events_[i];
+                                join->add(event);
+                                if (four_port)
+                                    join->add_four_port_directed(event);
+                            }
+                        }
+                        offset = next;
+                        if (offset >= end)
+                            break;
+                    }
+                    // Other threads only read the event vector, which is a separate object
+                    buffers_[lane].directed_join_ = std::move(join);
+                }
+                catch (...)
+                {
+                    errors[lane] = std::current_exception();
+                }
+            };
+            try
+            {
+                for (std::uint32_t lane = 1u; lane < lanes; ++lane)
+                    pool.emplace_back(reduce, lane);
+            }
+            catch (...)
+            {
+                for (auto &thread : pool)
+                    thread.join();
+                throw;
+            }
+            reduce(0u);
+            for (auto &thread : pool)
+                thread.join();
+            for (const auto &error : errors)
+                if (error)
+                    std::rethrow_exception(error);
+            for (auto &source : buffers_)
+                decltype(source.ultrabubble_events_)().swap(source.ultrabubble_events_);
+            return true;
+        }
         ShardFactBuffer &target = buffers_.front();
         target.directed_join_ = std::make_unique<ShardFactBuffer::DirectedJoinState>();
         target.directed_join_->reset(total_ub);
@@ -2401,6 +3020,215 @@ namespace spqr_partition_index::top_view::writer
         else
             universe_pairs_.push_back(occurrence.key);
         counts_.pair_factors = checked_add(counts_.pair_factors, 1u, "pair factor count overflow");
+    }
+
+    void prepare_known_p_pairs_into(const spqr_view::BorrowedSpqrTree &tree,
+                                    const topology_view::MappedTopologyView &topology,
+                                    const topology_view::TopologyBlockRecord &block,
+                                    const ValidatedCanonicalNameNamespaceView &names,
+                                    std::uint64_t global_block, std::uint64_t trash_begin,
+                                    unsigned preparation_workers, bool concurrent, bool compact_s3,
+                                    QueryKnownPPairs &result)
+    {
+        result.raw_poles.clear();
+        result.masks.clear();
+        result.eligible_s3.clear();
+        result.native_s3_ranks.clear();
+        result.native_s3_parents = nullptr;
+        result.block = global_block;
+        result.concurrent = concurrent;
+        result.slot_by_tree_node.assign(tree.tree_node_count(), invalid_id);
+        preparation_workers = std::max(1u, preparation_workers);
+        const auto block_nodes = topology.block_nodes();
+        const auto parallel_ranges = [&](auto &&visit)
+        {
+            if (preparation_workers == 1u)
+            {
+                auto reader = tree.private_reader();
+                visit(reader, 0u, 0u, tree.tree_node_count());
+                return;
+            }
+            std::vector<std::exception_ptr> failures(preparation_workers);
+            const auto task = [&](unsigned lane)
+            {
+                try
+                {
+                    auto reader = tree.private_reader();
+                    const std::uint64_t n = tree.tree_node_count();
+                    visit(reader, lane, n * lane / preparation_workers,
+                          n * (lane + 1u) / preparation_workers);
+                }
+                catch (...)
+                {
+                    failures[lane] = std::current_exception();
+                }
+            };
+            std::vector<std::thread> threads;
+            try
+            {
+                for (unsigned lane = 1; lane < preparation_workers; ++lane)
+                    threads.emplace_back(task, lane);
+                task(0u);
+            }
+            catch (...)
+            {
+                for (auto &thread : threads)
+                    thread.join();
+                throw;
+            }
+            for (auto &thread : threads)
+                thread.join();
+            for (const auto &failure : failures)
+                if (failure)
+                    std::rethrow_exception(failure);
+        };
+        using LocatedPole = std::pair<std::uint32_t, haplobubble::CanonicalTwoSepKey>;
+        std::vector<std::vector<LocatedPole>> located(preparation_workers > 1u ? preparation_workers
+                                                                               : 0u);
+        result.raw_poles.reserve(tree.tree_node_count() / 3u);
+        const bool admit_s3 = compact_s3 && names.canonical_names() == names.graph_nodes();
+        const bool compile_s3 = admit_s3 && tree.compact_backed() && !concurrent &&
+                                preparation_workers == 1u && tree.tree_node_count() >= 100000u &&
+                                names.canonical_names() < QueryKnownPPairs::uncached_s3 &&
+                                tree.has_transient_parent_edges() &&
+                                tree.node_parents().size() == tree.tree_node_count();
+        if (compile_s3)
+        {
+            result.native_s3_ranks.assign(tree.tree_node_count(), invalid_id);
+            result.native_s3_parents = tree.node_parents().data();
+        }
+        else if (admit_s3)
+            result.eligible_s3.resize(tree.tree_node_count());
+        const auto offsets = topology.csr_offsets();
+        parallel_ranges(
+            [&](auto &reader, unsigned lane, std::uint64_t begin, std::uint64_t end)
+            {
+                auto *output = preparation_workers > 1u ? &located[lane] : nullptr;
+                if (output)
+                    output->reserve((end - begin) / 3u);
+                for (std::uint32_t p = begin; p < end; ++p)
+                {
+                    if (reader.node_type(p) != 1u)
+                        continue;
+                    const auto poles = reader.parallel_poles(p);
+                    const auto a = poles[0], b = poles[1];
+                    if (a >= block.node_end - block.node_begin ||
+                        b >= block.node_end - block.node_begin)
+                        fail("known P block-local poles");
+                    const auto na = block_nodes.at(block.node_begin + a);
+                    const auto nb = block_nodes.at(block.node_begin + b);
+                    auto x = topology.global_node(na), y = topology.global_node(nb);
+                    if (x == y || x >= trash_begin || y >= trash_begin ||
+                        (topology.nodes().at(na).flags & topology_view::node_trash_flag) ||
+                        (topology.nodes().at(nb).flags & topology_view::node_trash_flag))
+                        continue;
+                    if (y < x)
+                        std::swap(x, y);
+                    if (output)
+                        output->push_back({p, {x, y}});
+                    else
+                    {
+                        if (result.raw_poles.size() >= invalid_id)
+                            fail("known P count exceeds u32");
+                        result.slot_by_tree_node[p] = result.raw_poles.size();
+                        result.raw_poles.push_back({x, y});
+                    }
+                    if (!admit_s3)
+                        continue;
+                    // Each leaf has one parent, so threads write different bytes
+                    for (auto child : reader.children(p))
+                    {
+                        if (reader.node_type(child) != 0u || !reader.children(child).empty())
+                            continue;
+                        std::array<std::uint32_t, 7> recipe;
+                        if (reader.leaf_triangle(child, recipe))
+                        {
+                            const auto *series = recipe.data();
+                            if (series[5] != p || !((series[0] == a && series[2] == b) ||
+                                                    (series[0] == b && series[2] == a)))
+                                fail("known P series poles");
+                            const auto node = block_nodes.at(block.node_begin + series[1]);
+                            if (offsets.at(node + 1u) - offsets.at(node) == 2u)
+                            {
+                                if (compile_s3)
+                                {
+                                    if (reader.transient_parent_edge(child) != 2u ||
+                                        reader.transient_parent_twin_edge(child) != series[6] ||
+                                        series[6] == invalid_id ||
+                                        result.native_s3_parents[child] != p)
+                                        fail("compiled native S3 reciprocal binding");
+                                    const auto raw_middle = topology.global_node(node);
+                                    if (raw_middle >= trash_begin ||
+                                        (topology.nodes().at(node).flags &
+                                         topology_view::node_trash_flag))
+                                        fail("compiled native S3 raw interior");
+                                    result.native_s3_ranks[child] = names.rank(raw_middle);
+                                }
+                                else
+                                    result.eligible_s3[child] = 1u;
+                            }
+                            continue;
+                        }
+                        const auto leaf = reader.skeleton(child);
+                        if (leaf.node_count() != 3u || leaf.edge_count() != 3u)
+                            continue;
+                        unsigned real = 0u, virt = 0u;
+                        for (unsigned e = 0; e < 3u; ++e)
+                        {
+                            if (!leaf.is_virtual(e))
+                                ++real;
+                            else if (leaf.twin(e).tree_node == p)
+                                ++virt;
+                        }
+                        if (real != 2u || virt != 1u)
+                            continue;
+                        unsigned inner = 0u;
+                        bool eligible = true;
+                        for (unsigned v = 0; v < 3u; ++v)
+                        {
+                            const auto local = leaf.original(v);
+                            if (local == a || local == b)
+                                continue;
+                            ++inner;
+                            const auto node = block_nodes.at(block.node_begin + local);
+                            eligible &= offsets.at(node + 1u) - offsets.at(node) == 2u;
+                        }
+                        if (eligible && inner == 1u)
+                        {
+                            if (compile_s3)
+                                result.native_s3_ranks[child] = QueryKnownPPairs::uncached_s3;
+                            else
+                                result.eligible_s3[child] = 1u;
+                        }
+                    }
+                }
+            });
+        for (auto &chunk : located)
+        {
+            for (const auto &item : chunk)
+            {
+                if (result.raw_poles.size() >= invalid_id)
+                    fail("known P count exceeds u32");
+                result.slot_by_tree_node[item.first] = result.raw_poles.size();
+                result.raw_poles.push_back(item.second);
+            }
+            std::vector<LocatedPole>().swap(chunk);
+        }
+        result.masks.resize(result.raw_poles.size());
+    }
+
+    QueryKnownPPairs prepare_known_p_pairs(const spqr_view::BorrowedSpqrTree &tree,
+                                           const topology_view::MappedTopologyView &topology,
+                                           const topology_view::TopologyBlockRecord &block,
+                                           const ValidatedCanonicalNameNamespaceView &names,
+                                           std::uint64_t global_block, std::uint64_t trash_begin,
+                                           unsigned preparation_workers, bool concurrent,
+                                           bool compact_s3)
+    {
+        QueryKnownPPairs result;
+        prepare_known_p_pairs_into(tree, topology, block, names, global_block, trash_begin,
+                                   preparation_workers, concurrent, compact_s3, result);
+        return result;
     }
 
     void QueryKnownPPairs::add(std::uint32_t owner,
@@ -2470,6 +3298,99 @@ namespace spqr_partition_index::top_view::writer
         }
     }
 
+    bool ShardFactBuffer::supports_native_s3() const noexcept
+    {
+        return known_p_ != nullptr &&
+               (!known_p_->eligible_s3.empty() || !known_p_->native_s3_ranks.empty());
+    }
+
+    bool ShardFactBuffer::supports_compiled_s3() const noexcept
+    {
+        return known_p_ && known_p_->native_s3_parents && !known_p_->native_s3_ranks.empty();
+    }
+
+    bool ShardFactBuffer::try_push_compiled_s3(std::uint64_t block, std::uint32_t node,
+                                               std::uint32_t parent)
+    {
+        if (!supports_compiled_s3() || block != known_p_->block ||
+            node >= known_p_->native_s3_ranks.size() ||
+            parent >= known_p_->slot_by_tree_node.size())
+            return false;
+        const auto middle_rank = known_p_->native_s3_ranks[node];
+        if (middle_rank >= QueryKnownPPairs::uncached_s3 ||
+            known_p_->native_s3_parents[node] != parent)
+            return false;
+        const auto slot = known_p_->slot_by_tree_node[parent];
+        if (slot == invalid_id)
+            return false;
+        push_native_s3_rank(middle_rank, parent, slot);
+        return true;
+    }
+
+    bool ShardFactBuffer::try_push_native_s3(std::uint64_t middle, std::uint64_t block,
+                                             std::uint32_t node, std::uint32_t parent)
+    {
+        if (!known_p_ || block != known_p_->block || !known_p_->s3_eligible(node) ||
+            parent >= known_p_->slot_by_tree_node.size())
+            return false;
+        const auto slot = known_p_->slot_by_tree_node[parent];
+        if (slot == invalid_id)
+            return false;
+        if (names_.canonical_name_count != names_.global_node_count)
+            fail("native S3 dictionary requires injective names");
+        const auto key = known_p_->raw_poles.at(slot);
+        if (key.lo >= key.hi || middle == key.lo || middle == key.hi)
+            fail("native S3 dictionary endpoints not distinct");
+        push_native_s3_rank(names_.rank(middle), parent, slot);
+        return true;
+    }
+
+    void ShardFactBuffer::push_native_s3_rank(std::uint32_t middle_rank, std::uint32_t parent,
+                                              std::uint32_t slot)
+    {
+        if (names_.canonical_name_count != names_.global_node_count ||
+            middle_rank >= names_.canonical_name_count)
+            fail("compiled S3 canonical interior binding");
+        const auto key = known_p_->raw_poles.at(slot);
+        if (key.lo >= key.hi)
+            fail("compiled S3 raw pole order");
+        std::array<std::pair<std::uint32_t, unsigned>, 3> projected{
+            {{names_.rank(key.lo), 0u}, {middle_rank, 1u}, {names_.rank(key.hi), 2u}}};
+        const auto order = [&](unsigned a, unsigned b)
+        {
+            if (projected[b].first < projected[a].first)
+                std::swap(projected[a], projected[b]);
+        };
+        order(0u, 1u);
+        order(1u, 2u);
+        order(0u, 1u);
+        if (projected[0].first >= projected[1].first || projected[1].first >= projected[2].first)
+            fail("native S3 dictionary canonical endpoints");
+        QuerySmallS3Factor small;
+        unsigned inner = 3u;
+        for (unsigned i = 0u; i < 3u; ++i)
+        {
+            small.ranks[i] = projected[i].first;
+            if (projected[i].second == 1u)
+                inner = i;
+        }
+        if (inner == 3u)
+            fail("native S3 dictionary interior");
+        constexpr std::uint32_t mask = predicate_two_sep | (predicate_two_sep << 4u);
+        small.masks = mask | (mask << (8u * (3u - inner)));
+        // Nothing can fail after this. Count every arc, even if the P mask is set
+        known_p_->add(parent, haplobubble::spqr_topology::make_raw_topology_pair(
+                                  key.lo, key.hi, predicate_two_sep, predicate_two_sep));
+        counts_.pair_factors = checked_add(counts_.pair_factors, 1u, "pair factor count overflow");
+        query_small_s3_.push_back(small);
+        counts_.clique_factors =
+            checked_add(counts_.clique_factors, 1u, "clique factor count overflow");
+        counts_.clique_endpoints =
+            checked_add(counts_.clique_endpoints, 3u, "clique endpoint count overflow");
+        counts_.clique_exceptions =
+            checked_add(counts_.clique_exceptions, 2u, "clique exception count overflow");
+    }
+
     void ShardFactBuffer::push_clique(const haplobubble::CanonicalTwoSepCliqueView &clique)
     {
         if (clique.endpoint_count >= invalid_id || clique.full_exclusion_count >= invalid_id)
@@ -2503,8 +3424,7 @@ namespace spqr_partition_index::top_view::writer
             return;
         }
         if (known_p_ && clique.block == known_p_->block &&
-            clique.tree_node < known_p_->eligible_s3.size() &&
-            known_p_->eligible_s3[clique.tree_node] && clique.endpoint_count == 3u &&
+            known_p_->s3_eligible(clique.tree_node) && clique.endpoint_count == 3u &&
             clique.full_exclusion_count == 2u)
         {
             if (names_.canonical_name_count != names_.global_node_count)
@@ -2664,7 +3584,7 @@ namespace spqr_partition_index::top_view::writer
 
     TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &names,
                                const ShardBinding &binding,
-                               std::vector<ShardFactBuffer> &&worker_buffers)
+                               std::vector<ShardFactBuffer> &&worker_buffers, std::uint32_t workers)
     {
         names.require_bound();
         if (binding.shard_index == invalid_u64 || binding.shard_node_count == 0u ||
@@ -2683,7 +3603,7 @@ namespace spqr_partition_index::top_view::writer
         std::vector<haplobubble::spqr_topology::SignedRawUltrabubbleEvent> ub_events;
         std::vector<haplobubble::spqr_topology::DirectedRawSuperbubbleEvent> sb_events;
         std::vector<DirectedCandidateProbeFact> directed_probe_facts;
-        std::unique_ptr<ShardFactBuffer::DirectedJoinState> directed_join;
+        std::vector<std::unique_ptr<ShardFactBuffer::DirectedJoinState>> directed_joins;
         std::vector<ShardFactBuffer::RankedPair> pairs;
         std::vector<ShardFactBuffer::RankedClique> cliques;
         std::vector<std::uint32_t> ranked_clique_endpoints;
@@ -2793,19 +3713,19 @@ namespace spqr_partition_index::top_view::writer
             append(query_small_s3, worker.query_small_s3_);
             if (worker.directed_join_ != nullptr)
             {
-                if (directed_join != nullptr)
-                {
-                    fail("multiple online directed join owners");
-                }
-                directed_join = std::move(worker.directed_join_);
+                directed_joins.push_back(std::move(worker.directed_join_));
             }
         }
-        if (directed_join != nullptr && (!ub_events.empty() || !sb_events.empty()))
+        if (!directed_joins.empty() && (!ub_events.empty() || !sb_events.empty()))
         {
             fail("mixed online and materialized directed relation paths");
         }
         log_finalize("buffers_merged", worker_buffers.size());
-        // overlays touching the two poles may form cliques, so restore those factors
+        // If no extra clique touches the inside of a small S node (3 edges), only its two poles can overlap
+        // So keep that S node small and write its pole pair as one clique. Masks are ORed later
+        std::vector<haplobubble::CanonicalTwoSepKey> small_s3_overlay_poles;
+        // Extra cliques that touch only the two poles may still form one clique.
+        // Those touching inner nodes use the general fallback below
         if (!query_small_s3.empty() && !overlay_cliques.empty())
         {
             std::vector<std::uint8_t> touched(native_size(names.global_node_count), 0u);
@@ -2825,6 +3745,19 @@ namespace spqr_partition_index::top_view::writer
                     touched_count += touched.at(names.aliases(rank).at(0u)) != 0u;
                 if (touched_count < 2u)
                 {
+                    query_small_s3[out++] = small;
+                    continue;
+                }
+                const unsigned first = q == 2u ? 1u : 0u;
+                const unsigned second = q == 0u ? 1u : 2u;
+                const unsigned interior = 3u - first - second;
+                if (touched.at(names.aliases(small.ranks[interior]).at(0u)) == 0u)
+                {
+                    auto a = names.aliases(small.ranks[first]).at(0u);
+                    auto b = names.aliases(small.ranks[second]).at(0u);
+                    if (b < a)
+                        std::swap(a, b);
+                    small_s3_overlay_poles.push_back({a, b});
                     query_small_s3[out++] = small;
                     continue;
                 }
@@ -2868,6 +3801,15 @@ namespace spqr_partition_index::top_view::writer
         universe_pairs.erase(std::unique(universe_pairs.begin(), universe_pairs.end()),
                              universe_pairs.end());
         log_finalize("universe_pairs_sorted_unique");
+        std::sort(small_s3_overlay_poles.begin(), small_s3_overlay_poles.end());
+        small_s3_overlay_poles.erase(
+            std::unique(small_s3_overlay_poles.begin(), small_s3_overlay_poles.end()),
+            small_s3_overlay_poles.end());
+        for (const auto &poles : small_s3_overlay_poles)
+        {
+            if (!std::binary_search(universe_pairs.begin(), universe_pairs.end(), poles))
+                fail("compact S3 overlay poles missing from raw universe");
+        }
         if (universe_pairs.size() >= invalid_id || universe_cliques.size() >= invalid_id)
         {
             fail("raw 2sep factor catalogue exceeds u32 index space");
@@ -2916,12 +3858,23 @@ namespace spqr_partition_index::top_view::writer
         // Node ids are dense in [0, N), so a CSR is much smaller than a hash map here
         struct DenseIncidenceIndex
         {
+            // Small index parts keep only the sorted node ids they use, not the whole graph
+            std::vector<std::uint64_t> keys;
             std::vector<std::uint64_t> offsets;
             std::vector<std::uint32_t> incidences;
             std::uint64_t nonempty = 0u;
 
             std::pair<const std::uint32_t *, const std::uint32_t *> range(std::uint64_t raw) const
             {
+                if (incidences.empty())
+                    return {nullptr, nullptr};
+                if (!keys.empty())
+                {
+                    const auto it = std::lower_bound(keys.begin(), keys.end(), raw);
+                    if (it == keys.end() || *it != raw)
+                        return {nullptr, nullptr};
+                    raw = static_cast<std::uint64_t>(it - keys.begin());
+                }
                 if (raw + 1u >= offsets.size())
                     return {nullptr, nullptr};
                 const std::uint64_t begin = offsets[static_cast<std::size_t>(raw)];
@@ -2932,9 +3885,38 @@ namespace spqr_partition_index::top_view::writer
             }
         };
         const std::size_t raw_count = native_size(names.global_node_count);
-        const auto build_dense_incidence = [&](const auto &visit)
+        const auto build_dense_incidence = [&](std::uint64_t count, const auto &visit)
         {
             DenseIncidenceIndex result;
+            if (count == 0u)
+                return result;
+            if (count <= raw_count / 32u)
+            {
+                std::vector<std::pair<std::uint64_t, std::uint32_t>> entries;
+                entries.reserve(native_size(count));
+                visit(
+                    [&](std::uint64_t raw, std::uint32_t index)
+                    {
+                        if (raw >= names.global_node_count)
+                            fail("incidence raw ordinal is outside namespace");
+                        entries.emplace_back(raw, index);
+                    });
+                // Sorting by (global id, index) gives the same order as the dense builder
+                std::sort(entries.begin(), entries.end());
+                result.incidences.reserve(entries.size());
+                for (const auto &entry : entries)
+                {
+                    if (result.keys.empty() || result.keys.back() != entry.first)
+                    {
+                        result.keys.push_back(entry.first);
+                        result.offsets.push_back(result.incidences.size());
+                    }
+                    result.incidences.push_back(entry.second);
+                }
+                result.offsets.push_back(result.incidences.size());
+                result.nonempty = result.keys.size();
+                return result;
+            }
             result.offsets.assign(raw_count + 1u, 0u);
             std::uint64_t total = 0u;
             visit(
@@ -2965,7 +3947,12 @@ namespace spqr_partition_index::top_view::writer
                 });
             return result;
         };
+        std::uint64_t clique_incidence_count = 0u;
+        for (const auto &clique : universe_cliques)
+            clique_incidence_count = checked_add(clique_incidence_count, clique.endpoints.size(),
+                                                 "clique incidence count overflow");
         DenseIncidenceIndex clique_incidence = build_dense_incidence(
+            clique_incidence_count,
             [&](const auto &add)
             {
                 for (std::uint32_t index = 0; index != universe_cliques.size(); ++index)
@@ -2973,6 +3960,7 @@ namespace spqr_partition_index::top_view::writer
                         add(raw, index);
             });
         DenseIncidenceIndex pair_incidence = build_dense_incidence(
+            2ull * universe_pairs.size(),
             [&](const auto &add)
             {
                 for (std::uint32_t index = 0; index != universe_pairs.size(); ++index)
@@ -3009,13 +3997,22 @@ namespace spqr_partition_index::top_view::writer
         if (pairs.size() >
             std::numeric_limits<std::size_t>::max() - universe_pairs.size() - overlay_pairs.size())
             fail("known P projected pair reserve overflow");
-        pairs.reserve(pairs.size() + universe_pairs.size() + overlay_pairs.size());
+        const auto projection_items = checked_add(
+            checked_add(universe_pairs.size(), overlay_pairs.size(), "projection size overflow"),
+            checked_add(universe_cliques.size(), overlay_cliques.size(),
+                        "projection size overflow"),
+            "projection size overflow");
+        const std::uint32_t projection_lanes = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::max(1u, workers), std::max<std::uint64_t>(1u, projection_items / 65536u)));
+        if (projection_lanes == 1u)
+            pairs.reserve(pairs.size() + universe_pairs.size() + overlay_pairs.size());
         if (overlay_cliques.size() >
             std::numeric_limits<std::size_t>::max() - universe_cliques.size())
         {
             fail("projected clique reserve overflow");
         }
-        cliques.reserve(universe_cliques.size() + overlay_cliques.size());
+        if (projection_lanes == 1u)
+            cliques.reserve(universe_cliques.size() + overlay_cliques.size());
         std::uint64_t ranked_endpoint_reserve = 0u;
         std::uint64_t ranked_exception_reserve = 0u;
         for (const RawClique &clique : universe_cliques)
@@ -3026,10 +4023,13 @@ namespace spqr_partition_index::top_view::writer
                 checked_add(ranked_exception_reserve, clique.exceptions.size(),
                             "projected clique exception reserve overflow");
         }
-        ranked_clique_endpoints.reserve(native_size(ranked_endpoint_reserve));
+        if (projection_lanes == 1u)
+            ranked_clique_endpoints.reserve(native_size(ranked_endpoint_reserve));
         // Reserve at least 1 so the base pointer is valid even with no exceptions
         ranked_clique_exceptions.reserve(
-            std::max<std::size_t>(1u, native_size(ranked_exception_reserve)));
+            projection_lanes == 1u
+                ? std::max<std::size_t>(1u, native_size(ranked_exception_reserve))
+                : 1u);
         const bool four_port_directed = four_port_directed_production_enabled();
         std::size_t projected_relation_reserve = ub_events.size();
         if (four_port_directed)
@@ -3048,363 +4048,551 @@ namespace spqr_partition_index::top_view::writer
         projected_relation_reserve += sb_events.size();
         relations.reserve(projected_relation_reserve);
 
-        const auto project_pair = [&](std::uint64_t first_raw, std::uint64_t second_raw,
-                                      std::uint8_t topology, std::uint8_t nontrivial)
+        // Each thread reads shared data and writes only its own buffers, joined at the end
+        struct ProjectedFactors
         {
-            std::uint32_t first = names.rank(first_raw);
-            std::uint32_t second = names.rank(second_raw);
-            if (first == second)
-                return;
-            if (second < first)
-                std::swap(first, second);
-            pairs.push_back({first, second, topology, nontrivial});
+            std::vector<ShardFactBuffer::RankedPair> pairs;
+            std::vector<ShardFactBuffer::RankedClique> cliques;
+            std::vector<std::uint32_t> endpoints;
+            std::vector<CliqueExceptionRecord> exceptions;
         };
-        struct Endpoint
+        const auto project_range = [&](std::uint32_t lane, ProjectedFactors &output)
         {
-            std::uint32_t rank = 0;
-            std::uint32_t raw_index = 0;
-        };
-        // One buffer reused for every clique, freed after the last one
-        std::vector<Endpoint> projected;
-        std::vector<std::uint32_t> canonical_index;
-        std::vector<std::uint64_t> multiplicity;
-        std::vector<PendingException> pending;
-        const char *disable_small_projection = std::getenv("BF_DISABLE_SMALL_CLIQUE_PROJECTION");
-        const bool small_projection =
-            !(disable_small_projection && disable_small_projection[0] == '1');
-        const auto project_clique = [&](const RawClique &source)
-        {
-            if (small_projection && source.endpoints.size() == 3u && source.exceptions.size() <= 3u)
+            auto &pairs = output.pairs;
+            auto &cliques = output.cliques;
+            auto &ranked_clique_endpoints = output.endpoints;
+            auto &ranked_clique_exceptions = output.exceptions;
+            const auto range = [&](std::size_t count)
             {
-                std::array<Endpoint, 3> endpoints{};
-                for (std::uint32_t i = 0; i != 3u; ++i)
-                    endpoints[i] = {names.rank(source.endpoints[i]), i};
-                const auto compare_swap = [&](unsigned a, unsigned b)
-                {
-                    if (endpoints[b].rank < endpoints[a].rank)
-                        std::swap(endpoints[a], endpoints[b]);
-                };
-                compare_swap(0, 1);
-                compare_swap(1, 2);
-                compare_swap(0, 1);
-                // Fast path only when the three endpoints are different nodes. Else use the general count below
-                if (endpoints[0].rank != endpoints[1].rank &&
-                    endpoints[1].rank != endpoints[2].rank)
-                {
-                    std::array<std::uint32_t, 3> local{};
-                    ShardFactBuffer::RankedClique result;
-                    result.endpoints_begin = ranked_clique_endpoints.size();
-                    result.exceptions_begin = ranked_clique_exceptions.size();
-                    result.endpoints_count = 3u;
-                    result.topology = source.topology;
-                    result.nontrivial = source.nontrivial;
-                    for (std::uint32_t i = 0; i != 3u; ++i)
-                    {
-                        local[endpoints[i].raw_index] = i;
-                        ranked_clique_endpoints.push_back(endpoints[i].rank);
-                    }
-                    std::array<CliqueExceptionRecord, 3> exceptions{};
-                    unsigned seen = 0u;
-                    for (const auto &exception : source.exceptions)
-                    {
-                        if (exception.first_index >= 3u || exception.second_index >= 3u ||
-                            exception.first_index == exception.second_index)
-                            fail("small clique exception endpoints");
-                        auto a = local[exception.first_index], b = local[exception.second_index];
-                        if (b < a)
-                            std::swap(a, b);
-                        const unsigned bit = 1u << (a == 0u ? b - 1u : 2u);
-                        if (seen & bit)
-                            fail("clique exception exceeds alias cross-product");
-                        seen |= bit;
-                        const auto topology = haplobubble::spqr_topology::effective_topology_mask(
-                            exception, source.topology);
-                        if (topology != source.topology ||
-                            exception.nontrivial_topology_mask != source.nontrivial)
-                            exceptions[result.exceptions_count++] = {
-                                a, b, topology, exception.nontrivial_topology_mask, 0u};
-                    }
-                    std::sort(exceptions.begin(), exceptions.begin() + result.exceptions_count,
-                              [](const auto &a, const auto &b) {
-                                  return std::tie(a.first_index, a.second_index) <
-                                         std::tie(b.first_index, b.second_index);
-                              });
-                    ranked_clique_exceptions.insert(ranked_clique_exceptions.end(),
-                                                    exceptions.begin(),
-                                                    exceptions.begin() + result.exceptions_count);
-                    cliques.push_back(result);
-                    return;
-                }
+                const auto quotient = count / projection_lanes;
+                const auto remainder = count % projection_lanes;
+                const auto begin = quotient * lane + std::min<std::size_t>(lane, remainder);
+                return std::make_pair(begin, begin + quotient + (lane < remainder));
+            };
+            const auto up = range(universe_pairs.size()), op = range(overlay_pairs.size());
+            const auto uc = range(universe_cliques.size()), oc = range(overlay_cliques.size());
+            pairs.reserve(pairs.size() + (up.second - up.first) + (op.second - op.first));
+            cliques.reserve((uc.second - uc.first) + (oc.second - oc.first));
+            std::size_t endpoint_capacity = 0u, exception_capacity = 0u;
+            for (auto i = uc.first; i < uc.second; ++i)
+            {
+                reserve_add(endpoint_capacity, universe_cliques[i].endpoints.size());
+                reserve_add(exception_capacity, universe_cliques[i].exceptions.size());
             }
-            if (source.endpoints.size() >= invalid_id)
+            ranked_clique_endpoints.reserve(endpoint_capacity);
+            ranked_clique_exceptions.reserve(std::max<std::size_t>(1u, exception_capacity));
+            const auto project_pair = [&](std::uint64_t first_raw, std::uint64_t second_raw,
+                                          std::uint8_t topology, std::uint8_t nontrivial)
             {
-                fail("projected clique exceeds u32 index space");
-            }
-            projected.clear();
-            projected.reserve(source.endpoints.size());
-            for (std::uint32_t i = 0; i != source.endpoints.size(); ++i)
-                projected.push_back({names.rank(source.endpoints[i]), i});
-            std::sort(projected.begin(), projected.end(),
-                      [](const Endpoint &left, const Endpoint &right) {
-                          return std::tie(left.rank, left.raw_index) <
-                                 std::tie(right.rank, right.raw_index);
-                      });
-            ShardFactBuffer::RankedClique result;
-            result.endpoints_begin = ranked_clique_endpoints.size();
-            result.exceptions_begin = ranked_clique_exceptions.size();
-            canonical_index.assign(source.endpoints.size(), invalid_id);
-            multiplicity.clear();
-            for (const Endpoint &endpoint : projected)
-            {
-                if (result.endpoints_count == 0u || ranked_clique_endpoints.back() != endpoint.rank)
-                {
-                    ranked_clique_endpoints.push_back(endpoint.rank);
-                    ++result.endpoints_count;
-                    multiplicity.push_back(0u);
-                }
-                const std::uint32_t local = static_cast<std::uint32_t>(result.endpoints_count - 1u);
-                canonical_index[endpoint.raw_index] = local;
-                ++multiplicity[local];
-            }
-            if (result.endpoints_count < 2u)
-            {
-                ranked_clique_endpoints.resize(result.endpoints_begin);
-                return;
-            }
-            result.topology = source.topology;
-            result.nontrivial = source.nontrivial;
-            pending.clear();
-            pending.reserve(source.exceptions.size());
-            for (const auto &exception : source.exceptions)
-            {
-                std::uint32_t first = canonical_index[exception.first_index];
-                std::uint32_t second = canonical_index[exception.second_index];
+                std::uint32_t first = names.rank(first_raw);
+                std::uint32_t second = names.rank(second_raw);
                 if (first == second)
-                    continue;
+                    return;
                 if (second < first)
                     std::swap(first, second);
-                pending.push_back({first, second, 1u,
-                                   haplobubble::spqr_topology::effective_topology_mask(
-                                       exception, source.topology),
-                                   exception.nontrivial_topology_mask});
-            }
-            std::sort(pending.begin(), pending.end(), exception_key_less);
-            std::size_t out = 0u;
-            for (const PendingException &current : pending)
+                pairs.push_back({first, second, topology, nontrivial});
+            };
+            struct Endpoint
             {
-                if (out != 0u && pending[out - 1u].first == current.first &&
-                    pending[out - 1u].second == current.second)
-                {
-                    auto &previous = pending[out - 1u];
-                    previous.covered = checked_add(previous.covered, 1u,
-                                                   "clique alias exception multiplicity overflow");
-                    previous.topology =
-                        static_cast<std::uint8_t>(previous.topology | current.topology);
-                    previous.nontrivial =
-                        static_cast<std::uint8_t>(previous.nontrivial | current.nontrivial);
-                }
-                else
-                {
-                    pending[out++] = current;
-                }
-            }
-            pending.resize(out);
-            for (PendingException &current : pending)
+                std::uint32_t rank = 0;
+                std::uint32_t raw_index = 0;
+            };
+            // One buffer reused for every clique, freed after the last one
+            std::vector<Endpoint> projected;
+            std::vector<std::uint32_t> canonical_index;
+            std::vector<std::uint64_t> multiplicity;
+            std::vector<PendingException> pending;
+            const char *disable_small_projection =
+                std::getenv("BF_DISABLE_SMALL_CLIQUE_PROJECTION");
+            const bool small_projection =
+                !(disable_small_projection && disable_small_projection[0] == '1');
+            const auto project_clique = [&](const RawClique &source)
             {
-                const std::uint64_t combinations =
-                    checked_mul(multiplicity[current.first], multiplicity[current.second],
-                                "clique alias cross-product overflow");
-                if (current.covered > combinations)
-                    fail("clique exception exceeds alias cross-product");
-                if (current.covered != combinations)
+                if (small_projection && source.endpoints.size() == 3u &&
+                    source.exceptions.size() <= 3u)
                 {
-                    current.topology =
-                        static_cast<std::uint8_t>(current.topology | result.topology);
-                    current.nontrivial =
-                        static_cast<std::uint8_t>(current.nontrivial | result.nontrivial);
-                }
-                if (current.topology != result.topology || current.nontrivial != result.nontrivial)
-                {
-                    ranked_clique_exceptions.push_back(
-                        {current.first, current.second, current.topology, current.nontrivial, 0u});
-                }
-            }
-            const auto exception_count = ranked_clique_exceptions.size() - result.exceptions_begin;
-            if (exception_count >= invalid_id)
-                fail("projected clique exceptions exceed u32 index space");
-            result.exceptions_count = static_cast<std::uint32_t>(exception_count);
-            cliques.push_back(std::move(result));
-        };
-
-        for (const auto &pair : universe_pairs)
-        {
-            project_pair(pair.lo, pair.hi, predicate_two_sep, predicate_two_sep);
-        }
-        for (const RawClique &clique : universe_cliques)
-            project_clique(clique);
-        log_finalize("universe_projected");
-
-        for (const auto &pair : overlay_pairs)
-        {
-            if (!raw_pair_in_universe(pair.lo, pair.hi))
-                continue;
-            project_pair(
-                pair.lo, pair.hi, static_cast<std::uint8_t>(predicate_two_sep | pair.topology_mask),
-                static_cast<std::uint8_t>(predicate_two_sep | pair.nontrivial_topology_mask));
-        }
-        std::vector<haplobubble::spqr_topology::RawTopologyPair>().swap(overlay_pairs);
-        log_finalize("overlay_pairs_projected");
-
-        struct PendingRawException
-        {
-            std::uint32_t first = 0;
-            std::uint32_t second = 0;
-            std::uint8_t topology = 0;
-            std::uint8_t nontrivial = 0;
-            bool excluded = false;
-        };
-        for (const RawClique &overlay : overlay_cliques)
-        {
-            std::unordered_map<std::uint32_t, std::uint8_t> pair_hits;
-            std::unordered_map<std::uint32_t, std::uint32_t> clique_hits;
-            for (std::uint64_t raw : overlay.endpoints)
-            {
-                const auto pair_range = pair_incidence.range(raw);
-                for (const std::uint32_t *it = pair_range.first; it != pair_range.second; ++it)
-                {
-                    ++pair_hits[*it];
-                }
-                const auto clique_range = clique_incidence.range(raw);
-                for (const std::uint32_t *it = clique_range.first; it != clique_range.second; ++it)
-                {
-                    ++clique_hits[*it];
-                }
-            }
-            for (const auto &hit : pair_hits)
-            {
-                if (hit.second != 2u)
-                    continue;
-                const auto &pair = universe_pairs[hit.first];
-                const RawMaskMatch match = raw_clique_match(overlay, pair.lo, pair.hi);
-                if (!match.endpoints || match.topology == 0u)
-                    continue;
-                project_pair(pair.lo, pair.hi,
-                             static_cast<std::uint8_t>(predicate_two_sep | match.topology),
-                             static_cast<std::uint8_t>(predicate_two_sep | match.nontrivial));
-            }
-            for (const auto &hit : clique_hits)
-            {
-                if (hit.second < 2u)
-                    continue;
-                const RawClique &universe = universe_cliques[hit.first];
-                RawClique intersection;
-                std::set_intersection(universe.endpoints.begin(), universe.endpoints.end(),
-                                      overlay.endpoints.begin(), overlay.endpoints.end(),
-                                      std::back_inserter(intersection.endpoints));
-                if (intersection.endpoints.size() < 2u)
-                    continue;
-                intersection.topology =
-                    static_cast<std::uint8_t>(predicate_two_sep | overlay.topology);
-                intersection.nontrivial =
-                    static_cast<std::uint8_t>(predicate_two_sep | overlay.nontrivial);
-                std::vector<PendingRawException> exceptions;
-                const auto add_exception =
-                    [&](const RawClique &source, const auto &exception, bool universe_exclusion)
-                {
-                    const std::uint64_t first_raw = source.endpoints[exception.first_index];
-                    const std::uint64_t second_raw = source.endpoints[exception.second_index];
-                    const auto first_it = std::lower_bound(intersection.endpoints.begin(),
-                                                           intersection.endpoints.end(), first_raw);
-                    const auto second_it = std::lower_bound(
-                        intersection.endpoints.begin(), intersection.endpoints.end(), second_raw);
-                    if (first_it == intersection.endpoints.end() || *first_it != first_raw ||
-                        second_it == intersection.endpoints.end() || *second_it != second_raw)
+                    std::array<Endpoint, 3> endpoints{};
+                    for (std::uint32_t i = 0; i != 3u; ++i)
+                        endpoints[i] = {names.rank(source.endpoints[i]), i};
+                    const auto compare_swap = [&](unsigned a, unsigned b)
+                    {
+                        if (endpoints[b].rank < endpoints[a].rank)
+                            std::swap(endpoints[a], endpoints[b]);
+                    };
+                    compare_swap(0, 1);
+                    compare_swap(1, 2);
+                    compare_swap(0, 1);
+                    // Fast path only when the three endpoints are different nodes. Else use the general count below
+                    if (endpoints[0].rank != endpoints[1].rank &&
+                        endpoints[1].rank != endpoints[2].rank)
+                    {
+                        std::array<std::uint32_t, 3> local{};
+                        ShardFactBuffer::RankedClique result;
+                        result.endpoints_begin = ranked_clique_endpoints.size();
+                        result.exceptions_begin = ranked_clique_exceptions.size();
+                        result.endpoints_count = 3u;
+                        result.topology = source.topology;
+                        result.nontrivial = source.nontrivial;
+                        for (std::uint32_t i = 0; i != 3u; ++i)
+                        {
+                            local[endpoints[i].raw_index] = i;
+                            ranked_clique_endpoints.push_back(endpoints[i].rank);
+                        }
+                        std::array<CliqueExceptionRecord, 3> exceptions{};
+                        unsigned seen = 0u;
+                        for (const auto &exception : source.exceptions)
+                        {
+                            if (exception.first_index >= 3u || exception.second_index >= 3u ||
+                                exception.first_index == exception.second_index)
+                                fail("small clique exception endpoints");
+                            auto a = local[exception.first_index],
+                                 b = local[exception.second_index];
+                            if (b < a)
+                                std::swap(a, b);
+                            const unsigned bit = 1u << (a == 0u ? b - 1u : 2u);
+                            if (seen & bit)
+                                fail("clique exception exceeds alias cross-product");
+                            seen |= bit;
+                            const auto topology =
+                                haplobubble::spqr_topology::effective_topology_mask(
+                                    exception, source.topology);
+                            if (topology != source.topology ||
+                                exception.nontrivial_topology_mask != source.nontrivial)
+                                exceptions[result.exceptions_count++] = {
+                                    a, b, topology, exception.nontrivial_topology_mask, 0u};
+                        }
+                        std::sort(exceptions.begin(), exceptions.begin() + result.exceptions_count,
+                                  [](const auto &a, const auto &b) {
+                                      return std::tie(a.first_index, a.second_index) <
+                                             std::tie(b.first_index, b.second_index);
+                                  });
+                        ranked_clique_exceptions.insert(
+                            ranked_clique_exceptions.end(), exceptions.begin(),
+                            exceptions.begin() + result.exceptions_count);
+                        cliques.push_back(result);
                         return;
-                    std::uint32_t first = first_it - intersection.endpoints.begin();
-                    std::uint32_t second = second_it - intersection.endpoints.begin();
+                    }
+                }
+                if (source.endpoints.size() >= invalid_id)
+                {
+                    fail("projected clique exceeds u32 index space");
+                }
+                projected.clear();
+                projected.reserve(source.endpoints.size());
+                for (std::uint32_t i = 0; i != source.endpoints.size(); ++i)
+                    projected.push_back({names.rank(source.endpoints[i]), i});
+                std::sort(projected.begin(), projected.end(),
+                          [](const Endpoint &left, const Endpoint &right) {
+                              return std::tie(left.rank, left.raw_index) <
+                                     std::tie(right.rank, right.raw_index);
+                          });
+                ShardFactBuffer::RankedClique result;
+                result.endpoints_begin = ranked_clique_endpoints.size();
+                result.exceptions_begin = ranked_clique_exceptions.size();
+                canonical_index.assign(source.endpoints.size(), invalid_id);
+                multiplicity.clear();
+                for (const Endpoint &endpoint : projected)
+                {
+                    if (result.endpoints_count == 0u ||
+                        ranked_clique_endpoints.back() != endpoint.rank)
+                    {
+                        ranked_clique_endpoints.push_back(endpoint.rank);
+                        ++result.endpoints_count;
+                        multiplicity.push_back(0u);
+                    }
+                    const std::uint32_t local =
+                        static_cast<std::uint32_t>(result.endpoints_count - 1u);
+                    canonical_index[endpoint.raw_index] = local;
+                    ++multiplicity[local];
+                }
+                if (result.endpoints_count < 2u)
+                {
+                    ranked_clique_endpoints.resize(result.endpoints_begin);
+                    return;
+                }
+                result.topology = source.topology;
+                result.nontrivial = source.nontrivial;
+                pending.clear();
+                pending.reserve(source.exceptions.size());
+                for (const auto &exception : source.exceptions)
+                {
+                    std::uint32_t first = canonical_index[exception.first_index];
+                    std::uint32_t second = canonical_index[exception.second_index];
+                    if (first == second)
+                        continue;
                     if (second < first)
                         std::swap(first, second);
-                    if (universe_exclusion)
+                    pending.push_back({first, second, 1u,
+                                       haplobubble::spqr_topology::effective_topology_mask(
+                                           exception, source.topology),
+                                       exception.nontrivial_topology_mask});
+                }
+                std::sort(pending.begin(), pending.end(), exception_key_less);
+                std::size_t out = 0u;
+                for (const PendingException &current : pending)
+                {
+                    if (out != 0u && pending[out - 1u].first == current.first &&
+                        pending[out - 1u].second == current.second)
                     {
-                        exceptions.push_back({first, second, 0u, 0u, true});
+                        auto &previous = pending[out - 1u];
+                        previous.covered = checked_add(
+                            previous.covered, 1u, "clique alias exception multiplicity overflow");
+                        previous.topology =
+                            static_cast<std::uint8_t>(previous.topology | current.topology);
+                        previous.nontrivial =
+                            static_cast<std::uint8_t>(previous.nontrivial | current.nontrivial);
                     }
                     else
                     {
-                        const std::uint8_t effective =
-                            haplobubble::spqr_topology::effective_topology_mask(exception,
-                                                                                overlay.topology);
-                        exceptions.push_back(
-                            {first, second,
-                             static_cast<std::uint8_t>(predicate_two_sep | effective),
-                             static_cast<std::uint8_t>(predicate_two_sep |
-                                                       exception.nontrivial_topology_mask),
-                             false});
+                        pending[out++] = current;
                     }
-                };
-                for (const auto &exception : universe.exceptions)
-                    add_exception(universe, exception, true);
-                for (const auto &exception : overlay.exceptions)
-                    add_exception(overlay, exception, false);
-                std::sort(exceptions.begin(), exceptions.end(),
-                          [](const auto &left, const auto &right)
-                          {
-                              return std::tie(left.first, left.second, left.excluded) <
-                                     std::tie(right.first, right.second, right.excluded);
-                          });
-                for (std::size_t begin = 0u; begin != exceptions.size();)
+                }
+                pending.resize(out);
+                for (PendingException &current : pending)
                 {
-                    std::size_t end = begin + 1u;
-                    std::uint8_t topology = exceptions[begin].topology;
-                    std::uint8_t nontrivial = exceptions[begin].nontrivial;
-                    bool excluded = exceptions[begin].excluded;
-                    while (end != exceptions.size() &&
-                           exceptions[end].first == exceptions[begin].first &&
-                           exceptions[end].second == exceptions[begin].second)
+                    const std::uint64_t combinations =
+                        checked_mul(multiplicity[current.first], multiplicity[current.second],
+                                    "clique alias cross-product overflow");
+                    if (current.covered > combinations)
+                        fail("clique exception exceeds alias cross-product");
+                    if (current.covered != combinations)
                     {
-                        topology = static_cast<std::uint8_t>(topology | exceptions[end].topology);
-                        nontrivial =
-                            static_cast<std::uint8_t>(nontrivial | exceptions[end].nontrivial);
-                        excluded = excluded || exceptions[end].excluded;
+                        current.topology =
+                            static_cast<std::uint8_t>(current.topology | result.topology);
+                        current.nontrivial =
+                            static_cast<std::uint8_t>(current.nontrivial | result.nontrivial);
+                    }
+                    if (current.topology != result.topology ||
+                        current.nontrivial != result.nontrivial)
+                    {
+                        ranked_clique_exceptions.push_back({current.first, current.second,
+                                                            current.topology, current.nontrivial,
+                                                            0u});
+                    }
+                }
+                const auto exception_count =
+                    ranked_clique_exceptions.size() - result.exceptions_begin;
+                if (exception_count >= invalid_id)
+                    fail("projected clique exceptions exceed u32 index space");
+                result.exceptions_count = static_cast<std::uint32_t>(exception_count);
+                cliques.push_back(std::move(result));
+            };
+
+            for (auto index = up.first; index != up.second; ++index)
+            {
+                const auto &pair = universe_pairs[index];
+                project_pair(pair.lo, pair.hi, predicate_two_sep, predicate_two_sep);
+            }
+            for (auto index = uc.first; index != uc.second; ++index)
+                project_clique(universe_cliques[index]);
+
+            for (auto index = op.first; index != op.second; ++index)
+            {
+                const auto &pair = overlay_pairs[index];
+                if (!raw_pair_in_universe(pair.lo, pair.hi))
+                    continue;
+                project_pair(
+                    pair.lo, pair.hi,
+                    static_cast<std::uint8_t>(predicate_two_sep | pair.topology_mask),
+                    static_cast<std::uint8_t>(predicate_two_sep | pair.nontrivial_topology_mask));
+            }
+
+            struct PendingRawException
+            {
+                std::uint32_t first = 0;
+                std::uint32_t second = 0;
+                std::uint8_t topology = 0;
+                std::uint8_t nontrivial = 0;
+                bool excluded = false;
+            };
+            // Reused sorted hit lists instead of hash nodes, so there is no allocation per hit
+            std::vector<std::uint32_t> pair_hits, clique_hits;
+            RawClique intersection;
+            std::vector<PendingRawException> exceptions;
+            for (auto index = oc.first; index != oc.second; ++index)
+            {
+                const RawClique &overlay = overlay_cliques[index];
+                pair_hits.clear();
+                clique_hits.clear();
+                for (std::uint64_t raw : overlay.endpoints)
+                {
+                    const auto pair_range = pair_incidence.range(raw);
+                    for (const std::uint32_t *it = pair_range.first; it != pair_range.second; ++it)
+                    {
+                        pair_hits.push_back(*it);
+                    }
+                    const auto clique_range = clique_incidence.range(raw);
+                    for (const std::uint32_t *it = clique_range.first; it != clique_range.second;
+                         ++it)
+                    {
+                        clique_hits.push_back(*it);
+                    }
+                }
+                std::sort(pair_hits.begin(), pair_hits.end());
+                std::sort(clique_hits.begin(), clique_hits.end());
+                for (std::size_t begin = 0u; begin < pair_hits.size();)
+                {
+                    auto end = begin + 1u;
+                    while (end < pair_hits.size() && pair_hits[end] == pair_hits[begin])
                         ++end;
-                    }
-                    if (excluded)
-                    {
-                        topology = 0u;
-                        nontrivial = 0u;
-                    }
-                    if (topology != intersection.topology || nontrivial != intersection.nontrivial)
-                    {
-                        haplobubble::spqr_topology::RawTopologyCliqueException value{};
-                        value.first_index = exceptions[begin].first;
-                        value.second_index = exceptions[begin].second;
-                        value.topology_mask_override = topology;
-                        value.nontrivial_topology_mask = nontrivial;
-                        intersection.exceptions.push_back(value);
-                    }
+                    const auto id = pair_hits[begin];
+                    const auto count = end - begin;
                     begin = end;
-                }
-                const std::uint64_t possible =
-                    checked_mul(intersection.endpoints.size(), intersection.endpoints.size() - 1u,
-                                "intersection pair count overflow") /
-                    2u;
-                std::uint64_t excluded = 0u;
-                for (const auto &exception : intersection.exceptions)
-                {
-                    if (haplobubble::spqr_topology::effective_topology_mask(
-                            exception, intersection.topology) == 0u)
+                    if (count != 2u)
+                        continue;
+                    const auto &pair = universe_pairs[id];
+                    const RawMaskMatch match = raw_clique_match(overlay, pair.lo, pair.hi);
+                    if (match.endpoints && std::binary_search(small_s3_overlay_poles.begin(),
+                                                              small_s3_overlay_poles.end(), pair))
                     {
-                        ++excluded;
+                        RawClique small_s3_intersection;
+                        small_s3_intersection.endpoints.push_back(pair.lo);
+                        small_s3_intersection.endpoints.push_back(pair.hi);
+                        small_s3_intersection.topology = predicate_two_sep | overlay.topology;
+                        small_s3_intersection.nontrivial = predicate_two_sep | overlay.nontrivial;
+                        const auto topology =
+                            static_cast<std::uint8_t>(predicate_two_sep | match.topology);
+                        const auto nontrivial =
+                            static_cast<std::uint8_t>(predicate_two_sep | match.nontrivial);
+                        if (topology != small_s3_intersection.topology ||
+                            nontrivial != small_s3_intersection.nontrivial)
+                        {
+                            haplobubble::spqr_topology::RawTopologyCliqueException exception{};
+                            exception.first_index = 0u;
+                            exception.second_index = 1u;
+                            exception.topology_mask_override = topology;
+                            exception.nontrivial_topology_mask = nontrivial;
+                            small_s3_intersection.exceptions.push_back(exception);
+                        }
+                        // Even an exception with a zero mask keeps the separation pair part, so keep this as a clique
+                        project_clique(small_s3_intersection);
                     }
+                    if (!match.endpoints || match.topology == 0u)
+                        continue;
+                    project_pair(pair.lo, pair.hi,
+                                 static_cast<std::uint8_t>(predicate_two_sep | match.topology),
+                                 static_cast<std::uint8_t>(predicate_two_sep | match.nontrivial));
                 }
-                if (excluded != possible)
-                    project_clique(intersection);
+                for (std::size_t hit_begin = 0u; hit_begin < clique_hits.size();)
+                {
+                    auto hit_end = hit_begin + 1u;
+                    while (hit_end < clique_hits.size() &&
+                           clique_hits[hit_end] == clique_hits[hit_begin])
+                        ++hit_end;
+                    const auto id = clique_hits[hit_begin];
+                    const auto count = hit_end - hit_begin;
+                    hit_begin = hit_end;
+                    if (count < 2u)
+                        continue;
+                    const RawClique &universe = universe_cliques[id];
+                    intersection.endpoints.clear();
+                    intersection.exceptions.clear();
+                    std::set_intersection(universe.endpoints.begin(), universe.endpoints.end(),
+                                          overlay.endpoints.begin(), overlay.endpoints.end(),
+                                          std::back_inserter(intersection.endpoints));
+                    if (intersection.endpoints.size() < 2u)
+                        continue;
+                    intersection.topology =
+                        static_cast<std::uint8_t>(predicate_two_sep | overlay.topology);
+                    intersection.nontrivial =
+                        static_cast<std::uint8_t>(predicate_two_sep | overlay.nontrivial);
+                    exceptions.clear();
+                    const auto add_exception =
+                        [&](const RawClique &source, const auto &exception, bool universe_exclusion)
+                    {
+                        const std::uint64_t first_raw = source.endpoints[exception.first_index];
+                        const std::uint64_t second_raw = source.endpoints[exception.second_index];
+                        const auto first_it =
+                            std::lower_bound(intersection.endpoints.begin(),
+                                             intersection.endpoints.end(), first_raw);
+                        const auto second_it =
+                            std::lower_bound(intersection.endpoints.begin(),
+                                             intersection.endpoints.end(), second_raw);
+                        if (first_it == intersection.endpoints.end() || *first_it != first_raw ||
+                            second_it == intersection.endpoints.end() || *second_it != second_raw)
+                            return;
+                        std::uint32_t first = first_it - intersection.endpoints.begin();
+                        std::uint32_t second = second_it - intersection.endpoints.begin();
+                        if (second < first)
+                            std::swap(first, second);
+                        if (universe_exclusion)
+                        {
+                            exceptions.push_back({first, second, 0u, 0u, true});
+                        }
+                        else
+                        {
+                            const std::uint8_t effective =
+                                haplobubble::spqr_topology::effective_topology_mask(
+                                    exception, overlay.topology);
+                            exceptions.push_back(
+                                {first, second,
+                                 static_cast<std::uint8_t>(predicate_two_sep | effective),
+                                 static_cast<std::uint8_t>(predicate_two_sep |
+                                                           exception.nontrivial_topology_mask),
+                                 false});
+                        }
+                    };
+                    for (const auto &exception : universe.exceptions)
+                        add_exception(universe, exception, true);
+                    for (const auto &exception : overlay.exceptions)
+                        add_exception(overlay, exception, false);
+                    std::sort(exceptions.begin(), exceptions.end(),
+                              [](const auto &left, const auto &right)
+                              {
+                                  return std::tie(left.first, left.second, left.excluded) <
+                                         std::tie(right.first, right.second, right.excluded);
+                              });
+                    for (std::size_t begin = 0u; begin != exceptions.size();)
+                    {
+                        std::size_t end = begin + 1u;
+                        std::uint8_t topology = exceptions[begin].topology;
+                        std::uint8_t nontrivial = exceptions[begin].nontrivial;
+                        bool excluded = exceptions[begin].excluded;
+                        while (end != exceptions.size() &&
+                               exceptions[end].first == exceptions[begin].first &&
+                               exceptions[end].second == exceptions[begin].second)
+                        {
+                            topology =
+                                static_cast<std::uint8_t>(topology | exceptions[end].topology);
+                            nontrivial =
+                                static_cast<std::uint8_t>(nontrivial | exceptions[end].nontrivial);
+                            excluded = excluded || exceptions[end].excluded;
+                            ++end;
+                        }
+                        if (excluded)
+                        {
+                            topology = 0u;
+                            nontrivial = 0u;
+                        }
+                        if (topology != intersection.topology ||
+                            nontrivial != intersection.nontrivial)
+                        {
+                            haplobubble::spqr_topology::RawTopologyCliqueException value{};
+                            value.first_index = exceptions[begin].first;
+                            value.second_index = exceptions[begin].second;
+                            value.topology_mask_override = topology;
+                            value.nontrivial_topology_mask = nontrivial;
+                            intersection.exceptions.push_back(value);
+                        }
+                        begin = end;
+                    }
+                    const std::uint64_t possible = checked_mul(intersection.endpoints.size(),
+                                                               intersection.endpoints.size() - 1u,
+                                                               "intersection pair count overflow") /
+                                                   2u;
+                    std::uint64_t excluded = 0u;
+                    for (const auto &exception : intersection.exceptions)
+                    {
+                        if (haplobubble::spqr_topology::effective_topology_mask(
+                                exception, intersection.topology) == 0u)
+                        {
+                            ++excluded;
+                        }
+                    }
+                    if (excluded != possible)
+                        project_clique(intersection);
+                }
+            }
+            // Only plain pair masks can be ORed here, and cliques wait for the final step
+            if (projection_lanes > 1u &&
+                std::getenv("BF_DISABLE_LOCAL_FACTOR_REDUCTION") == nullptr)
+            {
+                std::sort(pairs.begin(), pairs.end(), [](const auto &a, const auto &b)
+                          { return std::tie(a.first, a.second) < std::tie(b.first, b.second); });
+                std::size_t out = 0u;
+                for (const auto &pair : pairs)
+                {
+                    if (out && pairs[out - 1u].first == pair.first &&
+                        pairs[out - 1u].second == pair.second)
+                    {
+                        pairs[out - 1u].topology |= pair.topology;
+                        pairs[out - 1u].nontrivial |= pair.nontrivial;
+                    }
+                    else
+                        pairs[out++] = pair;
+                }
+                pairs.resize(out);
+            }
+        };
+        if (projection_lanes == 1u)
+        {
+            ProjectedFactors output;
+            output.pairs.swap(pairs);
+            output.cliques.swap(cliques);
+            output.endpoints.swap(ranked_clique_endpoints);
+            output.exceptions.swap(ranked_clique_exceptions);
+            project_range(0u, output);
+            output.pairs.swap(pairs);
+            output.cliques.swap(cliques);
+            output.endpoints.swap(ranked_clique_endpoints);
+            output.exceptions.swap(ranked_clique_exceptions);
+        }
+        else
+        {
+            std::vector<ProjectedFactors> outputs(projection_lanes);
+            std::vector<std::exception_ptr> errors(projection_lanes);
+            std::vector<std::thread> pool;
+            const auto visit = [&](std::uint32_t lane)
+            {
+                try
+                {
+                    project_range(lane, outputs[lane]);
+                }
+                catch (...)
+                {
+                    errors[lane] = std::current_exception();
+                }
+            };
+            try
+            {
+                for (std::uint32_t lane = 1u; lane < projection_lanes; ++lane)
+                    pool.emplace_back(visit, lane);
+                visit(0u);
+            }
+            catch (...)
+            {
+                for (auto &thread : pool)
+                    thread.join();
+                throw;
+            }
+            for (auto &thread : pool)
+                thread.join();
+            for (const auto &error : errors)
+                if (error)
+                    std::rethrow_exception(error);
+            std::size_t pair_count = pairs.size(), clique_count = cliques.size();
+            std::size_t endpoint_count = 0u, exception_count = 0u;
+            for (const auto &output : outputs)
+            {
+                reserve_add(pair_count, output.pairs.size());
+                reserve_add(clique_count, output.cliques.size());
+                reserve_add(endpoint_count, output.endpoints.size());
+                reserve_add(exception_count, output.exceptions.size());
+            }
+            pairs.reserve(pair_count);
+            cliques.reserve(clique_count);
+            ranked_clique_endpoints.reserve(endpoint_count);
+            ranked_clique_exceptions.reserve(std::max<std::size_t>(1u, exception_count));
+            for (auto &output : outputs)
+            {
+                const auto endpoint_offset = ranked_clique_endpoints.size();
+                const auto exception_offset = ranked_clique_exceptions.size();
+                for (auto &clique : output.cliques)
+                {
+                    clique.endpoints_begin = checked_add(clique.endpoints_begin, endpoint_offset,
+                                                         "projected endpoint offset overflow");
+                    clique.exceptions_begin = checked_add(clique.exceptions_begin, exception_offset,
+                                                          "projected exception offset overflow");
+                }
+                append(pairs, output.pairs);
+                append(cliques, output.cliques);
+                append(ranked_clique_endpoints, output.endpoints);
+                append(ranked_clique_exceptions, output.exceptions);
             }
         }
         std::vector<RawClique>().swap(overlay_cliques);
-        std::vector<Endpoint>().swap(projected);
-        std::vector<std::uint32_t>().swap(canonical_index);
-        std::vector<std::uint64_t>().swap(multiplicity);
-        std::vector<PendingException>().swap(pending);
+        std::vector<haplobubble::spqr_topology::RawTopologyPair>().swap(overlay_pairs);
+        std::vector<haplobubble::CanonicalTwoSepKey>().swap(small_s3_overlay_poles);
         log_finalize("overlay_cliques_projected");
 
         // Debug only. Explains the few ultrabubble groups with no directed match
@@ -3550,56 +4738,123 @@ namespace spqr_partition_index::top_view::writer
         }
         std::vector<ShardFactBuffer::RankedRelation>().swap(relations);
 
-        if (directed_join != nullptr)
+        if (!directed_joins.empty())
         {
-            relation_groups.reserve(directed_join->groups.size());
-            for (const RawJoinedRelationGroup &raw_group : directed_join->groups)
+            std::uint64_t raw_groups = 0u, raw_ub_events = 0u, raw_directed_events = 0u;
+            for (const auto &join : directed_joins)
             {
-                if (!raw_pair_in_universe(raw_group.key.first, raw_group.key.second))
+                raw_groups += join->groups.size();
+                raw_ub_events += join->ub_events;
+                raw_directed_events += join->directed_events;
+            }
+            // Name tables are shared and read only. Groups and counts stay per thread until merged
+            std::vector<std::vector<PendingOrientedRelationGroup>> projected(directed_joins.size());
+            std::vector<std::size_t> counts(directed_joins.size(), 0u);
+            std::vector<std::exception_ptr> errors(directed_joins.size());
+            const auto project = [&](std::size_t lane)
+            {
+                try
                 {
-                    continue;
+                    auto &local_groups = projected[lane];
+                    auto &local_count = counts[lane];
+                    const auto &directed_join = directed_joins[lane];
+                    local_groups.reserve(directed_join->groups.size());
+                    for (const RawJoinedRelationGroup &raw_group : directed_join->groups)
+                    {
+                        if (!raw_pair_in_universe(raw_group.key.first, raw_group.key.second))
+                        {
+                            continue;
+                        }
+                        const std::uint32_t first = names.rank(raw_group.key.first);
+                        const std::uint32_t second = names.rank(raw_group.key.second);
+                        if (first == second)
+                            continue;
+                        const SignedKey projected{first, second, raw_group.key.first_reverse,
+                                                  raw_group.key.second_reverse};
+                        const SignedKey canonical_projected = canonical_rc(projected);
+                        PendingOrientedRelationGroup group;
+                        const std::uint8_t ub = raw_group.packed_masks[pending_ultrabubble];
+                        const std::uint8_t canonical_directed =
+                            raw_group.packed_masks[pending_canonical_directed];
+                        const std::uint8_t reverse_directed =
+                            raw_group.packed_masks[pending_reverse_directed];
+                        if (ub != 0u)
+                        {
+                            add_pending_relation(group, canonical_rc(projected),
+                                                 OrientedRelationKind::signed_ultrabubble,
+                                                 pending_topology(ub), pending_nontrivial(ub),
+                                                 raw_group.ub_origin_mask);
+                            ++local_count;
+                        }
+                        if (canonical_directed != 0u)
+                        {
+                            add_pending_relation(
+                                group, four_port_directed ? canonical_projected : projected,
+                                OrientedRelationKind::directed_superbubble,
+                                pending_topology(canonical_directed),
+                                pending_nontrivial(canonical_directed),
+                                raw_group.directed_kind_mask);
+                            ++local_count;
+                        }
+                        if (reverse_directed != 0u)
+                        {
+                            add_pending_relation(group,
+                                                 four_port_directed ? canonical_projected
+                                                                    : reverse_complement(projected),
+                                                 OrientedRelationKind::directed_superbubble,
+                                                 pending_topology(reverse_directed),
+                                                 pending_nontrivial(reverse_directed),
+                                                 raw_group.directed_kind_mask);
+                            ++local_count;
+                        }
+                        validate_pending_group(group);
+                        local_groups.push_back(group);
+                    }
                 }
-                const std::uint32_t first = names.rank(raw_group.key.first);
-                const std::uint32_t second = names.rank(raw_group.key.second);
-                if (first == second)
-                    continue;
-                const SignedKey projected{first, second, raw_group.key.first_reverse,
-                                          raw_group.key.second_reverse};
-                const SignedKey canonical_projected = canonical_rc(projected);
-                PendingOrientedRelationGroup group;
-                const std::uint8_t ub = raw_group.packed_masks[pending_ultrabubble];
-                const std::uint8_t canonical_directed =
-                    raw_group.packed_masks[pending_canonical_directed];
-                const std::uint8_t reverse_directed =
-                    raw_group.packed_masks[pending_reverse_directed];
-                if (ub != 0u)
+                catch (...)
                 {
-                    add_pending_relation(
-                        group, canonical_rc(projected), OrientedRelationKind::signed_ultrabubble,
-                        pending_topology(ub), pending_nontrivial(ub), raw_group.ub_origin_mask);
-                    ++projected_relation_count;
+                    errors[lane] = std::current_exception();
                 }
-                if (canonical_directed != 0u)
-                {
-                    add_pending_relation(
-                        group, four_port_directed ? canonical_projected : projected,
-                        OrientedRelationKind::directed_superbubble,
-                        pending_topology(canonical_directed),
-                        pending_nontrivial(canonical_directed), raw_group.directed_kind_mask);
-                    ++projected_relation_count;
-                }
-                if (reverse_directed != 0u)
-                {
-                    add_pending_relation(
-                        group,
-                        four_port_directed ? canonical_projected : reverse_complement(projected),
-                        OrientedRelationKind::directed_superbubble,
-                        pending_topology(reverse_directed), pending_nontrivial(reverse_directed),
-                        raw_group.directed_kind_mask);
-                    ++projected_relation_count;
-                }
-                validate_pending_group(group);
-                relation_groups.push_back(group);
+            };
+            const auto active =
+                std::max<std::size_t>(1u, std::min<std::size_t>(workers, directed_joins.size()));
+            const auto project_lane = [&](std::size_t worker)
+            {
+                for (auto lane = worker; lane < directed_joins.size(); lane += active)
+                    project(lane);
+            };
+            std::vector<std::thread> pool;
+            try
+            {
+                for (std::size_t worker = 1u; worker < active; ++worker)
+                    pool.emplace_back(project_lane, worker);
+            }
+            catch (...)
+            {
+                for (auto &thread : pool)
+                    thread.join();
+                throw;
+            }
+            project_lane(0u);
+            for (auto &thread : pool)
+                thread.join();
+            for (const auto &error : errors)
+                if (error)
+                    std::rethrow_exception(error);
+            directed_joins.clear();
+            std::size_t total = relation_groups.size();
+            for (std::size_t lane = 0u; lane < projected.size(); ++lane)
+            {
+                reserve_add(total, projected[lane].size());
+                reserve_add(projected_relation_count, counts[lane]);
+            }
+            if (projected.size() == 1u && relation_groups.empty())
+                relation_groups.swap(projected.front());
+            else
+            {
+                relation_groups.reserve(total);
+                for (auto &local : projected)
+                    append(relation_groups, local);
             }
             std::sort(relation_groups.begin(), relation_groups.end(), pending_group_less);
             std::size_t out = 0u;
@@ -3616,10 +4871,6 @@ namespace spqr_partition_index::top_view::writer
                 }
             }
             relation_groups.resize(out);
-            const std::uint64_t raw_groups = directed_join->groups.size();
-            const std::uint64_t raw_ub_events = directed_join->ub_events;
-            const std::uint64_t raw_directed_events = directed_join->directed_events;
-            directed_join.reset();
             if (profile_finalize)
             {
                 std::cerr << "[topview-online-directed-join] shard=" << binding.shard_index
@@ -4113,14 +5364,44 @@ namespace spqr_partition_index::top_view::writer
         {
             fail("canonical namespace exceeds TOPVIEW atom id space");
         }
-        std::vector<std::uint8_t> used_rank_marks(native_size(names.canonical_name_count), 0u);
+        std::uint64_t rank_occurrences =
+            checked_add(2ull * pairs.size(), 3ull * query_small_s3.size(), "rank count overflow");
+        rank_occurrences =
+            checked_add(rank_occurrences, 2ull * relation_groups.size(), "rank count overflow");
+        for (const auto &clique : cliques)
+            rank_occurrences =
+                checked_add(rank_occurrences, clique.endpoints(ranked_clique_endpoints).size(),
+                            "rank count overflow");
+        const bool sparse_ranks = rank_occurrences <= names.canonical_name_count / 32u;
+        const bool compact_atoms = binding.query_rank_endpoints && !sparse_ranks &&
+                                   names.canonical_name_count == names.global_node_count;
+        std::vector<std::uint32_t> used_ranks;
+        std::vector<std::uint8_t> used_rank_marks;
+        std::vector<std::uint64_t> rank_bits;
+        std::size_t distinct_ranks = 0u;
+        if (sparse_ranks)
+            used_ranks.reserve(native_size(rank_occurrences));
+        else if (compact_atoms)
+            rank_bits.resize((names.canonical_name_count + 63u) / 64u);
+        else
+            used_rank_marks.resize(native_size(names.canonical_name_count), 0u);
         const auto mark_rank = [&](std::uint32_t rank)
         {
             if (rank >= names.canonical_name_count)
             {
                 fail("used atom rank is outside canonical namespace");
             }
-            used_rank_marks[rank] = 1u;
+            if (sparse_ranks)
+                used_ranks.push_back(rank);
+            else if (compact_atoms)
+            {
+                auto &word = rank_bits[rank / 64u];
+                const auto bit = std::uint64_t{1} << (rank % 64u);
+                distinct_ranks += (word & bit) == 0u;
+                word |= bit;
+            }
+            else
+                used_rank_marks[rank] = 1u;
         };
         for (const auto &pair : pairs)
         {
@@ -4140,19 +5421,41 @@ namespace spqr_partition_index::top_view::writer
             mark_rank(group.first_rank);
             mark_rank(group.second_rank);
         }
-        std::vector<std::uint32_t> used_ranks;
-        used_ranks.reserve(used_rank_marks.size());
-        for (std::uint64_t rank = 0u; rank != names.canonical_name_count; ++rank)
+        if (sparse_ranks)
         {
-            if (used_rank_marks[native_size(rank)] != 0u)
+            std::sort(used_ranks.begin(), used_ranks.end());
+            used_ranks.erase(std::unique(used_ranks.begin(), used_ranks.end()), used_ranks.end());
+        }
+        else if (compact_atoms)
+        {
+            used_ranks.reserve(distinct_ranks);
+            for (std::size_t w = 0; w < rank_bits.size(); ++w)
             {
-                used_ranks.push_back(static_cast<std::uint32_t>(rank));
+                auto bits = rank_bits[w];
+                while (bits)
+                {
+                    used_ranks.push_back(
+                        static_cast<std::uint32_t>(w * 64u + __builtin_ctzll(bits)));
+                    bits &= bits - 1u;
+                }
+            }
+        }
+        else
+        {
+            used_ranks.reserve(used_rank_marks.size());
+            for (std::uint64_t rank = 0u; rank != names.canonical_name_count; ++rank)
+            {
+                if (used_rank_marks[native_size(rank)] != 0u)
+                {
+                    used_ranks.push_back(static_cast<std::uint32_t>(rank));
+                }
             }
         }
         std::vector<std::uint8_t>().swap(used_rank_marks);
         log_finalize("used_ranks_ready", used_ranks.size());
 
         TopViewData result;
+        result.query_rank_endpoints = binding.query_rank_endpoints;
         result.query_small_s3 = std::move(query_small_s3);
         result.shard_index = binding.shard_index;
         result.shard_offset = 0u;
@@ -4165,48 +5468,64 @@ namespace spqr_partition_index::top_view::writer
         result.global_relation_begin = 0u;
         result.node_namespace_fingerprint = names.node_namespace_fingerprint;
 
-        const AtomLookup local_by_rank(used_ranks, names.canonical_name_count);
-        result.atoms.reserve(used_ranks.size());
+        std::unique_ptr<AtomLookup> local_by_rank;
+        if (!result.query_rank_endpoints)
+            local_by_rank = std::make_unique<AtomLookup>(used_ranks, names.canonical_name_count);
+        const auto endpoint_id = [&](std::uint32_t rank)
+        {
+            if (rank >= names.canonical_name_count)
+                fail("endpoint rank outside namespace");
+            return result.query_rank_endpoints ? rank : local_by_rank->at(rank);
+        };
+        if (compact_atoms)
+        {
+            result.query_atom_authority = names.storage_;
+            result.query_rank_membership = std::move(rank_bits);
+            result.query_atom_ranks = std::move(used_ranks);
+        }
+        else
+            result.atoms.reserve(used_ranks.size());
         // Start with no alias lists. Switch to real lists at the first name shared by several nodes
         result.capabilities |= implicit_singleton_aliases_capability;
-        for (std::uint32_t rank : used_ranks)
-        {
-            if (rank >= names.canonical_name_count || result.atoms.size() >= invalid_id)
+        if (!compact_atoms)
+            for (std::uint32_t rank : used_ranks)
             {
-                fail("atom rank is outside namespace");
-            }
-            const std::uint32_t local = static_cast<std::uint32_t>(result.atoms.size());
-            if (local_by_rank.at(rank) != local)
-                fail("atom lookup is not lexical");
-            const auto aliases = names.aliases(rank);
-            if (result.implicit_singleton_aliases() && aliases.size != 1u)
-            {
-                result.capabilities &= ~implicit_singleton_aliases_capability;
-                result.alias_offsets.reserve(used_ranks.size() + 1u);
-                result.alias_raws.reserve(result.atoms.size());
-                result.alias_offsets.push_back(0u);
-                for (const auto &previous : result.atoms)
+                if (rank >= names.canonical_name_count || result.atoms.size() >= invalid_id)
                 {
-                    result.alias_raws.push_back(previous.representative_global_raw);
+                    fail("atom rank is outside namespace");
+                }
+                const std::uint32_t local = static_cast<std::uint32_t>(result.atoms.size());
+                if (local_by_rank && local_by_rank->at(rank) != local)
+                    fail("atom lookup is not lexical");
+                const auto aliases = names.aliases(rank);
+                if (result.implicit_singleton_aliases() && aliases.size != 1u)
+                {
+                    result.capabilities &= ~implicit_singleton_aliases_capability;
+                    result.alias_offsets.reserve(used_ranks.size() + 1u);
+                    result.alias_raws.reserve(result.atoms.size());
+                    result.alias_offsets.push_back(0u);
+                    for (const auto &previous : result.atoms)
+                    {
+                        result.alias_raws.push_back(previous.representative_global_raw);
+                        result.alias_offsets.push_back(result.alias_raws.size());
+                    }
+                }
+                result.atoms.push_back({rank, 0u, aliases.at(0u)});
+                if (names.rank(aliases.at(0u)) != rank)
+                    fail("canonical representative binding mismatch");
+                if (!result.implicit_singleton_aliases())
+                {
+                    for (std::uint64_t i = 0u; i != aliases.size; ++i)
+                    {
+                        const auto raw = aliases.at(i);
+                        if (names.rank(raw) != rank || (i && aliases.at(i - 1u) >= raw))
+                            fail("canonical alias binding mismatch");
+                        result.alias_raws.push_back(raw);
+                    }
                     result.alias_offsets.push_back(result.alias_raws.size());
                 }
             }
-            result.atoms.push_back({rank, 0u, aliases.at(0u)});
-            if (names.rank(aliases.at(0u)) != rank)
-                fail("canonical representative binding mismatch");
-            if (!result.implicit_singleton_aliases())
-            {
-                for (std::uint64_t i = 0u; i != aliases.size; ++i)
-                {
-                    const auto raw = aliases.at(i);
-                    if (names.rank(raw) != rank || (i && aliases.at(i - 1u) >= raw))
-                        fail("canonical alias binding mismatch");
-                    result.alias_raws.push_back(raw);
-                }
-                result.alias_offsets.push_back(result.alias_raws.size());
-            }
-        }
-        log_finalize("atoms_ready", result.atoms.size(), result.logical_alias_count());
+        log_finalize("atoms_ready", result.atom_count(), result.logical_alias_count());
         std::vector<std::uint32_t>().swap(used_ranks);
 
         // Merge repeated pairs and OR their masks while ids are still small local ranks
@@ -4236,8 +5555,8 @@ namespace spqr_partition_index::top_view::writer
         }
         for (const auto &source : pairs)
         {
-            const std::uint32_t first = local_by_rank.at(source.first);
-            const std::uint32_t second = local_by_rank.at(source.second);
+            const std::uint32_t first = endpoint_id(source.first);
+            const std::uint32_t second = endpoint_id(source.second);
             if (first == second)
                 continue;
             result.pair_factors.push_back(
@@ -4276,10 +5595,12 @@ namespace spqr_partition_index::top_view::writer
 
         const std::size_t clique_endpoint_total = ranked_clique_endpoints.size();
         const std::size_t clique_exception_total = ranked_clique_exceptions.size();
-        for (std::uint32_t &rank : ranked_clique_endpoints)
-        {
-            rank = local_by_rank.at(rank);
-        }
+        if (!result.query_rank_endpoints)
+            for (std::uint32_t &rank : ranked_clique_endpoints)
+                rank = endpoint_id(rank);
+        if (result.query_rank_endpoints && cliques.size() < invalid_id)
+            for (std::uint32_t i = 0; i != cliques.size(); ++i)
+                cliques[i].storage_ordinal = i;
         std::sort(cliques.begin(), cliques.end(),
                   [&](const ShardFactBuffer::RankedClique &left,
                       const ShardFactBuffer::RankedClique &right) noexcept
@@ -4291,8 +5612,42 @@ namespace spqr_partition_index::top_view::writer
                           right_endpoints.end());
                   });
         result.cliques.reserve(cliques.size());
-        result.clique_endpoints.reserve(clique_endpoint_total);
-        result.clique_exceptions.reserve(clique_exception_total);
+        bool borrow_clique_arenas = result.query_rank_endpoints && local_factor_reduction &&
+                                    !cliques.empty() && cliques.size() < invalid_id;
+        if (borrow_clique_arenas)
+        {
+            for (std::size_t i = 1; i != cliques.size(); ++i)
+                if (cliques[i - 1u].endpoints(ranked_clique_endpoints) ==
+                    cliques[i].endpoints(ranked_clique_endpoints))
+                {
+                    borrow_clique_arenas = false;
+                    break;
+                }
+        }
+        if (borrow_clique_arenas)
+        {
+            result.query_clique_storage_order.resize(cliques.size());
+            for (std::uint32_t i = 0; i != cliques.size(); ++i)
+            {
+                const auto &source = cliques[i];
+                result.query_clique_storage_order.at(source.storage_ordinal) = i;
+                CliqueFactorRecord header;
+                header.endpoints_begin = source.endpoints_begin;
+                header.exceptions_begin = source.exceptions_begin;
+                header.endpoints_count = source.endpoints_count;
+                header.exceptions_count = source.exceptions_count;
+                header.topology_mask = source.topology;
+                header.nontrivial_mask = source.nontrivial;
+                result.cliques.push_back(header);
+            }
+            result.clique_endpoints = std::move(ranked_clique_endpoints);
+            result.clique_exceptions = std::move(ranked_clique_exceptions);
+        }
+        else
+        {
+            result.clique_endpoints.reserve(clique_endpoint_total);
+            result.clique_exceptions.reserve(clique_exception_total);
+        }
 
         const auto effective_ranked_clique_topology =
             [&](const ShardFactBuffer::RankedClique &clique, std::uint32_t first,
@@ -4395,7 +5750,7 @@ namespace spqr_partition_index::top_view::writer
                                             merged_exceptions.begin(), merged_exceptions.end());
             result.cliques.push_back(header);
         };
-        for (std::size_t begin = 0; begin != cliques.size();)
+        for (std::size_t begin = 0; !borrow_clique_arenas && begin != cliques.size();)
         {
             std::size_t end = begin + 1u;
             while (end != cliques.size() && cliques[begin].endpoints(ranked_clique_endpoints) ==
@@ -4480,9 +5835,10 @@ namespace spqr_partition_index::top_view::writer
             // Callers may also pass relation records that are already grouped
             for (const OrientedRelationRecord &relation : data.oriented_relations)
             {
-                if (relation.first_atom >= data.atoms.size() ||
-                    relation.second_atom >= data.atoms.size() || relation.first_reverse > 1u ||
-                    relation.second_reverse > 1u || relation.reserved != 0u ||
+                if (relation.first_atom >= data.endpoint_domain_size() ||
+                    relation.second_atom >= data.endpoint_domain_size() ||
+                    relation.first_reverse > 1u || relation.second_reverse > 1u ||
+                    relation.reserved != 0u ||
                     !valid_topology_masks(relation.topology_mask, relation.nontrivial_mask))
                 {
                     fail("temporary relation is invalid");
@@ -4497,8 +5853,12 @@ namespace spqr_partition_index::top_view::writer
                 }
                 PendingOrientedRelationGroup group;
                 add_pending_relation(group,
-                                     {data.atoms[relation.first_atom].canonical_name_rank,
-                                      data.atoms[relation.second_atom].canonical_name_rank,
+                                     {data.query_rank_endpoints
+                                          ? relation.first_atom
+                                          : data.atoms[relation.first_atom].canonical_name_rank,
+                                      data.query_rank_endpoints
+                                          ? relation.second_atom
+                                          : data.atoms[relation.second_atom].canonical_name_rank,
                                       relation.first_reverse, relation.second_reverse},
                                      relation.kind, relation.topology_mask,
                                      relation.nontrivial_mask);
@@ -4565,6 +5925,8 @@ namespace spqr_partition_index::top_view::writer
         for (std::size_t shard = 0; shard != reduced_shards.size(); ++shard)
         {
             const auto &data = reduced_shards[shard];
+            if (data.query_rank_endpoints)
+                continue;
             if (data.pending_oriented_groups.size() < data.atoms.size() / 4u ||
                 data.atoms.empty() || data.canonical_name_count > data.atoms.size() * 2u)
                 continue;
@@ -4582,6 +5944,12 @@ namespace spqr_partition_index::top_view::writer
         const auto local_atom = [&](std::uint64_t owner, std::uint32_t rank)
         {
             const auto &data = reduced_shards[native_size(owner)];
+            if (data.query_rank_endpoints)
+            {
+                if (rank >= data.canonical_name_count)
+                    fail("relation rank outside namespace");
+                return rank; // membership is checked later
+            }
             const auto &index = atom_indices[native_size(owner)];
             if (!index.empty())
             {
@@ -4739,9 +6107,14 @@ namespace spqr_partition_index::top_view::writer
             if (semantic_ordered)
             {
                 // Already in output order, so skip the sort and the copy
-                data.oriented_rc_order.resize(relation_count);
-                std::iota(data.oriented_rc_order.begin(), data.oriented_rc_order.end(),
-                          std::uint64_t{0});
+                if (data.query_rank_endpoints)
+                    data.query_rc_identity = true;
+                else
+                {
+                    data.oriented_rc_order.resize(relation_count);
+                    std::iota(data.oriented_rc_order.begin(), data.oriented_rc_order.end(),
+                              std::uint64_t{0});
+                }
                 if (logical_unbound)
                     validate_logical_top_view_data(data);
                 else
@@ -4766,16 +6139,21 @@ namespace spqr_partition_index::top_view::writer
                           return left < right;
                       });
             std::vector<OrientedRelationRecord> sorted_relations;
-            sorted_relations.reserve(relation_count);
+            if (!data.query_rank_endpoints)
+                sorted_relations.reserve(relation_count);
             data.oriented_rc_order.assign(relation_count, 0u);
             for (std::size_t new_index = 0u; new_index != relation_count; ++new_index)
             {
                 const std::uint64_t old_index = semantic_order[new_index];
-                sorted_relations.push_back(data.oriented_relations[native_size(old_index)]);
+                if (!data.query_rank_endpoints)
+                    sorted_relations.push_back(data.oriented_relations[native_size(old_index)]);
                 data.oriented_rc_order[native_size(old_index)] =
                     static_cast<std::uint64_t>(new_index);
             }
-            data.oriented_relations.swap(sorted_relations);
+            if (data.query_rank_endpoints)
+                data.query_relation_order = std::move(semantic_order);
+            else
+                data.oriented_relations.swap(sorted_relations);
             if (logical_unbound)
                 validate_logical_top_view_data(data);
             else

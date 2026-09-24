@@ -70,6 +70,7 @@
 #include "util/certificates.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/spqr_bubbles.hpp"
 #include "util/spqr_partition_strict_reload.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/ready_state.hpp"
@@ -326,7 +327,7 @@ static void usage(const char *prog, int exitCode)
           "Include/load GBZ haplotype path metadata and steps in .spqri when available" },
 
         { "--sp-compress", "<mode>",
-          "Snarls SPQR compression mode: off, on, macro-direct (snarls default: macro-direct)" },
+          "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -8194,6 +8195,105 @@ namespace solver
 
     namespace snarls
     {
+        // Widens one 32 bit child id and moves its tag bit, one value at a time so the table is never copied
+        inline SpCompressChildRef widenMacroChild(std::uint32_t child) noexcept {
+            return (child & 0x7fffffffu) |
+                ((child & 0x80000000u) ? SP_COMPRESS_TAG_BIT : 0u);
+        }
+        struct MacroNodeColumn {
+            const SpCompressNode* wide = nullptr;
+            const SpCompressPackedNode* packed = nullptr;
+            MacroNodeColumn& operator=(const SpCompressNode* p) { wide=p; packed=nullptr; return *this; }
+            bool operator==(std::nullptr_t) const noexcept { return !wide && !packed; }
+            bool operator!=(std::nullptr_t) const noexcept { return wide || packed; }
+            SpCompressNode operator[](std::size_t i) const noexcept {
+                if (!packed) return wide[i];
+                const auto& n=packed[i];
+                return {n.kind, {0,0,0}, n.left, n.right, n.children_offset, n.children_count};
+            }
+        };
+        struct MacroChildColumn {
+            const SpCompressChildRef* wide = nullptr;
+            const std::uint32_t* packed = nullptr;
+            MacroChildColumn& operator=(const SpCompressChildRef* p) { wide=p; packed=nullptr; return *this; }
+            bool operator==(std::nullptr_t) const noexcept { return !wide && !packed; }
+            bool operator!=(std::nullptr_t) const noexcept { return wide || packed; }
+            SpCompressChildRef operator[](std::size_t i) const noexcept {
+                return packed ? widenMacroChild(packed[i]) : wide[i];
+            }
+        };
+        struct MacroCoreColumn {
+            const SpCompressCoreEdge* wide = nullptr;
+            const SpCompressPackedCoreEdge* packed = nullptr;
+            MacroCoreColumn& operator=(const SpCompressCoreEdge* p) { wide=p; packed=nullptr; return *this; }
+            bool operator==(std::nullptr_t) const noexcept { return !wide && !packed; }
+            bool operator!=(std::nullptr_t) const noexcept { return wide || packed; }
+            SpCompressCoreEdge operator[](std::size_t i) const noexcept {
+                if (!packed) return wide[i];
+                const auto& e=packed[i]; return {e.u, e.v, widenMacroChild(e.child)};
+            }
+        };
+        struct SnarlMacroTreeView {
+            MacroNodeColumn macros_ptr;
+            SpCompressSize macros_len = 0;
+            MacroChildColumn children_ptr;
+            SpCompressSize children_len = 0;
+            MacroCoreColumn core_edges_ptr;
+            SpCompressSize core_edges_len = 0;
+            const std::uint32_t* core_nodes_ptr = nullptr;
+            SpCompressSize core_nodes_len = 0;
+            const std::uint32_t* input_endpoints_ptr = nullptr;
+            SpCompressSize input_endpoints_len = 0;
+            SpCompressStats stats{};
+            SnarlMacroTreeView() = default;
+            SnarlMacroTreeView(const SpCompressTreeView& v)
+                : macros_ptr{v.macros_ptr,nullptr}, macros_len(v.macros_len),
+                  children_ptr{v.children_ptr,nullptr}, children_len(v.children_len),
+                  core_edges_ptr{v.core_edges_ptr,nullptr}, core_edges_len(v.core_edges_len),
+                  core_nodes_ptr(v.core_nodes_ptr), core_nodes_len(v.core_nodes_len),
+                  input_endpoints_ptr(v.input_endpoints_ptr), input_endpoints_len(v.input_endpoints_len), stats(v.stats) {}
+            explicit SnarlMacroTreeView(const SpCompressNativeMacroView& v) : SnarlMacroTreeView(v.tree) {
+                if (v.packed) {
+                    macros_ptr.packed=v.packed_macros;
+                    children_ptr.packed=v.packed_children;
+                    core_edges_ptr.packed=v.packed_core_edges;
+                }
+            }
+            operator SpCompressTreeView() const {
+                if (macros_ptr.packed || children_ptr.packed || core_edges_ptr.packed)
+                    throw std::logic_error("query macro columns cannot be implicitly widened");
+                return {macros_ptr.wide, macros_len, children_ptr.wide, children_len,
+                    core_edges_ptr.wide, core_edges_len, core_nodes_ptr, core_nodes_len,
+                    input_endpoints_ptr, input_endpoints_len, stats};
+            }
+        };
+        struct NativeFactorOutput;
+        thread_local NativeFactorOutput* native_factor_output = nullptr;
+        // Set per thread. When null, the snarl command writes to its normal output
+        struct NativeFactorOutput {
+            const spqr_partition_index::topology_view::MappedTopologyView& topology;
+            const spqr_partition_index::topology_view::TopologyBlockRecord& block;
+            haplobubble::spqr_topology::RawTopologySink& sink;
+            haplobubble::spqr_topology::SnarlWorkspace workspace;
+            NativeFactorOutput* previous;
+            const std::vector<std::uint32_t>* macro_owners;
+            // Points into the compressed tree data, no copy.
+            // Empty for standalone snarls, with compression off, and in parallel mode
+            spqr_partition_index::spqr_view::BorrowedSpqrSpan<std::uint8_t> edge_shared_s;
+            std::array<std::uint32_t,3> owner_binding{{SPQR_INVALID,0u,0u}};
+            std::uint64_t next_factor = 0u;
+            NativeFactorOutput(const spqr_partition_index::topology_view::MappedTopologyView& t,
+                const spqr_partition_index::topology_view::TopologyBlockRecord& b,
+                haplobubble::spqr_topology::RawTopologySink& s, bool dense_cache = true,
+                const std::vector<std::uint32_t>* owners = nullptr)
+                : topology(t), block(b), sink(s), previous(native_factor_output), macro_owners(owners) {
+                workspace.bind_native_factors(t, b, dense_cache);
+                native_factor_output = this;
+            }
+            ~NativeFactorOutput() { native_factor_output = previous; }
+            NativeFactorOutput(const NativeFactorOutput&) = delete;
+            NativeFactorOutput& operator=(const NativeFactorOutput&) = delete;
+        };
         inline void addSnarlTagged(const char *tag, std::vector<std::string> s);
 
         #if defined(BF_HAVE_OPENMP) && BF_HAVE_OPENMP
@@ -8661,6 +8761,20 @@ namespace solver
                                                 spqr_compat::node b,
                                                 EdgePartType bSign)
             {
+                if (native_factor_output) {
+                    if (!a || !b || aSign == EdgePartType::NONE || bSign == EdgePartType::NONE) return;
+                    auto& out = *native_factor_output;
+                    out.workspace.emit_native_pair(a.idx, aSign == EdgePartType::MINUS,
+                        b.idx, bSign == EdgePartType::MINUS, tag[0] == 'P',
+                        out.next_factor++, out.sink);
+                    return;
+                }
+                if (ctx().statsProvenanceExport && !provenance_already_observed)
+                    notifyStatsNativePair(tag, {a, aSign}, {b, bSign}, evidence);
+                if (strictTwoSepOnlyOutputActive() &&
+                    !strictOffSnarlTopologyPassActive()) {
+                    return;
+                }
                 auto &C = ctx();
                 if (C.fastSnarlPairsEnabled &&
                     a && b && aSign != EdgePartType::NONE && bSign != EdgePartType::NONE &&
@@ -8739,6 +8853,11 @@ namespace solver
             inline bool hasMixedSelfLoopBetween(const SnarlEndpoint& a,
                                                 const SnarlEndpoint& b)
             {
+                if (native_factor_output) {
+                    return a.node && a.node == b.node && a.sign != b.sign &&
+                        a.sign != EdgePartType::NONE && b.sign != EdgePartType::NONE &&
+                        native_factor_output->workspace.native_mixed_self_loop(a.node.idx);
+                }
                 auto &C = ctx();
                 if (!a.node || a.node != b.node || a.sign == b.sign ||
                     a.sign == EdgePartType::NONE || b.sign == EdgePartType::NONE) {
@@ -8766,6 +8885,10 @@ namespace solver
                                                  uint64_t rightKey,
                                                  const size_t maxTouchedNodes)
             {
+                if (native_factor_output)
+                    return native_factor_output->workspace.native_verify_small_component(
+                        leftKey >> 1u, leftKey & 1u, rightKey >> 1u, rightKey & 1u);
+                constexpr size_t maxTouchedNodes = 1024;
                 auto &C = ctx();
                 const uint32_t leftIdx = static_cast<uint32_t>(leftKey >> 1);
                 const uint8_t leftSign = static_cast<uint8_t>(leftKey & 1u);
@@ -9436,6 +9559,53 @@ namespace solver
                 int localMinusT{0};
                 int localMinusS{0};
             };
+
+            struct NativeMacroOwnerScope {
+                NativeFactorOutput* out = native_factor_output;
+                std::array<std::uint32_t,3> previous{};
+                NativeMacroOwnerScope(std::uint32_t macro, const SnarlMacroTreeView& view, const BlockData& blk) {
+                    if (!out) return;
+                    previous = out->owner_binding;
+                    auto owner = out->macro_owners && macro < out->macro_owners->size()
+                        ? (*out->macro_owners)[macro] : SPQR_INVALID;
+                    auto a = 0u, b = 0u;
+                    if (owner != SPQR_INVALID) {
+                        const auto m = view.macros_ptr[macro];
+                        a = blockNodeToOrig(blk, spqr_compat::node{m.left}).idx;
+                        b = blockNodeToOrig(blk, spqr_compat::node{m.right}).idx;
+                    }
+                    out->owner_binding = {{owner,a,b}};
+                    out->workspace.bind_native_p_owner(owner,a,b);
+                }
+                ~NativeMacroOwnerScope() {
+                    if (!out) return;
+                    out->owner_binding = previous;
+                    out->workspace.bind_native_p_owner(previous[0],previous[1],previous[2]);
+                }
+                NativeMacroOwnerScope(const NativeMacroOwnerScope&) = delete;
+            };
+
+            inline void merge_block_edge_into_state(
+                EdgeDPState& state,
+                spqr_compat::node pole0Blk,
+                spqr_compat::node pole1Blk,
+                spqr_compat::edge eBlk,
+                const BlockData& blk)
+            {
+                const spqr_compat::node u = blockEdgeSource(blk, eBlk);
+                const spqr_compat::node v = blockEdgeTarget(blk, eBlk);
+                const auto types = blockEdgePartTypes(blk, eBlk);
+                const EdgePartType vt = (u == v) ? types.first : types.second;
+
+                if (u == pole0Blk)
+                    addIncidentTypeCount(state.localPlusS, state.localMinusS, types.first);
+                if (v == pole0Blk)
+                    addIncidentTypeCount(state.localPlusS, state.localMinusS, vt);
+                if (u == pole1Blk)
+                    addIncidentTypeCount(state.localPlusT, state.localMinusT, types.first);
+                if (v == pole1Blk)
+                    addIncidentTypeCount(state.localPlusT, state.localMinusT, vt);
+            }
 
             struct EdgeDP
             {
@@ -12418,6 +12588,8 @@ namespace solver
 
                 std::vector<uint32_t> local_counts(workers, 0);
                 std::vector<std::vector<SnarlEndpointPair>> local_snarls;
+                std::vector<std::vector<std::uint32_t>> local_macro_ids;
+                if (native_factor_output) local_macro_ids.resize(workers);
                 if (!count_only) {
                     local_snarls.resize(workers);
                 }
@@ -12429,7 +12601,10 @@ namespace solver
                         static_cast<uint32_t>((static_cast<uint64_t>(M) * tid) / workers);
                     const uint32_t end =
                         static_cast<uint32_t>((static_cast<uint64_t>(M) * (tid + 1)) / workers);
-                    threads.emplace_back([&, tid, begin, end]() {
+                    threads.emplace_back([&, tid, begin, end, native = native_factor_output]() {
+                        std::unique_ptr<NativeFactorOutput> native_scope;
+                        if (native) native_scope = std::make_unique<NativeFactorOutput>(
+                            native->topology, native->block, native->sink, false, native->macro_owners);
                         std::vector<SnarlEndpointPair>* out =
                             count_only ? nullptr : &local_snarls[tid];
                         local_counts[tid] = emit_macro_series_s_snarls_range(
@@ -12448,6 +12623,9 @@ namespace solver
                     emitted += local_counts[tid];
                     if (!count_only) {
                         for (const auto& p : local_snarls[tid]) {
+                            const auto mid = native_factor_output ? local_macro_ids[tid].at(ordinal) : SPQR_INVALID;
+                            NativeMacroOwnerScope native_owner(mid, m_view, blk);
+                            ++ordinal;
                             addSnarlTaggedPairNodes(
                                 "S:macro",
                                 p.first.node,
@@ -13567,6 +13745,24 @@ namespace solver
             void solveSPQR(BlockData &blk, const CcData &cc, IntraPlan &plan)
             {
                 PROFILE_FUNCTION();
+                namespace prov = bubblefinder::stats::provenance;
+                const bool collect_provenance = !native_factor_output && ctx().statsProvenanceExport;
+                std::vector<std::string> provenance_all_atoms;
+                if (collect_provenance) {
+                    forEachBlockEdge(blk, [&](spqr_compat::edge edge) {
+                        provenance_all_atoms.push_back(prov::stable_graph_edge_atom(
+                            blockEdgeToOrig(blk, edge).idx));
+                    });
+                    std::sort(provenance_all_atoms.begin(), provenance_all_atoms.end());
+                    provenance_all_atoms.erase(std::unique(provenance_all_atoms.begin(),
+                        provenance_all_atoms.end()), provenance_all_atoms.end());
+                }
+                const auto edge_provenance = [&](spqr_compat::edge edge, bool flipped) {
+                    std::vector<std::string> atoms{prov::stable_graph_edge_atom(
+                        blockEdgeToOrig(blk, edge).idx)};
+                    if (flipped) atoms = prov::atom_difference(provenance_all_atoms, atoms);
+                    return prov::complete_region_evidence("E", std::move(atoms));
+                };
 
                 if (ctx().spCompressMode == Context::SpCompressMode::MacroDirect &&
                     blk.spCompressHandle)
@@ -13574,14 +13770,14 @@ namespace solver
                     if (!blk.Gblk || blockNodeCount(blk) < 3)
                         return;
 
-                    const SpCompressTreeView &m_view = blk.macroTreeView;
+                    const SnarlMacroTreeView &m_view = blk.macroTreeView;
                     // Skip the top down state of the compressed tree. It is slow to build and not needed below
                     const bool with_macro_down = false;
                     const bool collectFastTwoSepFromMacroDp =
-                        ctx().fastTwoSepPairsEnabled &&
+                        !native_factor_output && ctx().fastTwoSepPairsEnabled &&
                         !blk.fastTwoSepRawFactorsAuthoritative;
                     const bool strict_two_sep_only_route =
-                        ctx().fastTwoSepPairsEnabled &&
+                        !native_factor_output && ctx().fastTwoSepPairsEnabled &&
                         ctx().strictBubbleMode != Context::StrictBubbleMode::None &&
                         !bfcore::haplobubble::pair_export_requested();
                     if (strict_two_sep_only_route &&
@@ -13607,6 +13803,11 @@ namespace solver
 		                    std::vector<SnarlEndpointPair> psnarls;
 		                    size_t macro_psnarls_end = 0;
 		                    auto *psnarls_out = count_only ? nullptr : &psnarls;
+                            const bool direct_emit_p_pairs = !count_only &&
+                                (native_factor_output || ctx().fastSnarlPairsEnabled);
+                            if (direct_emit_p_pairs) {
+                                psnarls_out = nullptr;
+                            }
 
                     if (build_T_core_context(blk, tctx))
                     {
@@ -14079,7 +14280,10 @@ namespace solver
                                     (e_candidates_md.size() * tid) / workers_md;
                                 const size_t end =
                                     (e_candidates_md.size() * (tid + 1)) / workers_md;
-                                workers.emplace_back([&, tid, begin, end]() {
+                                workers.emplace_back([&, tid, begin, end, native = native_factor_output]() {
+                                    std::unique_ptr<NativeFactorOutput> native_scope;
+                                    if (native) native_scope = std::make_unique<NativeFactorOutput>(
+                                        native->topology, native->block, native->sink, false, native->macro_owners);
                                     std::vector<SnarlEndpointPair>* local_out =
                                         count_only ? nullptr : &local_e_snarls[tid];
                                     for (size_t i = begin; i < end; ++i) {
@@ -17341,10 +17545,11 @@ namespace solver
                             metrics.spqr_edges = stats.core_edges_count;
                             metrics.largest_block_nodes = blockNodeCount(blk);
                             metrics.largest_block_edges = blockEdgeCount(blk);
+                            const SpCompressTreeView stats_view = blk.macroTreeView;
                             bfcore::native_metrics::record_compressed_block_metrics(
                                 metrics, stats.core_nodes, stats.core_edges_count,
                                 stats.macro_count, stats.series_reductions,
-                                stats.parallel_reductions, &blk.macroTreeView);
+                                stats.parallel_reductions, &stats_view);
                         }
                         if (!builtSpqr && !directMacroTreeReady &&
                             C.spCompressMode == Context::SpCompressMode::Off)
@@ -26272,9 +26477,92 @@ static void runWideGraphInMemory(
     }
 }
 
+static bool runNativeMacroSnarlFactors(
+    const spqr_partition_index::spqr_view::BorrowedSpqrTree& tree,
+    const spqr_partition_index::topology_view::MappedTopologyView& topology,
+    const spqr_partition_index::topology_view::TopologyBlockRecord& block,
+    std::uint32_t threads, haplobubble::spqr_topology::RawTopologySink& sink)
+{
+    using namespace solver::snarls;
+    namespace topov = spqr_partition_index::topology_view;
+    const auto* owner = tree.compact_owner();
+    if (!owner || !owner->native_macro_view()) return false;
+    const SnarlMacroTreeView macro(*owner->native_macro_view());
+    const auto checked = [](std::uint64_t value) {
+        if (value > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error("macro snarl local domain exceeds u32");
+        return static_cast<std::uint32_t>(value);
+    };
+    const auto required = topov::has_snarl_ready_node_metadata_flag |
+        topov::has_block_node_degree_codes_flag;
+    if ((topology.header().flags & required) != required)
+        throw std::runtime_error("macro snarl requires exact snarl-ready topology");
+    BlockData blk;
+    CcData cc;
+    blk.flatNodes = blk.flatEdges = true;
+    blk.directMacroTreeView = true;
+    blk.macroTreeView = macro;
+    blk.coreSpqrTree = owner->native_core_tree();
+    blk.coreNodeInv = macro.core_nodes_ptr;
+    blk.coreNodeInvLen = checked(macro.core_nodes_len);
+    blk.flatEdgeCount = checked(block.input_edge_end - block.input_edge_begin);
+    blk.bNode = spqr_compat::node{block.block};
+    blk.loadedIndexBlockHint = block.block;
+    auto& borrowed = blk.borrowedMappedFlat;
+    borrowed.nodeToOrig = topology.block_nodes().data + block.node_begin;
+    borrowed.nodeCount = checked(block.node_end - block.node_begin);
+    borrowed.componentNodeBegin = 0u;
+    borrowed.componentNodeEnd = checked(topology.nodes().size);
+    borrowed.edgeToOrig = topology.block_input_edge_ids().data + block.input_edge_begin;
+    borrowed.endpoints = topology.block_input_endpoints().data + block.input_edge_begin;
+    borrowed.orientations = topology.block_input_orientations().data + block.input_edge_begin;
+    borrowed.degreeCodes = topology.block_node_degree_codes().data + block.node_begin;
+    borrowed.edgeCount = blk.flatEdgeCount;
+    if (macro.stats.input_nodes != borrowed.nodeCount || macro.stats.input_edges != blk.flatEdgeCount)
+        throw std::runtime_error("macro snarl block/reduction mismatch");
+    cc.borrowedIdentityNodeToOrig = true;
+    cc.borrowedNodeToOrigBegin = 0u;
+    cc.borrowedNodeToOrigEnd = borrowed.componentNodeEnd;
+    cc.borrowedNodeMetadata.nodes = topology.nodes().data;
+    cc.borrowedNodeMetadata.nodeCount = topology.nodes().size;
+    cc.borrowedNodeMetadata.graphNodeBegin = 0u;
+    cc.borrowedNodeMetadata.graphNodeEnd = borrowed.componentNodeEnd;
+    const auto macro_owners = sink.accepts_known_p()
+        ? owner->native_macro_p_owners() : std::vector<std::uint32_t>{};
+    NativeFactorOutput output(topology, block, sink, true, &macro_owners);
+    if (threads == 1u) {
+        const auto shared_s = tree.real_edge_s_memberships();
+        if (!shared_s.empty() && shared_s.size() != blk.flatEdgeCount)
+            throw std::runtime_error("native E shared-S column length");
+        // Use the saved S node of each edge only without self loops, because a self loop can share an S node
+        bool loop_free = true;
+        if ((topology.header().flags & topov::has_self_loop_incidences_flag) != 0u) {
+            for (std::uint32_t e = 0; e < blk.flatEdgeCount; ++e) {
+                if (borrowed.endpoints[e].source == borrowed.endpoints[e].target) {
+                    loop_free = false;
+                    break;
+                }
+            }
+        }
+        if (loop_free) output.edge_shared_s = shared_s;
+    }
+    IntraPlan plan;
+    plan.numThreads = checked(std::max<std::uint32_t>(1u, threads));
+    SPQRsolve::solveSPQR(blk, cc, plan);
+    return true;
+}
+
 static bool runWideGfaInput(int argc, char **argv)
 {
     auto& C = ctx();
+    const bool structural_query =
+        C.bubbleType == Context::BubbleType::SNARL ||
+        (C.bubbleType == Context::BubbleType::SUPERBUBBLE && !C.directedSuperbubbles) ||
+        (C.bubbleType == Context::BubbleType::ULTRABUBBLE && C.spqrWeakUltrabubbles);
+    // Set the SP reduction once for the whole command.
+    // Turning it off only changes how trees are built
+    spqr_index::ScopedSpReductionPolicy reduction_policy(
+        !structural_query || C.spCompressMode != Context::SpCompressMode::Off);
     if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
         C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
         !C.compactOutputChains && C.spqrIndexPath.empty() &&
@@ -26300,9 +26588,9 @@ static bool runWideGfaInput(int argc, char **argv)
         C.bubbleType == Context::BubbleType::SUPERBUBBLE &&
         !C.directedSuperbubbles && !C.weakSuperbubbles &&
         !C.compactOutputChains && C.spqrIndexPath.empty() &&
-        C.inputFormat == Context::InputFormat::Gfa &&
-        !spqr_index::detail::ends_with_case_insensitive(C.graphPath, ".gbz");
-    if (shared_superbubbles && C.compression == Context::Compression::None &&
+        C.inputFormat == Context::InputFormat::Gfa;
+    if (shared_superbubbles &&
+        (C.compression == Context::Compression::None || C.compression == Context::Compression::Gzip) &&
         !bfcore::native_metrics::active()) {
         ::spqr_set_thread_count(C.threads);
         const auto count = haplobubble::compute_gfa_superbubbles_to_tsv(
@@ -26342,13 +26630,14 @@ static bool runWideGfaInput(int argc, char **argv)
     const bool disable_query_reduction =
         C.strictBubbleMode != Context::StrictBubbleMode::None &&
         C.spCompressMode == Context::SpCompressMode::Off;
-    spqr_index::ScopedSpReductionPolicy reduction_policy(!disable_query_reduction);
     if (disable_query_reduction) {
         std::cerr << "[spqri] SP reduction disabled for raw and directed query trees\n";
     }
     // saved indexes never store bubble results
     const bool build_top_view = !persistent_index &&
         C.strictBubbleMode != Context::StrictBubbleMode::None;
+    spqr_index::ScopedMacroSnarlRunner macro_snarl_runner(
+        build_top_view && !disable_query_reduction ? &runNativeMacroSnarlFactors : nullptr);
     const bool build_dir_spqr =
         persistent_index ? C.buildDirectedSpqrView : build_top_view;
     const auto build_partitioned = [&](const std::string& output_path) {

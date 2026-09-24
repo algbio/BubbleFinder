@@ -445,6 +445,11 @@ namespace spqr_rust
     struct TwinPoleValidationScratch;
 }
 
+namespace spqr_partition_index::spqr_view
+{
+    class BorrowedSpqrSkeleton;
+}
+
 namespace haplobubble
 {
 
@@ -545,6 +550,19 @@ namespace haplobubble
         virtual ~CanonicalTwoSepSink() = default;
         virtual void push(const CanonicalTwoSepOccurrence &occurrence) = 0;
         virtual void push_clique(const CanonicalTwoSepCliqueView &clique);
+        // Optional fast path for a triangle S leaf, used only by the compression stats.
+        // Returns false, with nothing changed, if not supported
+        virtual bool supports_native_s3() const noexcept { return false; }
+        virtual bool try_push_native_s3(std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t)
+        {
+            return false;
+        }
+        // Same, with a recipe prepared at the first read. Returns false, with nothing emitted, if not supported
+        virtual bool supports_compiled_s3() const noexcept { return false; }
+        virtual bool try_push_compiled_s3(std::uint64_t, std::uint32_t, std::uint32_t)
+        {
+            return false;
+        }
     };
 
     struct TwoSepInternalFactorCertificate
@@ -588,6 +606,11 @@ namespace haplobubble
         emit_internal_two_sep_factor(const GenericSpqrTreeView &, std::uint32_t,
                                      const TwoSepNodeProjection &, std::uint64_t,
                                      CanonicalTwoSepSink &, TwoSepInternalFactorScratch &);
+        friend TwoSepInternalFactorCertificate
+        emit_internal_two_sep_factor(std::uint8_t,
+                                     const spqr_partition_index::spqr_view::BorrowedSpqrSkeleton &,
+                                     std::uint32_t, const TwoSepNodeProjection &, std::uint64_t,
+                                     CanonicalTwoSepSink &, TwoSepInternalFactorScratch &);
     };
 
     // S gives one clique factor, P gives one pole pair, R gives nothing. Never expands a clique
@@ -595,6 +618,13 @@ namespace haplobubble
     emit_internal_two_sep_factor(const GenericSpqrTreeView &tree, std::uint32_t tree_node,
                                  const TwoSepNodeProjection &projection, std::uint64_t block,
                                  CanonicalTwoSepSink &sink, TwoSepInternalFactorScratch &scratch);
+
+    // Same, but for one skeleton at a time, without arrays sized for the whole block
+    TwoSepInternalFactorCertificate emit_internal_two_sep_factor(
+        std::uint8_t node_type,
+        const spqr_partition_index::spqr_view::BorrowedSpqrSkeleton &skeleton,
+        std::uint32_t tree_node, const TwoSepNodeProjection &projection, std::uint64_t block,
+        CanonicalTwoSepSink &sink, TwoSepInternalFactorScratch &scratch);
 
     struct TwoSepBlockCertificate
     {
@@ -831,6 +861,13 @@ namespace haplobubble::spqr_topology
 
     struct AllTopologyResult;
 
+    // returns false before writing anything if the block is not supported
+    using MacroSnarlRunner =
+        bool (*)(const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+                 const spqr_partition_index::topology_view::MappedTopologyView &,
+                 const spqr_partition_index::topology_view::TopologyBlockRecord &, std::uint32_t,
+                 RawTopologySink &);
+
     // holds only scratch and no copied data, so use one per worker and never share it
     inline constexpr std::uint32_t owned_raw_topology_runner_version = 1u;
 
@@ -854,6 +891,17 @@ namespace haplobubble::spqr_topology
         std::uint64_t accepted_ultrabubble_events = 0u;
     };
 
+    // One output per thread when one block is split across threads (experimental)
+    struct IntraRawOutputs
+    {
+        std::vector<RawTopologySink *> snarls;
+        std::vector<RawTopologySink *> ultrabubbles;
+        std::vector<SignedRawUltrabubbleSink *> signed_ultrabubbles;
+        // Optional extra output for separation pairs, counted in the thread budget.
+        // With one thread the main output is used
+        CanonicalTwoSepSink *two_sep_factors = nullptr;
+    };
+
     class OwnedRawTopologyWorkspace
     {
       public:
@@ -866,6 +914,10 @@ namespace haplobubble::spqr_topology
         OwnedRawTopologyWorkspace &operator=(OwnedRawTopologyWorkspace &&) noexcept;
 
         std::uint64_t scratch_bytes() const noexcept;
+
+        void share_shard_cache_from(
+            OwnedRawTopologyWorkspace &owner,
+            const spqr_partition_index::topology_view::MappedTopologyView &topology);
 
       private:
         struct Impl;
@@ -881,6 +933,13 @@ namespace haplobubble::spqr_topology
             const spqr_partition_index::topology_view::TopologyBlockRecord &, std::uint64_t,
             std::uint64_t, OwnedRawTopologyWorkspace &, CanonicalTwoSepSink &, RawTopologySink &,
             SignedRawUltrabubbleSink *);
+        friend OwnedRawBlockCertificate run_owned_parallel_raw_block(
+            const spqr_partition_index::spqr_view::BorrowedSpqrTree *,
+            const spqr_partition_index::topology_view::MappedTopologyView &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &, std::uint64_t,
+            std::uint64_t, OwnedRawTopologyWorkspace &, CanonicalTwoSepSink &, RawTopologySink &,
+            RawTopologySink &, SignedRawUltrabubbleSink *, const IntraRawOutputs *, bool,
+            MacroSnarlRunner);
     };
 
     // Writes the cut snarls once per component, since they don't depend
@@ -900,6 +959,19 @@ namespace haplobubble::spqr_topology
         std::uint64_t raw_node_count, std::uint64_t global_block,
         OwnedRawTopologyWorkspace &workspace, CanonicalTwoSepSink &two_sep_output,
         RawTopologySink &topology_output, SignedRawUltrabubbleSink *ultrabubble_output = nullptr);
+
+    // Experimental. Runs the 2 separation, snarl and ultrabubble passes in parallel on one read only tree.
+    // Compact trees are refused. With concurrent_policies=false all run on this thread
+    OwnedRawBlockCertificate run_owned_parallel_raw_block(
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree *tree,
+        const spqr_partition_index::topology_view::MappedTopologyView &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        std::uint64_t raw_node_count, std::uint64_t global_block,
+        OwnedRawTopologyWorkspace &workspace, CanonicalTwoSepSink &two_sep_output,
+        RawTopologySink &snarl_output, RawTopologySink &ultrabubble_topology_output,
+        SignedRawUltrabubbleSink *ultrabubble_output = nullptr,
+        const IntraRawOutputs *intra = nullptr, bool concurrent_policies = true,
+        MacroSnarlRunner macro_snarl_runner = nullptr);
 
     // one scratch and factor buffer per worker, reuse only after the last call returns
     class AllTopologyWorkspace

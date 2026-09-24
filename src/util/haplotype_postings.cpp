@@ -142,6 +142,7 @@ namespace spqr_partition_index
                     : data_(std::exchange(other.data_, nullptr)),
                       bytes_(std::exchange(other.bytes_, 0)),
                       anonymous_memory_(std::exchange(other.anonymous_memory_, false)),
+                      cold_cursor_(std::exchange(other.cold_cursor_, 0)),
                       temporary_owner_(std::move(other.temporary_owner_))
                 {
                 }
@@ -156,6 +157,7 @@ namespace spqr_partition_index
                     temporary_owner_ = std::move(other.temporary_owner_);
                     bytes_ = std::exchange(other.bytes_, 0);
                     anonymous_memory_ = std::exchange(other.anonymous_memory_, false);
+                    cold_cursor_ = std::exchange(other.cold_cursor_, 0);
                     return *this;
                 }
 
@@ -204,17 +206,25 @@ namespace spqr_partition_index
                 {
                     if (data_ == nullptr || anonymous_memory_)
                         return;
+                    // Giving pages back is only a hint to the OS, so do it one 64 MiB window at a time, not for the whole mapping
+                    constexpr std::size_t window = 64u * 1024u * 1024u;
+                    const auto length = std::min(window, bytes_ - cold_cursor_);
+                    auto *begin = static_cast<std::uint8_t *>(data_) + cold_cursor_;
 #if defined(MADV_COLD)
-                    (void)::madvise(data_, bytes_, MADV_COLD);
+                    (void)::madvise(begin, length, MADV_COLD);
 #else
-                    (void)::madvise(data_, bytes_, MADV_RANDOM);
+                    (void)::madvise(begin, length, MADV_RANDOM);
 #endif
+                    cold_cursor_ += length;
+                    if (cold_cursor_ == bytes_)
+                        cold_cursor_ = 0;
                 }
 
               private:
                 void *data_ = nullptr;
                 std::size_t bytes_ = 0;
                 bool anonymous_memory_ = false;
+                mutable std::size_t cold_cursor_ = 0;
                 bfcore::temporary_space::Owner temporary_owner_;
             };
 

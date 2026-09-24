@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -293,6 +294,8 @@ namespace haplobubble::spqr_topology
         class TwoSepRerootPolicy
         {
           public:
+            bool emits_arcs_in_postorder() const noexcept { return emit_arcs_in_postorder_; }
+
             void prepare(const spqrv::BorrowedSpqrTree &tree,
                          const topov::MappedTopologyView &topology,
                          const topov::TopologyBlockRecord &block, const SpqrTraversalPlan &plan,
@@ -322,6 +325,10 @@ namespace haplobubble::spqr_topology
                 const char *slot_oracle = std::getenv("BF_DISABLE_DIRECT_TWOSEP_ARCS");
                 direct_parent_edges_ =
                     fast_parent_edges_ && !(slot_oracle && slot_oracle[0] == '1');
+                emit_arcs_in_postorder_ = direct_parent_edges_ && tree.compact_backed();
+                native_s3_sink_ = emit_arcs_in_postorder_ && !separate_internal_factors &&
+                                  sink.supports_native_s3();
+                compiled_s3_sink_ = native_s3_sink_ && sink.supports_compiled_s3();
                 slots_.assign(direct_parent_edges_ ? 0u : tree.tree_node_count(), {});
                 direct_seen_.assign(direct_parent_edges_ ? tree.tree_node_count() : 0u, 0u);
                 if (fast_parent_edges_)
@@ -348,6 +355,119 @@ namespace haplobubble::spqr_topology
                 if (validated_)
                     fail("2sep postorder after validation");
 
+                if (emit_arcs_in_postorder_)
+                {
+                    const auto native_type = tree.node_type(tree_node);
+                    if (native_type == 1u)
+                    {
+                        // A P node has exactly these two poles, already checked. No edge list needed
+                        const auto poles = tree.parallel_poles(tree_node);
+                        const auto key = project_key(poles[0], poles[1]);
+                        if (tree_node != plan.root())
+                        {
+                            const auto parent = plan.parent(tree_node);
+                            const auto child_edge = tree.transient_parent_edge(tree_node);
+                            const auto parent_edge = tree.transient_parent_twin_edge(tree_node);
+                            if (tree.raw_parent(tree_node) != parent ||
+                                child_edge == spqrv::invalid_id || parent_edge == spqrv::invalid_id)
+                                fail("compact P reciprocal parent binding");
+                            auto &seen = direct_seen_.at(tree_node);
+                            if (seen)
+                                fail("duplicate compact P tree slot");
+                            seen = 1u;
+                            sink_->push({key, block_, tree_node, parent, child_edge, parent_edge});
+                            checked_add(virtual_incidences_, 2u, "2sep virtual incidence overflow");
+                            checked_add(reciprocal_pairs_, 1u, "2sep reciprocal pair overflow");
+                            checked_add(emitted_, 1u, "2sep emitted counter overflow");
+                        }
+                        if (!separate_internal_factors_)
+                        {
+                            sink_->push({key, block_, tree_node, tree_node, 0u, 0u});
+                            checked_add(internal_.p_nodes, 1u, "2sep P-node counter overflow");
+                            checked_add(internal_.p_pair_factors, 1u,
+                                        "2sep P-pair counter overflow");
+                        }
+                        return;
+                    }
+
+                    if (compiled_s3_sink_ && native_type == 0u && tree_node != plan.root())
+                    {
+                        const auto parent = plan.parent(tree_node);
+                        if (tree.raw_parent(tree_node) != parent)
+                            fail("compiled S3 parent changed");
+                        auto &seen = direct_seen_.at(tree_node);
+                        if (seen)
+                            fail("duplicate compiled S3 tree slot");
+                        if (sink_->try_push_compiled_s3(block_, tree_node, parent))
+                        {
+                            // Already checked the first time it was read. Still count every occurrence
+                            seen = 1u;
+                            checked_add(virtual_incidences_, 2u, "2sep virtual incidence overflow");
+                            checked_add(reciprocal_pairs_, 1u, "2sep reciprocal pair overflow");
+                            checked_add(emitted_, 1u, "2sep emitted counter overflow");
+                            TwoSepInternalFactorCertificate factor;
+                            factor.s_nodes = factor.s_clique_factors = 1u;
+                            factor.s_clique_endpoints = 3u;
+                            factor.s_clique_exception_count = factor.s_clique_full_exclusion_count =
+                                2u;
+                            add_internal_factor_certificate(internal_, factor);
+                            return;
+                        }
+                    }
+                    std::array<std::uint32_t, 7> leaf;
+                    if (tree.leaf_triangle(tree_node, leaf))
+                    {
+                        bool native_emitted = false;
+                        if (tree_node != plan.root())
+                        {
+                            const auto parent = plan.parent(tree_node);
+                            const auto child_edge = tree.transient_parent_edge(tree_node);
+                            const auto parent_edge = tree.transient_parent_twin_edge(tree_node);
+                            if (tree.raw_parent(tree_node) != parent || parent != leaf[5] ||
+                                child_edge != 2u || parent_edge != leaf[6] ||
+                                parent_edge == spqrv::invalid_id)
+                                fail("native S3 reciprocal parent binding");
+                            auto &seen = direct_seen_.at(tree_node);
+                            if (seen)
+                                fail("duplicate native S3 tree slot");
+                            seen = 1u;
+                            if (native_s3_sink_)
+                            {
+                                if (leaf[1] >= projection_.block_nodes)
+                                    fail("native S3 dictionary block mapping");
+                                const auto middle =
+                                    projection_.to_raw_global(projection_.state, leaf[1]);
+                                if (middle >= raw_nodes_ ||
+                                    projection_.invalid_raw(projection_.state, middle))
+                                    fail("native S3 dictionary raw mapping");
+                                native_emitted =
+                                    sink_->try_push_native_s3(middle, block_, tree_node, parent);
+                            }
+                            if (!native_emitted)
+                                sink_->push({project_key(leaf[0], leaf[2]), block_, tree_node,
+                                             parent, child_edge, parent_edge});
+                            checked_add(virtual_incidences_, 2u, "2sep virtual incidence overflow");
+                            checked_add(reciprocal_pairs_, 1u, "2sep reciprocal pair overflow");
+                            checked_add(emitted_, 1u, "2sep emitted counter overflow");
+                        }
+                        if (!separate_internal_factors_)
+                        {
+                            if (native_emitted)
+                            {
+                                TwoSepInternalFactorCertificate factor;
+                                factor.s_nodes = factor.s_clique_factors = 1u;
+                                factor.s_clique_endpoints = 3u;
+                                factor.s_clique_exception_count =
+                                    factor.s_clique_full_exclusion_count = 2u;
+                                add_internal_factor_certificate(internal_, factor);
+                            }
+                            else
+                                add_internal_factor_certificate(
+                                    internal_, emit_leaf_factor(leaf, tree_node, *sink_));
+                        }
+                        return;
+                    }
+                }
                 const spqrv::BorrowedSpqrSkeleton skeleton = tree.skeleton(tree_node);
                 if (fast_parent_edges_)
                 {
@@ -391,6 +511,19 @@ namespace haplobubble::spqr_topology
                         }
                         checked_add(virtual_incidences_, 2u, "2sep virtual incidence overflow");
                         checked_add(reciprocal_pairs_, 1u, "2sep reciprocal pair overflow");
+                        if (emit_arcs_in_postorder_)
+                        {
+                            // Everything is decoded above, so write the arc now and rerooting need not decode it again
+                            CanonicalTwoSepOccurrence occurrence;
+                            occurrence.key = key;
+                            occurrence.child_edge_index = child_edge;
+                            occurrence.parent_edge_index = parent_edge;
+                            occurrence.block = block_;
+                            occurrence.child_tree_node = tree_node;
+                            occurrence.parent_tree_node = parent;
+                            sink_->push(occurrence);
+                            checked_add(emitted_, 1u, "2sep emitted counter overflow");
+                        }
                     }
                 }
                 else
@@ -488,16 +621,31 @@ namespace haplobubble::spqr_topology
                                            CanonicalTwoSepSink &sink) const
             {
                 require_binding(tree, plan);
-                if (!separate_internal_factors_ || tree.compact_backed())
-                    fail("separate 2sep factors require immutable columns");
+                if (!separate_internal_factors_)
+                    fail("separate 2sep factors require their dedicated sink");
+                const auto reader = tree.private_reader();
                 // The tree data is read only. Scratch, counters and output belong to this thread
                 TwoSepInternalFactorScratch scratch;
                 TwoSepInternalFactorCertificate result;
                 for (auto node : plan.postorder())
                 {
+                    if (emit_arcs_in_postorder_ && reader.node_type(node) == 1u)
+                    {
+                        const auto poles = reader.parallel_poles(node);
+                        sink.push({project_key(poles[0], poles[1]), block_, node, node, 0u, 0u});
+                        checked_add(result.p_nodes, 1u, "2sep P-node counter overflow");
+                        checked_add(result.p_pair_factors, 1u, "2sep P-pair counter overflow");
+                        continue;
+                    }
+                    std::array<std::uint32_t, 7> leaf;
+                    if (emit_arcs_in_postorder_ && reader.leaf_triangle(node, leaf))
+                    {
+                        add_internal_factor_certificate(result, emit_leaf_factor(leaf, node, sink));
+                        continue;
+                    }
                     add_internal_factor_certificate(
                         result,
-                        emit_internal_two_sep_factor(tree.node_type(node), tree.skeleton(node),
+                        emit_internal_two_sep_factor(reader.node_type(node), reader.skeleton(node),
                                                      node, projection_, block_, sink, scratch));
                 }
                 return result;
@@ -583,6 +731,12 @@ namespace haplobubble::spqr_topology
                 {
                     fail("2sep reroot binding");
                 }
+                if (emit_arcs_in_postorder_)
+                {
+                    if (direct_seen_.at(child) != 1u)
+                        fail("2sep reroot slot");
+                    return;
+                }
                 CanonicalTwoSepOccurrence occurrence;
                 if (direct_parent_edges_)
                 {
@@ -658,6 +812,68 @@ namespace haplobubble::spqr_topology
 
           private:
             bool separate_internal_factors_ = false;
+            bool emit_arcs_in_postorder_ = false;
+            bool native_s3_sink_ = false;
+            bool compiled_s3_sink_ = false;
+            TwoSepInternalFactorCertificate
+            emit_leaf_factor(const std::array<std::uint32_t, 7> &leaf, std::uint32_t node,
+                             CanonicalTwoSepSink &sink) const
+            {
+                // Series leaf x z y plus virtual edge y to x. Emit the full clique, not one pair
+                std::array<std::pair<std::uint64_t, unsigned>, 3> projected;
+                for (unsigned i = 0; i < 3u; ++i)
+                {
+                    if (leaf[i] >= projection_.block_nodes)
+                        fail("native S3 block mapping");
+                    const auto raw = projection_.to_raw_global(projection_.state, leaf[i]);
+                    if (raw >= raw_nodes_ || projection_.invalid_raw(projection_.state, raw))
+                        fail("native S3 raw mapping");
+                    projected[i] = {raw, i};
+                }
+                const auto swap_ordered = [&](unsigned a, unsigned b)
+                {
+                    if (projected[b].first < projected[a].first)
+                        std::swap(projected[a], projected[b]);
+                };
+                swap_ordered(0, 1);
+                swap_ordered(1, 2);
+                swap_ordered(0, 1);
+                std::array<std::uint64_t, 3> endpoints;
+                unsigned interior = 3u;
+                for (unsigned i = 0; i < 3u; ++i)
+                {
+                    if (i && projected[i - 1u].first == projected[i].first)
+                        fail("native S3 raw endpoints not distinct");
+                    endpoints[i] = projected[i].first;
+                    if (projected[i].second == 1u)
+                        interior = i;
+                }
+                std::array<spqr_topology::RawTopologyCliqueException, 2> exceptions{};
+                unsigned count = 0u;
+                for (unsigned a = 0; a < 3u; ++a)
+                    for (unsigned b = a + 1u; b < 3u; ++b)
+                    {
+                        if (a != interior && b != interior)
+                            continue;
+                        auto &exception = exceptions[count++];
+                        exception.first_index = a;
+                        exception.second_index = b;
+                        exception.topology_mask_override = 0u;
+                    }
+                CanonicalTwoSepCliqueView clique;
+                clique.endpoints = endpoints.data();
+                clique.endpoint_count = 3u;
+                clique.full_exclusions = exceptions.data();
+                clique.full_exclusion_count = 2u;
+                clique.block = block_;
+                clique.tree_node = node;
+                sink.push_clique(clique);
+                TwoSepInternalFactorCertificate result;
+                result.s_nodes = result.s_clique_factors = 1u;
+                result.s_clique_endpoints = 3u;
+                result.s_clique_exception_count = result.s_clique_full_exclusion_count = 2u;
+                return result;
+            }
             std::pair<std::uint32_t, std::uint32_t>
             local_poles(const spqrv::BorrowedSpqrSkeleton &skeleton, std::uint32_t local_edge) const
             {
@@ -1226,6 +1442,15 @@ namespace haplobubble::spqr_topology
     OwnedRawTopologyWorkspace &
     OwnedRawTopologyWorkspace::operator=(OwnedRawTopologyWorkspace &&) noexcept = default;
 
+    void
+    OwnedRawTopologyWorkspace::share_shard_cache_from(OwnedRawTopologyWorkspace &owner,
+                                                      const topov::MappedTopologyView &topology)
+    {
+        if (!impl_ || !owner.impl_)
+            fail("moved-from workspace for shared shard metadata");
+        impl_->ultrabubble.share_shard_cache_from(owner.impl_->ultrabubble, topology);
+    }
+
     std::uint64_t OwnedRawTopologyWorkspace::scratch_bytes() const noexcept
     {
         if (impl_ == nullptr)
@@ -1397,7 +1622,7 @@ namespace haplobubble::spqr_topology
         std::uint64_t global_block, OwnedRawTopologyWorkspace &workspace,
         CanonicalTwoSepSink &two_sep_output, RawTopologySink &snarl_output,
         RawTopologySink &ultrabubble_topology_output, SignedRawUltrabubbleSink *ultrabubble_output,
-        const IntraRawOutputs *intra, bool concurrent_policies)
+        const IntraRawOutputs *intra, bool concurrent_policies, MacroSnarlRunner macro_snarl_runner)
     {
         if (workspace.impl_ == nullptr)
         {
@@ -1427,10 +1652,6 @@ namespace haplobubble::spqr_topology
             }
             return result;
         }
-        if (tree->compact_backed())
-        {
-            fail("parallel owned raw runner requires immutable expanded SPQR columns");
-        }
         if (!nontrivial || !tree->valid() || tree->block() != block.block ||
             tree->input_edge_count() != block.input_edge_end - block.input_edge_begin)
         {
@@ -1442,12 +1663,11 @@ namespace haplobubble::spqr_topology
         const auto total_begin = profile ? ProfileClock::now() : ProfileClock::time_point{};
         const SpqrTraversalPlan plan = build_spqr_traversal_plan(*tree);
 
-        std::unique_ptr<SpqrSubtreeSchedule> subtree_schedule;
+        std::optional<SpqrSubtreeSchedule> subtree_schedule;
         if (intra)
         {
             const auto schedule_begin = profile ? ProfileClock::now() : ProfileClock::time_point{};
-            subtree_schedule = std::make_unique<SpqrSubtreeSchedule>(
-                *tree, plan, static_cast<std::uint32_t>(intra->snarls.size()));
+            subtree_schedule.emplace(*tree, plan, static_cast<std::uint32_t>(intra->snarls.size()));
             if (intra->ultrabubbles.size() != intra->snarls.size() ||
                 intra->signed_ultrabubbles.size() != intra->snarls.size())
                 fail("intra raw lane counts");
@@ -1462,45 +1682,68 @@ namespace haplobubble::spqr_topology
         const auto launch = !concurrent_policies || (intra && intra->snarls.size() == 1u)
                                 ? std::launch::deferred
                                 : std::launch::async;
-        auto snarl_future =
-            std::async(launch,
-                       [&]()
-                       {
-                           if (intra)
-                           {
-                               const auto started =
-                                   profile ? ProfileClock::now() : ProfileClock::time_point{};
-                               const auto value = run_parallel_spqr_snarl_kernel(
-                                   *tree, topology, block, plan, *subtree_schedule,
-                                   workspace.impl_->snarl, intra->snarls);
-                               if (profile)
-                                   trace_owned_raw_block(global_block, "snarl_phased",
-                                                         elapsed_seconds(started));
-                               return value;
-                           }
-                           return run_spqr_snarl_kernel(*tree, topology, block, plan,
-                                                        workspace.impl_->snarl, snarl_output);
-                       });
-        auto ultrabubble_future = std::async(
-            launch,
-            [&]()
+        bool native_snarl_used = false; // read only after future.get() joins
+        const auto snarl_task = [&]()
+        {
+            if (macro_snarl_runner)
             {
-                if (intra)
+                CountingRawTopologySink counted(snarl_output);
+                const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
+                native_snarl_used = macro_snarl_runner(
+                    *tree, topology, block,
+                    intra ? static_cast<std::uint32_t>(intra->snarls.size()) : 1u, counted);
+                if (native_snarl_used)
                 {
-                    const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
-                    const auto value = run_parallel_spqr_ultrabubble_kernel(
-                        *tree, topology, block, plan, *subtree_schedule,
-                        workspace.impl_->ultrabubble, intra->ultrabubbles,
-                        intra->signed_ultrabubbles);
                     if (profile)
-                        trace_owned_raw_block(global_block, "ultrabubble_phased",
+                        trace_owned_raw_block(global_block, "snarl_macro_direct",
                                               elapsed_seconds(started));
-                    return value;
+                    SpqrTopologyCertificate emitted;
+                    emitted.pair_factors = counted.pair_factors();
+                    emitted.clique_factors = counted.clique_factors();
+                    emitted.clique_endpoints = counted.clique_endpoints();
+                    emitted.clique_exceptions = counted.clique_exceptions();
+                    return emitted;
                 }
-                return run_spqr_ultrabubble_kernel(*tree, topology, block, plan,
-                                                   workspace.impl_->ultrabubble,
-                                                   ultrabubble_topology_output, ultrabubble_output);
-            });
+            }
+            if (intra)
+            {
+                const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
+                const auto value =
+                    run_parallel_spqr_snarl_kernel(*tree, topology, block, plan, *subtree_schedule,
+                                                   workspace.impl_->snarl, intra->snarls);
+                if (profile)
+                    trace_owned_raw_block(global_block, "snarl_phased", elapsed_seconds(started));
+                return value;
+            }
+            return run_spqr_snarl_kernel(*tree, topology, block, plan, workspace.impl_->snarl,
+                                         snarl_output);
+        };
+        const auto ultrabubble_task = [&]()
+        {
+            if (intra)
+            {
+                const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
+                const auto value = run_parallel_spqr_ultrabubble_kernel(
+                    *tree, topology, block, plan, *subtree_schedule, workspace.impl_->ultrabubble,
+                    intra->ultrabubbles, intra->signed_ultrabubbles);
+                if (profile)
+                    trace_owned_raw_block(global_block, "ultrabubble_phased",
+                                          elapsed_seconds(started));
+                return value;
+            }
+            return run_spqr_ultrabubble_kernel(*tree, topology, block, plan,
+                                               workspace.impl_->ultrabubble,
+                                               ultrabubble_topology_output, ultrabubble_output);
+        };
+        // deferred mode calls the tasks directly, saving two allocations per tiny block
+        // the order stays 2 separation, then snarl, then ultrabubble
+        const bool direct_policies = launch == std::launch::deferred;
+        std::future<SpqrTopologyCertificate> snarl_future, ultrabubble_future;
+        if (!direct_policies)
+        {
+            snarl_future = std::async(launch, snarl_task);
+            ultrabubble_future = std::async(launch, ultrabubble_task);
+        }
 
         struct DiscardRawTopologySink final : RawTopologySink
         {
@@ -1577,8 +1820,38 @@ namespace haplobubble::spqr_topology
                                       profile_two_sep_phases ? ProfileClock::now()
                                                              : ProfileClock::time_point{},
                                       {}};
-        const SpqrTopologyCertificate two_sep_traversal =
-            run_spqr_reroot(*tree, plan, workspace.impl_->reroot, discard, two_sep_adapter);
+        const SpqrTopologyCertificate two_sep_traversal = [&]()
+        {
+            if (!two_sep.emits_arcs_in_postorder())
+                return run_spqr_reroot(*tree, plan, workspace.impl_->reroot, discard,
+                                       two_sep_adapter);
+            // Pairs were already written in postorder and begin_reroot checks them all,
+            // so skip the preorder pass
+            require_spqr_traversal_plan_binding(*tree, plan);
+            SpqrTopologyCertificate coverage;
+            coverage.tree_nodes = plan.tree_node_count();
+            coverage.tree_arcs = plan.tree_arc_count();
+            for (const auto node : plan.postorder())
+            {
+                two_sep.postorder(*tree, plan, node);
+                ++coverage.postorder_visits;
+            }
+            if (coverage.postorder_visits != coverage.tree_nodes)
+                fail("compact 2sep postorder coverage");
+            if (profile_two_sep_phases)
+                trace_owned_raw_block(global_block, "two_sep_postorder",
+                                      elapsed_seconds(two_sep_adapter.post_begin));
+            if (factor_future.valid())
+                two_sep.supply_internal_certificate(factor_future.get());
+            two_sep.begin_reroot(*tree, plan, plan.root());
+            // Set the counts directly instead of visiting, because begin_reroot already checked every node and arc
+            coverage.preorder_visits = coverage.tree_nodes;
+            coverage.reroot_edges = coverage.tree_arcs;
+            coverage.trees = 1u;
+            if (profile_two_sep_phases)
+                two_sep_adapter.reroot_begin = ProfileClock::now();
+            return coverage;
+        }();
         result.two_sep = two_sep.finish();
         if (profile_two_sep_phases)
         {
@@ -1589,8 +1862,10 @@ namespace haplobubble::spqr_topology
         if (intra && intra->snarls.size() == 1u)
             two_sep.release_completed_scratch();
 
-        const SpqrTopologyCertificate snarl_traversal = snarl_future.get();
-        const SpqrTopologyCertificate ultrabubble_traversal = ultrabubble_future.get();
+        const SpqrTopologyCertificate snarl_traversal =
+            direct_policies ? snarl_task() : snarl_future.get();
+        const SpqrTopologyCertificate ultrabubble_traversal =
+            direct_policies ? ultrabubble_task() : ultrabubble_future.get();
 
         const auto same_traversal =
             [](const SpqrTopologyCertificate &left, const SpqrTopologyCertificate &right)
@@ -1602,7 +1877,7 @@ namespace haplobubble::spqr_topology
                    left.preorder_visits == right.preorder_visits &&
                    left.reroot_edges == right.reroot_edges;
         };
-        if (!same_traversal(two_sep_traversal, snarl_traversal) ||
+        if ((!native_snarl_used && !same_traversal(two_sep_traversal, snarl_traversal)) ||
             !same_traversal(two_sep_traversal, ultrabubble_traversal))
         {
             fail("parallel owned raw traversal certificates disagree");
@@ -1615,6 +1890,16 @@ namespace haplobubble::spqr_topology
         }
 
         result.traversal = snarl_traversal;
+        if (native_snarl_used)
+        {
+            // Take node visit counts from the separation pair pass
+            // The compressed snarl pass did not visit nodes
+            result.traversal = two_sep_traversal;
+            result.traversal.pair_factors = snarl_traversal.pair_factors;
+            result.traversal.clique_factors = snarl_traversal.clique_factors;
+            result.traversal.clique_endpoints = snarl_traversal.clique_endpoints;
+            result.traversal.clique_exceptions = snarl_traversal.clique_exceptions;
+        }
         checked_add(result.traversal.pair_factors, ultrabubble_traversal.pair_factors,
                     "parallel traversal pair-factor counter overflow");
         checked_add(result.traversal.clique_factors, ultrabubble_traversal.clique_factors,

@@ -36,12 +36,12 @@
 #include "util/index_haplotypes.hpp"
 #include "util/spqr_rust_all.hpp"
 #include "util/safe_files.hpp"
+#include "util/spqr_partition_index.hpp"
 #include "stats/provenance/provenance.hpp"
 #include "io/graph_io.hpp"
 #include "util/context.hpp"
 #include "util/haplobubble.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
-#include "util/spqr_partition_index.hpp"
 #include "util/spqr_bubbles.hpp"
 
 // Runs the command line tools that build and check the SPQR index files, and times each stage.
@@ -253,10 +253,27 @@ namespace bubblefinder::stats
             !outer.find_unique_section(spi::haplotype_postings_section_type))
             throw std::invalid_argument(
                 "partitioned stats haplotypes profile requires haplotype postings");
+        std::uint64_t wide_payload_shards = 0;
         for (std::uint64_t shard = 0; shard < mapped->shard_count(); ++shard)
-            if (!mapped->find_spqr_view_section(shard) || !mapped->find_topology_section(shard))
+        {
+            const bool tree = mapped->find_spqr_view_section(shard) != nullptr;
+            const bool topology = mapped->find_topology_section(shard) != nullptr;
+            if (tree && topology)
+                continue;
+            // Index parts with 64 bit ids store graph and tree in one section, not in two 32 bit sections
+            if (tree || topology)
                 throw std::invalid_argument(
-                    "partitioned stats requires complete SPQRVIEW and TOPOLOGY directories");
+                    "partitioned stats: incomplete u32 structural directory");
+            const auto payload = outer.shard_payload(shard);
+            const auto envelope = spi::bind_wide_spqr_envelope(payload.data, payload.size);
+            const auto &counts = outer.shard(shard).descriptor.counts;
+            if (envelope.source_nodes != counts.nodes || envelope.source_edges != counts.edges ||
+                counts.blocks != 1 || !outer.find_unique_section(spi::block_cut_section_type))
+                throw std::invalid_argument(
+                    "partitioned stats: wide shard envelope/count mismatch");
+            ++wide_payload_shards;
+        }
+        // Indexes with 64 bit ids are allowed. Each analysis checks it can handle them before writing
         const auto preparation_end = Clock::now();
         const auto preparation_peak = preparation_sampler.finish();
         const auto shard_count = mapped->shard_count();
@@ -319,7 +336,8 @@ namespace bubblefinder::stats
             << quote(input.string()) << ",\"profile\":" << quote(profile)
             << ",\"threads\":" << workers
             << ",\"ready_contract\":\"partitioned-outer-v4-mmap-owner-and-structural-directory/1\""
-            << ",\"input_bytes\":" << input_bytes << ",\"shards\":" << shard_count;
+            << ",\"input_bytes\":" << input_bytes << ",\"shards\":" << shard_count
+            << ",\"wide_payload_shards\":" << wide_payload_shards;
         if (options.count("--label"))
             receipt << ",\"label\":" << quote(options.at("--label"));
         if (query)

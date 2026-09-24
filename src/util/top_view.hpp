@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <iosfwd>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -22,14 +24,20 @@
 #include "util/spqr_topology_types.hpp"
 #include "util/all_output.hpp"
 
-// Bubble structure facts saved in partitioned .spqri files, so they reload fast
-// No names, haplotypes or final output rows are saved here
+// Bubble results for one command, built from SPQR trees.
+// Never saved, .spqri writers refuse this section and queries never load it.
 namespace spqr_partition_index::top_view
 {
 
+    namespace writer
+    {
+        class CanonicalNameNamespaceStorage;
+    }
+
     inline constexpr SectionType top_view_section_type = {'T', 'O', 'P', 'V', 'I', 'E', 'W', '\0'};
     inline constexpr std::array<char, 8> magic = {'B', 'F', 'T', 'O', 'P', 'V', 'W', '\0'};
-    inline constexpr std::uint32_t format_version = 1u;
+    inline constexpr std::uint32_t legacy_format_version = 1u;
+    inline constexpr std::uint32_t format_version = 2u;
     inline constexpr std::uint32_t semantic_version = 1u;
     inline constexpr std::uint32_t predicate_schema_version = 1u;
     inline constexpr std::uint32_t invalid_id = std::numeric_limits<std::uint32_t>::max();
@@ -64,7 +72,25 @@ namespace spqr_partition_index::top_view
         pairs_sorted_reduced_capability | cliques_sorted_reduced_capability |
         events_globally_reduced_output_order_capability | global_ordinal_prefixes_capability |
         namespace_fingerprint_capability | relations_rc_group_permutation_capability;
-    inline constexpr std::uint64_t known_capabilities = required_capabilities;
+    // Only changes how data is stored, not alias counts or query results
+    inline constexpr std::uint64_t implicit_singleton_aliases_capability = 1ull << 13;
+    inline constexpr std::uint64_t packed_exception_blocks_capability = 1ull << 14;
+    inline constexpr std::uint64_t physical_encoding_capabilities =
+        implicit_singleton_aliases_capability | packed_exception_blocks_capability;
+    inline constexpr std::uint64_t known_capabilities =
+        required_capabilities | physical_encoding_capabilities;
+
+    inline constexpr bool supported_capabilities(std::uint64_t capabilities) noexcept
+    {
+        return (capabilities & required_capabilities) == required_capabilities &&
+               (capabilities & ~known_capabilities) == 0;
+    }
+
+    inline constexpr std::uint32_t physical_version(std::uint64_t capabilities) noexcept
+    {
+        return (capabilities & physical_encoding_capabilities) != 0 ? format_version
+                                                                    : legacy_format_version;
+    }
 
     inline constexpr std::uint8_t topology_mask_inherit = 0xffu;
 
@@ -147,6 +173,9 @@ namespace spqr_partition_index::top_view
         std::uint64_t representative_global_raw = invalid_u64;
     };
 
+    // Used by the query without a copy. The data stays alive until all workers finish
+    AtomRecord query_atom(const writer::CanonicalNameNamespaceStorage *, std::uint32_t rank);
+
     struct PairFactorRecord
     {
         std::uint32_t first_atom = invalid_id;
@@ -191,6 +220,20 @@ namespace spqr_partition_index::top_view
         std::uint16_t reserved = 0;
     };
 
+    // Only used while writing, never saved. Ranks are global name ranks
+    // Mask bytes are ultrabubble, directed, reverse. Low 4 bits are topology, high 4 bits nontrivial
+    struct PendingOrientedRelationGroup
+    {
+        std::uint32_t first_rank = invalid_id;
+        std::uint32_t second_rank = invalid_id;
+        std::uint8_t first_reverse = 0;
+        std::uint8_t second_reverse = 0;
+        std::array<std::uint8_t, 3> packed_masks{};
+        std::uint8_t ub_origin_mask = 0u;
+        std::uint8_t directed_origin_mask = 0u;
+        std::uint8_t directed_kind_mask = 0u;
+    };
+
     static_assert(sizeof(TopViewArrayRefDisk) == 16, "TOPVIEW array references must be stable");
     static_assert(sizeof(TopViewPreambleDisk) == 16, "TOPVIEW preamble must be stable");
     static_assert(sizeof(TopViewHeaderDisk) == 352, "TOPVIEW header must be stable");
@@ -199,6 +242,8 @@ namespace spqr_partition_index::top_view
     static_assert(sizeof(CliqueFactorRecord) == 32, "TOPVIEW clique factors must be stable");
     static_assert(sizeof(CliqueExceptionRecord) == 12, "TOPVIEW clique exceptions must be stable");
     static_assert(sizeof(OrientedRelationRecord) == 16, "TOPVIEW oriented events must be stable");
+    static_assert(sizeof(PendingOrientedRelationGroup) == 16,
+                  "TOPVIEW transient relation groups must stay compact");
     static_assert(alignof(TopViewHeaderDisk) == 8, "TOPVIEW header alignment must be stable");
     static_assert(alignof(AtomRecord) == 8 && alignof(PairFactorRecord) == 4 &&
                       alignof(CliqueFactorRecord) == 8 && alignof(CliqueExceptionRecord) == 4 &&
@@ -247,8 +292,49 @@ namespace spqr_partition_index::top_view
         std::array<std::uint8_t, 32> node_namespace_fingerprint{};
     };
 
+    // Query only, never saved. Four mask bytes, the default (T,N), then pairs 01, 02, 12
+    struct QuerySmallS3Factor
+    {
+        std::array<std::uint32_t, 3> ranks{};
+        std::uint32_t masks = 0;
+        std::uint8_t mask(unsigned i) const noexcept { return (masks >> (8u * i)) & 255u; }
+        unsigned exception_count() const noexcept
+        {
+            return unsigned(mask(1) != mask(0)) + unsigned(mask(2) != mask(0)) +
+                   unsigned(mask(3) != mask(0));
+        }
+    };
+    static_assert(sizeof(QuerySmallS3Factor) == 16u);
+
     struct TopViewData
     {
+        // Query only, and never written to an index
+        bool query_rank_endpoints = false;
+        const writer::CanonicalNameNamespaceStorage *query_atom_authority = nullptr;
+        std::vector<std::uint32_t> query_atom_ranks;
+        std::vector<std::uint64_t> query_rank_membership;
+        std::size_t atom_count() const noexcept
+        {
+            return query_atom_authority ? query_atom_ranks.size() : atoms.size();
+        }
+        AtomRecord atom_at(std::size_t i) const
+        {
+            return query_atom_authority ? query_atom(query_atom_authority, query_atom_ranks.at(i))
+                                        : atoms.at(i);
+        }
+        // Used by queries only. Cliques point into the original arrays instead of sorted copies
+        std::vector<std::uint32_t> query_clique_storage_order;
+        bool query_rc_identity = false;
+        std::vector<std::uint64_t> query_relation_order;
+        const OrientedRelationRecord &relation_at(std::size_t i) const
+        {
+            return oriented_relations.at(query_relation_order.empty() ? i
+                                                                      : query_relation_order.at(i));
+        }
+        std::uint64_t endpoint_domain_size() const noexcept
+        {
+            return query_rank_endpoints ? canonical_name_count : atoms.size();
+        }
         std::uint64_t shard_index = invalid_u64;
         std::uint64_t shard_offset = 0;
         std::uint64_t shard_size = 0;
@@ -270,6 +356,18 @@ namespace spqr_partition_index::top_view
         std::vector<OrientedRelationRecord> oriented_relations;
         // Relation indexes sorted by min(K, reverse_complement(K)). Only used for checks
         std::vector<std::uint64_t> oriented_rc_order;
+        // Used only while writing. Must be empty once all groups are moved to oriented_relations
+        std::vector<PendingOrientedRelationGroup> pending_oriented_groups;
+        std::vector<QuerySmallS3Factor> query_small_s3;
+
+        bool implicit_singleton_aliases() const noexcept
+        {
+            return (capabilities & implicit_singleton_aliases_capability) != 0;
+        }
+        std::uint64_t logical_alias_count() const noexcept
+        {
+            return implicit_singleton_aliases() ? atom_count() : alias_raws.size();
+        }
     };
 
     bool fingerprint_is_nonzero(const std::array<std::uint8_t, 32> &fingerprint) noexcept;
@@ -292,7 +390,10 @@ namespace spqr_partition_index::top_view
                                       const OrientedRelationRecord &right);
 
     void validate_top_view_data(const TopViewData &data);
+    // For query data not tied to a part of the index. Same checks, but offset and size must be 0
+    void validate_logical_top_view_data(const TopViewData &data);
     void write_top_view(std::ostream &out, const TopViewData &data);
+    void write_validated_top_view(std::ostream &out, const TopViewData &data);
 
     // Cheap check of the fixed header only. Use bind() for the full checks
     TopViewHeaderDisk peek_header(ByteSpan section_bytes);
@@ -312,6 +413,117 @@ namespace spqr_partition_index::top_view
         bool empty() const noexcept { return size == 0; }
     };
 
+    template <> struct MappedColumn<AtomRecord>
+    {
+        const AtomRecord *data = nullptr;
+        std::uint64_t size = 0;
+        const std::uint32_t *ranks = nullptr;
+        const writer::CanonicalNameNamespaceStorage *authority = nullptr;
+        AtomRecord at(std::uint64_t i) const
+        {
+            if (i >= size)
+                throw std::out_of_range("atom column index");
+            if (authority && ranks)
+                return query_atom(authority, ranks[i]);
+            if (!data)
+                throw std::out_of_range("atom column data");
+            return data[i];
+        }
+        bool empty() const noexcept { return size == 0; }
+    };
+
+    // Used by queries only. Reads the oriented relations through an index array
+    template <> struct MappedColumn<OrientedRelationRecord>
+    {
+        const OrientedRelationRecord *data = nullptr;
+        std::uint64_t size = 0;
+        const std::uint64_t *order = nullptr;
+        const OrientedRelationRecord &at(std::uint64_t i) const
+        {
+            if (!data || i >= size)
+                throw std::out_of_range("oriented column index");
+            const auto physical = order ? order[i] : i;
+            if (physical >= size)
+                throw std::out_of_range("oriented physical index");
+            return data[physical];
+        }
+        bool empty() const noexcept { return size == 0; }
+    };
+
+    // Implicit aliases are computed on access, not stored in a vector
+    template <> struct MappedColumn<std::uint64_t>
+    {
+        const std::uint64_t *data = nullptr;
+        std::uint64_t size = 0;
+        const AtomRecord *singleton_atoms = nullptr;
+        bool identity = false;
+        const std::uint32_t *query_ranks = nullptr;
+        const writer::CanonicalNameNamespaceStorage *query_authority = nullptr;
+        std::uint64_t at(std::uint64_t index) const
+        {
+            if (index >= size)
+                throw std::out_of_range("TOPVIEW column index");
+            if (identity)
+                return index;
+            if (query_ranks && query_authority)
+                return query_atom(query_authority, query_ranks[index]).representative_global_raw;
+            if (singleton_atoms != nullptr)
+                return singleton_atoms[static_cast<std::size_t>(index)].representative_global_raw;
+            if (data == nullptr)
+                throw std::out_of_range("TOPVIEW column index");
+            return data[static_cast<std::size_t>(index)];
+        }
+        bool empty() const noexcept { return size == 0; }
+    };
+
+    // Groups of 256 exceptions. A directory entry has the byte offset in the low 62 bits
+    // and the index width code (8/16/32) in the top 2 bits.
+    inline constexpr std::uint64_t exception_block_size = 256u;
+    inline constexpr std::uint64_t exception_offset_mask = (1ull << 62) - 1u;
+    template <> struct MappedColumn<CliqueExceptionRecord>
+    {
+        const CliqueExceptionRecord *data = nullptr;
+        std::uint64_t size = 0;
+        const std::uint8_t *packed = nullptr;
+        std::uint64_t packed_bytes = 0;
+        CliqueExceptionRecord at(std::uint64_t index) const
+        {
+            if (index >= size)
+                throw std::out_of_range("TOPVIEW exception index");
+            if (data != nullptr)
+                return data[static_cast<std::size_t>(index)];
+            const std::uint64_t blocks =
+                size / exception_block_size + (size % exception_block_size != 0);
+            if (packed == nullptr || blocks >= packed_bytes / 8u)
+                throw std::out_of_range("TOPVIEW exception directory");
+            const std::uint64_t block = index / exception_block_size;
+            std::uint64_t entry = 0, next = 0;
+            std::memcpy(&entry, packed + block * 8u, 8u);
+            std::memcpy(&next, packed + (block + 1u) * 8u, 8u);
+            const auto code = entry >> 62;
+            const auto begin = entry & exception_offset_mask;
+            const auto end = next & exception_offset_mask;
+            if (code > 2u || begin < (blocks + 1u) * 8u || begin > end || end > packed_bytes)
+                throw std::out_of_range("TOPVIEW exception block bounds");
+            const std::uint64_t width = 1u << code, stride = 2u * width + 4u;
+            const std::uint64_t remaining = size - block * exception_block_size;
+            const std::uint64_t n =
+                remaining < exception_block_size ? remaining : exception_block_size;
+            if (end - begin != n * stride)
+                throw std::out_of_range("TOPVIEW exception block stride");
+            const auto *record = packed + begin + (index % exception_block_size) * stride;
+            CliqueExceptionRecord result{};
+            result.first_index = result.second_index = 0;
+            std::memcpy(&result.first_index, record, static_cast<std::size_t>(width));
+            std::memcpy(&result.second_index, record + width, static_cast<std::size_t>(width));
+            result.topology_override = record[2u * width];
+            result.nontrivial_mask = record[2u * width + 1u];
+            std::memcpy(&result.flags, record + 2u * width + 2u, 2u);
+            return result;
+        }
+        bool empty() const noexcept { return size == 0; }
+    };
+
     template <class T> class OrdinalCursor
     {
       public:
@@ -321,7 +533,7 @@ namespace spqr_partition_index::top_view
         {
         }
         bool empty() const noexcept { return position_ == column_.size; }
-        const T &value() const
+        decltype(auto) value() const
         {
             if (empty())
                 throw std::out_of_range("TOPVIEW cursor at end");
@@ -405,6 +617,60 @@ namespace spqr_partition_index::top_view
         bool valid_ = false;
     };
 
+    // Read only access for both mapped files and data in memory. The data must outlive it
+    class TopViewRef
+    {
+      public:
+        TopViewRef() = default;
+        static TopViewRef borrow(const MappedTopView &view);
+        static TopViewRef borrow(const TopViewData &data);
+        static TopViewRef borrow_logical(const TopViewData &data);
+        bool logically_unbound() const noexcept { return logical_unbound_; }
+        std::uint32_t endpoint_rank(std::uint32_t endpoint) const
+        {
+            if (query_rank_endpoints_)
+            {
+                if (endpoint >= header_.canonical_name_count)
+                    throw std::out_of_range("query endpoint rank");
+                return endpoint;
+            }
+            return atoms().at(endpoint).canonical_name_rank;
+        }
+        MappedColumn<QuerySmallS3Factor> query_small_s3() const { return query_small_s3_; }
+
+        bool valid() const noexcept { return valid_; }
+        const TopViewHeaderDisk &header() const;
+        MappedColumn<AtomRecord> atoms() const;
+        MappedColumn<std::uint64_t> alias_offsets() const;
+        MappedColumn<std::uint64_t> alias_raws() const;
+        MappedColumn<PairFactorRecord> pair_factors() const;
+        MappedColumn<CliqueFactorRecord> cliques() const;
+        MappedColumn<std::uint32_t> clique_endpoints() const;
+        MappedColumn<CliqueExceptionRecord> clique_exceptions() const;
+        MappedColumn<OrientedRelationRecord> oriented_relations() const;
+        MappedColumn<std::uint64_t> oriented_rc_order() const;
+        PairFactorCursor pair_cursor() const;
+        CliqueFactorCursor clique_cursor() const;
+        OrientedRelationCursor oriented_relation_cursor() const;
+
+      private:
+        MappedColumn<QuerySmallS3Factor> query_small_s3_{};
+        bool query_rank_endpoints_ = false;
+        static TopViewRef borrow_owned(const TopViewData &data, bool logical_unbound);
+        bool logical_unbound_ = false;
+        TopViewHeaderDisk header_{};
+        MappedColumn<AtomRecord> atoms_{};
+        MappedColumn<std::uint64_t> alias_offsets_{};
+        MappedColumn<std::uint64_t> alias_raws_{};
+        MappedColumn<PairFactorRecord> pair_factors_{};
+        MappedColumn<CliqueFactorRecord> cliques_{};
+        MappedColumn<std::uint32_t> clique_endpoints_{};
+        MappedColumn<CliqueExceptionRecord> clique_exceptions_{};
+        MappedColumn<OrientedRelationRecord> oriented_relations_{};
+        MappedColumn<std::uint64_t> oriented_rc_order_{};
+        bool valid_ = false;
+    };
+
 }
 
 // Builds the table of bubble results one part of the index at a time. It lives only in memory and is never saved.
@@ -424,7 +690,13 @@ namespace spqr_partition_index::top_view::writer
     {
         const std::uint64_t *data = nullptr;
         std::uint64_t size = 0;
+        const std::uint8_t *packed_u32 = nullptr;
+        std::uint64_t at(std::uint64_t index) const;
     };
+
+    // Section with the name order and its inverse
+    inline constexpr std::array<char, 8> canonical_names_section_type = {
+        {'N', 'A', 'M', 'E', 'S', 'I', 'D', 'X'}};
 
     // Only one copy exists, and it outlives all workers and section writes
     class CanonicalNameNamespaceStorage
@@ -438,12 +710,18 @@ namespace spqr_partition_index::top_view::writer
                                       std::vector<std::uint32_t> canonical_rank_by_global_raw,
                                       std::vector<std::uint64_t> alias_offsets,
                                       std::vector<std::uint64_t> alias_raws);
+        // Points into the mapped file. Checks the header right away and each element when it is read
+        CanonicalNameNamespaceStorage(const void *payload, std::uint64_t bytes,
+                                      std::uint64_t expected_nodes,
+                                      const std::array<std::uint8_t, 32> &expected_fingerprint);
+        void write_generic_index(std::ostream &out) const;
         CanonicalNameNamespaceStorage(const CanonicalNameNamespaceStorage &) = delete;
         CanonicalNameNamespaceStorage &operator=(const CanonicalNameNamespaceStorage &) = delete;
         CanonicalNameNamespaceStorage(CanonicalNameNamespaceStorage &&) = delete;
         CanonicalNameNamespaceStorage &operator=(CanonicalNameNamespaceStorage &&) = delete;
 
         ValidatedCanonicalNameNamespaceView view() const noexcept;
+        AtomRecord query_singleton_atom(std::uint32_t canonical_rank) const;
 
       private:
         void validate_full() const;
@@ -453,6 +731,10 @@ namespace spqr_partition_index::top_view::writer
         std::vector<std::uint32_t> canonical_rank_by_global_raw_;
         std::vector<std::uint64_t> alias_offsets_;
         std::vector<std::uint64_t> alias_raws_;
+        const std::uint8_t *mapped_ranks_ = nullptr;
+        const std::uint8_t *mapped_raws_ = nullptr;
+        const std::uint8_t *mapped_offsets_ = nullptr;
+        bool mapped_singletons_ = false;
 
         friend class ValidatedCanonicalNameNamespaceView;
     };
@@ -465,6 +747,11 @@ namespace spqr_partition_index::top_view::writer
         std::uint64_t canonical_names() const;
         std::uint32_t rank(std::uint64_t global_raw) const;
         CanonicalAliasSpan aliases(std::uint32_t canonical_rank) const;
+        bool borrows(const CanonicalNameNamespaceStorage *owner) const
+        {
+            require_bound();
+            return storage_ == owner;
+        }
 
       private:
         void require_bound() const;
@@ -480,7 +767,8 @@ namespace spqr_partition_index::top_view::writer
         friend class CanonicalNameNamespaceStorage;
         friend class ShardFactBuffer;
         friend TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &,
-                                          const ShardBinding &, std::vector<ShardFactBuffer> &&);
+                                          const ShardBinding &, std::vector<ShardFactBuffer> &&,
+                                          std::uint32_t);
     };
 
     struct ShardBinding
@@ -492,6 +780,7 @@ namespace spqr_partition_index::top_view::writer
         std::uint64_t global_pair_begin = 0;
         std::uint64_t global_clique_begin = 0;
         std::uint64_t global_relation_begin = 0;
+        bool query_rank_endpoints = false;
     };
 
     struct CollectorCounts
@@ -503,6 +792,65 @@ namespace spqr_partition_index::top_view::writer
         std::uint64_t signed_ultrabubble_events = 0;
         std::uint64_t directed_superbubble_events = 0;
     };
+
+    // For one block in one query. Keys are the poles of P node skeletons, in graph ids
+    // Nothing is saved
+    struct QueryKnownPPairs
+    {
+        std::vector<std::uint32_t> slot_by_tree_node;
+        std::vector<haplobubble::CanonicalTwoSepKey> raw_poles;
+        std::vector<std::uint8_t> masks;
+        std::vector<std::uint8_t> eligible_s3;
+        // Middle node of each triangle S node, whose parent P gives the poles. Used instead of eligible_s3
+        static constexpr std::uint32_t uncached_s3 = invalid_id - 1u;
+        std::vector<std::uint32_t> native_s3_ranks;
+        const std::uint32_t *native_s3_parents =
+            nullptr; // parents of small S nodes, borrowed and read only
+        bool s3_eligible(std::uint32_t node) const noexcept
+        {
+            if (!native_s3_ranks.empty())
+                return node < native_s3_ranks.size() && native_s3_ranks[node] != invalid_id;
+            return node < eligible_s3.size() && eligible_s3[node] != 0u;
+        }
+        std::uint64_t block = invalid_u64;
+        // Sizes are fixed once set up. Threads only OR into the masks (atomically),
+        // and readers wait for all of them
+        bool concurrent = false;
+        void add(std::uint32_t owner, const haplobubble::spqr_topology::RawTopologyPair &pair);
+    };
+
+    // Built for each query, nothing is cached in the index. The finished columns are read only
+    QueryKnownPPairs prepare_known_p_pairs(const spqr_view::BorrowedSpqrTree &tree,
+                                           const topology_view::MappedTopologyView &topology,
+                                           const topology_view::TopologyBlockRecord &block,
+                                           const ValidatedCanonicalNameNamespaceView &names,
+                                           std::uint64_t global_block, std::uint64_t trash_begin,
+                                           unsigned preparation_workers, bool concurrent,
+                                           bool compact_s3);
+
+    // Reuses a worker's own setup between blocks. Every mask and link to the old block is reset
+    void prepare_known_p_pairs_into(const spqr_view::BorrowedSpqrTree &tree,
+                                    const topology_view::MappedTopologyView &topology,
+                                    const topology_view::TopologyBlockRecord &block,
+                                    const ValidatedCanonicalNameNamespaceView &names,
+                                    std::uint64_t global_block, std::uint64_t trash_begin,
+                                    unsigned preparation_workers, bool concurrent, bool compact_s3,
+                                    QueryKnownPPairs &result);
+
+    struct DirectedCandidateProbeFact
+    {
+        std::uint32_t source_raw_ordinal = 0;
+        std::uint32_t target_raw_ordinal = 0;
+        std::uint32_t rejection_mask = 0;
+        std::uint8_t flags = 0;
+        std::uint8_t kind = 0;
+        std::uint16_t reserved = 0;
+    };
+    static_assert(sizeof(DirectedCandidateProbeFact) == 16u,
+                  "directed candidate probe fact must stay compact");
+
+    inline constexpr std::uint8_t directed_probe_source_reverse = 1u << 0u;
+    inline constexpr std::uint8_t directed_probe_target_reverse = 1u << 1u;
 
     // One per worker and index part, with no lock on purpose. Merged once after all workers join
     class ShardFactBuffer final : public haplobubble::CanonicalTwoSepSink,
@@ -522,8 +870,23 @@ namespace spqr_partition_index::top_view::writer
         void push_clique(const haplobubble::spqr_topology::RawTopologyCliqueView &clique) override;
         void push(const haplobubble::CanonicalTwoSepOccurrence &occurrence) override;
         void push_clique(const haplobubble::CanonicalTwoSepCliqueView &clique) override;
+        bool supports_native_s3() const noexcept override;
+        bool supports_compiled_s3() const noexcept override;
+        bool try_push_compiled_s3(std::uint64_t block, std::uint32_t node,
+                                  std::uint32_t parent) override;
+        bool try_push_native_s3(std::uint64_t middle, std::uint64_t block, std::uint32_t node,
+                                std::uint32_t parent) override;
         void push(const haplobubble::spqr_topology::SignedRawUltrabubbleEvent &event) override;
         void push(const haplobubble::spqr_topology::DirectedRawSuperbubbleEvent &event) override;
+        void push_probe(const DirectedCandidateProbeFact &fact);
+        void bind_known_p(QueryKnownPPairs *table) noexcept { known_p_ = table; }
+        bool accepts_known_p() const noexcept override { return known_p_ != nullptr; }
+        void push_known_p_pair(std::uint32_t owner,
+                               const haplobubble::spqr_topology::RawTopologyPair &pair) override;
+        void push_known_p_clique(
+            std::uint32_t owner,
+            const haplobubble::spqr_topology::RawTopologyCliqueView &clique) override;
+        void finish_known_p(const QueryKnownPPairs &table);
 
         const CollectorCounts &counts() const noexcept { return counts_; }
         bool empty() const noexcept;
@@ -533,38 +896,69 @@ namespace spqr_partition_index::top_view::writer
         struct RankedClique;
         struct RankedRelation;
         struct RawClique;
+        struct DirectedJoinState;
+        void push_native_s3_rank(std::uint32_t middle_rank, std::uint32_t parent,
+                                 std::uint32_t slot);
 
         ValidatedCanonicalNameNamespaceView names_{};
         std::vector<haplobubble::CanonicalTwoSepKey> universe_pairs_;
+        QueryKnownPPairs *known_p_ = nullptr; // borrowed for one block only
+        std::vector<RankedPair> known_p_pairs_;
+        std::vector<QuerySmallS3Factor> query_small_s3_;
         std::vector<RawClique> universe_cliques_;
         std::vector<haplobubble::spqr_topology::RawTopologyPair> overlay_pairs_;
         std::vector<RawClique> overlay_cliques_;
         std::vector<haplobubble::spqr_topology::SignedRawUltrabubbleEvent> ultrabubble_events_;
         std::vector<haplobubble::spqr_topology::DirectedRawSuperbubbleEvent> superbubble_events_;
+        std::vector<DirectedCandidateProbeFact> directed_candidate_probes_;
+        std::unique_ptr<DirectedJoinState> directed_join_;
         CollectorCounts counts_{};
 
+        friend class ShardWorkerBuffers;
         friend TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &,
-                                          const ShardBinding &, std::vector<ShardFactBuffer> &&);
+                                          const ShardBinding &, std::vector<ShardFactBuffer> &&,
+                                          std::uint32_t);
     };
 
     // Each callback must pick its own cell by worker_index. No shared fallback
     class ShardWorkerBuffers
     {
       public:
-        ShardWorkerBuffers(const ValidatedCanonicalNameNamespaceView &names, std::uint32_t workers);
+        ShardWorkerBuffers(const ValidatedCanonicalNameNamespaceView &names, std::uint32_t workers,
+                           std::uint32_t lanes = 3u);
         ShardFactBuffer &at(std::uint32_t worker_index);
+        ShardFactBuffer &at_lane(std::uint32_t worker_index, std::uint32_t lane);
+        // Experimental. True only if BF_TOPVIEW_ONLINE_DIRECTED_JOIN asked for it
+        bool prepare_directed_join(std::uint32_t workers = 1u);
+        // Call after producers join. Counts buffer sizes. Not a limit on later scratch
+        bool fits_overlap_payload(std::uint64_t limit) const noexcept;
         std::vector<ShardFactBuffer> release() &&;
 
       private:
+        std::uint32_t lane_count_ = 3u;
+        std::uint32_t workers_ = 0u;
         std::vector<ShardFactBuffer> buffers_;
     };
 
     // Finishes one part of the index. Output is already sorted, so reloading only needs to merge
     TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &names,
                                const ShardBinding &binding,
-                               std::vector<ShardFactBuffer> &&worker_buffers);
+                               std::vector<ShardFactBuffer> &&worker_buffers,
+                               std::uint32_t workers = 1u);
 
-    // The index parts must already be written to the file. Writes one bubble result section per part
+    // Final step. Prefix offsets follow the order of the index parts, never the caller's order
+    // Also merges reverse complement events
+    std::vector<TopViewData> finalize_top_view_catalogue(
+        const std::vector<spqr_partition_index::ShardDescriptor> &descriptors,
+        std::vector<TopViewData> &&reduced_shards);
+
+    // Same, for data used only by queries. Descriptors must have offset and size 0,
+    // and the result cannot be saved
+    std::vector<TopViewData> finalize_logical_top_view_catalogue(
+        const std::vector<spqr_partition_index::ShardDescriptor> &descriptors,
+        std::vector<TopViewData> &&reduced_shards);
+
+    // The index parts must already be in `outer`. Writes one section per part
     void write_top_view_catalogue(spqr_partition_index::Writer &outer,
                                   std::vector<TopViewData> &&reduced_shards);
 
