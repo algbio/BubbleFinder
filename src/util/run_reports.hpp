@@ -310,6 +310,18 @@ namespace bfcore::native_metrics
                                          std::uint64_t series_reductions,
                                          std::uint64_t parallel_reductions,
                                          const SpCompressTreeView *snapshot = nullptr);
+    // Reads the SP compressor's arrays during the call without copying them to 64 bit
+    void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
+                                         std::uint64_t core_edges, std::uint64_t macro_count,
+                                         std::uint64_t series_reductions,
+                                         std::uint64_t parallel_reductions,
+                                         const SpCompressNativeMacroView &native);
+    // Same histograms for graphs with 64 bit edge ids. Nothing is cut to 32 bits
+    void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
+                                         std::uint64_t core_edges, std::uint64_t macro_count,
+                                         std::uint64_t series_reductions,
+                                         std::uint64_t parallel_reductions,
+                                         const SpCompressTreeView64 &native);
 
     void begin_scientific_output();
     // clique lines count records, not unique pairs, and get their own hash

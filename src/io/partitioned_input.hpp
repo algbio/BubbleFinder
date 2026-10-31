@@ -297,6 +297,17 @@ namespace gfa_wide
                        bool retain_source_metadata = false);
     Graph read_mmap(const std::string &path, std::uint32_t threads = 1,
                     bool retain_source_metadata = false);
+    // Optional progress callbacks, called once per chunk and not per record.
+    // advance() may be called from several threads, so callbacks must be thread safe
+    struct ReadProgress
+    {
+        void *context = nullptr;
+        void (*begin)(void *, const char *, std::uint64_t) = nullptr;
+        void (*advance)(void *, std::uint64_t) = nullptr;
+        void (*pause)(void *) = nullptr;
+    };
+    Graph read_mmap_with_progress(const std::string &path, std::uint32_t threads,
+                                  bool retain_source_metadata, ReadProgress progress);
     // Reads records in file order on one thread, and fills legacy_to_wide with node ids in the order they first appear
     Graph read_mmap_with_legacy_order(const std::string &path,
                                       std::vector<std::uint64_t> &legacy_to_wide,

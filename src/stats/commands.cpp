@@ -21,7 +21,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ostream>
 #include <set>
+#include <spawn.h>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
@@ -29,6 +31,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -42,6 +45,9 @@
 #include "util/top_view.hpp"
 #include "util/spqr_rust_all.hpp"
 #include "util/spqri_builder.hpp"
+#include "io/partitioned_input.hpp"
+#include "util/spqr_stats_io.hpp"
+#include "../../external/spqr-rust/include/spqr_tree.h"
 
 // Command line tool to build, read and check the index file.
 namespace bubblefinder::stats
@@ -1173,5 +1179,275 @@ namespace bubblefinder::stats
             throw std::runtime_error("stats session: cannot finish report");
         bundle.publish();
         return 0;
+    }
+}
+
+// Gets the SPQR backend ready for a run and writes a small JSON report about it.
+extern char **environ;
+
+namespace bubblefinder::stats
+{
+    namespace
+    {
+        std::uint64_t elapsed_ns(Clock::time_point begin, Clock::time_point end)
+        {
+            const auto value =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
+            if (value < 0)
+                throw std::runtime_error("backend preparation clock moved backwards");
+            return static_cast<std::uint64_t>(value);
+        }
+
+        void validate_result(const BackendPreparationResult &result)
+        {
+            const bool rust = result.backend == "rust";
+            if ((!rust && result.backend != "ogdf" && result.backend != "sagemath") ||
+                !result.completed || result.prepared_blocks > result.input_blocks ||
+                result.skipped_blocks != result.input_blocks - result.prepared_blocks ||
+                (rust &&
+                 (result.native_u32_blocks > result.prepared_blocks ||
+                  result.wide_u64_blocks != result.prepared_blocks - result.native_u32_blocks)) ||
+                (!rust && (result.native_u32_blocks || result.wide_u64_blocks)) ||
+                (!result.prepared_blocks && result.backend_conversion_ns))
+                throw std::runtime_error(
+                    "cannot publish incomplete/inconsistent backend preparation");
+        }
+
+        std::string helper_runner(const BackendPreparationRequest &request)
+        {
+            const char *configured =
+                std::getenv(request.backend == "ogdf" ? "BUBBLEFINDER_SPQR_OGDF_RUNNER"
+                                                      : "BUBBLEFINDER_SPQR_SAGE_RUNNER");
+            if (configured && *configured)
+            {
+                if (::access(configured, X_OK) != 0)
+                    throw std::runtime_error(
+                        "backend preparation configured helper is not executable");
+                return configured;
+            }
+            namespace fs = std::filesystem;
+            const fs::path executable = request.program_path.empty()
+                                            ? fs::canonical("/proc/self/exe")
+                                            : fs::canonical(request.program_path);
+            const auto sibling =
+                executable.parent_path() /
+                (request.backend == "ogdf" ? "BubbleFinder-spqr-ogdf" : "BubbleFinder-spqr-sage");
+            if (::access(sibling.c_str(), X_OK) != 0)
+                throw std::runtime_error("backend preparation helper is unavailable: " +
+                                         sibling.string());
+            return sibling.string();
+        }
+
+        BackendPreparationResult
+        prepare_external(const BackendPreparationRequest &request,
+                         const std::function<void(const BackendPreparationResult &)> &progress)
+        {
+            const auto runner = helper_runner(request);
+            BlockReader input(request.blocks_path);
+            BackendPreparationResult result;
+            result.backend = request.backend;
+            result.input_blocks = input.header();
+            if (progress)
+                progress(result);
+            auto pattern =
+                (std::filesystem::temp_directory_path() / "bubblefinder-prepare-XXXXXX").string();
+            std::vector<char> bytes(pattern.begin(), pattern.end());
+            bytes.push_back(0);
+            const int fd = ::mkstemp(bytes.data());
+            if (fd < 0)
+                throw std::runtime_error("cannot reserve backend preparation receipt");
+            const std::string path(bytes.data());
+            if (::close(fd) != 0)
+            {
+                ::unlink(path.c_str());
+                throw std::runtime_error("cannot close backend preparation receipt");
+            }
+            try
+            {
+                std::vector<std::string> arguments{runner, "--prepare-only", request.blocks_path,
+                                                   path};
+                std::vector<char *> raw;
+                for (auto &arg : arguments)
+                    raw.push_back(arg.data());
+                raw.push_back(nullptr);
+                pid_t child = -1;
+                const int error =
+                    ::posix_spawn(&child, runner.c_str(), nullptr, nullptr, raw.data(), environ);
+                if (error)
+                    throw std::runtime_error("cannot spawn backend preparation helper: " +
+                                             std::string(std::strerror(error)));
+                int status = 0;
+                while (::waitpid(child, &status, 0) < 0)
+                {
+                    if (errno != EINTR)
+                        throw std::runtime_error("cannot wait for backend preparation helper");
+                }
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                    throw std::runtime_error("backend preparation helper failed (wait status " +
+                                             std::to_string(status) + ")");
+                if (std::filesystem::file_size(path) > 1024)
+                    throw std::runtime_error("oversized backend preparation receipt");
+                std::ifstream receipt(path);
+                std::string magic, version, backend;
+                if (!(receipt >> magic >> version >> backend) || magic != "BFSPQRP" ||
+                    version != "1" || backend != request.backend)
+                    throw std::runtime_error(
+                        "unsupported backend preparation receipt (expected BFSPQRP v1)");
+                auto number = [&]()
+                {
+                    std::string token;
+                    std::uint64_t value = 0;
+                    if (!(receipt >> token))
+                        throw std::runtime_error("truncated backend preparation receipt");
+                    const auto parsed =
+                        std::from_chars(token.data(), token.data() + token.size(), value);
+                    if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size())
+                        throw std::runtime_error("invalid backend preparation counter");
+                    return value;
+                };
+                if (number() != result.input_blocks)
+                    throw std::runtime_error("backend preparation input block count mismatch");
+                result.prepared_blocks = number();
+                result.skipped_blocks = number();
+                result.native_u32_blocks = number();
+                result.wide_u64_blocks = number();
+                result.backend_conversion_ns = number();
+                if (number() != 0)
+                    throw std::runtime_error("backend preparation helper invoked a solver");
+                std::string trailing;
+                if (receipt >> trailing)
+                    throw std::runtime_error("trailing backend preparation receipt data");
+                if (receipt.bad())
+                    throw std::runtime_error("cannot read backend preparation receipt");
+                result.completed = true;
+                validate_result(result);
+                result.completed = false;
+                if (progress)
+                    progress(result);
+                result.completed = true;
+                ::unlink(path.c_str());
+                return result;
+            }
+            catch (...)
+            {
+                ::unlink(path.c_str());
+                throw;
+            }
+        }
+    }
+
+    BackendPreparationResult
+    prepare_backend(const BackendPreparationRequest &request,
+                    const std::function<void(const BackendPreparationResult &)> &progress)
+    {
+        if (request.backend != "rust" && request.backend != "ogdf" && request.backend != "sagemath")
+            throw std::runtime_error("stats spqr prepare-only: unsupported backend '" +
+                                     request.backend + "'");
+        if (request.threads != 1)
+            throw std::runtime_error("stats spqr prepare-only currently requires -j 1");
+        if (request.blocks_path.empty())
+            throw std::runtime_error("stats spqr prepare-only requires a BFSPQRB input path");
+        if (request.backend != "rust")
+            return prepare_external(request, progress);
+        // The Rust thread pool size can be set only once and can't be read back.
+        // If it was set elsewhere, fail because the count can't be checked
+        static const bool owns_thread_binding = spqr_set_thread_count(1);
+        if (!owns_thread_binding)
+            throw std::runtime_error("cannot bind Rust backend preparation to one thread");
+
+        BlockReader input(request.blocks_path);
+        BackendPreparationResult result;
+        result.input_blocks = input.header();
+        if (progress)
+            progress(result);
+        for (std::uint64_t block = 0; block < result.input_blocks; ++block)
+        {
+            const auto [node_count, edge_count] = input.block_header();
+            if (!spqr_stats_io::eligible(node_count, edge_count))
+            {
+                input.validate_edges(node_count, edge_count);
+                ++result.skipped_blocks;
+                if (progress)
+                    progress(result);
+                continue;
+            }
+            std::vector<std::uint64_t> sources, targets;
+            input.arrays(node_count, edge_count, sources, targets);
+            // Same size limits as a normal query run, including the limits on internal ids
+            const bool native = !gfa_wide::needs_wide_ids(node_count, edge_count);
+            if (native)
+            {
+                using Owner = std::unique_ptr<SpqrGraphFFI, decltype(&spqr_graph_free)>;
+                const auto begin = Clock::now();
+                // The u64->u32 copy is counted in the timer on purpose
+                std::vector<std::uint32_t> sources32(sources.begin(), sources.end());
+                std::vector<std::uint32_t> targets32(targets.begin(), targets.end());
+                Owner graph(spqr_graph_from_arrays(static_cast<std::uint32_t>(node_count),
+                                                   sources32.data(), targets32.data(),
+                                                   static_cast<std::uint32_t>(edge_count)),
+                            spqr_graph_free);
+                const auto end = Clock::now();
+                if (!graph)
+                    throw std::runtime_error("Rust prepare-only graph factory failed");
+                if (spqr_graph_num_nodes(graph.get()) != node_count ||
+                    spqr_graph_num_edges(graph.get()) != edge_count)
+                    throw std::runtime_error(
+                        "Rust prepare-only graph counts differ from validated input");
+                spqr_stats_io::add(result.backend_conversion_ns, elapsed_ns(begin, end),
+                                   "backend preparation nanoseconds");
+                ++result.native_u32_blocks;
+            }
+            else
+            {
+                using Owner = std::unique_ptr<SpqrGraphFFI64, decltype(&spqr_graph_free_u64)>;
+                const auto begin = Clock::now();
+                Owner graph(spqr_graph_from_arrays_u64(node_count, sources.data(), targets.data(),
+                                                       edge_count),
+                            spqr_graph_free_u64);
+                const auto end = Clock::now();
+                if (!graph)
+                    throw std::runtime_error("Rust prepare-only wide graph factory failed");
+                if (spqr_graph_num_nodes_u64(graph.get()) != node_count ||
+                    spqr_graph_num_edges_u64(graph.get()) != edge_count)
+                    throw std::runtime_error(
+                        "Rust prepare-only wide graph counts differ from validated input");
+                spqr_stats_io::add(result.backend_conversion_ns, elapsed_ns(begin, end),
+                                   "backend preparation nanoseconds");
+                ++result.wide_u64_blocks;
+            }
+            ++result.prepared_blocks;
+            if (progress)
+                progress(result);
+        }
+        input.finish();
+        result.completed = true;
+        return result;
+    }
+
+    void write_backend_preparation_json(std::ostream &output,
+                                        const BackendPreparationResult &result)
+    {
+        validate_result(result);
+        output << "{\"schema\":\"bubblefinder-stats-backend-preparation/1\","
+               << "\"status\":\"PASS\",\"backend\":\"" << result.backend << "\",\"threads\":1,"
+               << "\"measurement_scope\":\"backend_preparation_only\",\"solve_calls\":0,"
+               << "\"backend_conversion_ns\":" << result.backend_conversion_ns
+               << ",\"backend_conversion_time_s\":" << std::setprecision(17)
+               << static_cast<double>(result.backend_conversion_ns) / 1e9
+               << ",\"input_blocks\":" << result.input_blocks
+               << ",\"prepared_blocks\":" << result.prepared_blocks
+               << ",\"skipped_blocks\":" << result.skipped_blocks
+               << ",\"native_u32_blocks\":" << result.native_u32_blocks
+               << ",\"wide_u64_blocks\":" << result.wide_u64_blocks
+               << ",\"backend_graph_blocks\":" << result.prepared_blocks
+               << ",\"canonical_certificate\":null,"
+               << "\"conversion_timer_contract\":\"eligible_block_u64_columns_to_" << result.backend
+               << "_graph_v1\","
+               << "\"u32_narrowing_included\":" << (result.backend == "rust" ? "true" : "false")
+               << ",\"block_input_io_included\":false,"
+               << "\"graph_destruction_included\":false,\"postcondition_checks_included\":false,"
+               << "\"publication_included\":false,\"solved_result_format_modified\":false}\n";
+        if (!output)
+            throw std::runtime_error("cannot write backend preparation JSON");
     }
 }

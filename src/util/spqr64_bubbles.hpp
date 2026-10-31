@@ -7,13 +7,201 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "util/query64_directed_feedback_arcs.hpp"
 #include "util/spqr64_index_reader.hpp"
 #include "spqr_tree.h"
 #include "io/partitioned_input.hpp"
+
+// Size and overflow checks shared by the 64 bit query code
+namespace haplobubble::spqr_topology::query64::detail
+{
+    inline std::size_t checked_size(std::uint64_t count, const char *what)
+    {
+        if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t))
+        {
+            if (count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                throw std::overflow_error(std::string("64-bit query size_t overflow: ") + what);
+        }
+        return static_cast<std::size_t>(count);
+    }
+    template <class T> inline std::size_t checked_column(std::uint64_t count, const char *what)
+    {
+        const std::size_t size = checked_size(count, what);
+        // max_size already covers sizeof(T), allocator and ptrdiff_t limits
+        if (size > std::vector<T>().max_size())
+            throw std::length_error(std::string("64-bit query vector limit: ") + what);
+        return size;
+    }
+}
+
+// linear time acyclic checks for bidirected SPQR skeletons
+namespace haplobubble::spqr_topology::query64
+{
+
+    inline constexpr std::uint32_t bidirected_invalid_node =
+        std::numeric_limits<std::uint32_t>::max();
+
+    // signs as in the paper, where 0 is '+' and 1 is '-'
+    struct BidirectedEdge
+    {
+        std::uint32_t first = bidirected_invalid_node;
+        std::uint32_t second = bidirected_invalid_node;
+        std::uint8_t first_sign = 0;
+        std::uint8_t second_sign = 0;
+        // The caller's own edge id. Ids do not need to be consecutive
+        std::uint64_t edge_id = 0;
+    };
+
+    struct BidirectedGraphView
+    {
+        std::uint32_t node_count = 0;
+        const BidirectedEdge *edges = nullptr;
+        std::uint64_t edge_count = 0;
+        // Optional getter for edge i, so edges read from an mmap file need no copy
+        const void *edge_context = nullptr;
+        BidirectedEdge (*indexed_edge)(const void *, std::uint64_t) = nullptr;
+
+        BidirectedEdge edge_at(std::uint64_t index) const
+        {
+            if (index >= edge_count)
+                throw std::out_of_range("bidirected edge index");
+            if (edges != nullptr)
+            {
+                (void)detail::checked_column<BidirectedEdge>(index + 1u, "AoS edge column");
+                return edges[detail::checked_size(index, "edge index")];
+            }
+            if (indexed_edge != nullptr && edge_context != nullptr)
+                return indexed_edge(edge_context, index);
+            throw std::invalid_argument("bidirected edge column is not bound");
+        }
+    };
+
+    // If switchable, flipping some vertices directs every edge, and edge i goes from
+    // directed_sources[i] to directed_targets[i]. The arrays live in the workspace
+    struct BidirectedOrientationResult
+    {
+        bool switchable = true;
+        std::uint32_t connected_component_count = 0;
+        const std::uint8_t *incident_sign_masks = nullptr;
+        const std::uint32_t *directed_sources = nullptr;
+        const std::uint32_t *directed_targets = nullptr;
+    };
+
+    struct BidirectedTwoTipResult
+    {
+        bool connected = false;
+        bool acyclic = false;
+        bool exceptional_cycloid = false;
+        std::uint32_t tip_count = 0;
+        std::uint32_t first_tip = bidirected_invalid_node;
+        std::uint32_t second_tip = bidirected_invalid_node;
+        std::uint8_t first_tip_sign = 0;
+        std::uint8_t second_tip_sign = 0;
+        bool has_expected_tips = false;
+        // Bit 1 << (2 * first_sign + second_sign) is set for each reachable sign pair.
+        // Stays 0 unless the graph is connected, acyclic and has the two tips
+        std::uint8_t reachability_mask = 0;
+    };
+
+    class BidirectedGraphWorkspace
+    {
+      public:
+        BidirectedGraphWorkspace() = default;
+        BidirectedGraphWorkspace(const BidirectedGraphWorkspace &) = delete;
+        BidirectedGraphWorkspace &operator=(const BidirectedGraphWorkspace &) = delete;
+        BidirectedGraphWorkspace(BidirectedGraphWorkspace &&) noexcept = default;
+        BidirectedGraphWorkspace &operator=(BidirectedGraphWorkspace &&) noexcept = default;
+
+        void clear() noexcept;
+        std::uint64_t scratch_bytes() const noexcept;
+
+      private:
+        friend BidirectedOrientationResult orient_bidirected_graph(const BidirectedGraphView &,
+                                                                   BidirectedGraphWorkspace &);
+        friend BidirectedTwoTipResult
+        analyze_bidirected_two_tip_acyclic(const BidirectedGraphView &, std::uint32_t,
+                                           std::uint32_t, BidirectedGraphWorkspace &);
+
+        std::vector<std::uint64_t> offsets_;
+        std::vector<std::uint64_t> cursor_;
+        std::vector<std::uint64_t> incidence_edges_;
+        std::vector<std::int8_t> switches_;
+        std::vector<std::uint8_t> incident_sign_masks_;
+        std::vector<std::uint32_t> stack_;
+        std::vector<std::uint32_t> directed_sources_;
+        std::vector<std::uint32_t> directed_targets_;
+        std::vector<std::uint64_t> indegree_;
+        std::vector<std::uint32_t> queue_;
+    };
+
+    BidirectedOrientationResult orient_bidirected_graph(const BidirectedGraphView &graph,
+                                                        BidirectedGraphWorkspace &workspace);
+
+    // if both expected tips are invalid, tips come back sorted, else in the caller's order
+    BidirectedTwoTipResult analyze_bidirected_two_tip_acyclic(const BidirectedGraphView &graph,
+                                                              std::uint32_t expected_first,
+                                                              std::uint32_t expected_second,
+                                                              BidirectedGraphWorkspace &workspace);
+
+    inline BidirectedTwoTipResult
+    analyze_bidirected_two_tip_acyclic(const BidirectedGraphView &graph,
+                                       BidirectedGraphWorkspace &workspace)
+    {
+        return analyze_bidirected_two_tip_acyclic(graph, bidirected_invalid_node,
+                                                  bidirected_invalid_node, workspace);
+    }
+
+    // Feedback edges for bidirected graphs with no tips
+
+    struct BidirectedFeedbackEdgeResult
+    {
+        bool acyclic = true;
+        bool exceptional_cycloid = false;
+        // Edge ids in input order. UINT64_MAX is a valid id (no sentinel)
+        const std::uint64_t *feedback_edge_ids = nullptr;
+        std::uint64_t feedback_edge_count = 0;
+    };
+
+    class BidirectedFeedbackEdgeWorkspace
+    {
+      public:
+        BidirectedFeedbackEdgeWorkspace() = default;
+        BidirectedFeedbackEdgeWorkspace(const BidirectedFeedbackEdgeWorkspace &) = delete;
+        BidirectedFeedbackEdgeWorkspace &
+        operator=(const BidirectedFeedbackEdgeWorkspace &) = delete;
+        BidirectedFeedbackEdgeWorkspace(BidirectedFeedbackEdgeWorkspace &&) noexcept = default;
+        BidirectedFeedbackEdgeWorkspace &
+        operator=(BidirectedFeedbackEdgeWorkspace &&) noexcept = default;
+
+        void clear() noexcept;
+        std::uint64_t scratch_bytes() const noexcept;
+
+      private:
+        friend BidirectedFeedbackEdgeResult
+        compute_tipless_bidirected_feedback_edges(const BidirectedGraphView &,
+                                                  BidirectedFeedbackEdgeWorkspace &);
+
+        BidirectedGraphWorkspace orientation_;
+        DirectedFeedbackArcWorkspace directed_;
+        std::vector<std::uint64_t> offsets_;
+        std::vector<std::uint64_t> cursor_;
+        std::vector<std::uint32_t> targets_;
+        std::vector<std::uint64_t> dense_edge_ids_;
+        std::vector<std::uint64_t> feedback_edge_ids_;
+    };
+
+    // Section 6.3 of arXiv 2604.08071. The input must have no tips,
+    // and an exceptional cycloid (Lemma 13) returns no feedback edges
+    BidirectedFeedbackEdgeResult
+    compute_tipless_bidirected_feedback_edges(const BidirectedGraphView &graph,
+                                              BidirectedFeedbackEdgeWorkspace &workspace);
+
+}
 
 // Finds snarls directly on an SPQR tree stored with 64 bit ids
 namespace spqr_partition_index

@@ -42,6 +42,7 @@
 
 #include "util/certificates.hpp"
 #include "util/safe_files.hpp"
+#include "util/spqr_stats_io.hpp"
 #include "util/spqr_index.hpp"
 #include "util/spqr_partition_index.hpp"
 
@@ -855,6 +856,670 @@ namespace bfcore::spqr
         {
             throw std::runtime_error("SPQR certificate JSON write failed");
         }
+    }
+
+}
+
+// Checks the SPQR stats of a block by rebuilding the numbers from the saved data.
+namespace spqr_stats_io
+{
+    namespace
+    {
+
+        using U64 = std::uint64_t;
+        using Kind = bfcore::spqr::NodeKind;
+        constexpr U64 absent = std::numeric_limits<U64>::max();
+
+        [[noreturn]] void fail(const char *reason)
+        {
+            throw std::runtime_error(
+                std::string("semantic_divergence: Rust numeric certificate: ") + reason);
+        }
+
+        void require(bool value, const char *reason)
+        {
+            if (!value)
+                fail(reason);
+        }
+
+        U64 sum(U64 first, U64 second)
+        {
+            require(second <= absent - first, "encoding/count overflow");
+            return first + second;
+        }
+
+        std::size_t size(U64 value)
+        {
+            require(value <= std::numeric_limits<std::size_t>::max(),
+                    "count exceeds address space");
+            return static_cast<std::size_t>(value);
+        }
+
+        unsigned digits(U64 value)
+        {
+            unsigned count = 1;
+            while (value >= 10)
+            {
+                value /= 10;
+                ++count;
+            }
+            return count;
+        }
+
+        U64 name(std::istream &input, U64 vertex_limit)
+        {
+            const auto length = read_u64(input);
+            require(length > 0 && length <= 20, "non-numeric vertex name");
+            std::array<char, 20> bytes{};
+            input.read(bytes.data(), static_cast<std::streamsize>(length));
+            require(static_cast<bool>(input), "truncated vertex name");
+            require(length == 1 || bytes[0] != '0', "non-canonical decimal vertex name");
+            U64 value = 0;
+            const auto parsed = std::from_chars(bytes.data(), bytes.data() + length, value);
+            require(parsed.ec == std::errc{} && parsed.ptr == bytes.data() + length,
+                    "invalid decimal vertex name");
+            require(value < vertex_limit, "vertex name outside block-local domain");
+            return value;
+        }
+
+        void append_be(std::string &output, U64 value)
+        {
+            for (unsigned shift = 64; shift != 0; shift -= 8)
+                output.push_back(static_cast<char>(value >> (shift - 8)));
+        }
+
+        void append_name(std::string &output, U64 value)
+        {
+            std::array<char, 20> buffer{};
+            const auto converted =
+                std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+            require(converted.ec == std::errc{}, "decimal encoding failed");
+            bfcore::append_framed(
+                output, std::string_view(buffer.data(),
+                                         static_cast<std::size_t>(converted.ptr - buffer.data())));
+        }
+
+        class Bits
+        {
+          public:
+            explicit Bits(U64 count) : values_(size(count / 64 + (count % 64 != 0)), 0) {}
+            bool insert(U64 value)
+            {
+                auto &word = values_.at(size(value / 64));
+                const U64 mask = U64{1} << (value % 64);
+                const bool fresh = (word & mask) == 0;
+                word |= mask;
+                return fresh;
+            }
+
+          private:
+            std::vector<U64> values_;
+        };
+
+        // Byte order of "0".."N-1" (so "10" < "2"), built in linear time
+        class NameOrder
+        {
+          public:
+            explicit NameOrder(U64 count)
+            {
+                require(count != 0, "empty local vertex domain");
+                if (count <= std::numeric_limits<std::uint32_t>::max())
+                    small_.resize(size(count));
+                else
+                    large_.resize(size(count));
+                U64 current = 1;
+                for (U64 rank = 1; rank < count; ++rank)
+                {
+                    if (small_.empty())
+                        large_[size(current)] = rank;
+                    else
+                        small_[size(current)] = static_cast<std::uint32_t>(rank);
+                    if (current <= (count - 1) / 10)
+                        current *= 10;
+                    else
+                    {
+                        while (current % 10 == 9 || current + 1 >= count)
+                            current /= 10;
+                        ++current;
+                    }
+                }
+            }
+            U64 rank(U64 value) const
+            {
+                return small_.empty() ? large_.at(size(value)) : small_.at(size(value));
+            }
+            std::pair<U64, U64> poles(U64 first, U64 second) const
+            {
+                if (rank(second) < rank(first))
+                    std::swap(first, second);
+                return {first, second};
+            }
+
+          private:
+            std::vector<std::uint32_t> small_;
+            std::vector<U64> large_;
+        };
+
+        struct Edge
+        {
+            U64 first = 0, second = 0, relation = 0, twin_edge = absent;
+            bool real() const { return twin_edge == absent; }
+        };
+        static_assert(sizeof(Edge) == 32, "numeric skeleton edge must stay packed");
+
+        struct Node
+        {
+            Kind kind = Kind::R;
+            std::vector<U64> vertices;
+            std::vector<Edge> edges;
+        };
+
+        struct Arc
+        {
+            std::size_t neighbor = 0;
+            U64 first = 0, second = 0;
+        };
+
+        struct Prepared
+        {
+            std::vector<std::string> labels;
+            std::vector<std::vector<Arc>> adjacency;
+            std::array<U64, 3> kinds{};
+            U64 vertex_count = 0;
+        };
+
+        std::string label(Node &node, const NameOrder &order)
+        {
+            std::sort(node.vertices.begin(), node.vertices.end(),
+                      [&](U64 a, U64 b) { return order.rank(a) < order.rank(b); });
+            require(std::adjacent_find(node.vertices.begin(), node.vertices.end()) ==
+                        node.vertices.end(),
+                    "duplicate original vertex in skeleton");
+            U64 bytes = 11; // one byte kind (framed) plus two separators
+            for (auto value : node.vertices)
+                bytes = sum(bytes, 8 + digits(value));
+            for (const auto &edge : node.edges)
+                bytes = sum(bytes, 24 + digits(edge.first) + digits(edge.second));
+            std::string result;
+            require(bytes <= result.max_size(), "local label exceeds string domain");
+            result.reserve(size(bytes));
+            const auto kind = node.kind == Kind::S ? "S" : node.kind == Kind::P ? "P" : "R";
+            bfcore::append_framed(result, kind);
+            for (auto value : node.vertices)
+                append_name(result, value);
+            result.push_back('\0');
+
+            std::vector<std::size_t> indices(node.edges.size());
+            std::iota(indices.begin(), indices.end(), std::size_t{0});
+            std::sort(indices.begin(), indices.end(),
+                      [&](auto a, auto b)
+                      {
+                          const auto &first = node.edges[a];
+                          const auto &second = node.edges[b];
+                          return std::make_tuple(!first.real(), first.first, first.second) <
+                                 std::make_tuple(!second.real(), second.first, second.second);
+                      });
+            bool virtual_section = false;
+            for (auto index : indices)
+            {
+                const auto &edge = node.edges[index];
+                if (!edge.real() && !virtual_section)
+                {
+                    result.push_back('\1');
+                    virtual_section = true;
+                }
+                append_be(result, 16 + digits(edge.first) + digits(edge.second));
+                append_name(result, edge.first);
+                append_name(result, edge.second);
+            }
+            if (!virtual_section)
+                result.push_back('\1');
+            require(result.size() == bytes, "local label framing length changed");
+            return result;
+        }
+
+        Prepared read_prepared(std::istream &input, U64 vertices, U64 edges, const NameOrder &order)
+        {
+            std::vector<Node> nodes;
+            Prepared prepared;
+            {
+                // about 16 bytes per edge. Freed before the labels are built
+                std::vector<std::pair<U64, U64>> originals;
+                originals.reserve(size(edges));
+                for (U64 index = 0; index < edges; ++index)
+                {
+                    require(read_u64(input) == index, "Rust original edge IDs are not dense");
+                    const auto first = name(input, vertices), second = name(input, vertices);
+                    require(first != second, "original edge has identical poles");
+                    originals.push_back(order.poles(first, second));
+                }
+                Bits seen_edges(edges), seen_vertices(vertices);
+                U64 edge_occurrences = 0;
+                const auto count = read_count(input, "tree nodes");
+                require(count != 0, "empty SPQR tree");
+                nodes.reserve(size(count));
+                prepared.labels.resize(size(count));
+                prepared.adjacency.resize(size(count));
+                for (U64 index = 0; index < count; ++index)
+                {
+                    require(read_u64(input) == index, "Rust tree node IDs are not dense");
+                    const auto kind = read_u32(input);
+                    require(kind <= static_cast<std::uint32_t>(Kind::R), "invalid tree node kind");
+                    Node node;
+                    node.kind = static_cast<Kind>(kind);
+                    ++prepared.kinds[kind];
+                    const auto vertex_count = read_count(input, "skeleton vertices");
+                    require(vertex_count <= vertices, "skeleton vertex count exceeds block domain");
+                    node.vertices.reserve(size(vertex_count));
+                    for (U64 v = 0; v < vertex_count; ++v)
+                    {
+                        const auto vertex = name(input, vertices);
+                        node.vertices.push_back(vertex);
+                        if (seen_vertices.insert(vertex))
+                            ++prepared.vertex_count;
+                    }
+                    const auto edge_count = read_count(input, "skeleton edges");
+                    node.edges.reserve(size(edge_count));
+                    U64 virtual_count = 0;
+                    for (U64 e = 0; e < edge_count; ++e)
+                    {
+                        Edge edge;
+                        const auto first = name(input, vertices), second = name(input, vertices);
+                        require(first != second, "skeleton edge has identical poles");
+                        std::tie(edge.first, edge.second) = order.poles(first, second);
+                        const auto edge_kind = read_u32(input);
+                        edge.relation = read_u64(input);
+                        if (edge_kind == 0)
+                        {
+                            require(edge.relation < edges, "real edge ID outside original domain");
+                            require(originals[size(edge.relation)] ==
+                                        std::make_pair(edge.first, edge.second),
+                                    "real skeleton edge differs from original edge");
+                            require(seen_edges.insert(edge.relation),
+                                    "duplicate real skeleton edge");
+                            ++edge_occurrences;
+                        }
+                        else
+                        {
+                            require(edge_kind == 1, "invalid skeleton edge kind");
+                            edge.twin_edge = read_u64(input);
+                            require(edge.relation < count && edge.relation != index &&
+                                        edge.twin_edge != absent,
+                                    "invalid virtual twin node/edge");
+                            ++virtual_count;
+                        }
+                        node.edges.push_back(edge);
+                    }
+                    prepared.adjacency[size(index)].reserve(size(virtual_count));
+                    nodes.push_back(std::move(node));
+                }
+                require(edge_occurrences == edges, "skeletons do not partition original edges");
+            }
+
+            U64 tree_edges = 0;
+            for (std::size_t index = 0; index < nodes.size(); ++index)
+            {
+                const auto &node = nodes[index];
+                for (std::size_t e = 0; e < node.edges.size(); ++e)
+                {
+                    const auto &edge = node.edges[e];
+                    if (edge.real())
+                        continue;
+                    const auto neighbor = size(edge.relation);
+                    require(edge.twin_edge < nodes[neighbor].edges.size(),
+                            "twin edge index out of range");
+                    const auto &twin = nodes[neighbor].edges[size(edge.twin_edge)];
+                    require(!twin.real() && twin.relation == index && twin.twin_edge == e &&
+                                twin.first == edge.first && twin.second == edge.second,
+                            "virtual twin relation is not reciprocal");
+                    if (index < neighbor)
+                    {
+                        ++tree_edges;
+                        prepared.adjacency[index].push_back({neighbor, edge.first, edge.second});
+                        prepared.adjacency[neighbor].push_back({index, edge.first, edge.second});
+                    }
+                }
+            }
+            require(tree_edges == nodes.size() - 1, "virtual twins do not form a tree");
+            std::vector<std::size_t> queue;
+            queue.reserve(nodes.size());
+            queue.push_back(0);
+            Bits visited(nodes.size());
+            visited.insert(0);
+            for (std::size_t i = 0; i < queue.size(); ++i)
+                for (const auto &arc : prepared.adjacency[queue[i]])
+                    if (visited.insert(arc.neighbor))
+                        queue.push_back(arc.neighbor);
+            require(queue.size() == nodes.size(), "SPQR tree is disconnected");
+            for (std::size_t index = 0; index < nodes.size(); ++index)
+            {
+                prepared.labels[index] = label(nodes[index], order);
+                std::vector<Edge>().swap(nodes[index].edges);
+                std::vector<U64>().swap(nodes[index].vertices);
+            }
+            return prepared;
+        }
+
+        std::vector<std::size_t> centers(const Prepared &prepared)
+        {
+            const auto count = prepared.adjacency.size();
+            if (count <= 2)
+            {
+                std::vector<std::size_t> result(count);
+                std::iota(result.begin(), result.end(), std::size_t{0});
+                return result;
+            }
+            std::vector<std::size_t> degree(count), leaves;
+            leaves.reserve(count);
+            for (std::size_t node = 0; node < count; ++node)
+            {
+                degree[node] = prepared.adjacency[node].size();
+                if (degree[node] <= 1)
+                    leaves.push_back(node);
+            }
+            auto remaining = count;
+            std::size_t begin = 0;
+            while (remaining > 2)
+            {
+                const auto end = leaves.size();
+                require(end > begin, "tree has no center");
+                remaining -= end - begin;
+                for (; begin < end; ++begin)
+                {
+                    const auto leaf = leaves[begin];
+                    degree[leaf] = 0;
+                    for (const auto &arc : prepared.adjacency[leaf])
+                        if (degree[arc.neighbor] && --degree[arc.neighbor] == 1)
+                            leaves.push_back(arc.neighbor);
+                }
+            }
+            return {leaves.begin() + static_cast<std::ptrdiff_t>(begin), leaves.end()};
+        }
+
+        struct RootPlan
+        {
+            const Prepared *prepared = nullptr;
+            std::size_t root = 0;
+            std::vector<std::size_t> offsets;
+            std::vector<Arc> children;
+            std::vector<U64> lengths;
+        };
+
+        // Streams rooted_encoding bytes in pieces with a stack, so nothing big is copied
+        class Encoding
+        {
+          public:
+            Encoding(const RootPlan &plan, std::size_t root) : plan_(plan)
+            {
+                stack_.push_back({root, plan.offsets[root], 0});
+            }
+            std::string_view next()
+            {
+                while (!stack_.empty())
+                {
+                    auto &frame = stack_.back();
+                    if (frame.phase == 0)
+                    {
+                        frame.phase = 1;
+                        return integer(plan_.prepared->labels[frame.node].size());
+                    }
+                    if (frame.phase == 1)
+                    {
+                        frame.phase = 2;
+                        return plan_.prepared->labels[frame.node];
+                    }
+                    if (frame.child == plan_.offsets[frame.node + 1])
+                    {
+                        stack_.pop_back();
+                        continue;
+                    }
+                    const auto &child = plan_.children[frame.child];
+                    if (frame.phase == 2)
+                    {
+                        frame.phase = 3;
+                        return integer(sum(24 + digits(child.first) + digits(child.second),
+                                           plan_.lengths[child.neighbor]));
+                    }
+                    if (frame.phase == 3)
+                    {
+                        frame.phase = 4;
+                        return framed_name(child.first);
+                    }
+                    if (frame.phase == 4)
+                    {
+                        frame.phase = 5;
+                        return framed_name(child.second);
+                    }
+                    if (frame.phase == 5)
+                    {
+                        frame.phase = 6;
+                        return integer(plan_.lengths[child.neighbor]);
+                    }
+                    const auto node = child.neighbor;
+                    frame.phase = 2;
+                    ++frame.child;
+                    stack_.push_back({node, plan_.offsets[node], 0});
+                }
+                return {};
+            }
+
+          private:
+            struct Frame
+            {
+                std::size_t node, child;
+                unsigned phase;
+            };
+            const RootPlan &plan_;
+            std::vector<Frame> stack_;
+            std::array<char, 32> buffer_{};
+            std::string_view integer(U64 value)
+            {
+                for (unsigned i = 0; i < 8; ++i)
+                    buffer_[i] = static_cast<char>(value >> (56 - 8 * i));
+                return {buffer_.data(), 8};
+            }
+            std::string_view framed_name(U64 value)
+            {
+                const auto encoded =
+                    std::to_chars(buffer_.data() + 8, buffer_.data() + buffer_.size(), value);
+                require(encoded.ec == std::errc{}, "decimal pole encoding failed");
+                const auto length = static_cast<U64>(encoded.ptr - buffer_.data() - 8);
+                for (unsigned i = 0; i < 8; ++i)
+                    buffer_[i] = static_cast<char>(length >> (56 - 8 * i));
+                return {buffer_.data(), static_cast<std::size_t>(length + 8)};
+            }
+        };
+
+        int compare(const RootPlan &first, std::size_t a, const RootPlan &second, std::size_t b)
+        {
+            if (&first == &second && a == b)
+                return 0;
+            const auto &al = first.prepared->labels[a];
+            const auto &bl = second.prepared->labels[b];
+            if (al.size() != bl.size())
+                return al.size() < bl.size() ? -1 : 1;
+            const auto local_order = al.compare(bl);
+            if (local_order)
+                return local_order < 0 ? -1 : 1;
+            const bool a_leaf = first.offsets[a] == first.offsets[a + 1];
+            const bool b_leaf = second.offsets[b] == second.offsets[b + 1];
+            if (a_leaf || b_leaf)
+                return a_leaf ? (b_leaf ? 0 : -1) : 1;
+            Encoding left(first, a), right(second, b);
+            auto l = left.next(), r = right.next();
+            while (!l.empty() && !r.empty())
+            {
+                const auto count = std::min(l.size(), r.size());
+                const auto order = std::memcmp(l.data(), r.data(), count);
+                if (order)
+                    return order < 0 ? -1 : 1;
+                l.remove_prefix(count);
+                r.remove_prefix(count);
+                if (l.empty())
+                    l = left.next();
+                if (r.empty())
+                    r = right.next();
+            }
+            return l.empty() ? (r.empty() ? 0 : -1) : 1;
+        }
+
+        RootPlan root_plan(const Prepared &prepared, std::size_t root)
+        {
+            const auto count = prepared.labels.size();
+            RootPlan plan;
+            plan.prepared = &prepared;
+            plan.root = root;
+            plan.offsets.resize(count + 1);
+            plan.lengths.resize(count);
+            plan.children.reserve(count - 1);
+            std::vector<std::size_t> parents(count, count), order;
+            parents[root] = root;
+            order.reserve(count);
+            order.push_back(root);
+            for (std::size_t at = 0; at < order.size(); ++at)
+            {
+                const auto node = order[at];
+                for (const auto &arc : prepared.adjacency[node])
+                {
+                    if (arc.neighbor == parents[node])
+                        continue;
+                    require(parents[arc.neighbor] == count, "canonical traversal found a cycle");
+                    parents[arc.neighbor] = node;
+                    order.push_back(arc.neighbor);
+                }
+            }
+            require(order.size() == count, "canonical traversal did not cover tree");
+            for (std::size_t node = 0; node < count; ++node)
+            {
+                plan.offsets[node] = plan.children.size();
+                for (const auto &arc : prepared.adjacency[node])
+                    if (arc.neighbor != parents[node])
+                        plan.children.push_back(arc);
+            }
+            plan.offsets[count] = plan.children.size();
+            for (auto at = order.rbegin(); at != order.rend(); ++at)
+            {
+                const auto node = *at;
+                U64 length = sum(8, prepared.labels[node].size());
+                const auto begin = plan.children.begin() + plan.offsets[node];
+                const auto end = plan.children.begin() + plan.offsets[node + 1];
+                for (auto child = begin; child != end; ++child)
+                    length = sum(length, sum(32 + digits(child->first) + digits(child->second),
+                                             plan.lengths[child->neighbor]));
+                plan.lengths[node] = length;
+                std::sort(begin, end,
+                          [&](const Arc &a, const Arc &b)
+                          {
+                              if (a.first != b.first)
+                                  return a.first < b.first;
+                              if (a.second != b.second)
+                                  return a.second < b.second;
+                              const auto al = plan.lengths[a.neighbor],
+                                         bl = plan.lengths[b.neighbor];
+                              if (al != bl)
+                                  return al < bl;
+                              return compare(plan, a.neighbor, plan, b.neighbor) < 0;
+                          });
+            }
+            return plan;
+        }
+
+        std::string tree_digest(const Prepared &prepared)
+        {
+            auto roots = centers(prepared);
+            require(!roots.empty() && roots.size() <= 2, "invalid tree centers");
+            if (roots.size() == 2)
+            {
+                const auto &a = prepared.labels[roots[0]];
+                const auto &b = prepared.labels[roots[1]];
+                if (a.size() != b.size() || a != b)
+                {
+                    const bool first = a.size() != b.size() ? a.size() < b.size() : a < b;
+                    roots = {roots[first ? 0 : 1]};
+                }
+            }
+            auto first = root_plan(prepared, roots[0]);
+            auto second = roots.size() == 2 ? root_plan(prepared, roots[1]) : RootPlan{};
+            const auto &chosen =
+                roots.size() == 2 && compare(first, first.root, second, second.root) > 0 ? second
+                                                                                         : first;
+            bfcore::Sha256 digest;
+            Encoding stream(chosen, chosen.root);
+            for (auto part = stream.next(); !part.empty(); part = stream.next())
+                digest.update(part);
+            return digest.finish_hex();
+        }
+
+    }
+
+    bfcore::spqr::BlockCertificate read_rust_numeric_certificate(std::istream &input,
+                                                                 U64 expected_block,
+                                                                 U64 expected_vertices,
+                                                                 U64 expected_edges)
+    {
+        // Check status and header before allocating tables of size V
+        const auto status = read_u32(input);
+        if (status == 2)
+            throw std::runtime_error("semantic_divergence: " + read_string(input));
+        require(status == 1, "invalid structural status");
+        require(read_string(input) == std::to_string(expected_block), "block identity changed");
+        require(read_count(input, "original edges") == expected_edges,
+                "original edge count changed");
+        NameOrder names(expected_vertices);
+        auto prepared = read_prepared(input, expected_vertices, expected_edges, names);
+        bfcore::spqr::BlockCertificate result;
+        result.block_id = std::to_string(expected_block);
+        result.original_vertex_count = prepared.vertex_count;
+        result.original_edge_count = expected_edges;
+        result.s_count = prepared.kinds[static_cast<std::size_t>(Kind::S)];
+        result.p_count = prepared.kinds[static_cast<std::size_t>(Kind::P)];
+        result.r_count = prepared.kinds[static_cast<std::size_t>(Kind::R)];
+        result.tree_edge_count = prepared.labels.size() - 1;
+        result.semantic_sha256 = tree_digest(prepared);
+        for (std::size_t node = 0; node < prepared.labels.size(); ++node)
+        {
+            if (prepared.adjacency[node].empty())
+                continue;
+            auto hash = bfcore::sha256_hex(prepared.labels[node]);
+            prepared.labels[node].swap(hash); // free the full label now
+        }
+        result.virtual_incidences.reserve(size(result.tree_edge_count));
+        std::vector<std::pair<U64, U64>> separators;
+        separators.reserve(size(result.tree_edge_count));
+        for (std::size_t node = 0; node < prepared.labels.size(); ++node)
+        {
+            for (const auto &arc : prepared.adjacency[node])
+            {
+                if (node >= arc.neighbor)
+                    continue;
+                auto first = prepared.labels[node], second = prepared.labels[arc.neighbor];
+                if (second < first)
+                    std::swap(first, second);
+                result.virtual_incidences.push_back({std::to_string(arc.first),
+                                                     std::to_string(arc.second), std::move(first),
+                                                     std::move(second)});
+                separators.emplace_back(arc.first, arc.second);
+            }
+        }
+        std::sort(result.virtual_incidences.begin(), result.virtual_incidences.end(),
+                  [](const auto &a, const auto &b)
+                  {
+                      return std::tie(a.first, a.second, a.first_node_sha256,
+                                      a.second_node_sha256) <
+                             std::tie(b.first, b.second, b.first_node_sha256, b.second_node_sha256);
+                  });
+        std::sort(separators.begin(), separators.end(),
+                  [&](const auto &a, const auto &b)
+                  {
+                      return std::make_pair(names.rank(a.first), names.rank(a.second)) <
+                             std::make_pair(names.rank(b.first), names.rank(b.second));
+                  });
+        separators.erase(std::unique(separators.begin(), separators.end()), separators.end());
+        result.separation_pairs.reserve(separators.size());
+        for (const auto &poles : separators)
+            result.separation_pairs.push_back(
+                {std::to_string(poles.first), std::to_string(poles.second)});
+        return result;
     }
 
 }

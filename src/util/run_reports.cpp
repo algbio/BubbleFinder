@@ -1963,21 +1963,12 @@ namespace bfcore::native_metrics
         void publish_noreplace(const std::string &temporary, const std::string &target,
                                const char *what)
         {
-#if defined(SYS_renameat2)
-            if (::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, target.c_str(),
-                          1u) != 0)
+            if (bfcore::publish_regular_file_noreplace(temporary.c_str(), target.c_str()) != 0)
             {
                 throw std::runtime_error(std::string("cannot publish compression-statistics ") +
                                          what + " without replacement: " + target + ": " +
                                          std::strerror(errno));
             }
-#else
-            (void)temporary;
-            (void)target;
-            (void)what;
-            throw std::runtime_error(
-                "compression-statistics multiset publication requires renameat2");
-#endif
         }
 
         class PairMultisetSpool
@@ -2380,8 +2371,44 @@ namespace bfcore::native_metrics
         }
 
         // Cache only the edge count sums per reduced edge, and never expand paths or the graph
-        void collect_edge_counts(const BlockMetrics &metrics, std::uint64_t core_edges,
-                                 const SpCompressTreeView *tree)
+        struct StatsMacroColumns
+        {
+            const SpCompressNativeMacroView &view;
+
+            static SpCompressChildRef unpack(std::uint32_t child) noexcept
+            {
+                return static_cast<SpCompressChildRef>(child & UINT32_C(0x7fffffff)) |
+                       ((child & UINT32_C(0x80000000)) ? SP_COMPRESS_TAG_BIT : 0);
+            }
+
+            SpCompressNode node(std::uint64_t i) const
+            {
+                if (!view.packed)
+                    return view.tree.macros_ptr[i];
+                const auto &n = view.packed_macros[i];
+                return {n.kind, {0, 0, 0}, n.left, n.right, n.children_offset, n.children_count};
+            }
+
+            SpCompressChildRef child(std::uint64_t i) const
+            {
+                return view.packed ? sp_compress_unpack_native_child(
+                                         view.packed_children[i],
+                                         sp_compress_native_child_macro_bits(&view), i)
+                                   : view.tree.children_ptr[i];
+            }
+
+            SpCompressChildRef core_child(std::uint64_t i) const
+            {
+                return view.packed ? sp_compress_unpack_native_child(
+                                         view.packed_core_edges[i].child,
+                                         sp_compress_native_core_macro_bits(&view), i)
+                                   : view.tree.core_edges_ptr[i].child;
+            }
+        };
+
+        template <class Tree, class Columns>
+        void collect_edge_counts_columns(const BlockMetrics &metrics, std::uint64_t core_edges,
+                                         const Tree *tree, const Columns &columns)
         {
             if (!state.collect_reduced_edge_counts)
                 return;
@@ -2395,24 +2422,6 @@ namespace bfcore::native_metrics
                 if (state.edge_writer)
                     state.edge_writer->append(state.eligible_blocks - 1, edge, count);
             };
-            if (!tree)
-            {
-                if (core_edges != metrics.input_edges)
-                    throw std::logic_error(
-                        "stats compression: compressed block snapshot is missing");
-                if (core_edges)
-                    add(state.edge_histogram[1], core_edges, "identity edge histogram");
-                add(state.represented_edges, core_edges, "identity input edges");
-                add(state.counted_core_edges, core_edges, "identity core edges");
-                if (state.edge_writer)
-                    for (std::uint64_t e = 0; e < core_edges; ++e)
-                        state.edge_writer->append(state.eligible_blocks - 1, e, 1);
-                return;
-            }
-            if (tree->core_edges_len != core_edges || (core_edges && !tree->core_edges_ptr) ||
-                (tree->macros_len && !tree->macros_ptr) ||
-                (tree->children_len && !tree->children_ptr))
-                throw std::logic_error("stats compression: invalid borrowed snapshot");
             std::vector<std::uint64_t> weights(tree->macros_len, 0);
             std::vector<std::uint8_t> visiting(tree->macros_len, 0);
             struct Frame
@@ -2430,7 +2439,7 @@ namespace bfcore::native_metrics
             {
                 if (id >= tree->macros_len || visiting[id])
                     throw std::logic_error("stats compression: invalid/cyclic macro reference");
-                const auto &node = tree->macros_ptr[id];
+                const auto node = columns.node(id);
                 if ((node.kind != 1 && node.kind != 2) || !node.children_count ||
                     node.children_offset > tree->children_len ||
                     node.children_count > tree->children_len - node.children_offset)
@@ -2441,7 +2450,7 @@ namespace bfcore::native_metrics
             std::uint64_t block_sum = 0;
             for (std::uint64_t edge = 0; edge < core_edges; ++edge)
             {
-                const auto root = tree->core_edges_ptr[edge].child;
+                const auto root = columns.core_child(edge);
                 std::uint64_t weight = 1;
                 if (!SP_COMPRESS_CHILD_IS_MACRO(root))
                     weight = real_weight(root);
@@ -2455,7 +2464,7 @@ namespace bfcore::native_metrics
                     while (!stack.empty())
                     {
                         auto &frame = stack.back();
-                        const auto &node = tree->macros_ptr[frame.node];
+                        const auto node = columns.node(frame.node);
                         if (frame.next == node.children_count)
                         {
                             weights[frame.node] = frame.sum;
@@ -2463,7 +2472,7 @@ namespace bfcore::native_metrics
                             stack.pop_back();
                             continue;
                         }
-                        const auto child = tree->children_ptr[node.children_offset + frame.next];
+                        const auto child = columns.child(node.children_offset + frame.next);
                         std::uint64_t child_weight;
                         if (SP_COMPRESS_CHILD_IS_MACRO(child))
                         {
@@ -2490,6 +2499,59 @@ namespace bfcore::native_metrics
             if (block_sum != metrics.input_edges)
                 throw std::logic_error(
                     "stats compression: represented edges differ from block input edges");
+        }
+
+        void collect_edge_counts(const BlockMetrics &metrics, std::uint64_t core_edges,
+                                 const SpCompressNativeMacroView *native)
+        {
+            if (!state.collect_reduced_edge_counts)
+                return;
+            if (!native)
+            {
+                if (core_edges != metrics.input_edges)
+                    throw std::logic_error(
+                        "stats compression: compressed block snapshot is missing");
+                if (core_edges)
+                    add(state.edge_histogram[1], core_edges, "identity edge histogram");
+                add(state.represented_edges, core_edges, "identity input edges");
+                add(state.counted_core_edges, core_edges, "identity core edges");
+                if (state.edge_writer)
+                    for (std::uint64_t e = 0; e < core_edges; ++e)
+                        state.edge_writer->append(state.eligible_blocks - 1, e, 1);
+                return;
+            }
+            const auto &tree = native->tree;
+            if (tree.core_edges_len != core_edges ||
+                (core_edges && !(native->packed ? native->packed_core_edges != nullptr
+                                                : tree.core_edges_ptr != nullptr)) ||
+                (tree.macros_len && !(native->packed ? native->packed_macros != nullptr
+                                                     : tree.macros_ptr != nullptr)) ||
+                (tree.children_len && !(native->packed ? native->packed_children != nullptr
+                                                       : tree.children_ptr != nullptr)))
+                throw std::logic_error("stats compression: invalid borrowed snapshot");
+            collect_edge_counts_columns(metrics, core_edges, &tree, StatsMacroColumns{*native});
+        }
+
+        struct StatsWideMacroColumns
+        {
+            const SpCompressTreeView64 &tree;
+            auto node(std::uint64_t i) const { return tree.macros_ptr[i]; }
+            auto child(std::uint64_t i) const { return tree.children_ptr[i]; }
+            auto core_child(std::uint64_t i) const { return tree.core_edges_ptr[i].child; }
+        };
+
+        void collect_edge_counts(const BlockMetrics &metrics, std::uint64_t core_edges,
+                                 const SpCompressTreeView64 &tree)
+        {
+            if (!state.collect_reduced_edge_counts)
+                return;
+            if (tree.core_edges_len != core_edges ||
+                tree.stats.input_nodes != metrics.input_nodes ||
+                tree.stats.input_edges != metrics.input_edges ||
+                (core_edges && !tree.core_edges_ptr) || (tree.macros_len && !tree.macros_ptr) ||
+                (tree.children_len && !tree.children_ptr))
+                throw std::logic_error("stats compression: invalid 64-bit-edge borrowed snapshot");
+            collect_edge_counts_columns(metrics, core_edges, &tree, StatsWideMacroColumns{tree});
         }
 
         std::uint64_t elapsed(Clock::time_point start)
@@ -3004,25 +3066,68 @@ namespace bfcore::native_metrics
         collect_edge_counts(metrics, metrics.input_edges, nullptr);
     }
 
+    namespace
+    {
+
+        void record_compressed_block_metrics_impl(
+            const BlockMetrics &metrics, std::uint64_t core_nodes, std::uint64_t core_edges,
+            std::uint64_t macro_count, std::uint64_t series_reductions,
+            std::uint64_t parallel_reductions, const SpCompressNativeMacroView *native,
+            const SpCompressTreeView64 *wide = nullptr)
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            append_query_block(metrics, core_nodes, core_edges, macro_count, series_reductions,
+                               parallel_reductions, true);
+            if (!state.active && query_blocks_enabled.load(std::memory_order_relaxed))
+                return;
+            require_active();
+            append_block(metrics);
+            add(state.core_nodes, core_nodes, "core_nodes");
+            add(state.core_edges, core_edges, "core_edges");
+            add(state.macro_count, macro_count, "macro_count");
+            add(state.series_reductions, series_reductions, "series_reductions");
+            add(state.parallel_reductions, parallel_reductions, "parallel_reductions");
+            if (wide)
+                collect_edge_counts(metrics, core_edges, *wide);
+            else
+                collect_edge_counts(metrics, core_edges, native);
+        }
+
+    }
+
     void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
                                          std::uint64_t core_edges, std::uint64_t macro_count,
                                          std::uint64_t series_reductions,
                                          std::uint64_t parallel_reductions,
                                          const SpCompressTreeView *snapshot)
     {
-        std::lock_guard<std::mutex> lock(state_mutex);
-        append_query_block(metrics, core_nodes, core_edges, macro_count, series_reductions,
-                           parallel_reductions, true);
-        if (!state.active && query_blocks_enabled.load(std::memory_order_relaxed))
-            return;
-        require_active();
-        append_block(metrics);
-        add(state.core_nodes, core_nodes, "core_nodes");
-        add(state.core_edges, core_edges, "core_edges");
-        add(state.macro_count, macro_count, "macro_count");
-        add(state.series_reductions, series_reductions, "series_reductions");
-        add(state.parallel_reductions, parallel_reductions, "parallel_reductions");
-        collect_edge_counts(metrics, core_edges, snapshot);
+        SpCompressNativeMacroView native{};
+        if (snapshot)
+            native.tree = *snapshot;
+        record_compressed_block_metrics_impl(metrics, core_nodes, core_edges, macro_count,
+                                             series_reductions, parallel_reductions,
+                                             snapshot ? &native : nullptr);
+    }
+
+    void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
+                                         std::uint64_t core_edges, std::uint64_t macro_count,
+                                         std::uint64_t series_reductions,
+                                         std::uint64_t parallel_reductions,
+                                         const SpCompressNativeMacroView &native)
+    {
+        record_compressed_block_metrics_impl(metrics, core_nodes, core_edges, macro_count,
+                                             series_reductions, parallel_reductions, &native);
+    }
+
+    void record_compressed_block_metrics(const BlockMetrics &metrics, std::uint64_t core_nodes,
+                                         std::uint64_t core_edges, std::uint64_t macro_count,
+                                         std::uint64_t series_reductions,
+                                         std::uint64_t parallel_reductions,
+                                         const SpCompressTreeView64 &native)
+    {
+        record_compressed_block_metrics_impl(metrics, core_nodes, core_edges, macro_count,
+                                             series_reductions, parallel_reductions, nullptr,
+                                             &native);
     }
 
     void record_scientific_pair(std::string_view first, std::string_view second)

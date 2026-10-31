@@ -13,19 +13,972 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "sp_compress.h"
-#include "spqr_tree.h"
 #include "util/spqr64_bubbles.hpp"
+#include "spqr_tree.h"
+#include "sp_compress.h"
 #include "nested_tree.hpp"
 #include "util/safe_files.hpp"
 #include "util/nested_tree.hpp"
+#include "util/query64_directed_feedback_arcs.hpp"
+
+// Answers reachability questions inside one snarl of a big block.
+// It is built only when a loop check needs it.
+namespace spqr_partition_index
+{
+    // Built lazily, only when the mixed loop check needs it, and nothing is kept after the query
+    class WideSnarlLocalReachability
+    {
+        const std::vector<std::uint64_t> &sources_;
+        const std::vector<std::uint64_t> &targets_;
+        const std::vector<std::uint8_t> &orientations_;
+        std::uint64_t nodes_;
+        std::vector<std::uint64_t> offsets_;
+        std::vector<std::uint32_t> edges32_;
+        std::vector<std::uint64_t> edges64_;
+
+        void prepare()
+        {
+            if (!offsets_.empty())
+                return;
+            const auto edges = sources_.size();
+            if (targets_.size() != edges || orientations_.size() != edges ||
+                nodes_ >= std::numeric_limits<std::size_t>::max() ||
+                edges > std::numeric_limits<std::size_t>::max() / 2)
+                throw std::overflow_error("wide local incidence domain");
+            // Build on the side so a failed allocation leaves nothing half built
+            std::vector<std::uint64_t> offsets(nodes_ + 1, 0);
+            for (std::size_t e = 0; e < edges; ++e)
+            {
+                if (sources_[e] >= nodes_ || targets_[e] >= nodes_)
+                    throw std::invalid_argument("wide local incidence endpoint");
+                ++offsets[sources_[e] + 1];
+                ++offsets[targets_[e] + 1];
+            }
+            for (std::size_t v = 1; v < offsets.size(); ++v)
+                offsets[v] += offsets[v - 1];
+            const auto fill = [&](auto &ids)
+            {
+                ids.resize(2 * edges);
+                for (std::size_t e = 0; e < edges; ++e)
+                {
+                    ids[offsets[sources_[e]]++] = e;
+                    ids[offsets[targets_[e]]++] = e;
+                }
+            };
+            if (edges <= UINT32_MAX)
+                fill(edges32_);
+            else
+                fill(edges64_);
+            for (std::size_t v = nodes_; v != 0; --v)
+                offsets[v] = offsets[v - 1];
+            offsets[0] = 0;
+            offsets_.swap(offsets);
+        }
+
+      public:
+        WideSnarlLocalReachability(std::uint64_t nodes, const std::vector<std::uint64_t> &sources,
+                                   const std::vector<std::uint64_t> &targets,
+                                   const std::vector<std::uint8_t> &orientations)
+            : sources_(sources), targets_(targets), orientations_(orientations), nodes_(nodes)
+        {
+        }
+
+        bool prepared() const noexcept { return !offsets_.empty(); }
+        bool verify(std::uint64_t left, std::uint8_t left_sign, std::uint64_t right,
+                    std::uint8_t right_sign)
+        {
+            if (left >= nodes_ || right >= nodes_ || left_sign > 1 || right_sign > 1)
+                throw std::invalid_argument("wide local reachability boundary");
+            prepare();
+            constexpr std::size_t max_touched_nodes = 1024;
+            std::unordered_map<std::uint64_t, std::uint8_t> seen, frontier;
+            seen.reserve(64);
+            frontier.reserve(64);
+            seen[left] = frontier[left] = std::uint8_t(1u << left_sign);
+            while (!frontier.empty())
+            {
+                std::unordered_map<std::uint64_t, std::uint8_t> next;
+                next.reserve(frontier.size());
+                const auto add = [&](std::uint64_t node, std::uint8_t sign)
+                {
+                    const auto bit = std::uint8_t(1u << sign);
+                    auto &mask = seen[node];
+                    if (!(mask & bit))
+                    {
+                        mask |= bit;
+                        next[node] |= bit;
+                    }
+                };
+                for (const auto &item : frontier)
+                {
+                    if (item.first != left && item.first != right)
+                        for (std::uint8_t sign = 0; sign != 2; ++sign)
+                            if (item.second & (1u << sign))
+                                add(item.first, sign ^ 1u);
+                    for (auto i = offsets_[item.first]; i < offsets_[item.first + 1]; ++i)
+                    {
+                        const auto e = edges64_.empty() ? std::uint64_t(edges32_[i]) : edges64_[i];
+                        const auto a = sources_[e], b = targets_[e];
+                        const auto sa = std::uint8_t(orientations_[e] & 1u);
+                        const auto sb = std::uint8_t((orientations_[e] & 2u) ? 0u : 1u);
+                        if (a == item.first && (item.second & (1u << sa)))
+                            add(b, sb);
+                        if (b == item.first && (item.second & (1u << sb)))
+                            add(a, sa);
+                        // seen only grows, so stopping early here gives the same answer
+                        if (seen.size() > max_touched_nodes)
+                            return false;
+                    }
+                }
+                if (seen.size() > max_touched_nodes)
+                    return false;
+                frontier = std::move(next);
+            }
+            const auto mask = [&](std::uint64_t v)
+            {
+                const auto it = seen.find(v);
+                return it == seen.end() ? 0u : unsigned(it->second);
+            };
+            return (mask(right) & (1u << right_sign)) && !(mask(left) & (1u << (left_sign ^ 1u))) &&
+                   !(mask(right) & (1u << (right_sign ^ 1u)));
+        }
+    };
+
+    // Finds snarls using the SPQR trees of big blocks that need 64 bit ids.
+    namespace
+    {
+
+        constexpr std::uint64_t invalid = std::numeric_limits<std::uint64_t>::max();
+
+        struct Counts
+        {
+            std::uint64_t plus = 0;
+            std::uint64_t minus = 0;
+        };
+
+        struct SideState
+        {
+            std::uint64_t s = invalid;
+            std::uint64_t t = invalid;
+            Counts at_s;
+            Counts at_t;
+        };
+
+        struct SCuts
+        {
+            std::array<std::uint64_t, 2> nodes{invalid, invalid};
+            std::uint8_t count = 0;
+            bool ready = false;
+        };
+
+        struct Membership
+        {
+            std::uint64_t node = 0;
+            std::uint64_t tree = 0;
+
+            bool operator<(const Membership &other) const noexcept
+            {
+                return node < other.node || (node == other.node && tree < other.tree);
+            }
+        };
+
+        void add(std::uint64_t &value, std::uint64_t amount)
+        {
+            if (amount > std::numeric_limits<std::uint64_t>::max() - value)
+            {
+                throw std::overflow_error("wide SPQR degree overflow");
+            }
+            value += amount;
+        }
+
+        void add(Counts &target, const Counts &source)
+        {
+            add(target.plus, source.plus);
+            add(target.minus, source.minus);
+        }
+
+        Counts subtract(const Counts &total, const Counts &part)
+        {
+            if (part.plus > total.plus || part.minus > total.minus)
+            {
+                throw std::runtime_error("invalid wide SPQR directional degree");
+            }
+            return {total.plus - part.plus, total.minus - part.minus};
+        }
+
+        class Solver
+        {
+          public:
+            Solver(const WideSpqrPayload &payload, const WideSnarlContext &context)
+                : p_(payload), context_(context), down_(payload.tree_node_types.size()),
+                  s_cuts_(payload.tree_node_types.size()),
+                  local_reachability_(payload.node_count, payload.sources, payload.targets,
+                                      payload.orientations)
+            {
+                if (context.flags.size() != payload.node_count ||
+                    context.bad_cut_counts.size() != payload.node_count)
+                {
+                    throw std::runtime_error("wide snarl context does not match its graph");
+                }
+            }
+
+            std::vector<WideSnarlPair> run()
+            {
+                makeTreeOrder();
+                solveSingleEdges();
+                for (std::size_t i = order_.size(); i-- > 1;)
+                    processDown(order_[i]);
+
+                struct Visit
+                {
+                    std::uint64_t tree;
+                    SideState up;
+                    bool has_up;
+                };
+                std::vector<Visit> stack;
+                stack.push_back({p_.root, {}, false});
+                while (!stack.empty())
+                {
+                    Visit visit = stack.back();
+                    stack.pop_back();
+                    auto child_ups = processTreeNode(visit.tree, visit.up, visit.has_up);
+                    const std::uint64_t begin = p_.tree_child_offsets[visit.tree];
+                    const std::uint64_t end = p_.tree_child_offsets[visit.tree + 1];
+                    for (std::uint64_t i = end; i-- > begin;)
+                    {
+                        const std::uint64_t child = p_.tree_children[static_cast<std::size_t>(i)];
+                        stack.push_back({child, child_ups.at(child), true});
+                    }
+                }
+                for (auto &pair : snarls_)
+                {
+                    if (pair.second < pair.first)
+                        std::swap(pair.first, pair.second);
+                }
+                std::sort(snarls_.begin(), snarls_.end());
+                snarls_.erase(std::unique(snarls_.begin(), snarls_.end()), snarls_.end());
+                return std::move(snarls_);
+            }
+
+          private:
+            const WideSpqrPayload &p_;
+            const WideSnarlContext &context_;
+            std::vector<SideState> down_;
+            std::vector<SCuts> s_cuts_;
+            std::vector<std::uint64_t> order_;
+            std::vector<WideSnarlPair> snarls_;
+            std::unordered_set<std::uint64_t> mixed_self_loops_;
+            WideSnarlLocalReachability local_reachability_;
+
+            std::uint64_t mapping(std::uint64_t tree, std::uint64_t local) const
+            {
+                return p_
+                    .node_mapping[static_cast<std::size_t>(p_.node_mapping_offsets[tree] + local)];
+            }
+
+            std::uint8_t edgeSign(std::uint64_t edge, std::uint64_t node) const
+            {
+                const std::uint8_t orientation = p_.orientations[static_cast<std::size_t>(edge)];
+                if (p_.sources[static_cast<std::size_t>(edge)] == node)
+                {
+                    return static_cast<std::uint8_t>(orientation & 1u);
+                }
+                if (p_.targets[static_cast<std::size_t>(edge)] == node)
+                {
+                    return static_cast<std::uint8_t>((orientation & 2u) == 0 ? 1u : 0u);
+                }
+                throw std::runtime_error("wide SPQR edge does not touch its skeleton node");
+            }
+
+            std::uint8_t sourceEdgeSign(std::uint64_t edge) const
+            {
+                return static_cast<std::uint8_t>(p_.orientations[static_cast<std::size_t>(edge)] &
+                                                 1u);
+            }
+
+            std::uint8_t targetEdgeSign(std::uint64_t edge) const
+            {
+                return static_cast<std::uint8_t>(
+                    (p_.orientations[static_cast<std::size_t>(edge)] & 2u) == 0 ? 1u : 0u);
+            }
+
+            static Counts countsAt(const SideState &state, std::uint64_t node)
+            {
+                if (node == state.s)
+                    return state.at_s;
+                if (node == state.t)
+                    return state.at_t;
+                throw std::runtime_error("wide SPQR state has different poles");
+            }
+
+            static std::uint8_t signAt(const SideState &state, std::uint64_t node)
+            {
+                const Counts counts = countsAt(state, node);
+                if (counts.plus != 0 && counts.minus == 0)
+                    return 0;
+                if (counts.plus == 0 && counts.minus != 0)
+                    return 1;
+                return 2;
+            }
+
+            bool hasFlag(std::uint64_t node, std::uint8_t flag) const
+            {
+                return (context_.flags[static_cast<std::size_t>(node)] & flag) != 0;
+            }
+
+            bool danglingOutside(std::uint64_t node) const
+            {
+                if (!hasFlag(node, wide_snarl_cut))
+                    return false;
+                const std::uint8_t bad = context_.bad_cut_counts[static_cast<std::size_t>(node)];
+                return bad >= 2 || (bad == 1 && !hasFlag(node, wide_snarl_bad_here));
+            }
+
+            void emit(std::uint64_t a, std::uint8_t a_sign, std::uint64_t b, std::uint8_t b_sign)
+            {
+                if (a_sign > 1 || b_sign > 1)
+                    return;
+                snarls_.push_back({{a, a_sign}, {b, b_sign}});
+            }
+
+            void makeTreeOrder()
+            {
+                order_.reserve(p_.tree_node_types.size());
+                order_.push_back(p_.root);
+                for (std::size_t i = 0; i < order_.size(); ++i)
+                {
+                    const std::uint64_t tree = order_[i];
+                    for (std::uint64_t j = p_.tree_child_offsets[tree];
+                         j < p_.tree_child_offsets[tree + 1]; ++j)
+                    {
+                        order_.push_back(p_.tree_children[static_cast<std::size_t>(j)]);
+                    }
+                }
+            }
+
+            void addGraphEdge(SideState &state, std::uint64_t edge) const
+            {
+                const std::uint64_t source = p_.sources[static_cast<std::size_t>(edge)];
+                const std::uint64_t target = p_.targets[static_cast<std::size_t>(edge)];
+                const std::uint8_t source_sign = sourceEdgeSign(edge);
+                const std::uint8_t target_sign = targetEdgeSign(edge);
+                auto add_at = [&](std::uint64_t node, std::uint8_t sign)
+                {
+                    if (node == state.s)
+                        add(sign == 0 ? state.at_s.plus : state.at_s.minus, 1);
+                    if (node == state.t)
+                        add(sign == 0 ? state.at_t.plus : state.at_t.minus, 1);
+                };
+                add_at(source, source_sign);
+                add_at(target, target_sign);
+            }
+
+            void mergeChild(SideState &state, const SideState &child) const
+            {
+                if (state.s == child.s)
+                    add(state.at_s, child.at_s);
+                if (state.s == child.t)
+                    add(state.at_s, child.at_t);
+                if (state.t == child.s)
+                    add(state.at_t, child.at_s);
+                if (state.t == child.t)
+                    add(state.at_t, child.at_t);
+            }
+
+            void processDown(std::uint64_t tree)
+            {
+                const std::uint64_t parent = p_.tree_node_parents[tree];
+                const std::uint64_t begin = p_.skeleton_offsets[tree];
+                const std::uint64_t end = p_.skeleton_offsets[tree + 1];
+                SideState state;
+                for (std::uint64_t i = begin; i < end; ++i)
+                {
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                    if (edge.virtual_id != invalid && edge.twin_tree_node == parent)
+                    {
+                        state.s = mapping(tree, edge.dst);
+                        state.t = mapping(tree, edge.src);
+                        break;
+                    }
+                }
+                if (state.s == invalid || state.t == invalid)
+                {
+                    throw std::runtime_error("wide SPQR tree edge has no virtual skeleton edge");
+                }
+                for (std::uint64_t i = begin; i < end; ++i)
+                {
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                    if (edge.real_edge != invalid)
+                    {
+                        addGraphEdge(state, edge.real_edge);
+                    }
+                    else if (edge.virtual_id != invalid && edge.twin_tree_node != parent)
+                    {
+                        mergeChild(state, down_[static_cast<std::size_t>(edge.twin_tree_node)]);
+                    }
+                }
+                down_[static_cast<std::size_t>(tree)] = state;
+            }
+
+            const SideState &sideFor(std::uint64_t tree, const WideSkeletonEdge &edge,
+                                     const SideState &up, bool has_up) const
+            {
+                if (edge.twin_tree_node == p_.tree_node_parents[tree])
+                {
+                    if (!has_up)
+                        throw std::runtime_error("wide SPQR root has a parent edge");
+                    return up;
+                }
+                return down_[static_cast<std::size_t>(edge.twin_tree_node)];
+            }
+
+            std::unordered_map<std::uint64_t, SideState>
+            processTreeNode(std::uint64_t tree, const SideState &up, bool has_up)
+            {
+                const std::size_t skeleton_nodes =
+                    static_cast<std::size_t>(p_.skeleton_node_counts[tree]);
+                std::vector<Counts> totals(skeleton_nodes);
+                const std::uint64_t begin = p_.skeleton_offsets[tree];
+                const std::uint64_t end = p_.skeleton_offsets[tree + 1];
+
+                for (std::uint64_t i = begin; i < end; ++i)
+                {
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                    if (edge.real_edge != invalid)
+                    {
+                        const std::uint64_t source =
+                            p_.sources[static_cast<std::size_t>(edge.real_edge)];
+                        const std::uint64_t source_local =
+                            mapping(tree, edge.src) == source ? edge.src : edge.dst;
+                        const std::uint64_t target_local =
+                            source_local == edge.src ? edge.dst : edge.src;
+                        const std::uint8_t source_sign = sourceEdgeSign(edge.real_edge);
+                        const std::uint8_t target_sign = targetEdgeSign(edge.real_edge);
+                        add(source_sign == 0 ? totals[source_local].plus
+                                             : totals[source_local].minus,
+                            1);
+                        add(target_sign == 0 ? totals[target_local].plus
+                                             : totals[target_local].minus,
+                            1);
+                    }
+                    else if (edge.virtual_id != invalid)
+                    {
+                        const SideState &side = sideFor(tree, edge, up, has_up);
+                        add(totals[static_cast<std::size_t>(edge.src)],
+                            countsAt(side, mapping(tree, edge.src)));
+                        add(totals[static_cast<std::size_t>(edge.dst)],
+                            countsAt(side, mapping(tree, edge.dst)));
+                    }
+                }
+
+                std::unordered_map<std::uint64_t, SideState> child_ups;
+                child_ups.reserve(static_cast<std::size_t>(p_.tree_child_offsets[tree + 1] -
+                                                           p_.tree_child_offsets[tree]));
+                for (std::uint64_t i = begin; i < end; ++i)
+                {
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                    const std::uint64_t child = edge.twin_tree_node;
+                    if (edge.virtual_id == invalid || child == p_.tree_node_parents[tree])
+                        continue;
+                    SideState child_up = down_[static_cast<std::size_t>(child)];
+                    const std::uint64_t source_node = mapping(tree, edge.src);
+                    const std::uint64_t source_local =
+                        child_up.s == source_node ? edge.src : edge.dst;
+                    const std::uint64_t target_local =
+                        source_local == edge.src ? edge.dst : edge.src;
+                    child_up.at_s = subtract(totals[static_cast<std::size_t>(source_local)],
+                                             down_[static_cast<std::size_t>(child)].at_s);
+                    child_up.at_t = subtract(totals[static_cast<std::size_t>(target_local)],
+                                             down_[static_cast<std::size_t>(child)].at_t);
+                    child_ups.emplace(child, child_up);
+                }
+
+                for (const auto &item : child_ups)
+                {
+                    if (p_.tree_node_types[item.first] == SPQR_NODE_TYPE_S)
+                    {
+                        solveS(item.first, item.second, true);
+                    }
+                }
+                if (p_.tree_node_types[tree] == SPQR_NODE_TYPE_S)
+                    solveS(tree, up, has_up);
+                if (p_.tree_node_types[tree] == SPQR_NODE_TYPE_P)
+                    solveP(tree, up, has_up);
+                for (const auto &item : child_ups)
+                {
+                    if (p_.tree_node_types[tree] == SPQR_NODE_TYPE_R &&
+                        p_.tree_node_types[item.first] == SPQR_NODE_TYPE_R)
+                    {
+                        solveRR(down_[static_cast<std::size_t>(item.first)], item.second);
+                    }
+                }
+                return child_ups;
+            }
+
+            std::uint8_t skeletonEdgeSign(std::uint64_t tree, const WideSkeletonEdge &edge,
+                                          std::uint64_t local, const SideState &up,
+                                          bool has_up) const
+            {
+                const std::uint64_t node = mapping(tree, local);
+                if (edge.real_edge != invalid)
+                    return edgeSign(edge.real_edge, node);
+                if (edge.virtual_id == invalid)
+                    return 2;
+                return signAt(sideFor(tree, edge, up, has_up), node);
+            }
+
+            bool hasMixedSelfLoopBetween(const WideSnarlEndpoint &first,
+                                         const WideSnarlEndpoint &second) const
+            {
+                return first.node == second.node && first.sign <= 1 && second.sign <= 1 &&
+                       first.sign != second.sign &&
+                       mixed_self_loops_.find(first.node) != mixed_self_loops_.end();
+            }
+
+            bool verifySmallSnarlComponentDirect(const WideSnarlEndpoint &left,
+                                                 const WideSnarlEndpoint &right)
+            {
+                return local_reachability_.verify(left.node, left.sign, right.node, right.sign);
+            }
+
+            template <class Cut> void emitMixedSelfLoopComposedS(const std::vector<Cut> &cuts)
+            {
+                if (cuts.size() < 3)
+                    return;
+                for (std::size_t i = 0; i < cuts.size(); ++i)
+                {
+                    if (!hasMixedSelfLoopBetween(cuts[i].previous, cuts[i].next))
+                        continue;
+                    const WideSnarlEndpoint &first = cuts[(i + cuts.size() - 1) % cuts.size()].next;
+                    const WideSnarlEndpoint &second = cuts[(i + 1) % cuts.size()].previous;
+                    if (first.node == second.node ||
+                        !verifySmallSnarlComponentDirect(first, second))
+                    {
+                        continue;
+                    }
+                    emit(first.node, first.sign, second.node, second.sign);
+                }
+            }
+
+            void solveS(std::uint64_t tree, const SideState &up, bool has_up)
+            {
+                SCuts &summary = s_cuts_[static_cast<std::size_t>(tree)];
+                if (summary.ready)
+                    return;
+                summary.ready = true;
+
+                const std::size_t nodes = static_cast<std::size_t>(p_.skeleton_node_counts[tree]);
+                if (nodes < 2)
+                    return;
+                const std::uint64_t begin = p_.skeleton_offsets[tree];
+                const std::uint64_t end = p_.skeleton_offsets[tree + 1];
+                std::vector<std::array<std::uint64_t, 2>> incident(nodes, {invalid, invalid});
+                std::vector<std::uint8_t> degrees(nodes, 0);
+                for (std::uint64_t i = begin; i < end; ++i)
+                {
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                    if (edge.real_edge == invalid && edge.virtual_id == invalid)
+                        continue;
+                    // Skip self loops, because they would make a cyclic S skeleton look like degree > 2
+                    if (edge.src == edge.dst)
+                        continue;
+                    for (std::uint64_t local : {edge.src, edge.dst})
+                    {
+                        auto &degree = degrees[static_cast<std::size_t>(local)];
+                        if (degree == 2)
+                        {
+                            auto describe_edge = [&](std::uint64_t edge_index)
+                            {
+                                const auto &de =
+                                    p_.skeleton_edges[static_cast<std::size_t>(edge_index)];
+                                return std::string("{idx=") + std::to_string(edge_index) +
+                                       ",src=" + std::to_string(de.src) +
+                                       ",dst=" + std::to_string(de.dst) +
+                                       ",real=" + std::to_string(de.real_edge) +
+                                       ",virt=" + std::to_string(de.virtual_id) +
+                                       ",twin_tree=" + std::to_string(de.twin_tree_node) +
+                                       ",twin_edge=" + std::to_string(de.twin_edge) + "}";
+                            };
+                            throw std::runtime_error(
+                                "invalid wide SPQR S skeleton: degree>2 tree=" +
+                                std::to_string(tree) + " local=" + std::to_string(local) +
+                                " nodes=" + std::to_string(nodes) + " begin=" +
+                                std::to_string(begin) + " end=" + std::to_string(end) + " prev0=" +
+                                describe_edge(incident[static_cast<std::size_t>(local)][0]) +
+                                " prev1=" +
+                                describe_edge(incident[static_cast<std::size_t>(local)][1]) +
+                                " new=" + describe_edge(i));
+                        }
+                        incident[static_cast<std::size_t>(local)][degree++] = i;
+                    }
+                }
+                auto bad_degree = std::find_if(degrees.begin(), degrees.end(),
+                                               [](std::uint8_t d) { return d != 2; });
+                if (bad_degree != degrees.end())
+                {
+                    const std::uint64_t local =
+                        static_cast<std::uint64_t>(bad_degree - degrees.begin());
+                    throw std::runtime_error("invalid wide SPQR S skeleton: degree=" +
+                                             std::to_string(static_cast<unsigned>(*bad_degree)) +
+                                             " tree=" + std::to_string(tree) +
+                                             " local=" + std::to_string(local));
+                }
+
+                std::vector<std::uint64_t> cycle_nodes;
+                std::vector<std::uint64_t> cycle_edges;
+                cycle_nodes.reserve(nodes);
+                cycle_edges.reserve(nodes);
+                std::uint64_t current = 0;
+                std::uint64_t previous_edge = invalid;
+                do
+                {
+                    cycle_nodes.push_back(current);
+                    const auto &local_edges = incident[static_cast<std::size_t>(current)];
+                    const std::uint64_t next_edge =
+                        local_edges[0] == previous_edge ? local_edges[1] : local_edges[0];
+                    cycle_edges.push_back(next_edge);
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(next_edge)];
+                    const std::uint64_t next = edge.src == current ? edge.dst : edge.src;
+                    previous_edge = next_edge;
+                    current = next;
+                } while (current != 0 && cycle_nodes.size() <= nodes);
+                if (current != 0 || cycle_nodes.size() != nodes)
+                {
+                    throw std::runtime_error("disconnected wide SPQR S skeleton");
+                }
+
+                struct Cut
+                {
+                    WideSnarlEndpoint previous;
+                    WideSnarlEndpoint next;
+                };
+                std::vector<Cut> cuts;
+                for (std::size_t i = 0; i < nodes; ++i)
+                {
+                    const std::uint64_t local = cycle_nodes[i];
+                    const std::uint64_t node = mapping(tree, local);
+                    const auto &previous = p_.skeleton_edges[static_cast<std::size_t>(
+                        cycle_edges[(i + nodes - 1) % nodes])];
+                    const auto &next = p_.skeleton_edges[static_cast<std::size_t>(cycle_edges[i])];
+                    const std::uint8_t previous_sign =
+                        skeletonEdgeSign(tree, previous, local, up, has_up);
+                    const std::uint8_t next_sign = skeletonEdgeSign(tree, next, local, up, has_up);
+                    const bool cut_node =
+                        !hasFlag(node, wide_snarl_cut) ||
+                        context_.bad_cut_counts[static_cast<std::size_t>(node)] == 1;
+                    if (!cut_node || previous_sign > 1 || next_sign > 1 ||
+                        previous_sign == next_sign)
+                    {
+                        continue;
+                    }
+                    if (summary.count < 2)
+                        summary.nodes[summary.count] = node;
+                    if (summary.count < 3)
+                        ++summary.count;
+                    cuts.push_back({{node, previous_sign}, {node, next_sign}});
+                }
+                if (cuts.size() > 1)
+                {
+                    for (std::size_t i = 0; i < cuts.size(); ++i)
+                    {
+                        emit(cuts[i].next.node, cuts[i].next.sign,
+                             cuts[(i + 1) % cuts.size()].previous.node,
+                             cuts[(i + 1) % cuts.size()].previous.sign);
+                    }
+                }
+                emitMixedSelfLoopComposedS(cuts);
+            }
+
+            void solveP(std::uint64_t tree, const SideState &up, bool has_up)
+            {
+                if (p_.skeleton_node_counts[tree] < 2)
+                    return;
+                const std::uint64_t pole0 = mapping(tree, 0);
+                const std::uint64_t pole1 = mapping(tree, 1);
+                if (danglingOutside(pole0) || danglingOutside(pole1))
+                    return;
+                const std::uint64_t begin = p_.skeleton_offsets[tree];
+                const std::uint64_t end = p_.skeleton_offsets[tree + 1];
+                for (std::uint64_t i = begin; i < end; ++i)
+                {
+                    const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                    if (edge.virtual_id == invalid)
+                        continue;
+                    const SideState &side = sideFor(tree, edge, up, has_up);
+                    const Counts left = countsAt(side, pole0);
+                    const Counts right = countsAt(side, pole1);
+                    if ((left.plus != 0 && left.minus != 0) ||
+                        (right.plus != 0 && right.minus != 0))
+                        return;
+                }
+
+                for (std::uint8_t left = 0; left != 2; ++left)
+                {
+                    for (std::uint8_t right = 0; right != 2; ++right)
+                    {
+                        std::uint64_t selected = invalid;
+                        std::size_t selected_count = 0;
+                        bool mismatch = false;
+                        for (std::uint64_t i = begin; i < end; ++i)
+                        {
+                            const auto &edge = p_.skeleton_edges[static_cast<std::size_t>(i)];
+                            if (edge.real_edge == invalid && edge.virtual_id == invalid)
+                                continue;
+                            const std::uint8_t left_sign =
+                                skeletonEdgeSign(tree, edge, 0, up, has_up);
+                            const std::uint8_t right_sign =
+                                skeletonEdgeSign(tree, edge, 1, up, has_up);
+                            const bool in_left = left_sign == left;
+                            const bool in_right = right_sign == right;
+                            if (in_left != in_right)
+                            {
+                                mismatch = true;
+                                break;
+                            }
+                            if (in_left)
+                            {
+                                selected = i;
+                                ++selected_count;
+                            }
+                        }
+                        if (mismatch || selected_count == 0)
+                            continue;
+                        if (selected_count == 1)
+                        {
+                            const auto &edge =
+                                p_.skeleton_edges[static_cast<std::size_t>(selected)];
+                            if (edge.virtual_id != invalid &&
+                                p_.tree_node_types[edge.twin_tree_node] == SPQR_NODE_TYPE_S)
+                            {
+                                const SCuts &cuts =
+                                    s_cuts_[static_cast<std::size_t>(edge.twin_tree_node)];
+                                if (cuts.count >= 3 ||
+                                    (cuts.count > 0 && cuts.nodes[0] != pole0 &&
+                                     cuts.nodes[0] != pole1) ||
+                                    (cuts.count > 1 && cuts.nodes[1] != pole0 &&
+                                     cuts.nodes[1] != pole1))
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                        emit(pole0, left, pole1, right);
+                    }
+                }
+            }
+
+            void solveRR(const SideState &down, const SideState &up)
+            {
+                if (down.s == invalid || down.t == invalid || up.s == invalid || up.t == invalid ||
+                    danglingOutside(down.s) || danglingOutside(down.t))
+                    return;
+                if ((down.at_s.plus != 0 && down.at_s.minus != 0) ||
+                    (down.at_t.plus != 0 && down.at_t.minus != 0) ||
+                    (up.at_s.plus != 0 && up.at_s.minus != 0) ||
+                    (up.at_t.plus != 0 && up.at_t.minus != 0))
+                    return;
+                const std::uint8_t down_s = down.at_s.plus != 0 ? 0 : 1;
+                const std::uint8_t down_t = down.at_t.plus != 0 ? 0 : 1;
+                const std::uint8_t up_s = signAt(up, down.s);
+                const std::uint8_t up_t = signAt(up, down.t);
+                if (up_s > 1 || up_t > 1 || down_s == up_s || down_t == up_t)
+                    return;
+                emit(down.s, down_s, down.t, down_t);
+                emit(down.s, up_s, down.t, up_t);
+            }
+
+            std::vector<Membership> sMemberships(const std::vector<std::uint64_t> &wanted) const
+            {
+                std::vector<Membership> memberships;
+                for (std::uint64_t tree = 0; tree < p_.tree_node_types.size(); ++tree)
+                {
+                    if (p_.tree_node_types[tree] != SPQR_NODE_TYPE_S)
+                        continue;
+                    for (std::uint64_t i = p_.node_mapping_offsets[tree];
+                         i < p_.node_mapping_offsets[tree + 1]; ++i)
+                    {
+                        const std::uint64_t node = p_.node_mapping[static_cast<std::size_t>(i)];
+                        if (std::binary_search(wanted.begin(), wanted.end(), node))
+                        {
+                            memberships.push_back({node, tree});
+                        }
+                    }
+                }
+                std::sort(memberships.begin(), memberships.end());
+                return memberships;
+            }
+
+            static bool shareSnode(const std::vector<Membership> &memberships, std::uint64_t left,
+                                   std::uint64_t right)
+            {
+                const auto first = [&](std::uint64_t node) {
+                    return std::lower_bound(memberships.begin(), memberships.end(),
+                                            Membership{node, 0});
+                };
+                auto a = first(left);
+                auto b = first(right);
+                while (a != memberships.end() && b != memberships.end() && a->node == left &&
+                       b->node == right)
+                {
+                    if (a->tree == b->tree)
+                        return true;
+                    if (a->tree < b->tree)
+                        ++a;
+                    else
+                        ++b;
+                }
+                return false;
+            }
+
+            void solveSingleEdges()
+            {
+                std::vector<std::uint8_t> degree_class(static_cast<std::size_t>(p_.node_count), 0);
+                auto count = [&](std::uint64_t node, std::uint8_t sign)
+                {
+                    const std::uint8_t shift = static_cast<std::uint8_t>(sign * 2u);
+                    std::uint8_t value =
+                        static_cast<std::uint8_t>((degree_class[node] >> shift) & 3u);
+                    if (value < 2)
+                        ++value;
+                    degree_class[node] = static_cast<std::uint8_t>(
+                        (degree_class[node] & ~(3u << shift)) | (value << shift));
+                };
+                const auto count_edge = [&](std::size_t edge)
+                {
+                    count(p_.sources[edge], edgeSign(edge, p_.sources[edge]));
+                    count(p_.targets[edge], edgeSign(edge, p_.targets[edge]));
+                };
+                std::size_t structural_edge = 0;
+                for (std::uint64_t source_edge = 0;
+                     source_edge < p_.source_edge_count && structural_edge < p_.sources.size();
+                     ++source_edge)
+                {
+                    count_edge(structural_edge);
+                    const std::uint64_t source = p_.sources[structural_edge];
+                    const std::uint64_t target = p_.targets[structural_edge];
+                    const bool source_is_original = source < p_.source_node_count;
+                    const bool target_is_original = target < p_.source_node_count;
+                    if (source_is_original && target_is_original)
+                    {
+                        if (source == target &&
+                            sourceEdgeSign(structural_edge) != targetEdgeSign(structural_edge))
+                        {
+                            mixed_self_loops_.insert(source);
+                        }
+                        ++structural_edge;
+                        continue;
+                    }
+                    if (source_is_original == target_is_original ||
+                        structural_edge + 1 == p_.sources.size())
+                    {
+                        ++structural_edge;
+                        continue;
+                    }
+
+                    const std::uint64_t middle = source_is_original ? target : source;
+                    const std::uint64_t endpoint = source_is_original ? source : target;
+                    const std::uint8_t endpoint_sign = source_is_original
+                                                           ? sourceEdgeSign(structural_edge)
+                                                           : targetEdgeSign(structural_edge);
+                    const std::size_t next_edge = structural_edge + 1;
+                    count_edge(next_edge);
+                    const std::uint64_t next_source = p_.sources[next_edge];
+                    const std::uint64_t next_target = p_.targets[next_edge];
+                    const bool next_source_is_original = next_source < p_.source_node_count;
+                    const bool next_target_is_original = next_target < p_.source_node_count;
+                    if (next_source_is_original != next_target_is_original)
+                    {
+                        const std::uint64_t next_middle =
+                            next_source_is_original ? next_target : next_source;
+                        const std::uint64_t next_endpoint =
+                            next_source_is_original ? next_source : next_target;
+                        const std::uint8_t next_sign = next_source_is_original
+                                                           ? sourceEdgeSign(next_edge)
+                                                           : targetEdgeSign(next_edge);
+                        if (middle == next_middle && endpoint == next_endpoint &&
+                            endpoint_sign != next_sign)
+                        {
+                            mixed_self_loops_.insert(endpoint);
+                        }
+                    }
+                    structural_edge += 2;
+                }
+                while (structural_edge < p_.sources.size())
+                {
+                    count_edge(structural_edge);
+                    ++structural_edge;
+                }
+                auto candidate = [&](std::uint64_t node, std::uint8_t sign)
+                {
+                    const std::uint8_t same =
+                        static_cast<std::uint8_t>((degree_class[node] >> (sign * 2u)) & 3u);
+                    const std::uint8_t other =
+                        static_cast<std::uint8_t>((degree_class[node] >> ((sign ^ 1u) * 2u)) & 3u);
+                    return same == 1 && other != 0;
+                };
+
+                std::vector<std::uint64_t> wanted;
+                for (std::size_t edge = 0; edge < p_.sources.size(); ++edge)
+                {
+                    const std::uint64_t source = p_.sources[edge];
+                    const std::uint64_t target = p_.targets[edge];
+                    const std::uint8_t source_sign = edgeSign(edge, source);
+                    const std::uint8_t target_sign = edgeSign(edge, target);
+                    if (!hasFlag(source, wide_snarl_tip) && !hasFlag(target, wide_snarl_tip) &&
+                        !danglingOutside(source) && !danglingOutside(target) &&
+                        !hasFlag(source, wide_snarl_trash) && !hasFlag(target, wide_snarl_trash) &&
+                        candidate(source, source_sign) && candidate(target, target_sign))
+                    {
+                        wanted.push_back(source);
+                        wanted.push_back(target);
+                    }
+                }
+                std::sort(wanted.begin(), wanted.end());
+                wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+                const auto memberships = sMemberships(wanted);
+
+                for (std::size_t edge = 0; edge < p_.sources.size(); ++edge)
+                {
+                    const std::uint64_t source = p_.sources[edge];
+                    const std::uint64_t target = p_.targets[edge];
+                    const std::uint8_t source_sign = edgeSign(edge, source);
+                    const std::uint8_t target_sign = edgeSign(edge, target);
+                    if (hasFlag(source, wide_snarl_tip) || hasFlag(target, wide_snarl_tip) ||
+                        danglingOutside(source) || danglingOutside(target) ||
+                        hasFlag(source, wide_snarl_trash) || hasFlag(target, wide_snarl_trash) ||
+                        !candidate(source, source_sign) || !candidate(target, target_sign))
+                    {
+                        continue;
+                    }
+                    emit(source, source_sign, target, target_sign);
+                    if (!shareSnode(memberships, source, target))
+                    {
+                        emit(source, static_cast<std::uint8_t>(source_sign ^ 1u), target,
+                             static_cast<std::uint8_t>(target_sign ^ 1u));
+                    }
+                }
+            }
+        };
+
+    }
+
+    std::vector<WideSnarlPair> solve_wide_spqr_snarls(const WideSpqrPayload &payload,
+                                                      const WideSnarlContext &context)
+    {
+        payload.validate();
+        return Solver(payload, context).run();
+    }
+
+}
 
 // Keeps a Rust SPQR tree with 64 bit ids alive and gives direct access to its columns
 namespace spqr_index
@@ -3073,10 +4026,10 @@ namespace wide_clsd
                             {
                                 const Vertex maximum = max_parent(exits.back());
                                 exits.pop_back();
+                                // Parents use the position of the cut vertex's entrance side
+                                // The other side can miss an outside parent and report a false superbubble
                                 if (!exits.empty() &&
-                                    first_position(max_parent(exits.back()), end,
-                                                   alternate_position) <
-                                        first_position(maximum, end, alternate_position))
+                                    postorder(max_parent(exits.back())) < postorder(maximum))
                                 {
                                     set_max_parent(exits.back(), maximum);
                                 }
@@ -3771,9 +4724,9 @@ namespace wide_bubbles
                 input.release_if_owned();
 
             std::vector<wide_clsd::Tree> clsd_trees;
-            auto result = wide_clsd::detect(
-                std::move(edges), wide_clsd::Options{weak, !weak || include_trivial, threads},
-                trees == nullptr ? nullptr : &clsd_trees);
+            auto result = wide_clsd::detect(std::move(edges),
+                                            wide_clsd::Options{weak, include_trivial, threads},
+                                            trees == nullptr ? nullptr : &clsd_trees);
             std::vector<Bubble> bubbles;
             bubbles.reserve(result.size());
             for (const auto &pair : result)
@@ -3796,8 +4749,8 @@ namespace wide_bubbles
             return bubbles;
         }
 
-        std::vector<Bubble> oriented_graph(ComponentEdges &input, std::size_t threads,
-                                           std::vector<Tree> *trees)
+        std::vector<Bubble> oriented_graph(ComponentEdges &input, bool include_trivial,
+                                           std::size_t threads, std::vector<Tree> *trees)
         {
             const Vertex node_count = input.nodes();
             wide_clsd::EdgeList edges;
@@ -3826,9 +4779,9 @@ namespace wide_bubbles
                 });
             input.release_if_owned();
             std::vector<wide_clsd::Tree> clsd_trees;
-            auto result =
-                wide_clsd::detect(std::move(edges), wide_clsd::Options{false, true, threads},
-                                  trees == nullptr ? nullptr : &clsd_trees);
+            auto result = wide_clsd::detect(std::move(edges),
+                                            wide_clsd::Options{false, include_trivial, threads},
+                                            trees == nullptr ? nullptr : &clsd_trees);
             std::vector<Bubble> bubbles;
             bubbles.reserve(result.size());
             for (const auto &pair : result)
@@ -4910,7 +5863,7 @@ namespace wide_bubbles
         }
 
         std::vector<std::uint64_t> order(count);
-        std::iota(order.begin(), order.end(), 0);
+        std::iota(order.begin(), order.end(), std::uint64_t{0});
         std::sort(order.begin(), order.end(),
                   [&](std::uint64_t left, std::uint64_t right)
                   {
@@ -4989,7 +5942,7 @@ namespace wide_bubbles
             return {};
 
         std::vector<std::uint64_t> by_target(edges);
-        std::iota(by_target.begin(), by_target.end(), 0);
+        std::iota(by_target.begin(), by_target.end(), std::uint64_t{0});
         std::sort(by_target.begin(), by_target.end(),
                   [&](std::uint64_t left, std::uint64_t right)
                   {
@@ -5269,7 +6222,7 @@ namespace wide_bubbles
         switch (mode)
         {
         case Mode::oriented_superbubbles:
-            return oriented_graph(input, threads, trees);
+            return oriented_graph(input, include_trivial, threads, trees);
         case Mode::directed_superbubbles:
             return oriented_double<true>(input, true, false, include_trivial, threads, trees);
         case Mode::bidirected_superbubbles:
@@ -5287,6 +6240,1155 @@ namespace wide_bubbles
     {
         ComponentEdges input(partition, component);
         return oriented_double<false>(input, false, false, include_trivial, threads, nullptr);
+    }
+
+}
+
+// Finds the arcs that make a directed graph acyclic when removed, for big graphs.
+namespace haplobubble::spqr_topology::query64
+{
+    namespace
+    {
+
+        constexpr std::uint32_t invalid_node = std::numeric_limits<std::uint32_t>::max();
+
+        enum EdgeType : std::uint8_t
+        {
+            tree_edge = 0,
+            back_edge = 1,
+            forward_edge = 2,
+            cross_edge = 3
+        };
+
+        [[noreturn]] void invalid(const char *detail)
+        {
+            throw std::invalid_argument(std::string("invalid directed feedback-arc CSR: ") +
+                                        detail);
+        }
+
+        using detail::checked_size;
+
+        // Renumbered ids are in [0, E), so this value never appears
+        constexpr std::uint64_t invalid_dense_edge = std::numeric_limits<std::uint64_t>::max();
+
+    }
+
+    struct DirectedFeedbackArcAccess
+    {
+        static_assert(
+            std::is_same_v<decltype(DirectedFeedbackArcWorkspace::scc_edge_ids_)::value_type,
+                           std::uint64_t>);
+        static_assert(
+            std::is_same_v<decltype(DirectedFeedbackArcWorkspace::discovery_time_)::value_type,
+                           std::uint64_t>);
+        static_assert(
+            std::is_same_v<decltype(DirectedFeedbackArcWorkspace::finish_time_)::value_type,
+                           std::uint64_t>);
+        static_assert(std::is_same_v<decltype(DirectedFeedbackArcWorkspace::indegree_)::value_type,
+                                     std::uint64_t>);
+        static_assert(
+            std::is_same_v<decltype(DirectedFeedbackArcWorkspace::feedback_edge_ids_)::value_type,
+                           std::uint64_t>);
+        static void validate(const DirectedCsrView &graph, DirectedFeedbackArcWorkspace &workspace)
+        {
+            const std::uint64_t n = graph.node_count;
+            const std::uint64_t m = graph.edge_count;
+            (void)detail::checked_column<std::uint64_t>(n + 1u, "node rows");
+            (void)detail::checked_column<std::uint64_t>(m, "dense edge columns");
+            if (n == 0)
+            {
+                if (m != 0)
+                    invalid("empty graph has edges");
+                return;
+            }
+            if (graph.offsets == nullptr)
+                invalid("missing offsets");
+            if (graph.offsets[0] != 0 || graph.offsets[n] != m)
+            {
+                invalid("offset endpoints");
+            }
+            for (std::uint64_t u = 0; u < n; ++u)
+            {
+                if (graph.offsets[u] > graph.offsets[u + 1] || graph.offsets[u + 1] > m)
+                {
+                    invalid("non-monotone offsets");
+                }
+            }
+            if (m == 0)
+                return;
+            if (graph.targets == nullptr)
+                invalid("missing targets");
+            if (graph.edge_ids == nullptr)
+                invalid("missing edge ids");
+
+            workspace.edge_id_seen_.assign(checked_size(m, "edge-id bitmap"), 0);
+            for (std::uint64_t edge = 0; edge < m; ++edge)
+            {
+                if (graph.targets[edge] >= n)
+                    invalid("target outside graph");
+                const std::uint64_t id = graph.edge_ids[edge];
+                if (id >= m)
+                    invalid("edge id outside dense range");
+                if (workspace.edge_id_seen_[checked_size(id, "dense edge id")] != 0)
+                {
+                    invalid("duplicate edge id");
+                }
+                workspace.edge_id_seen_[checked_size(id, "dense edge id")] = 1;
+            }
+        }
+
+        static void compute_sccs(const DirectedCsrView &graph,
+                                 DirectedFeedbackArcWorkspace &workspace)
+        {
+            const std::uint32_t n = graph.node_count;
+            const std::uint64_t m = graph.edge_count;
+
+            workspace.visited_.assign(n, 0);
+            workspace.finish_order_.clear();
+            workspace.finish_order_.reserve(n);
+            workspace.stack_nodes_.clear();
+            workspace.stack_cursors_.clear();
+            workspace.stack_nodes_.reserve(n);
+            workspace.stack_cursors_.reserve(n);
+
+            for (std::uint32_t root = 0; root < n; ++root)
+            {
+                if (workspace.visited_[root] != 0)
+                    continue;
+                workspace.visited_[root] = 1;
+                workspace.stack_nodes_.push_back(root);
+                workspace.stack_cursors_.push_back(graph.offsets[root]);
+                while (!workspace.stack_nodes_.empty())
+                {
+                    const std::uint32_t u = workspace.stack_nodes_.back();
+                    std::uint64_t &cursor = workspace.stack_cursors_.back();
+                    if (cursor < graph.offsets[static_cast<std::uint64_t>(u) + 1u])
+                    {
+                        const std::uint32_t v = graph.targets[cursor++];
+                        if (workspace.visited_[v] == 0)
+                        {
+                            workspace.visited_[v] = 1;
+                            workspace.stack_nodes_.push_back(v);
+                            workspace.stack_cursors_.push_back(graph.offsets[v]);
+                        }
+                    }
+                    else
+                    {
+                        workspace.finish_order_.push_back(u);
+                        workspace.stack_nodes_.pop_back();
+                        workspace.stack_cursors_.pop_back();
+                    }
+                }
+            }
+
+            workspace.reverse_offsets_.assign(
+                checked_size(static_cast<std::uint64_t>(n) + 1u, "node rows"), 0);
+            for (std::uint64_t edge = 0; edge < m; ++edge)
+            {
+                ++workspace.reverse_offsets_[static_cast<std::size_t>(graph.targets[edge]) + 1u];
+            }
+            for (std::uint32_t v = 0; v < n; ++v)
+            {
+                workspace.reverse_offsets_[static_cast<std::size_t>(v) + 1u] +=
+                    workspace.reverse_offsets_[v];
+            }
+            workspace.reverse_sources_.resize(checked_size(m, "reverse CSR"));
+            workspace.reverse_cursor_ = workspace.reverse_offsets_;
+            for (std::uint32_t u = 0; u < n; ++u)
+            {
+                for (std::uint64_t edge = graph.offsets[u];
+                     edge < graph.offsets[static_cast<std::uint64_t>(u) + 1u]; ++edge)
+                {
+                    const std::uint32_t v = graph.targets[edge];
+                    workspace.reverse_sources_[checked_size(workspace.reverse_cursor_[v]++,
+                                                            "reverse CSR cursor")] = u;
+                }
+            }
+
+            workspace.component_.assign(n, invalid_node);
+            workspace.component_sizes_.clear();
+            workspace.stack_nodes_.clear();
+            for (auto iter = workspace.finish_order_.rbegin();
+                 iter != workspace.finish_order_.rend(); ++iter)
+            {
+                const std::uint32_t root = *iter;
+                if (workspace.component_[root] != invalid_node)
+                    continue;
+                const std::uint32_t component =
+                    static_cast<std::uint32_t>(workspace.component_sizes_.size());
+                workspace.component_sizes_.push_back(0);
+                workspace.component_[root] = component;
+                workspace.stack_nodes_.push_back(root);
+                while (!workspace.stack_nodes_.empty())
+                {
+                    const std::uint32_t u = workspace.stack_nodes_.back();
+                    workspace.stack_nodes_.pop_back();
+                    ++workspace.component_sizes_[component];
+                    for (std::uint64_t edge = workspace.reverse_offsets_[u];
+                         edge < workspace.reverse_offsets_[static_cast<std::uint64_t>(u) + 1u];
+                         ++edge)
+                    {
+                        const std::uint32_t v =
+                            workspace.reverse_sources_[checked_size(edge, "reverse edge")];
+                        if (workspace.component_[v] == invalid_node)
+                        {
+                            workspace.component_[v] = component;
+                            workspace.stack_nodes_.push_back(v);
+                        }
+                    }
+                }
+            }
+
+            workspace.component_cyclic_.assign(workspace.component_sizes_.size(), 0);
+            for (std::uint32_t component = 0; component < workspace.component_sizes_.size();
+                 ++component)
+            {
+                if (workspace.component_sizes_[component] > 1)
+                {
+                    workspace.component_cyclic_[component] = 1;
+                }
+            }
+            for (std::uint32_t u = 0; u < n; ++u)
+            {
+                for (std::uint64_t edge = graph.offsets[u];
+                     edge < graph.offsets[static_cast<std::uint64_t>(u) + 1u]; ++edge)
+                {
+                    if (graph.targets[edge] == u)
+                    {
+                        workspace.component_cyclic_[workspace.component_[u]] = 1;
+                    }
+                }
+            }
+        }
+
+        static void compact_component(const DirectedCsrView &graph, std::uint32_t component,
+                                      DirectedFeedbackArcWorkspace &workspace)
+        {
+            const std::uint32_t n = graph.node_count;
+            workspace.node_to_scc_.assign(n, invalid_node);
+            workspace.scc_to_node_.clear();
+            workspace.scc_to_node_.reserve(workspace.component_sizes_[component]);
+            for (std::uint32_t node = 0; node < n; ++node)
+            {
+                if (workspace.component_[node] != component)
+                    continue;
+                workspace.node_to_scc_[node] =
+                    static_cast<std::uint32_t>(workspace.scc_to_node_.size());
+                workspace.scc_to_node_.push_back(node);
+            }
+
+            const std::uint32_t scc_nodes =
+                static_cast<std::uint32_t>(workspace.scc_to_node_.size());
+            workspace.scc_offsets_.assign(
+                checked_size(static_cast<std::uint64_t>(scc_nodes) + 1u, "SCC rows"), 0);
+            for (std::uint32_t local = 0; local < scc_nodes; ++local)
+            {
+                const std::uint32_t u = workspace.scc_to_node_[local];
+                for (std::uint64_t edge = graph.offsets[u];
+                     edge < graph.offsets[static_cast<std::uint64_t>(u) + 1u]; ++edge)
+                {
+                    if (workspace.component_[graph.targets[edge]] == component)
+                    {
+                        ++workspace.scc_offsets_[static_cast<std::size_t>(local) + 1u];
+                    }
+                }
+            }
+            for (std::uint32_t u = 0; u < scc_nodes; ++u)
+            {
+                workspace.scc_offsets_[static_cast<std::size_t>(u) + 1u] +=
+                    workspace.scc_offsets_[u];
+            }
+            const std::uint64_t scc_edges = workspace.scc_offsets_.back();
+            workspace.scc_targets_.resize(checked_size(scc_edges, "cyclic SCC targets"));
+            workspace.scc_edge_ids_.resize(checked_size(scc_edges, "cyclic SCC ids"));
+            workspace.scc_cursor_ = workspace.scc_offsets_;
+            for (std::uint32_t local = 0; local < scc_nodes; ++local)
+            {
+                const std::uint32_t u = workspace.scc_to_node_[local];
+                for (std::uint64_t edge = graph.offsets[u];
+                     edge < graph.offsets[static_cast<std::uint64_t>(u) + 1u]; ++edge)
+                {
+                    const std::uint32_t target = graph.targets[edge];
+                    if (workspace.component_[target] != component)
+                        continue;
+                    const std::size_t output =
+                        checked_size(workspace.scc_cursor_[local]++, "cyclic SCC cursor");
+                    workspace.scc_targets_[output] = workspace.node_to_scc_[target];
+                    workspace.scc_edge_ids_[output] = graph.edge_ids[edge];
+                }
+            }
+        }
+
+        static bool acyclic_without_interval_tree_edges(std::uint32_t first_dfs,
+                                                        std::uint32_t last_dfs,
+                                                        DirectedFeedbackArcWorkspace &workspace)
+        {
+            const std::uint32_t n = static_cast<std::uint32_t>(workspace.scc_to_node_.size());
+            workspace.indegree_.assign(n, 0);
+            for (std::uint32_t u = 0; u < n; ++u)
+            {
+                for (std::uint64_t raw_edge = workspace.scc_offsets_[u];
+                     raw_edge < workspace.scc_offsets_[static_cast<std::uint64_t>(u) + 1u];
+                     ++raw_edge)
+                {
+                    const std::size_t edge = checked_size(raw_edge, "SCC edge");
+                    const std::uint32_t v = workspace.scc_targets_[edge];
+                    const bool both_inside = first_dfs <= workspace.dfs_number_[u] &&
+                                             workspace.dfs_number_[u] <= last_dfs &&
+                                             first_dfs <= workspace.dfs_number_[v] &&
+                                             workspace.dfs_number_[v] <= last_dfs;
+                    if (both_inside && workspace.edge_type_[edge] == tree_edge)
+                    {
+                        continue;
+                    }
+                    ++workspace.indegree_[v];
+                }
+            }
+
+            workspace.queue_.clear();
+            workspace.queue_.reserve(n);
+            for (std::uint32_t node = 0; node < n; ++node)
+            {
+                if (workspace.indegree_[node] == 0)
+                {
+                    workspace.queue_.push_back(node);
+                }
+            }
+            std::size_t head = 0;
+            while (head < workspace.queue_.size())
+            {
+                const std::uint32_t u = workspace.queue_[head++];
+                for (std::uint64_t raw_edge = workspace.scc_offsets_[u];
+                     raw_edge < workspace.scc_offsets_[static_cast<std::uint64_t>(u) + 1u];
+                     ++raw_edge)
+                {
+                    const std::size_t edge = checked_size(raw_edge, "SCC edge");
+                    const std::uint32_t v = workspace.scc_targets_[edge];
+                    const bool both_inside = first_dfs <= workspace.dfs_number_[u] &&
+                                             workspace.dfs_number_[u] <= last_dfs &&
+                                             first_dfs <= workspace.dfs_number_[v] &&
+                                             workspace.dfs_number_[v] <= last_dfs;
+                    if (both_inside && workspace.edge_type_[edge] == tree_edge)
+                    {
+                        continue;
+                    }
+                    if (--workspace.indegree_[v] == 0)
+                    {
+                        workspace.queue_.push_back(v);
+                    }
+                }
+            }
+            return workspace.queue_.size() == n;
+        }
+
+        static void enumerate_in_cyclic_scc(DirectedFeedbackArcWorkspace &workspace)
+        {
+            const std::uint32_t n = static_cast<std::uint32_t>(workspace.scc_to_node_.size());
+            const std::uint64_t m = workspace.scc_offsets_.back();
+            if (n == 0)
+                return;
+
+            workspace.colour_.assign(n, 0);
+            workspace.edge_type_.assign(checked_size(m, "edge types"), tree_edge);
+            workspace.discovery_.assign(n, 0);
+            workspace.dfs_number_.assign(n, 0);
+            workspace.discovery_time_.assign(n, 0);
+            workspace.finish_time_.assign(n, 0);
+            workspace.parent_.assign(n, invalid_node);
+            workspace.dfs_inverse_.clear();
+            workspace.dfs_inverse_.reserve(n);
+            workspace.dfs_postorder_.clear();
+            workspace.dfs_postorder_.reserve(n);
+            workspace.stack_nodes_.clear();
+            workspace.stack_cursors_.clear();
+            workspace.stack_nodes_.reserve(n);
+            workspace.stack_cursors_.reserve(n);
+
+            std::uint32_t discovery = 0;
+            std::uint64_t clock = 0;
+            static_assert(std::is_same_v<decltype(clock), std::uint64_t>);
+            auto enter = [&](std::uint32_t node)
+            {
+                workspace.colour_[node] = 1;
+                workspace.discovery_[node] = ++discovery;
+                workspace.discovery_time_[node] = ++clock;
+                workspace.dfs_number_[node] =
+                    static_cast<std::uint32_t>(workspace.dfs_inverse_.size());
+                workspace.dfs_inverse_.push_back(node);
+                workspace.stack_nodes_.push_back(node);
+                workspace.stack_cursors_.push_back(workspace.scc_offsets_[node]);
+            };
+
+            enter(0);
+            while (!workspace.stack_nodes_.empty())
+            {
+                const std::uint32_t u = workspace.stack_nodes_.back();
+                std::uint64_t &cursor = workspace.stack_cursors_.back();
+                if (cursor < workspace.scc_offsets_[static_cast<std::uint64_t>(u) + 1u])
+                {
+                    const std::size_t edge = checked_size(cursor++, "DFS edge");
+                    const std::uint32_t v = workspace.scc_targets_[edge];
+                    if (workspace.colour_[v] == 0)
+                    {
+                        workspace.edge_type_[edge] = tree_edge;
+                        workspace.parent_[v] = u;
+                        enter(v);
+                    }
+                    else if (workspace.colour_[v] == 1)
+                    {
+                        workspace.edge_type_[edge] = back_edge;
+                    }
+                    else
+                    {
+                        workspace.edge_type_[edge] =
+                            workspace.discovery_[u] < workspace.discovery_[v] ? forward_edge
+                                                                              : cross_edge;
+                    }
+                }
+                else
+                {
+                    workspace.colour_[u] = 2;
+                    workspace.finish_time_[u] = ++clock;
+                    workspace.dfs_postorder_.push_back(u);
+                    workspace.stack_nodes_.pop_back();
+                    workspace.stack_cursors_.pop_back();
+                }
+            }
+            if (workspace.dfs_inverse_.size() != n)
+            {
+                throw std::logic_error("cyclic SCC DFS did not span its component");
+            }
+
+            workspace.back_tail_subtree_count_.assign(n, 0);
+            std::uint64_t back_count = 0;
+            std::uint32_t deepest_head = invalid_node;
+            std::uint64_t single_back_id = invalid_dense_edge;
+            for (std::uint32_t u = 0; u < n; ++u)
+            {
+                for (std::uint64_t raw_edge = workspace.scc_offsets_[u];
+                     raw_edge < workspace.scc_offsets_[static_cast<std::uint64_t>(u) + 1u];
+                     ++raw_edge)
+                {
+                    const std::size_t edge = checked_size(raw_edge, "classified edge");
+                    if (workspace.edge_type_[edge] != back_edge)
+                        continue;
+                    const std::uint32_t v = workspace.scc_targets_[edge];
+                    single_back_id = workspace.scc_edge_ids_[edge];
+                    ++back_count;
+                    ++workspace.back_tail_subtree_count_[u];
+                    if (deepest_head == invalid_node ||
+                        workspace.dfs_number_[v] > workspace.dfs_number_[deepest_head])
+                    {
+                        deepest_head = v;
+                    }
+                }
+            }
+            if (back_count == 0 || deepest_head == invalid_node)
+            {
+                throw std::logic_error("cyclic SCC has no DFS back edge");
+            }
+            if (back_count == 1)
+            {
+                workspace.feedback_mark_[checked_size(single_back_id, "single back id")] = 1;
+            }
+
+            for (std::size_t index = workspace.dfs_inverse_.size(); index-- > 1;)
+            {
+                const std::uint32_t u = workspace.dfs_inverse_[index];
+                workspace.back_tail_subtree_count_[workspace.parent_[u]] +=
+                    workspace.back_tail_subtree_count_[u];
+            }
+            std::uint32_t common_tail_root = workspace.dfs_inverse_.front();
+            for (const std::uint32_t u : workspace.dfs_inverse_)
+            {
+                if (workspace.back_tail_subtree_count_[u] == back_count)
+                {
+                    common_tail_root = u;
+                }
+            }
+            if (workspace.dfs_number_[deepest_head] > workspace.dfs_number_[common_tail_root])
+            {
+                return;
+            }
+
+            const std::uint32_t first_dfs = workspace.dfs_number_[deepest_head];
+            const std::uint32_t last_dfs = workspace.dfs_number_[common_tail_root];
+            if (!acyclic_without_interval_tree_edges(first_dfs, last_dfs, workspace))
+            {
+                return;
+            }
+
+            workspace.maximum_.assign(n, 0);
+            workspace.loop_.assign(n, 0);
+            for (const std::uint32_t u : workspace.dfs_postorder_)
+            {
+                for (std::uint64_t raw_edge = workspace.scc_offsets_[u];
+                     raw_edge < workspace.scc_offsets_[static_cast<std::uint64_t>(u) + 1u];
+                     ++raw_edge)
+                {
+                    const std::size_t edge = checked_size(raw_edge, "postorder edge");
+                    if (workspace.edge_type_[edge] == back_edge)
+                        continue;
+                    const std::uint32_t v = workspace.scc_targets_[edge];
+                    if (first_dfs <= workspace.dfs_number_[u] &&
+                        workspace.dfs_number_[u] < last_dfs &&
+                        workspace.dfs_number_[u] + 1u == workspace.dfs_number_[v])
+                    {
+                        continue;
+                    }
+                    workspace.maximum_[u] =
+                        std::max(workspace.maximum_[u], workspace.dfs_number_[v] <= last_dfs
+                                                            ? workspace.dfs_number_[v]
+                                                            : workspace.maximum_[v]);
+                }
+                if (common_tail_root != u &&
+                    workspace.discovery_time_[common_tail_root] < workspace.discovery_time_[u] &&
+                    workspace.finish_time_[u] < workspace.finish_time_[common_tail_root])
+                {
+                    workspace.loop_[u] = 1;
+                }
+                else
+                {
+                    for (std::uint64_t raw_edge = workspace.scc_offsets_[u];
+                         raw_edge < workspace.scc_offsets_[static_cast<std::uint64_t>(u) + 1u];
+                         ++raw_edge)
+                    {
+                        const std::size_t edge = checked_size(raw_edge, "loop edge");
+                        if (workspace.edge_type_[edge] == back_edge)
+                        {
+                            continue;
+                        }
+                        const std::uint32_t v = workspace.scc_targets_[edge];
+                        if (workspace.dfs_number_[v] > last_dfs && workspace.loop_[v] != 0)
+                        {
+                            workspace.loop_[u] = 1;
+                        }
+                    }
+                }
+            }
+
+            std::uint32_t v = deepest_head;
+            std::int64_t maximum_before = -1;
+            for (std::uint32_t index = 0; index < first_dfs; ++index)
+            {
+                maximum_before = std::max<std::int64_t>(
+                    maximum_before, workspace.maximum_[workspace.dfs_inverse_[index]]);
+            }
+            while (true)
+            {
+                if (workspace.loop_[v] != 0)
+                    break;
+                maximum_before = std::max<std::int64_t>(maximum_before, workspace.maximum_[v]);
+                if (maximum_before <= workspace.dfs_number_[v])
+                {
+                    std::uint64_t next_count = 0;
+                    static_assert(std::is_same_v<decltype(next_count), std::uint64_t>);
+                    std::uint64_t only_edge_id = invalid_dense_edge;
+                    for (std::uint64_t raw_edge = workspace.scc_offsets_[v];
+                         raw_edge < workspace.scc_offsets_[static_cast<std::uint64_t>(v) + 1u];
+                         ++raw_edge)
+                    {
+                        const std::size_t edge = checked_size(raw_edge, "candidate edge");
+                        const std::uint32_t target = workspace.scc_targets_[edge];
+                        if (workspace.dfs_number_[v] + 1u != workspace.dfs_number_[target])
+                        {
+                            continue;
+                        }
+                        ++next_count;
+                        only_edge_id = workspace.scc_edge_ids_[edge];
+                    }
+                    if (next_count == 1)
+                    {
+                        workspace.feedback_mark_[checked_size(only_edge_id, "candidate edge id")] =
+                            1;
+                    }
+                }
+                const std::uint32_t number = workspace.dfs_number_[v];
+                if (last_dfs >= 2u && number < last_dfs - 1u)
+                {
+                    v = workspace.dfs_inverse_[number + 1u];
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+
+        static DirectedFeedbackArcResult result(bool acyclic,
+                                                DirectedFeedbackArcWorkspace &workspace)
+        {
+            return {acyclic,
+                    workspace.feedback_edge_ids_.empty() ? nullptr
+                                                         : workspace.feedback_edge_ids_.data(),
+                    static_cast<std::uint64_t>(workspace.feedback_edge_ids_.size())};
+        }
+    };
+
+    void DirectedFeedbackArcWorkspace::clear() noexcept
+    {
+        edge_id_seen_.clear();
+        visited_.clear();
+        finish_order_.clear();
+        component_.clear();
+        component_sizes_.clear();
+        component_cyclic_.clear();
+        reverse_offsets_.clear();
+        reverse_cursor_.clear();
+        reverse_sources_.clear();
+        stack_nodes_.clear();
+        stack_cursors_.clear();
+        node_to_scc_.clear();
+        scc_to_node_.clear();
+        scc_offsets_.clear();
+        scc_cursor_.clear();
+        scc_targets_.clear();
+        scc_edge_ids_.clear();
+        colour_.clear();
+        edge_type_.clear();
+        discovery_.clear();
+        dfs_number_.clear();
+        discovery_time_.clear();
+        finish_time_.clear();
+        parent_.clear();
+        dfs_inverse_.clear();
+        dfs_postorder_.clear();
+        back_tail_subtree_count_.clear();
+        maximum_.clear();
+        loop_.clear();
+        indegree_.clear();
+        queue_.clear();
+        feedback_mark_.clear();
+        feedback_edge_ids_.clear();
+    }
+
+    std::size_t DirectedFeedbackArcWorkspace::scratch_bytes() const noexcept
+    {
+        std::size_t total = 0;
+        const auto add = [&total](const auto &values) noexcept
+        {
+            using Vector = std::decay_t<decltype(values)>;
+            constexpr std::size_t width = sizeof(typename Vector::value_type);
+            if (values.capacity() > (std::numeric_limits<std::size_t>::max() - total) / width)
+            {
+                total = std::numeric_limits<std::size_t>::max();
+            }
+            else
+            {
+                total += values.capacity() * width;
+            }
+        };
+        add(edge_id_seen_);
+        add(visited_);
+        add(finish_order_);
+        add(component_);
+        add(component_sizes_);
+        add(component_cyclic_);
+        add(reverse_offsets_);
+        add(reverse_cursor_);
+        add(reverse_sources_);
+        add(stack_nodes_);
+        add(stack_cursors_);
+        add(node_to_scc_);
+        add(scc_to_node_);
+        add(scc_offsets_);
+        add(scc_cursor_);
+        add(scc_targets_);
+        add(scc_edge_ids_);
+        add(colour_);
+        add(edge_type_);
+        add(discovery_);
+        add(dfs_number_);
+        add(discovery_time_);
+        add(finish_time_);
+        add(parent_);
+        add(dfs_inverse_);
+        add(dfs_postorder_);
+        add(back_tail_subtree_count_);
+        add(maximum_);
+        add(loop_);
+        add(indegree_);
+        add(queue_);
+        add(feedback_mark_);
+        add(feedback_edge_ids_);
+        return total;
+    }
+
+    DirectedFeedbackArcResult
+    compute_directed_feedback_arcs(const DirectedCsrView &graph,
+                                   DirectedFeedbackArcWorkspace &workspace)
+    {
+        workspace.feedback_edge_ids_.clear();
+        DirectedFeedbackArcAccess::validate(graph, workspace);
+        if (graph.node_count == 0 || graph.edge_count == 0)
+        {
+            return DirectedFeedbackArcAccess::result(true, workspace);
+        }
+
+        DirectedFeedbackArcAccess::compute_sccs(graph, workspace);
+        std::uint32_t cyclic_component = invalid_node;
+        std::uint32_t cyclic_count = 0;
+        for (std::uint32_t component = 0; component < workspace.component_cyclic_.size();
+             ++component)
+        {
+            if (workspace.component_cyclic_[component] == 0)
+                continue;
+            cyclic_component = component;
+            ++cyclic_count;
+        }
+        if (cyclic_count == 0)
+        {
+            return DirectedFeedbackArcAccess::result(true, workspace);
+        }
+        if (cyclic_count > 1)
+        {
+            return DirectedFeedbackArcAccess::result(false, workspace);
+        }
+
+        workspace.feedback_mark_.assign(checked_size(graph.edge_count, "feedback bitmap"), 0);
+        DirectedFeedbackArcAccess::compact_component(graph, cyclic_component, workspace);
+        DirectedFeedbackArcAccess::enumerate_in_cyclic_scc(workspace);
+
+        workspace.feedback_edge_ids_.reserve(checked_size(graph.edge_count, "feedback result"));
+        for (std::uint64_t edge = 0; edge < graph.edge_count; ++edge)
+        {
+            if (workspace.feedback_mark_[edge] != 0)
+            {
+                workspace.feedback_edge_ids_.push_back(edge);
+            }
+        }
+        return DirectedFeedbackArcAccess::result(false, workspace);
+    }
+
+    // Finds feedback edges in a bidirected graph with no tips, so removing them leaves no cycle.
+    namespace
+    {
+
+        template <class T>
+        std::uint64_t vector_capacity_bytes(const std::vector<T> &values) noexcept
+        {
+            const std::uint64_t capacity = static_cast<std::uint64_t>(values.capacity());
+            if (capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(T))
+            {
+                return std::numeric_limits<std::uint64_t>::max();
+            }
+            return capacity * sizeof(T);
+        }
+
+        void add_scratch(std::uint64_t &total, std::uint64_t amount) noexcept
+        {
+            if (amount > std::numeric_limits<std::uint64_t>::max() - total)
+            {
+                total = std::numeric_limits<std::uint64_t>::max();
+            }
+            else
+            {
+                total += amount;
+            }
+        }
+
+    }
+
+    void BidirectedFeedbackEdgeWorkspace::clear() noexcept
+    {
+        orientation_.clear();
+        directed_.clear();
+        offsets_.clear();
+        cursor_.clear();
+        targets_.clear();
+        dense_edge_ids_.clear();
+        feedback_edge_ids_.clear();
+    }
+
+    std::uint64_t BidirectedFeedbackEdgeWorkspace::scratch_bytes() const noexcept
+    {
+        std::uint64_t result = orientation_.scratch_bytes();
+        add_scratch(result, static_cast<std::uint64_t>(directed_.scratch_bytes()));
+        add_scratch(result, vector_capacity_bytes(offsets_));
+        add_scratch(result, vector_capacity_bytes(cursor_));
+        add_scratch(result, vector_capacity_bytes(targets_));
+        add_scratch(result, vector_capacity_bytes(dense_edge_ids_));
+        add_scratch(result, vector_capacity_bytes(feedback_edge_ids_));
+        return result;
+    }
+
+    BidirectedFeedbackEdgeResult
+    compute_tipless_bidirected_feedback_edges(const BidirectedGraphView &graph,
+                                              BidirectedFeedbackEdgeWorkspace &workspace)
+    {
+        workspace.feedback_edge_ids_.clear();
+        const BidirectedOrientationResult orientation =
+            orient_bidirected_graph(graph, workspace.orientation_);
+
+        for (std::uint32_t node = 0; node < graph.node_count; ++node)
+        {
+            if (orientation.incident_sign_masks[node] != 3u)
+            {
+                throw std::invalid_argument("bidirected feedback-edge input is not tipless");
+            }
+        }
+
+        if (!orientation.switchable)
+        {
+            return {false, true, nullptr, 0u};
+        }
+
+        const std::size_t edges =
+            detail::checked_column<std::uint64_t>(graph.edge_count, "dense edge column");
+        workspace.offsets_.assign(
+            detail::checked_size(static_cast<std::uint64_t>(graph.node_count) + 1u, "node rows"),
+            0u);
+        for (std::size_t edge = 0; edge < edges; ++edge)
+        {
+            ++workspace.offsets_[static_cast<std::size_t>(orientation.directed_sources[edge]) + 1u];
+        }
+        for (std::size_t node = 1; node < workspace.offsets_.size(); ++node)
+        {
+            workspace.offsets_[node] += workspace.offsets_[node - 1u];
+        }
+        workspace.cursor_ = workspace.offsets_;
+        workspace.targets_.resize(edges);
+        workspace.dense_edge_ids_.resize(edges);
+        for (std::uint64_t edge = 0; edge < graph.edge_count; ++edge)
+        {
+            const std::uint32_t source = orientation.directed_sources[edge];
+            const std::size_t slot = static_cast<std::size_t>(workspace.cursor_[source]++);
+            workspace.targets_[slot] = orientation.directed_targets[edge];
+            workspace.dense_edge_ids_[slot] = edge;
+        }
+
+        const DirectedCsrView directed{
+            graph.node_count, graph.edge_count, workspace.offsets_.data(),
+            workspace.targets_.empty() ? nullptr : workspace.targets_.data(),
+            workspace.dense_edge_ids_.empty() ? nullptr : workspace.dense_edge_ids_.data()};
+        const DirectedFeedbackArcResult feedback =
+            compute_directed_feedback_arcs(directed, workspace.directed_);
+        if (feedback.acyclic)
+        {
+            return {true, false, nullptr, 0u};
+        }
+
+        workspace.feedback_edge_ids_.reserve(
+            detail::checked_column<std::uint64_t>(feedback.feedback_edge_count, "feedback result"));
+        for (std::uint64_t index = 0; index < feedback.feedback_edge_count; ++index)
+        {
+            const std::uint64_t dense = feedback.feedback_edge_ids[static_cast<std::size_t>(index)];
+            workspace.feedback_edge_ids_.push_back(graph.edge_at(dense).edge_id);
+        }
+        return {false, false,
+                workspace.feedback_edge_ids_.empty() ? nullptr
+                                                     : workspace.feedback_edge_ids_.data(),
+                static_cast<std::uint64_t>(workspace.feedback_edge_ids_.size())};
+    }
+
+    // Orients a bidirected skeleton graph and checks that it has no cycle and exactly two tips, at the expected poles.
+    namespace
+    {
+
+        void validate_graph(const BidirectedGraphView &graph)
+        {
+            if (graph.edge_count != 0 && graph.edges == nullptr &&
+                (graph.indexed_edge == nullptr || graph.edge_context == nullptr))
+            {
+                throw std::invalid_argument("bidirected graph has edges but no edge column");
+            }
+            if (graph.edge_count > std::numeric_limits<std::uint64_t>::max() / 2u)
+            {
+                throw std::overflow_error("bidirected graph incidence count overflows");
+            }
+            (void)detail::checked_column<std::uint64_t>(
+                static_cast<std::uint64_t>(graph.node_count) + 1u, "node rows");
+            (void)detail::checked_column<std::uint64_t>(graph.edge_count * 2u, "incidence column");
+            (void)detail::checked_column<std::uint32_t>(graph.edge_count, "directed columns");
+            if (graph.edges != nullptr)
+                (void)detail::checked_column<BidirectedEdge>(graph.edge_count, "AoS edge column");
+            for (std::uint64_t index = 0; index < graph.edge_count; ++index)
+            {
+                const BidirectedEdge &edge = graph.edge_at(index);
+                if (edge.first >= graph.node_count || edge.second >= graph.node_count ||
+                    edge.first_sign > 1u || edge.second_sign > 1u)
+                {
+                    throw std::invalid_argument(
+                        "bidirected graph edge has an invalid endpoint or sign");
+                }
+            }
+        }
+
+        std::uint8_t single_sign(std::uint8_t mask)
+        {
+            if (mask == 1u)
+                return 0u;
+            if (mask == 2u)
+                return 1u;
+            throw std::logic_error("bidirected tip has no unique sign");
+        }
+
+    }
+
+    void BidirectedGraphWorkspace::clear() noexcept
+    {
+        offsets_.clear();
+        cursor_.clear();
+        incidence_edges_.clear();
+        switches_.clear();
+        incident_sign_masks_.clear();
+        stack_.clear();
+        directed_sources_.clear();
+        directed_targets_.clear();
+        indegree_.clear();
+        queue_.clear();
+    }
+
+    std::uint64_t BidirectedGraphWorkspace::scratch_bytes() const noexcept
+    {
+        std::uint64_t result = 0u;
+        add_scratch(result, vector_capacity_bytes(offsets_));
+        add_scratch(result, vector_capacity_bytes(cursor_));
+        add_scratch(result, vector_capacity_bytes(incidence_edges_));
+        add_scratch(result, vector_capacity_bytes(switches_));
+        add_scratch(result, vector_capacity_bytes(incident_sign_masks_));
+        add_scratch(result, vector_capacity_bytes(stack_));
+        add_scratch(result, vector_capacity_bytes(directed_sources_));
+        add_scratch(result, vector_capacity_bytes(directed_targets_));
+        add_scratch(result, vector_capacity_bytes(indegree_));
+        add_scratch(result, vector_capacity_bytes(queue_));
+        return result;
+    }
+
+    BidirectedOrientationResult orient_bidirected_graph(const BidirectedGraphView &graph,
+                                                        BidirectedGraphWorkspace &workspace)
+    {
+        validate_graph(graph);
+        const std::size_t nodes = detail::checked_size(graph.node_count, "node column");
+        const std::size_t edges = detail::checked_size(graph.edge_count, "edge column");
+
+        workspace.offsets_.assign(
+            detail::checked_size(static_cast<std::uint64_t>(graph.node_count) + 1u, "node rows"),
+            0u);
+        workspace.incident_sign_masks_.assign(nodes, 0u);
+        for (std::size_t index = 0; index < edges; ++index)
+        {
+            const BidirectedEdge edge = graph.edge_at(index);
+            ++workspace.offsets_[static_cast<std::size_t>(edge.first) + 1u];
+            ++workspace.offsets_[static_cast<std::size_t>(edge.second) + 1u];
+            workspace.incident_sign_masks_[edge.first] |=
+                static_cast<std::uint8_t>(1u << edge.first_sign);
+            workspace.incident_sign_masks_[edge.second] |=
+                static_cast<std::uint8_t>(1u << edge.second_sign);
+        }
+        for (std::size_t node = 1; node < workspace.offsets_.size(); ++node)
+        {
+            workspace.offsets_[node] += workspace.offsets_[node - 1u];
+        }
+        workspace.cursor_ = workspace.offsets_;
+        workspace.incidence_edges_.resize(
+            detail::checked_size(graph.edge_count * 2u, "incidence column"));
+        for (std::uint64_t index = 0; index < graph.edge_count; ++index)
+        {
+            const BidirectedEdge &edge = graph.edge_at(index);
+            workspace.incidence_edges_[static_cast<std::size_t>(workspace.cursor_[edge.first]++)] =
+                index << 1u;
+            workspace.incidence_edges_[static_cast<std::size_t>(workspace.cursor_[edge.second]++)] =
+                (index << 1u) | 1u;
+        }
+
+        workspace.switches_.assign(nodes, static_cast<std::int8_t>(-1));
+        workspace.stack_.clear();
+        workspace.stack_.reserve(nodes);
+        bool switchable = true;
+        std::uint32_t components = 0;
+        for (std::uint32_t seed = 0; seed < graph.node_count; ++seed)
+        {
+            if (workspace.switches_[seed] != -1)
+                continue;
+            ++components;
+            workspace.switches_[seed] = 0;
+            workspace.stack_.push_back(seed);
+            while (!workspace.stack_.empty())
+            {
+                const std::uint32_t here = workspace.stack_.back();
+                workspace.stack_.pop_back();
+                const std::uint64_t begin = workspace.offsets_[here];
+                const std::uint64_t end = workspace.offsets_[here + 1u];
+                for (std::uint64_t at = begin; at < end; ++at)
+                {
+                    const std::uint64_t encoded =
+                        workspace.incidence_edges_[static_cast<std::size_t>(at)];
+                    const std::uint64_t edge_index = encoded >> 1u;
+                    const bool at_second = (encoded & 1u) != 0u;
+                    const BidirectedEdge &edge = graph.edge_at(edge_index);
+                    const std::uint32_t other = at_second ? edge.first : edge.second;
+                    const std::int8_t required =
+                        static_cast<std::int8_t>(edge.first_sign ^ edge.second_sign ^ 1u);
+                    const std::int8_t proposed =
+                        static_cast<std::int8_t>(workspace.switches_[here] ^ required);
+                    if (workspace.switches_[other] == -1)
+                    {
+                        workspace.switches_[other] = proposed;
+                        workspace.stack_.push_back(other);
+                    }
+                    else if (workspace.switches_[other] != proposed)
+                    {
+                        switchable = false;
+                    }
+                }
+            }
+        }
+
+        workspace.directed_sources_.clear();
+        workspace.directed_targets_.clear();
+        if (switchable)
+        {
+            workspace.directed_sources_.resize(edges);
+            workspace.directed_targets_.resize(edges);
+            for (std::size_t index = 0; index < edges; ++index)
+            {
+                const BidirectedEdge edge = graph.edge_at(index);
+                const std::uint8_t first_sign =
+                    static_cast<std::uint8_t>(edge.first_sign ^ workspace.switches_[edge.first]);
+                const std::uint8_t second_sign =
+                    static_cast<std::uint8_t>(edge.second_sign ^ workspace.switches_[edge.second]);
+                if ((first_sign ^ second_sign) != 1u)
+                {
+                    throw std::logic_error("bidirected switching invariant was violated");
+                }
+                if (first_sign == 0u)
+                {
+                    workspace.directed_sources_[index] = edge.first;
+                    workspace.directed_targets_[index] = edge.second;
+                }
+                else
+                {
+                    workspace.directed_sources_[index] = edge.second;
+                    workspace.directed_targets_[index] = edge.first;
+                }
+            }
+        }
+
+        return {switchable, components,
+                workspace.incident_sign_masks_.empty() ? nullptr
+                                                       : workspace.incident_sign_masks_.data(),
+                workspace.directed_sources_.empty() ? nullptr : workspace.directed_sources_.data(),
+                workspace.directed_targets_.empty() ? nullptr : workspace.directed_targets_.data()};
+    }
+
+    BidirectedTwoTipResult analyze_bidirected_two_tip_acyclic(const BidirectedGraphView &graph,
+                                                              std::uint32_t expected_first,
+                                                              std::uint32_t expected_second,
+                                                              BidirectedGraphWorkspace &workspace)
+    {
+        const bool no_expected =
+            expected_first == bidirected_invalid_node && expected_second == bidirected_invalid_node;
+        if (!no_expected &&
+            (expected_first >= graph.node_count || expected_second >= graph.node_count ||
+             expected_first == expected_second))
+        {
+            throw std::invalid_argument("bidirected two-tip query has invalid expected poles");
+        }
+
+        const BidirectedOrientationResult orientation = orient_bidirected_graph(graph, workspace);
+        BidirectedTwoTipResult result;
+        result.connected = graph.node_count != 0u && orientation.connected_component_count == 1u;
+        result.exceptional_cycloid = !orientation.switchable;
+
+        for (std::uint32_t node = 0; node < graph.node_count; ++node)
+        {
+            const std::uint8_t mask = orientation.incident_sign_masks[node];
+            if (mask != 1u && mask != 2u)
+                continue;
+            const std::uint8_t sign = single_sign(mask);
+            if (result.tip_count == 0u)
+            {
+                result.first_tip = node;
+                result.first_tip_sign = sign;
+            }
+            else if (result.tip_count == 1u)
+            {
+                result.second_tip = node;
+                result.second_tip_sign = sign;
+            }
+            ++result.tip_count;
+        }
+
+        if (!orientation.switchable)
+            return result;
+
+        const std::size_t nodes = detail::checked_size(graph.node_count, "node column");
+        const std::size_t edges = detail::checked_size(graph.edge_count, "edge column");
+        workspace.offsets_.assign(
+            detail::checked_size(static_cast<std::uint64_t>(graph.node_count) + 1u, "node rows"),
+            0u);
+        workspace.indegree_.assign(nodes, 0u);
+        for (std::size_t edge = 0; edge < edges; ++edge)
+        {
+            ++workspace.offsets_[static_cast<std::size_t>(orientation.directed_sources[edge]) + 1u];
+            ++workspace.indegree_[orientation.directed_targets[edge]];
+        }
+        for (std::size_t node = 1; node < workspace.offsets_.size(); ++node)
+        {
+            workspace.offsets_[node] += workspace.offsets_[node - 1u];
+        }
+        workspace.cursor_ = workspace.offsets_;
+        workspace.incidence_edges_.resize(edges);
+        for (std::size_t edge = 0; edge < edges; ++edge)
+        {
+            const std::uint32_t source = orientation.directed_sources[edge];
+            workspace.incidence_edges_[static_cast<std::size_t>(workspace.cursor_[source]++)] =
+                edge;
+        }
+
+        workspace.queue_.clear();
+        workspace.queue_.reserve(nodes);
+        for (std::uint32_t node = 0; node < graph.node_count; ++node)
+        {
+            if (workspace.indegree_[node] == 0u)
+            {
+                workspace.queue_.push_back(node);
+            }
+        }
+        std::size_t head = 0;
+        std::uint32_t visited = 0;
+        while (head < workspace.queue_.size())
+        {
+            const std::uint32_t node = workspace.queue_[head++];
+            ++visited;
+            const std::uint64_t begin = workspace.offsets_[node];
+            const std::uint64_t end = workspace.offsets_[node + 1u];
+            for (std::uint64_t at = begin; at < end; ++at)
+            {
+                const std::size_t edge = static_cast<std::size_t>(
+                    workspace.incidence_edges_[static_cast<std::size_t>(at)]);
+                const std::uint32_t target = orientation.directed_targets[edge];
+                if (--workspace.indegree_[target] == 0u)
+                {
+                    workspace.queue_.push_back(target);
+                }
+            }
+        }
+        result.acyclic = visited == graph.node_count;
+
+        if (result.tip_count != 2u)
+            return result;
+        if (no_expected)
+        {
+            result.has_expected_tips = true;
+        }
+        else if (result.first_tip == expected_second && result.second_tip == expected_first)
+        {
+            std::swap(result.first_tip, result.second_tip);
+            std::swap(result.first_tip_sign, result.second_tip_sign);
+            result.has_expected_tips = true;
+        }
+        else if (result.first_tip == expected_first && result.second_tip == expected_second)
+        {
+            result.has_expected_tips = true;
+        }
+        if (result.connected && result.acyclic && result.has_expected_tips)
+        {
+            result.reachability_mask = static_cast<std::uint8_t>(
+                1u << (2u * result.first_tip_sign + result.second_tip_sign));
+        }
+        return result;
     }
 
 }

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "util/top_view.hpp"
 #include "util/spqr64_index_reader.hpp"
 #include "util/all_topology.hpp"
+#include "util/spqr_partition_views.hpp"
 
 // Builds partitioned SPQR index files from GFA or GBZ graphs.
 struct SpqrGraphFFI64;
@@ -42,6 +44,7 @@ namespace spqr_partition_index
     namespace top_view::writer
     {
         class CanonicalNameNamespaceStorage;
+        class ValidatedCanonicalNameNamespaceView;
     }
 }
 
@@ -84,7 +87,7 @@ namespace spqr_index
         bool include_directed = false;
         // Test switch to keep source paths and profile data for later serialization
         bool retain_serialization_state = false;
-        // Stats only. Allows components with 64 bit ids, which other callers do not support
+        // Allow components with 64 bit ids. They are saved without the directed SPQR data
         bool allow_wide_components = false;
     };
 
@@ -107,6 +110,8 @@ namespace spqr_index
         std::uint64_t raw_observer_calls = 0u;
         std::uint64_t wide_components = 0u;
         std::uint64_t wide_blocks = 0u;
+        // Components with 64 bit ids skip the optional directed SPQR data, as spqri-create does
+        std::uint64_t directed_omitted_wide_components = 0u;
         bool include_haplotypes = false;
         bool include_directed = false;
         bool structural_bindings_validated = false;
@@ -128,7 +133,7 @@ namespace spqr_index
         NativeStructuralReady &operator=(const NativeStructuralReady &) = delete;
 
         bool valid() const noexcept;
-        // writes the full index from ready data, closes the file but does not fsync
+        // Writes the index from prepared data (no graph read, no bubble search). No fsync
         void write_partitioned(const std::string &path, std::uint32_t threads) const;
         const NativeStructuralReadyCertificate &certificate() const;
         const gfa_wide::Graph &graph_names() const;
@@ -136,10 +141,6 @@ namespace spqr_index
         const spqr_partition_index::top_view::writer::CanonicalNameNamespaceStorage &
         canonical_names() const;
         std::size_t shard_count() const;
-        std::size_t wide_component_count() const;
-        std::size_t wide_block_count(std::size_t component) const;
-        const spqr_partition_index::WideSpqrPayload &wide_block(std::size_t component,
-                                                                std::size_t block) const;
         const spqr_partition_index::topology_view::MappedTopologyView &
         topology(std::size_t shard) const;
         // An invalid tree means a trivial block
@@ -154,14 +155,16 @@ namespace spqr_index
         const Impl &require_impl() const;
         friend NativeStructuralReady
         build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request,
-                                          std::unique_ptr<gfa_wide::Graph> parsed_graph);
+                                          std::unique_ptr<gfa_wide::Graph> parsed_graph,
+                                          std::unique_ptr<gfa_wide::Partition> prepared_partition);
     };
 
-    // plain uncompressed GFA only and ids must fit 32 bits, and other input throws
-    // builds the SPQR blocks but runs no bubble code and writes no file
-    NativeStructuralReady
-    build_native_gfa_structural_ready(const NativeStructuralReadyRequest &request,
-                                      std::unique_ptr<gfa_wide::Graph> parsed_graph = nullptr);
+    // GFA only (plain .gfa/.gfa1/.gfa2). Builds the structure, with no bubbles and no output
+    // An optional prepared partition must come from the same parsed graph
+    NativeStructuralReady build_native_gfa_structural_ready(
+        const NativeStructuralReadyRequest &request,
+        std::unique_ptr<gfa_wide::Graph> parsed_graph = nullptr,
+        std::unique_ptr<gfa_wide::Partition> prepared_partition = nullptr);
 
     class DirSpqrSuperbubbleCertificateSink
     {
@@ -217,6 +220,42 @@ namespace spqr_index
         std::vector<std::uint8_t> cut_degrees;
         std::vector<std::uint8_t> manifest_degrees;
     };
+
+    // Prepared columns, not bytes. Building this does not write an index
+    struct PreparedWideSerializationComponent
+    {
+        WideSnarlBlocks forest;
+        std::vector<spqr_partition_index::WideSpqrPayload> payloads;
+        // Trivial blocks have no SPQR tree, so they keep a plain topology record instead
+        std::vector<std::optional<spqr_partition_index::topology_view::TopologyViewData>>
+            trivial_topologies;
+    };
+    PreparedWideSerializationComponent
+    prepare_wide_serialization_component(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
+                                         std::size_t component_index, std::uint32_t threads);
+
+    // The whole input component, kept for the queries. Temporary, it does not cache answers
+    struct PreparedWideQueryComponent
+    {
+        std::vector<std::uint64_t> mapping;
+        spqr_partition_index::topology_view::TopologyViewData topology_data;
+        std::optional<spqr_partition_index::topology_view::MappedTopologyView> topology;
+        std::vector<spqr_partition_index::spqr_view::SpqrTreeBlockData> trees;
+    };
+
+    std::unique_ptr<PreparedWideQueryComponent>
+    build_wide_query_component(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
+                               std::size_t component, std::uint32_t threads,
+                               std::uint64_t logical_shard);
+
+    void
+    compute_wide_ultrabubble_component(const PreparedWideQueryComponent &component,
+                                       haplobubble::spqr_topology::SignedRawUltrabubbleSink &sink);
+
+    spqr_partition_index::top_view::TopViewData compute_wide_top_view_component(
+        PreparedWideQueryComponent &component,
+        const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView &names,
+        std::uint64_t shard_index, std::uint32_t workers);
 
     std::vector<std::uint8_t> build_component_fragment(const gfa_wide::Graph &graph,
                                                        const gfa_wide::Partition &partition,
@@ -274,7 +313,9 @@ namespace spqr_index
     void build_transient_top_view_in_memory(
         const std::string &gfa_path, const std::string &descriptor_path, std::uint32_t threads,
         std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
-        bool retain_source_metadata, const TransientTopViewConsumer &consumer);
+        bool retain_source_metadata, const TransientTopViewConsumer &consumer,
+        // Query only, called when there are no haplotypes. Not used when saving
+        const std::function<void()> &empty_haplotype_consumer = {});
 
     void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,
                                      std::uint32_t threads, std::uint32_t max_component_workers = 0,
@@ -285,7 +326,8 @@ namespace spqr_index
                                      bfcore::spqr_live::Writer *progress = nullptr);
 
     WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
-                                            std::size_t component, std::uint32_t threads);
+                                            std::size_t component, std::uint32_t threads,
+                                            bool include_bridges = false);
 
     spqr_partition_index::WideSpqrPayload
     build_wide_snarl_payload(WideSnarlBlock &block, spqr_partition_index::WideSpqrGraph graph);

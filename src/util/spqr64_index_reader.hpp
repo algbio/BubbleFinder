@@ -18,7 +18,6 @@
 
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_partition_index.hpp"
-#include "util/wide_query_source_projection.hpp"
 
 // Builds, checks and writes the SPQR data of blocks too big for 32 bit ids.
 // SPQR tree data with 64 bit ids, used when one block is too big for a normal part of the index
@@ -100,6 +99,244 @@ namespace spqr_partition_index
 
     void finish_wide_spqr_payload_from_graph(std::ostream &out, const SpqrPayloadTree64 *tree,
                                              std::streampos root_position);
+
+    // Gets back the input graph of a big block by removing the extra nodes the writer added for parallel edges.
+
+    // Removes only the extra S3 nodes that the writer added for parallel edges.
+    // Real degree two vertices stay. Each removed leaf becomes its edge in the P node
+    inline void project_wide_query_to_source(WideSpqrPayload &p)
+    {
+        constexpr auto none = UINT64_MAX;
+        p.validate();
+        if (p.node_count == p.source_node_count)
+            return;
+        if (p.node_count >= UINT32_MAX || p.sources.size() >= UINT32_MAX ||
+            p.tree_node_types.size() >= UINT32_MAX)
+            throw std::overflow_error("wide source projection exceeds query adapter domain");
+        struct Path
+        {
+            std::uint32_t first, second, original;
+            std::uint64_t x, y;
+            std::uint8_t orientation;
+        };
+        std::vector<Path> paths;
+        paths.reserve(p.node_count - p.source_node_count);
+        std::vector<std::uint32_t> real_id(p.sources.size());
+        std::size_t e = 0;
+        for (std::uint32_t original = 0; original < p.source_edge_count; ++original)
+        {
+            if (e >= p.sources.size())
+                throw std::invalid_argument("truncated wide source edge sequence");
+            if (p.sources[e] < p.source_node_count && p.targets[e] < p.source_node_count)
+            {
+                real_id[e++] = original;
+                continue;
+            }
+            const bool forward = p.sources[e] < p.source_node_count;
+            const auto middle = forward ? p.targets[e] : p.sources[e];
+            if (e + 1u >= p.sources.size() || middle != p.source_node_count + paths.size())
+                throw std::invalid_argument("invalid anonymous wide vertex sequence");
+            // Check the direction rule the writer used for paths, and don't guess sides.
+            // Any other encoding fails
+            const auto x = forward ? p.sources[e] : p.targets[e];
+            const auto y = forward ? p.targets[e + 1] : p.sources[e + 1];
+            if ((forward ? p.sources[e + 1] : p.targets[e + 1]) != middle || x == y ||
+                x >= p.source_node_count || y >= p.source_node_count ||
+                ((p.orientations[e] >> (forward ? 1u : 0u)) & 1u) != (forward ? 1u : 0u) ||
+                ((p.orientations[e + 1] >> (forward ? 0u : 1u)) & 1u) != (forward ? 0u : 1u))
+                throw std::invalid_argument("unsupported anonymous wide edge encoding");
+            const auto orientation = static_cast<std::uint8_t>(
+                forward ? (p.orientations[e] & 1u) | (p.orientations[e + 1] & 2u)
+                        : (1u - ((p.orientations[e] >> 1u) & 1u)) |
+                              ((1u - (p.orientations[e + 1] & 1u)) << 1u));
+            paths.push_back({static_cast<std::uint32_t>(e), static_cast<std::uint32_t>(e + 1),
+                             original, x, y, orientation});
+            real_id[e++] = original;
+            real_id[e++] = original;
+        }
+        if (paths.size() != p.node_count - p.source_node_count || e != p.sources.size())
+            throw std::invalid_argument("wide source projection coverage");
+        // Two parallel edges alone form a block. Split, they give one S node with 4 edges, not two with 3
+        // Restore its two edge P skeleton
+        if (p.source_node_count == 2u && p.source_edge_count == 2u && paths.size() == 2u &&
+            p.tree_node_types.size() == 1u && p.tree_node_types[0] == 0u &&
+            p.node_mapping.size() == 4u && p.skeleton_edges.size() == 4u)
+        {
+            unsigned coverage = 0;
+            for (const auto &edge : p.skeleton_edges)
+            {
+                if (edge.real_edge >= 4u || (coverage & (1u << edge.real_edge)))
+                    throw std::invalid_argument("invalid two-edge wide cycle coverage");
+                coverage |= 1u << edge.real_edge;
+            }
+            if (coverage != 15u)
+                throw std::invalid_argument("incomplete two-edge wide cycle");
+            p.node_count = 2u;
+            p.sources.resize(2);
+            p.targets.resize(2);
+            p.orientations.resize(2);
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                p.sources[i] = paths[i].x;
+                p.targets[i] = paths[i].y;
+                p.orientations[i] = paths[i].orientation;
+            }
+            p.root = 0u;
+            p.tree_node_types = {1u};
+            p.tree_node_parents = {none};
+            p.tree_child_offsets = {0u, 0u};
+            p.tree_children.clear();
+            p.skeleton_node_counts = {2u};
+            p.skeleton_offsets = {0u, 2u};
+            p.node_mapping_offsets = {0u, 2u};
+            p.node_mapping = {0u, 1u};
+            p.skeleton_edges = {{0u, 1u, 0u, none, none, none}, {0u, 1u, 1u, none, none, none}};
+            p.validate();
+            return;
+        }
+        std::vector<std::uint32_t> replacement(p.tree_node_types.size(), UINT32_MAX);
+        std::vector<std::uint8_t> seen(paths.size(), 0u);
+        auto new_root = p.root;
+        for (std::uint32_t n = 0; n < p.tree_node_types.size(); ++n)
+        {
+            const auto mb = p.node_mapping_offsets[n], me = p.node_mapping_offsets[n + 1];
+            std::uint64_t anonymous = none;
+            for (auto m = mb; m < me; ++m)
+                if (p.node_mapping[m] >= p.source_node_count)
+                {
+                    if (anonymous != none)
+                        throw std::invalid_argument("multiple anonymous vertices in wide skeleton");
+                    anonymous = p.node_mapping[m] - p.source_node_count;
+                }
+            if (anonymous == none)
+                continue;
+            if (p.tree_node_types[n] != 0u || me - mb != 3u ||
+                p.skeleton_offsets[n + 1] - p.skeleton_offsets[n] != 3u || seen.at(anonymous)++)
+                throw std::invalid_argument("anonymous vertex is not a unique wide S3 leaf");
+            const auto &path = paths.at(anonymous);
+            unsigned real_mask = 0, virtuals = 0;
+            std::uint64_t neighbor = none;
+            for (auto i = p.skeleton_offsets[n]; i < p.skeleton_offsets[n + 1]; ++i)
+            {
+                const auto &edge = p.skeleton_edges[i];
+                if (edge.real_edge == path.first)
+                    real_mask |= 1u;
+                else if (edge.real_edge == path.second)
+                    real_mask |= 2u;
+                else if (edge.real_edge == none && edge.virtual_id != none)
+                {
+                    ++virtuals;
+                    neighbor = edge.twin_tree_node;
+                    const auto a = p.node_mapping[mb + edge.src], b = p.node_mapping[mb + edge.dst];
+                    if (!((a == path.x && b == path.y) || (a == path.y && b == path.x)))
+                        throw std::invalid_argument("anonymous leaf has wrong poles");
+                }
+                else
+                    throw std::invalid_argument("anonymous leaf contains foreign real edge");
+            }
+            if (real_mask != 3u || virtuals != 1u || neighbor >= p.tree_node_types.size() ||
+                p.tree_node_types[neighbor] != 1u || p.skeleton_node_counts[neighbor] != 2u)
+                throw std::invalid_argument("anonymous leaf has no parallel owner");
+            replacement[n] = path.original;
+            if (n == p.root)
+                new_root = neighbor;
+        }
+        for (auto value : seen)
+            if (value != 1u)
+                throw std::invalid_argument("anonymous leaf omitted");
+
+        std::vector<std::uint32_t> node_id(p.tree_node_types.size(), UINT32_MAX);
+        std::uint32_t kept = 0;
+        for (std::size_t n = 0; n < node_id.size(); ++n)
+            if (replacement[n] == UINT32_MAX)
+                node_id[n] = kept++;
+        if (!kept || node_id[new_root] == UINT32_MAX)
+            throw std::invalid_argument("wide projection removed root without owner");
+        std::size_t write_node = 0, write_edge = 0, write_mapping = 0, write_child = 0;
+        for (std::size_t n = 0; n < node_id.size(); ++n)
+        {
+            if (node_id[n] == UINT32_MAX)
+                continue;
+            const auto eb = p.skeleton_offsets[n], ee = p.skeleton_offsets[n + 1];
+            const auto mb = p.node_mapping_offsets[n], me = p.node_mapping_offsets[n + 1];
+            const auto cb = p.tree_child_offsets[n], ce = p.tree_child_offsets[n + 1];
+            const auto parent = p.tree_node_parents[n];
+            p.tree_node_types[write_node] = p.tree_node_types[n];
+            p.skeleton_node_counts[write_node] = p.skeleton_node_counts[n];
+            p.tree_node_parents[write_node] =
+                (parent == none || node_id[parent] == UINT32_MAX) ? none : node_id[parent];
+            p.skeleton_offsets[write_node] = write_edge;
+            p.node_mapping_offsets[write_node] = write_mapping;
+            p.tree_child_offsets[write_node] = write_child;
+            for (auto i = mb; i < me; ++i)
+            {
+                if (p.node_mapping[i] >= p.source_node_count)
+                    throw std::invalid_argument("unprojected anonymous mapping");
+                p.node_mapping[write_mapping++] = p.node_mapping[i];
+            }
+            for (auto i = cb; i < ce; ++i)
+            {
+                const auto child = p.tree_children[i];
+                if (node_id[child] != UINT32_MAX)
+                    p.tree_children[write_child++] = node_id[child];
+            }
+            for (auto i = eb; i < ee; ++i)
+            {
+                auto edge = p.skeleton_edges[i];
+                if (edge.real_edge != none)
+                    edge.real_edge = real_id.at(edge.real_edge);
+                else if (edge.virtual_id != none)
+                {
+                    if (node_id.at(edge.twin_tree_node) == UINT32_MAX)
+                    {
+                        edge.real_edge = replacement[edge.twin_tree_node];
+                        edge.virtual_id = edge.twin_tree_node = edge.twin_edge = none;
+                    }
+                    else
+                        edge.twin_tree_node = node_id[edge.twin_tree_node];
+                }
+                p.skeleton_edges[write_edge++] = edge;
+            }
+            ++write_node;
+        }
+        p.root = node_id[new_root];
+        p.tree_node_types.resize(kept);
+        p.tree_node_parents.resize(kept);
+        p.skeleton_node_counts.resize(kept);
+        p.skeleton_offsets.resize(kept + 1u);
+        p.skeleton_offsets.back() = write_edge;
+        p.node_mapping_offsets.resize(kept + 1u);
+        p.node_mapping_offsets.back() = write_mapping;
+        p.tree_child_offsets.resize(kept + 1u);
+        p.tree_child_offsets.back() = write_child;
+        p.skeleton_edges.resize(write_edge);
+        p.node_mapping.resize(write_mapping);
+        p.tree_children.resize(write_child);
+        // Restore original rows in place, because reads are always ahead of writes
+        std::size_t read = 0, path_index = 0;
+        for (std::size_t original = 0; original < p.source_edge_count; ++original)
+        {
+            if (path_index < paths.size() && paths[path_index].first == read)
+            {
+                const auto path = paths[path_index++];
+                p.sources[original] = path.x;
+                p.targets[original] = path.y;
+                p.orientations[original] = path.orientation;
+                read += 2;
+            }
+            else
+            {
+                p.sources[original] = p.sources[read];
+                p.targets[original] = p.targets[read];
+                p.orientations[original] = p.orientations[read++];
+            }
+        }
+        p.sources.resize(p.source_edge_count);
+        p.targets.resize(p.source_edge_count);
+        p.orientations.resize(p.source_edge_count);
+        p.node_count = p.source_node_count;
+        p.validate();
+    }
 
     // Turns the stored SPQR data of a big block into the tree type queries use. Ids must fit in 32 bits.
 
