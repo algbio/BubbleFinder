@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <istream>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -100,6 +101,19 @@ namespace bfcore::spqr
                                       bool fastStrings = false);
     void write_certificate_json(const std::filesystem::path &output, const Certificate &certificate,
                                 std::string_view backend);
+
+}
+
+// Reads the binary SPQR summary that the Rust stats worker writes for one block.
+namespace spqr_stats_io
+{
+
+    // Reads format version 3 output from the Rust stats worker.
+    // No string is made per endpoint
+    bfcore::spqr::BlockCertificate read_rust_numeric_certificate(std::istream &input,
+                                                                 std::uint64_t expected_block,
+                                                                 std::uint64_t expected_vertices,
+                                                                 std::uint64_t expected_edges);
 
 }
 

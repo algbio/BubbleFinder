@@ -42,6 +42,56 @@ namespace atomic_output
 
 }
 
+// Publishes a file to its final name and never replaces an existing file.
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+
+namespace bfcore
+{
+    namespace atomic_file_detail
+    {
+
+        // Without renameat2 flags, a hard link is just as atomic and never overwrites
+        // Do not replace this with an exists check and a plain rename, because that races
+        template <class RenameNoReplace>
+        int publish_noreplace(const char *temporary, const char *target,
+                              RenameNoReplace rename_noreplace) noexcept
+        {
+            if (rename_noreplace(temporary, target) == 0)
+                return 0;
+            const int error = errno;
+            if (error != ENOSYS && error != EINVAL && error != EOPNOTSUPP)
+                return -1;
+            if (::link(temporary, target) != 0)
+                return -1;
+            // The file is already in place, so a failed cleanup must not undo it or let a retry overwrite it
+            (void)::unlink(temporary);
+            return 0;
+        }
+
+    }
+
+    inline int publish_regular_file_noreplace(const char *temporary, const char *target) noexcept
+    {
+        return atomic_file_detail::publish_noreplace(
+            temporary, target,
+            [](const char *source, const char *destination) noexcept
+            {
+#if defined(__linux__) && defined(SYS_renameat2)
+                return static_cast<int>(
+                    ::syscall(SYS_renameat2, AT_FDCWD, source, AT_FDCWD, destination, 1u));
+#else
+                (void)source;
+                (void)destination;
+                errno = ENOSYS;
+                return -1;
+#endif
+            });
+    }
+
+}
+
 // Makes private temp directories and files that others cannot read.
 namespace secure_temp
 {

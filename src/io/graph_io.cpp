@@ -850,11 +850,25 @@ struct SnarlInputLink
     char orient_dst = '+';
 };
 
+// A link from a side back to itself (`L v - v +`) joins nothing, so no snarl changes
+inline bool snarlSameSideSelfLoop(std::uint32_t src, std::uint32_t dst,
+                                  char orient_src, char orient_dst)
+{
+    return src == dst && charToType(orient_src) == charToType(flipSign(orient_dst));
+}
+
+inline bool snarlProperSelfLoop(std::uint32_t src, std::uint32_t dst,
+                                char orient_src, char orient_dst)
+{
+    return src == dst && charToType(orient_src) != charToType(flipSign(orient_dst));
+}
+
 template <typename LinkAt, typename ReleaseLinks>
-void buildSnarlGraphFromLinks(BiGraph& bg,
+void buildSnarlGraphFromCanonicalLinks(BiGraph& bg,
                               std::size_t link_count,
                               LinkAt link_at,
-                              ReleaseLinks release_links) {
+                              ReleaseLinks release_links,
+                              bool subdivide_proper_self_loops) {
     auto &C = ctx();
     const bool debugSnarlGraphBuild = false;
     std::chrono::high_resolution_clock::time_point snarlGraphPhaseT0{};
@@ -887,6 +901,15 @@ void buildSnarlGraphFromLinks(BiGraph& bg,
         },
         link_is_multi,
         C.threads);
+    // Replace each self loop from one side of u to its other side by the path u, mid, u
+    // so the snarl code sees no loops.
+    // u then becomes a cut vertex whose two sides stay connected, so it never bounds a snarl, as the loop means
+    for (std::size_t i = 0; subdivide_proper_self_loops && i < link_count; ++i) {
+        const SnarlInputLink lk = link_at(i);
+        if (!snarlProperSelfLoop(lk.src, lk.dst, lk.orient_src, lk.orient_dst)) continue;
+        if (link_is_multi.empty()) link_is_multi.assign(link_count, 0u);
+        link_is_multi[i] = 1u;
+    }
     logSnarlGraphPhase("mark_multilinks");
 
     const size_t worker_count =
@@ -1026,6 +1049,40 @@ void buildSnarlGraphFromLinks(BiGraph& bg,
     C.snarlGraphNoNonLoopMultiedges = !has_subdivided_self_loop;
     release_links();
     logSnarlGraphPhase("release_input_links");
+}
+
+template <typename LinkAt, typename ReleaseLinks>
+void buildSnarlGraphFromLinks(BiGraph& bg,
+                              std::size_t link_count,
+                              LinkAt link_at,
+                              ReleaseLinks release_links) {
+    // Only snarl runs rewrite self loops. Commands that save the graph keep all links
+    if (ctx().bubbleType != Context::BubbleType::SNARL) {
+        buildSnarlGraphFromCanonicalLinks(bg, link_count, link_at, release_links, false);
+        return;
+    }
+    std::vector<std::size_t> kept;
+    bool dropped = false;
+    for (std::size_t i = 0; i < link_count; ++i) {
+        const SnarlInputLink lk = link_at(i);
+        if (snarlSameSideSelfLoop(lk.src, lk.dst, lk.orient_src, lk.orient_dst)) {
+            if (!dropped) {
+                kept.reserve(link_count);
+                for (std::size_t j = 0; j < i; ++j) kept.push_back(j);
+                dropped = true;
+            }
+            continue;
+        }
+        if (dropped) kept.push_back(i);
+    }
+    if (!dropped) {
+        buildSnarlGraphFromCanonicalLinks(bg, link_count, link_at, release_links, true);
+        return;
+    }
+    buildSnarlGraphFromCanonicalLinks(
+        bg, kept.size(),
+        [&](std::size_t index) -> SnarlInputLink { return link_at(kept[index]); },
+        [&]() { std::vector<std::size_t>().swap(kept); release_links(); }, true);
 }
 
 void buildSnarlGraph(BiGraph& bg) {
@@ -2077,6 +2134,17 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
             return false;
     } else if (!hasCompleteRealEdgeTypesForDirectBuild(index, link_count, C.threads)) {
         return false;
+    }
+    // Self loops need the special snarl handling, so send them down the generic path
+    {
+        const spqr_index::GraphEdgeRecord *records = use_graph_edges
+            ? graph_edge_records.data()
+            : (index.has_compact_real_edge_endpoints() ? index.real_edge_endpoints.data() : nullptr);
+        for (std::size_t i = 0; i < link_count; ++i) {
+            const spqr_index::GraphEdgeRecord edge = records != nullptr
+                ? records[i] : index.real_edge_endpoint_at(static_cast<std::uint32_t>(i));
+            if (edge.src == edge.dst) return false;
+        }
     }
 
     const std::uint32_t graph_node_count = index.graph_node_count();

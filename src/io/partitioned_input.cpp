@@ -488,11 +488,13 @@ namespace gfa_wide
         }
 
         BufferScan scan_buffer(const char *data, std::size_t size, std::uint32_t threads,
-                               bool release_mapped_pages)
+                               bool release_mapped_pages, ReadProgress progress = {})
         {
             BufferScan scan;
             scan.ranges = split_lines(data, size);
             scan.counts.resize(scan.ranges.size());
+            if (progress.begin)
+                progress.begin(progress.context, "gfa_record_scan", size);
             parallel_ranges(scan.ranges.size(), threads,
                             [&](std::size_t begin, std::size_t end)
                             {
@@ -501,8 +503,14 @@ namespace gfa_wide
                                     scan.counts[range] = count_records(data, scan.ranges[range]);
                                     if (release_mapped_pages)
                                         discard_mapped_range(data, scan.ranges[range]);
+                                    if (progress.advance)
+                                        progress.advance(progress.context,
+                                                         scan.ranges[range].end -
+                                                             scan.ranges[range].begin);
                                 }
                             });
+            if (progress.pause)
+                progress.pause(progress.context);
             for (const auto &count : scan.counts)
             {
                 scan.nodes = checked_add(scan.nodes, count.nodes, "too many GFA segments");
@@ -1829,8 +1837,8 @@ namespace gfa_wide
 
     Graph parse_buffer_impl(const char *data, std::size_t size, std::uint32_t threads,
                             bool release_mapped_pages, BufferScan *previous_scan = nullptr,
-                            bool retain_source_metadata = false,
-                            std::vector<std::uint64_t> *legacy_order_out = nullptr)
+                            std::vector<std::uint64_t> *legacy_order_out = nullptr,
+                            ReadProgress progress = {})
     {
         require_positive_threads(threads);
         if (legacy_order_out != nullptr && threads != 1)
@@ -1852,7 +1860,7 @@ namespace gfa_wide
         BufferScan scan;
         if (previous_scan == nullptr)
         {
-            scan = scan_buffer(data, size, threads, release_mapped_pages);
+            scan = scan_buffer(data, size, threads, release_mapped_pages, progress);
             previous_scan = &scan;
         }
         const auto &ranges = previous_scan->ranges;
@@ -1942,6 +1950,8 @@ namespace gfa_wide
 
         if (detected_name_mode == NodeNameMode::stored)
         {
+            if (progress.begin)
+                progress.begin(progress.context, "gfa_segment_names", size);
             parallel_ranges(
                 ranges.size(), threads,
                 [&](std::size_t begin, std::size_t end)
@@ -1976,8 +1986,13 @@ namespace gfa_wide
                         }
                         if (release_mapped_pages)
                             discard_mapped_range(data, ranges[range]);
+                        if (progress.advance)
+                            progress.advance(progress.context,
+                                             ranges[range].end - ranges[range].begin);
                     }
                 });
+            if (progress.pause)
+                progress.pause(progress.context);
             graph.node_name_offsets.back() = name_bytes;
         }
 
@@ -1993,6 +2008,8 @@ namespace gfa_wide
             path_counts.resize(ranges.size());
             path_scan_failures.resize(ranges.size());
         }
+        if (progress.begin)
+            progress.begin(progress.context, "gfa_links", size);
         parallel_ranges(
             ranges.size(), threads,
             [&](std::size_t begin, std::size_t end)
@@ -2087,8 +2104,12 @@ namespace gfa_wide
                     {
                         discard_mapped_range(data, ranges[range]);
                     }
+                    if (progress.advance)
+                        progress.advance(progress.context, ranges[range].end - ranges[range].begin);
                 }
             });
+        if (progress.pause)
+            progress.pause(progress.context);
 
         if (retain_source_metadata)
         {
@@ -2122,6 +2143,8 @@ namespace gfa_wide
             graph.haplotype_steps.reverse.resize(as_size(step_count, "too many GFA path steps"));
 
             std::vector<RangeFailure> path_fill_failures(ranges.size());
+            if (progress.begin)
+                progress.begin(progress.context, "gfa_haplotype_steps", size);
             parallel_ranges(
                 ranges.size(), threads,
                 [&](std::size_t begin, std::size_t end)
@@ -2199,8 +2222,13 @@ namespace gfa_wide
                         {
                             discard_mapped_range(data, ranges[range]);
                         }
+                        if (progress.advance)
+                            progress.advance(progress.context,
+                                             ranges[range].end - ranges[range].begin);
                     }
                 });
+            if (progress.pause)
+                progress.pause(progress.context);
             rethrow_earliest(path_fill_failures);
         }
 
@@ -2299,6 +2327,17 @@ namespace gfa_wide
         MappedFile file(path);
         return parse_buffer_impl(file.data(), file.size(), threads, true, nullptr,
                                  retain_source_metadata);
+    }
+
+    Graph read_mmap_with_progress(const std::string &path, std::uint32_t threads,
+                                  ReadProgress progress)
+    {
+        require_positive_threads(threads);
+        if (!progress.begin || !progress.advance || !progress.pause)
+            throw std::invalid_argument("incomplete GFA progress callbacks");
+        MappedFile file(path);
+        return parse_buffer_impl(file.data(), file.size(), threads, true, nullptr,
+                                 nullptr, progress);
     }
 
     Graph read_mmap_with_legacy_order(const std::string &path,
