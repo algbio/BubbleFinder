@@ -12,8 +12,10 @@
 #include <utility>
 #include <vector>
 
-#include "util/query64_directed_feedback_arcs.hpp"
 #include "util/spqr64_index_reader.hpp"
+#include "util/spqr_partition_views.hpp"
+#include "util/spqr_topology_types.hpp"
+#include "util/spqr_bubbles.hpp"
 #include "spqr_tree.h"
 #include "io/partitioned_input.hpp"
 
@@ -39,9 +41,91 @@ namespace haplobubble::spqr_topology::query64::detail
     }
 }
 
-// linear time acyclic checks for bidirected SPQR skeletons
+// Finds, in linear time, each arc whose removal alone makes the graph acyclic
 namespace haplobubble::spqr_topology::query64
 {
+
+    // Points to CSR arrays without copying. The storage must outlive the call
+    // Edge ids must be a permutation of [0, edge_count), which gives a stable order
+    struct DirectedCsrView
+    {
+        std::uint32_t node_count = 0;
+        std::uint64_t edge_count = 0;
+        const std::uint64_t *offsets = nullptr;
+        const std::uint32_t *targets = nullptr;
+        const std::uint64_t *edge_ids = nullptr;
+    };
+
+    // The result points into the workspace. Valid until the workspace is reused or freed
+    struct DirectedFeedbackArcResult
+    {
+        bool acyclic = true;
+        const std::uint64_t *feedback_edge_ids = nullptr;
+        std::uint64_t feedback_edge_count = 0;
+    };
+
+    // Reusable per worker storage, and nothing is allocated per arc
+    class DirectedFeedbackArcWorkspace
+    {
+      public:
+        DirectedFeedbackArcWorkspace() = default;
+        DirectedFeedbackArcWorkspace(const DirectedFeedbackArcWorkspace &) = delete;
+        DirectedFeedbackArcWorkspace &operator=(const DirectedFeedbackArcWorkspace &) = delete;
+        DirectedFeedbackArcWorkspace(DirectedFeedbackArcWorkspace &&) noexcept = default;
+        DirectedFeedbackArcWorkspace &operator=(DirectedFeedbackArcWorkspace &&) noexcept = default;
+
+        void clear() noexcept;
+        std::size_t scratch_bytes() const noexcept;
+
+      private:
+        friend DirectedFeedbackArcResult
+        compute_directed_feedback_arcs(const DirectedCsrView &, DirectedFeedbackArcWorkspace &);
+        friend struct DirectedFeedbackArcAccess;
+
+        std::vector<std::uint8_t> edge_id_seen_;
+        std::vector<std::uint8_t> visited_;
+        std::vector<std::uint32_t> finish_order_;
+        std::vector<std::uint32_t> component_;
+        std::vector<std::uint32_t> component_sizes_;
+        std::vector<std::uint8_t> component_cyclic_;
+        std::vector<std::uint64_t> reverse_offsets_;
+        std::vector<std::uint64_t> reverse_cursor_;
+        std::vector<std::uint32_t> reverse_sources_;
+        std::vector<std::uint32_t> stack_nodes_;
+        std::vector<std::uint64_t> stack_cursors_;
+
+        std::vector<std::uint32_t> node_to_scc_;
+        std::vector<std::uint32_t> scc_to_node_;
+        std::vector<std::uint64_t> scc_offsets_;
+        std::vector<std::uint64_t> scc_cursor_;
+        std::vector<std::uint32_t> scc_targets_;
+        std::vector<std::uint64_t> scc_edge_ids_;
+
+        std::vector<std::uint8_t> colour_;
+        std::vector<std::uint8_t> edge_type_;
+        std::vector<std::uint32_t> discovery_;
+        std::vector<std::uint32_t> dfs_number_;
+        std::vector<std::uint64_t> discovery_time_;
+        std::vector<std::uint64_t> finish_time_;
+        std::vector<std::uint32_t> parent_;
+        std::vector<std::uint32_t> dfs_inverse_;
+        std::vector<std::uint32_t> dfs_postorder_;
+        std::vector<std::uint64_t> back_tail_subtree_count_;
+        std::vector<std::uint32_t> maximum_;
+        std::vector<std::uint8_t> loop_;
+
+        std::vector<std::uint64_t> indegree_;
+        std::vector<std::uint32_t> queue_;
+        std::vector<std::uint8_t> feedback_mark_;
+        std::vector<std::uint64_t> feedback_edge_ids_;
+    };
+
+    // Checks the input, then runs in O(V + E). Acyclic input gives an empty result
+    DirectedFeedbackArcResult
+    compute_directed_feedback_arcs(const DirectedCsrView &graph,
+                                   DirectedFeedbackArcWorkspace &workspace);
+
+    // linear time acyclic checks for bidirected SPQR skeletons
 
     inline constexpr std::uint32_t bidirected_invalid_node =
         std::numeric_limits<std::uint32_t>::max();
@@ -201,6 +285,113 @@ namespace haplobubble::spqr_topology::query64
     compute_tipless_bidirected_feedback_edges(const BidirectedGraphView &graph,
                                               BidirectedFeedbackEdgeWorkspace &workspace);
 
+    // Finds snarls on SPQR trees read with 64 bit edge ids
+
+    // One per worker, and it keeps its capacity between blocks. Not thread safe
+    class SnarlWorkspace
+    {
+      public:
+        SnarlWorkspace();
+        ~SnarlWorkspace();
+
+        SnarlWorkspace(const SnarlWorkspace &) = delete;
+        SnarlWorkspace &operator=(const SnarlWorkspace &) = delete;
+        SnarlWorkspace(SnarlWorkspace &&) noexcept;
+        SnarlWorkspace &operator=(SnarlWorkspace &&) noexcept;
+
+        std::uint64_t scratch_bytes() const noexcept;
+
+        // Only points at the graph arrays. No tree plan, DP or skeleton is built
+        void bind_native_factors(
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+            bool dense_cache = false);
+        // Blocks with only two nodes have no SPQR tree. With two edges they use the S rule, with more the P rule
+        void emit_native_two_pole_block(
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+            RawTopologySink &output);
+        void emit_native_pair(std::uint32_t first, bool first_minus, std::uint32_t second,
+                              bool second_minus, bool p_factor, std::uint64_t factor_id,
+                              RawTopologySink &output);
+        bool native_mixed_self_loop(std::uint32_t node);
+        void bind_native_p_owner(std::uint32_t owner, std::uint32_t first, std::uint32_t second);
+        bool native_verify_small_component(std::uint32_t first, bool first_minus,
+                                           std::uint32_t second, bool second_minus);
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend class SnarlRerootPolicy;
+        friend SpqrTopologyCertificate run_parallel_spqr_snarl_kernel(
+            const spqr_partition_index::query64::KernelTreeReader &,
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            const SpqrTraversalPlan &, const SpqrSubtreeSchedule &, SnarlWorkspace &,
+            const std::vector<RawTopologySink *> &);
+        friend SpqrTopologyCertificate emit_cut_snarl_factors(
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+            const spqr_partition_index::topology_view::TopologyComponentRecord &, std::uint64_t,
+            SnarlWorkspace &, RawTopologySink &);
+    };
+
+    // Snarl step that runs during the shared rerooting pass. All scratch memory is in the workspace
+    class SnarlRerootPolicy
+    {
+      public:
+        explicit SnarlRerootPolicy(SnarlWorkspace &workspace) noexcept;
+        ~SnarlRerootPolicy();
+
+        SnarlRerootPolicy(const SnarlRerootPolicy &) = delete;
+        SnarlRerootPolicy &operator=(const SnarlRerootPolicy &) = delete;
+
+        void prepare_block(
+            const spqr_partition_index::query64::KernelTreeReader &tree,
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+            const SpqrTraversalPlan &plan);
+
+        void postorder(const spqr_partition_index::query64::KernelTreeReader &tree,
+                       const SpqrTraversalPlan &plan, std::uint32_t tree_node,
+                       RawTopologySink &sink);
+
+        void begin_reroot(const spqr_partition_index::query64::KernelTreeReader &tree,
+                          const SpqrTraversalPlan &plan, std::uint32_t root, RawTopologySink &sink);
+
+        void reroot(const spqr_partition_index::query64::KernelTreeReader &tree,
+                    const SpqrTraversalPlan &plan, std::uint32_t parent, std::uint32_t child,
+                    RawTopologySink &sink);
+
+        // Safe to call twice. The last reroot step usually calls it
+        // Call it yourself when the block has no arcs
+        void finish_block(RawTopologySink &sink);
+        bool prepared() const noexcept;
+        bool finished() const noexcept;
+
+      private:
+        SnarlWorkspace *workspace_ = nullptr;
+    };
+
+    // Results at cut vertices do not depend on the tree root, so they are written once per component
+    SpqrTopologyCertificate emit_cut_snarl_factors(
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+        const spqr_partition_index::topology_view::TopologyComponentRecord &component,
+        std::uint64_t component_id, SnarlWorkspace &workspace, RawTopologySink &sink);
+
+    // Wrapper for tests and standalone runs. The all command goes through run_spqr_reroot() instead
+    SpqrTopologyCertificate run_spqr_snarl_kernel(
+        const spqr_partition_index::query64::KernelTreeReader &tree,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        const SpqrTraversalPlan &plan, SnarlWorkspace &workspace, RawTopologySink &sink);
+
+    SpqrTopologyCertificate run_parallel_spqr_snarl_kernel(
+        const spqr_partition_index::query64::KernelTreeReader &,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &, const SpqrTraversalPlan &,
+        const SpqrSubtreeSchedule &, SnarlWorkspace &, const std::vector<RawTopologySink *> &);
+
 }
 
 // Finds snarls directly on an SPQR tree stored with 64 bit ids
@@ -333,6 +524,142 @@ namespace wide_clsd
                                std::vector<Tree> *trees = nullptr);
     std::vector<Bubble> detect(EdgeList &&edges, Options options = {},
                                std::vector<Tree> *trees = nullptr);
+
+}
+
+// Ultrabubble search on the SPQR tree of one block, with one scratch workspace for each worker thread.
+namespace haplobubble::spqr_topology::query64
+{
+    class UltrabubblePolicy;
+
+    // Per worker ultrabubble state, kept apart so the snarl and ultrabubble
+    // searches can share one tree walk
+    class UltrabubbleBlockWorkspace final
+    {
+      public:
+        UltrabubbleBlockWorkspace();
+        ~UltrabubbleBlockWorkspace();
+
+        UltrabubbleBlockWorkspace(const UltrabubbleBlockWorkspace &) = delete;
+        UltrabubbleBlockWorkspace &operator=(const UltrabubbleBlockWorkspace &) = delete;
+        UltrabubbleBlockWorkspace(UltrabubbleBlockWorkspace &&) noexcept;
+        UltrabubbleBlockWorkspace &operator=(UltrabubbleBlockWorkspace &&) noexcept;
+
+        // clears contents but keeps capacity where it can
+        void clear() noexcept;
+        std::uint64_t scratch_bytes() const noexcept;
+
+        // call before workers start, on fresh workspaces. Only cut vertex data is shared
+        void share_shard_cache_from(
+            UltrabubbleBlockWorkspace &owner,
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+            bool directed_details = true);
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend class UltrabubblePolicy;
+        friend SpqrTopologyCertificate run_parallel_spqr_ultrabubble_kernel(
+            const spqr_partition_index::query64::KernelTreeReader &,
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            const SpqrTraversalPlan &, const SpqrSubtreeSchedule &, UltrabubbleBlockWorkspace &,
+            const std::vector<RawTopologySink *> &,
+            const std::vector<SignedRawUltrabubbleSink *> &);
+        friend SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
+            const spqr_partition_index::query64::KernelTreeReader &,
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            const SpqrTraversalPlan &, UltrabubbleBlockWorkspace &, RawTopologySink &,
+            SignedRawUltrabubbleSink *);
+        friend SpqrTopologyCertificate run_non_tree_ultrabubble_kernel(
+            const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+            const spqr_partition_index::topology_view::TopologyBlockRecord &,
+            UltrabubbleBlockWorkspace &, RawTopologySink &, SignedRawUltrabubbleSink *);
+    };
+
+    class UltrabubblePolicy final
+    {
+      public:
+        using BorrowedSpqrTree = spqr_partition_index::query64::KernelTreeReader;
+        using QueryMappedTopologyView64 =
+            spqr_partition_index::topology_view::QueryMappedTopologyView64;
+        using TopologyBlockRecord = spqr_partition_index::topology_view::TopologyBlockRecord;
+
+        UltrabubblePolicy(const QueryMappedTopologyView64 &topology,
+                          const TopologyBlockRecord &block, UltrabubbleBlockWorkspace &workspace,
+                          SignedRawUltrabubbleSink *signed_sink = nullptr) noexcept;
+
+        // Call once before the shared tree walk. It sets up signs and degrees and outputs nothing
+        void prepare_block(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan);
+
+        void postorder(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                       std::uint32_t node, RawTopologySink &sink);
+        void begin_reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                          std::uint32_t root, RawTopologySink &sink);
+        void reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                    std::uint32_t parent, std::uint32_t child, RawTopologySink &sink);
+        void finish(RawTopologySink &sink);
+
+        template <class RunnerState>
+        void postorder(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                       std::uint32_t node, SpqrRerootWorkspace<RunnerState> &,
+                       RawTopologySink &sink)
+        {
+            postorder(tree, plan, node, sink);
+        }
+
+        template <class RunnerState>
+        void begin_reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                          std::uint32_t root, SpqrRerootWorkspace<RunnerState> &,
+                          RawTopologySink &sink)
+        {
+            begin_reroot(tree, plan, root, sink);
+        }
+
+        template <class RunnerState>
+        void reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                    std::uint32_t parent, std::uint32_t child, SpqrRerootWorkspace<RunnerState> &,
+                    RawTopologySink &sink)
+        {
+            reroot(tree, plan, parent, child, sink);
+        }
+
+      private:
+        const QueryMappedTopologyView64 *topology_ = nullptr;
+        TopologyBlockRecord block_{};
+        UltrabubbleBlockWorkspace *workspace_ = nullptr;
+        SignedRawUltrabubbleSink *signed_sink_ = nullptr;
+        const BorrowedSpqrTree *tree_ = nullptr;
+        const SpqrTraversalPlan *plan_ = nullptr;
+        bool prepared_ = false;
+        bool pre_spqr_emitted_ = false;
+        bool traversal_complete_ = false;
+        bool finished_ = false;
+    };
+
+    // For tests and standalone use. The `all` command calls the hooks above in one pass
+    SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
+        const spqr_partition_index::query64::KernelTreeReader &tree,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        const SpqrTraversalPlan &plan, UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
+        SignedRawUltrabubbleSink *signed_sink = nullptr);
+
+    // for a block with no SPQR tree, emits the trivial and whole block candidates once
+    SpqrTopologyCertificate run_non_tree_ultrabubble_kernel(
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
+        SignedRawUltrabubbleSink *signed_sink = nullptr);
+
+    SpqrTopologyCertificate run_parallel_spqr_ultrabubble_kernel(
+        const spqr_partition_index::query64::KernelTreeReader &,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &, const SpqrTraversalPlan &,
+        const SpqrSubtreeSchedule &, UltrabubbleBlockWorkspace &,
+        const std::vector<RawTopologySink *> &, const std::vector<SignedRawUltrabubbleSink *> &);
 
 }
 

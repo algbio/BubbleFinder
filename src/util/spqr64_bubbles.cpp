@@ -4588,6 +4588,1014 @@ namespace wide_weak_superbubbles
                     return edge;
                 }
 
+                bool is_acyclic(Id skipped = invalid)
+                {
+                    const std::size_t n = checked_size(nodes, "wide core node count");
+                    const std::size_t edges = source.size();
+                    if (next.size() < edges)
+                        next.resize(edges);
+                    std::fill_n(head.begin(), n, invalid);
+                    std::fill_n(indegree.begin(), n, 0);
+                    for (std::size_t i = 0; i < edges; ++i)
+                    {
+                        if (i == skipped)
+                            continue;
+                        const std::size_t from = checked_size(source[i], "wide core edge source");
+                        const std::size_t to = checked_size(target[i], "wide core edge target");
+                        next[i] = head[from];
+                        head[from] = i;
+                        ++indegree[to];
+                    }
+                    std::size_t first = 0;
+                    std::size_t last = 0;
+                    for (std::size_t node = 0; node < n; ++node)
+                    {
+                        if (indegree[node] == 0)
+                            queue[last++] = node;
+                    }
+                    while (first < last)
+                    {
+                        const Id node = queue[first++];
+                        for (Id edge = head[checked_size(node, "wide core node")]; edge != invalid;
+                             edge = next[checked_size(edge, "wide core edge")])
+                        {
+                            Id &degree =
+                                indegree[checked_size(target[checked_size(edge, "wide core edge")],
+                                                      "wide core edge target")];
+                            if (--degree == 0)
+                                queue[last++] = target[checked_size(edge, "wide core edge")];
+                        }
+                    }
+                    return last == n;
+                }
+            };
+
+            void validate_input() const
+            {
+                if (input_.node_count == 0 || input_.source == nullptr ||
+                    input_.target == nullptr || input_.global_in == nullptr ||
+                    input_.global_out == nullptr)
+                {
+                    throw std::invalid_argument("incomplete wide weak-SPQR input");
+                }
+                if (input_.source->size() != input_.target->size())
+                {
+                    throw std::invalid_argument("wide weak-SPQR edge columns differ in size");
+                }
+                if (input_.block_edges != nullptr &&
+                    (input_.block_edge_end < input_.block_edge_begin ||
+                     input_.block_edge_end > input_.block_edges->length))
+                {
+                    throw std::invalid_argument("invalid wide weak-SPQR edge selection");
+                }
+                if (input_.block_nodes != nullptr &&
+                    (input_.block_node_end < input_.block_node_begin ||
+                     input_.block_node_end > input_.block_nodes->length))
+                {
+                    throw std::invalid_argument("invalid wide weak-SPQR node selection");
+                }
+                checked_size(input_.node_count, "too many wide weak-SPQR nodes");
+                checked_size(input_.selected_node_count(), "too many wide weak-SPQR block nodes");
+                checked_size(input_.edge_count(), "too many wide weak-SPQR edges");
+            }
+
+            void add_local_degree(Id node, unsigned direction)
+            {
+                const std::size_t index = checked_size(node, "wide weak-SPQR edge endpoint");
+                std::uint8_t &packed = degree_bytes_[index];
+                const unsigned shift = direction * 4;
+                const std::uint8_t value = static_cast<std::uint8_t>((packed >> shift) & 15u);
+                if (value != 15)
+                {
+                    packed = static_cast<std::uint8_t>(packed + (1u << shift));
+                }
+                else
+                {
+                    ++degree_overflow_[node][direction];
+                }
+            }
+
+            Id local_degree(Id node, unsigned direction) const
+            {
+                const std::uint8_t packed =
+                    degree_bytes_[checked_size(node, "wide weak-SPQR degree node")];
+                Id value = (packed >> (direction * 4)) & 15u;
+                if (value == 15)
+                {
+                    const auto found = degree_overflow_.find(node);
+                    if (found != degree_overflow_.end())
+                        value += found->second[direction];
+                }
+                return value;
+            }
+
+            Id global_degree(Id node, unsigned direction) const
+            {
+                return direction == 0 ? input_.global_in->get(node) : input_.global_out->get(node);
+            }
+
+            bool whole_block_candidate(Id source, Id sink, Id back_count, Id unbalanced)
+            {
+                if (source == invalid || sink == invalid || source == sink)
+                    return false;
+                const bool source_balanced = local_degree(source, 0) == global_degree(source, 0) &&
+                                             local_degree(source, 1) == global_degree(source, 1);
+                const bool sink_balanced = local_degree(sink, 0) == global_degree(sink, 0) &&
+                                           local_degree(sink, 1) == global_degree(sink, 1);
+                if (unbalanced !=
+                    static_cast<Id>(!source_balanced) + static_cast<Id>(!sink_balanced))
+                {
+                    return false;
+                }
+                if (local_degree(source, 0) != back_count ||
+                    local_degree(source, 1) != global_degree(source, 1) ||
+                    local_degree(sink, 1) != back_count ||
+                    local_degree(sink, 0) != global_degree(sink, 0))
+                {
+                    return false;
+                }
+                result_.bubbles.emplace_back(source, sink);
+                result_.risky.emplace_back(source, sink);
+                return true;
+            }
+
+            void collect_whole_block_candidate()
+            {
+                Id source = invalid;
+                Id sink = invalid;
+                Id unbalanced = 0;
+                for (Id position = 0; position < input_.selected_node_count(); ++position)
+                {
+                    const Id node = input_.node_id(position);
+                    if (node >= input_.node_count)
+                    {
+                        throw std::runtime_error("wide weak-SPQR block node is out of range");
+                    }
+                    const Id local_in = local_degree(node, 0);
+                    const Id local_out = local_degree(node, 1);
+                    if (local_in == 0 && local_out == 0)
+                        continue;
+                    const Id global_in_value = global_degree(node, 0);
+                    const Id global_out_value = global_degree(node, 1);
+                    if (local_in != global_in_value || local_out != global_out_value)
+                        ++unbalanced;
+                    const bool is_source = local_in == 0 && local_out == global_out_value;
+                    const bool is_sink = local_out == 0 && local_in == global_in_value;
+                    if (is_source != is_sink)
+                    {
+                        Id &endpoint = is_source ? source : sink;
+                        if (endpoint != invalid)
+                            endpoint = input_.node_count;
+                        else
+                            endpoint = node;
+                    }
+                }
+                if (source < input_.node_count && sink < input_.node_count &&
+                    whole_block_candidate(source, sink, 0, unbalanced))
+                {
+                    return;
+                }
+                for (Id position = 0; position < input_.edge_count(); ++position)
+                {
+                    const Id edge = input_.edge_id(position);
+                    const Id reverse_source = edge_target(edge);
+                    const Id reverse_sink = edge_source(edge);
+                    if (local_degree(reverse_source, 0) == 1 &&
+                        local_degree(reverse_sink, 1) == 1 &&
+                        whole_block_candidate(reverse_source, reverse_sink, 1, unbalanced))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            void build_compression()
+            {
+                const std::size_t nodes =
+                    checked_size(input_.node_count, "too many wide weak-SPQR nodes");
+                degree_bytes_.reset(static_cast<std::uint8_t *>(std::calloc(nodes, 1)));
+                if (degree_bytes_ == nullptr)
+                    throw std::bad_alloc();
+                for (Id position = 0; position < input_.edge_count(); ++position)
+                {
+                    const Id edge = input_.edge_id(position);
+                    if (edge >= input_.source->size())
+                    {
+                        throw std::runtime_error("wide weak-SPQR edge is out of range");
+                    }
+                    const Id source = edge_source(edge);
+                    const Id target = edge_target(edge);
+                    if (source >= input_.node_count || target >= input_.node_count)
+                    {
+                        throw std::runtime_error("wide weak-SPQR endpoint is out of range");
+                    }
+                    add_local_degree(source, 1);
+                    add_local_degree(target, 0);
+                    if (source == target)
+                        forced_anchors_.push_back(source);
+                }
+                collect_whole_block_candidate();
+
+                bool has_anchor = false;
+                for (Id position = 0; position < input_.selected_node_count(); ++position)
+                {
+                    const Id node = input_.node_id(position);
+                    const Id degree = local_degree(node, 0) + local_degree(node, 1);
+                    degree_bytes_[static_cast<std::size_t>(node)] = degree == 2 ? 1 : 0;
+                    if (degree != 0 && degree != 2)
+                        has_anchor = true;
+                }
+                for (const Id node : forced_anchors_)
+                {
+                    degree_bytes_[checked_size(node, "wide weak-SPQR loop node")] = 0;
+                    has_anchor = true;
+                }
+                std::vector<Id>().swap(forced_anchors_);
+                if (!has_anchor && input_.edge_count() != 0)
+                {
+                    degree_bytes_[checked_size(edge_source(input_.edge_id(0)),
+                                               "wide weak-SPQR anchor")] = 0;
+                }
+                std::unordered_map<Id, std::array<Id, 2>>().swap(degree_overflow_);
+
+                SpCompressHandle *handle = nullptr;
+                const Id edges = input_.edge_count();
+                SpCompressEdgeSelection selection{};
+                if (input_.block_edges != nullptr)
+                {
+                    selection.packed_u40_low_ptr = input_.block_edges->low;
+                    selection.packed_u40_high_ptr = input_.block_edges->high;
+                    selection.packed_u64_ptr = input_.block_edges->values;
+                    selection.identity_prefix_len = input_.block_edges->identity_prefix;
+                    selection.total_len = input_.block_edges->length;
+                    selection.begin = input_.block_edge_begin;
+                    selection.count = edges;
+                }
+                if (input_.source->uses_u64())
+                {
+                    handle = input_.block_edges == nullptr
+                                 ? sp_compress_indexed_ffi_u64(
+                                       input_.node_count, input_.source->u64_data(),
+                                       input_.target->u64_data(), edges, degree_bytes_.get(),
+                                       input_.node_count, 1)
+                                 : sp_compress_indexed_subset_ffi_u64(
+                                       input_.node_count, input_.source->u64_data(),
+                                       input_.target->u64_data(), input_.source->size(), &selection,
+                                       degree_bytes_.get(), input_.node_count, 1);
+                }
+                else
+                {
+                    handle = input_.block_edges == nullptr
+                                 ? sp_compress_indexed_ffi_u40(
+                                       input_.node_count, input_.source->low_data(),
+                                       input_.target->low_data(), input_.source->high_data(),
+                                       input_.target->high_data(), edges, degree_bytes_.get(),
+                                       input_.node_count, 1)
+                                 : sp_compress_indexed_subset_ffi_u40(
+                                       input_.node_count, input_.source->low_data(),
+                                       input_.target->low_data(), input_.source->high_data(),
+                                       input_.target->high_data(), input_.source->size(),
+                                       &selection, degree_bytes_.get(), input_.node_count, 1);
+                }
+                view_.emplace(handle);
+                degree_bytes_.reset();
+            }
+
+            Count global_in(Id node) const { return clamp_count(input_.global_in->get(node)); }
+
+            Count global_out(Id node) const { return clamp_count(input_.global_out->get(node)); }
+
+            Id edge_source(Id edge) const noexcept { return input_.source_at(edge); }
+            Id edge_target(Id edge) const noexcept { return input_.target_at(edge); }
+
+            static bool is_macro(Id child) noexcept { return SP_COMPRESS_CHILD_IS_MACRO64(child); }
+
+            static Id macro_id(Id child) noexcept { return SP_COMPRESS_CHILD_AS_MACRO64(child); }
+
+            static Id edge_id(Id child) noexcept { return SP_COMPRESS_CHILD_AS_EDGE64(child); }
+
+            static void reset_state(State &state, Id source, Id sink)
+            {
+                state = State{};
+                state.source = source;
+                state.sink = sink;
+            }
+
+            static void merge_state(State &state, const State &sub)
+            {
+                if (sub.source == state.source)
+                {
+                    state.local_out_source =
+                        add_count(state.local_out_source, sub.local_out_source);
+                    state.local_in_source = add_count(state.local_in_source, sub.local_in_source);
+                }
+                else if (sub.sink == state.source)
+                {
+                    state.local_out_source = add_count(state.local_out_source, sub.local_out_sink);
+                    state.local_in_source = add_count(state.local_in_source, sub.local_in_sink);
+                }
+                if (sub.source == state.sink)
+                {
+                    state.local_out_sink = add_count(state.local_out_sink, sub.local_out_source);
+                    state.local_in_sink = add_count(state.local_in_sink, sub.local_in_source);
+                }
+                else if (sub.sink == state.sink)
+                {
+                    state.local_out_sink = add_count(state.local_out_sink, sub.local_out_sink);
+                    state.local_in_sink = add_count(state.local_in_sink, sub.local_in_sink);
+                }
+                if (sub.source == state.source && sub.sink == state.sink)
+                {
+                    state.direct_forward = state.direct_forward || sub.direct_forward;
+                    state.direct_reverse = state.direct_reverse || sub.direct_reverse;
+                }
+                else if (sub.source == state.sink && sub.sink == state.source)
+                {
+                    state.direct_forward = state.direct_forward || sub.direct_reverse;
+                    state.direct_reverse = state.direct_reverse || sub.direct_forward;
+                }
+                state.acyclic = state.acyclic && sub.acyclic;
+                state.global_source_sink = state.global_source_sink || sub.global_source_sink;
+                state.leakage = state.leakage || sub.leakage;
+            }
+
+            void add_edge_to_state(State &state, Id edge) const
+            {
+                const Id source = edge_source(edge);
+                const Id sink = edge_target(edge);
+                if (source == state.source)
+                    state.local_out_source = add_count(state.local_out_source, 1);
+                if (sink == state.source)
+                    state.local_in_source = add_count(state.local_in_source, 1);
+                if (source == state.sink)
+                    state.local_out_sink = add_count(state.local_out_sink, 1);
+                if (sink == state.sink)
+                    state.local_in_sink = add_count(state.local_in_sink, 1);
+                if (source == state.source && sink == state.sink)
+                    state.direct_forward = true;
+                if (source == state.sink && sink == state.source)
+                    state.direct_reverse = true;
+            }
+
+            EndpointDegree endpoint_degree(Id child) const
+            {
+                EndpointDegree out;
+                if (!is_macro(child))
+                {
+                    const Id edge = edge_id(child);
+                    out.first = edge_source(edge);
+                    out.second = edge_target(edge);
+                    out.out_first = 1;
+                    out.in_second = 1;
+                    return out;
+                }
+                const State &state =
+                    macro_states_.at(checked_size(macro_id(child), "wide macro id"));
+                out.first = state.source;
+                out.second = state.sink;
+                out.out_first = state.local_out_source;
+                out.in_first = state.local_in_source;
+                out.out_second = state.local_out_sink;
+                out.in_second = state.local_in_sink;
+                return out;
+            }
+
+            bool series_leakage_path(const SpCompressNode64 &macro, State &state) const
+            {
+                if (macro.children_count == 0)
+                    return true;
+
+                Id current = macro.left;
+                Count pending_out = 0;
+                Count pending_in = 0;
+                const auto check_internal = [&](Id node, Count out, Count in)
+                {
+                    if (node == macro.left || node == macro.right)
+                        return;
+                    if (global_in(node) != in || global_out(node) != out)
+                        state.leakage = true;
+                    if (global_in(node) == 0 || global_out(node) == 0)
+                        state.global_source_sink = true;
+                };
+
+                for (Id index = 0; index < macro.children_count; ++index)
+                {
+                    const Id child = macro_view().children_ptr[macro.children_offset + index];
+                    const EndpointDegree degree = endpoint_degree(child);
+                    Id next = invalid;
+                    Count entry_out = 0;
+                    Count entry_in = 0;
+                    Count exit_out = 0;
+                    Count exit_in = 0;
+                    if (degree.first == current)
+                    {
+                        next = degree.second;
+                        entry_out = degree.out_first;
+                        entry_in = degree.in_first;
+                        exit_out = degree.out_second;
+                        exit_in = degree.in_second;
+                    }
+                    else if (degree.second == current)
+                    {
+                        next = degree.first;
+                        entry_out = degree.out_second;
+                        entry_in = degree.in_second;
+                        exit_out = degree.out_first;
+                        exit_in = degree.in_first;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                    pending_out = add_count(pending_out, entry_out);
+                    pending_in = add_count(pending_in, entry_in);
+                    check_internal(current, pending_out, pending_in);
+                    current = next;
+                    pending_out = exit_out;
+                    pending_in = exit_in;
+                }
+                return current == macro.right;
+            }
+
+            void series_leakage_fallback(const SpCompressNode64 &macro, State &state)
+            {
+                series_degrees_.clear();
+                const std::size_t children =
+                    checked_size(macro.children_count, "wide macro children");
+                if (children > std::numeric_limits<std::size_t>::max() / 2)
+                {
+                    throw std::overflow_error("too many wide macro endpoints");
+                }
+                series_degrees_.reserve(children * 2);
+                for (Id index = 0; index < macro.children_count; ++index)
+                {
+                    const Id child = macro_view().children_ptr[macro.children_offset + index];
+                    if (!is_macro(child))
+                    {
+                        const Id edge = edge_id(child);
+                        series_degrees_.emplace_back(edge_source(edge), 1, 0);
+                        series_degrees_.emplace_back(edge_target(edge), 0, 1);
+                        continue;
+                    }
+                    const State &sub =
+                        macro_states_.at(checked_size(macro_id(child), "wide macro id"));
+                    series_degrees_.emplace_back(sub.source, sub.local_out_source,
+                                                 sub.local_in_source);
+                    series_degrees_.emplace_back(sub.sink, sub.local_out_sink, sub.local_in_sink);
+                }
+                std::sort(series_degrees_.begin(), series_degrees_.end(),
+                          [](const auto &left, const auto &right)
+                          { return std::get<0>(left) < std::get<0>(right); });
+                for (std::size_t index = 0; index < series_degrees_.size();)
+                {
+                    const Id node = std::get<0>(series_degrees_[index]);
+                    Count out = 0;
+                    Count in = 0;
+                    while (index < series_degrees_.size() &&
+                           std::get<0>(series_degrees_[index]) == node)
+                    {
+                        out = add_count(out, std::get<1>(series_degrees_[index]));
+                        in = add_count(in, std::get<2>(series_degrees_[index]));
+                        ++index;
+                    }
+                    if (node == macro.left || node == macro.right)
+                        continue;
+                    if (global_in(node) != in || global_out(node) != out)
+                        state.leakage = true;
+                    if (global_in(node) == 0 || global_out(node) == 0)
+                        state.global_source_sink = true;
+                }
+            }
+
+            void compute_macro_states()
+            {
+                const auto &view = macro_view();
+                macro_states_.resize(checked_size(view.macros_len, "too many wide macros"));
+                for (Id macro_id_value = 0; macro_id_value < view.macros_len; ++macro_id_value)
+                {
+                    const SpCompressNode64 &macro = view.macros_ptr[macro_id_value];
+                    State &state = macro_states_[checked_size(macro_id_value, "wide macro id")];
+                    reset_state(state, macro.left, macro.right);
+                    bool parallel_forward = false;
+                    bool parallel_reverse = false;
+                    for (Id index = 0; index < macro.children_count; ++index)
+                    {
+                        const Id child = view.children_ptr[macro.children_offset + index];
+                        if (!is_macro(child))
+                        {
+                            const Id edge = edge_id(child);
+                            add_edge_to_state(state, edge);
+                            const Id source = edge_source(edge);
+                            const Id sink = edge_target(edge);
+                            if (source == state.source && sink == state.sink)
+                                parallel_forward = true;
+                            if (source == state.sink && sink == state.source)
+                                parallel_reverse = true;
+                            continue;
+                        }
+                        const Id child_id = macro_id(child);
+                        if (child_id >= macro_id_value)
+                        {
+                            throw std::runtime_error("wide macro tree is not bottom-up");
+                        }
+                        const State &sub = macro_states_[checked_size(child_id, "wide macro id")];
+                        merge_state(state, sub);
+                        int direction = sub.direction();
+                        if (sub.source == state.sink && sub.sink == state.source)
+                            direction = -direction;
+                        if (direction > 0)
+                            parallel_forward = true;
+                        if (direction < 0)
+                            parallel_reverse = true;
+                    }
+                    if (macro.kind == SP_COMPRESS_KIND_PARALLEL && parallel_forward &&
+                        parallel_reverse)
+                    {
+                        state.acyclic = false;
+                    }
+                    if (macro.kind == SP_COMPRESS_KIND_SERIES && !series_leakage_path(macro, state))
+                    {
+                        series_leakage_fallback(macro, state);
+                    }
+                }
+            }
+
+            const spqr_index::WideSpCompressView::CoreColumns &core_columns() const
+            {
+                return *core_.columns;
+            }
+
+            Id core_node(Id tree, Id local) const
+            {
+                const auto &core = core_columns();
+                const Id begin = core.node_mapping_offsets[tree];
+                const Id end = core.node_mapping_offsets[tree + 1];
+                if (local >= end - begin)
+                    throw std::runtime_error("wide core local node is out of range");
+                const Id mapped = core.node_mapping_values[begin + local];
+                if (mapped >= core_.inverse_size)
+                {
+                    throw std::runtime_error("wide core node mapping is out of range");
+                }
+                return core_.inverse[mapped];
+            }
+
+            bool core_child(const SkeletonEdge64 &edge, Id &child) const
+            {
+                const auto &view = macro_view();
+                if (edge.real_edge == SPQR_INVALID_U64 || edge.real_edge >= view.core_edges_len)
+                {
+                    return false;
+                }
+                child = view.core_edges_ptr[edge.real_edge].child;
+                return true;
+            }
+
+            bool core_twin(const SkeletonEdge64 &edge, Id &other) const
+            {
+                if (edge.real_edge != SPQR_INVALID_U64 ||
+                    edge.twin_tree_node >= core_columns().tree_nodes)
+                {
+                    return false;
+                }
+                other = edge.twin_tree_node;
+                return true;
+            }
+
+            Id local_endpoint(Id tree, const SkeletonEdge64 &edge, Id block_node) const
+            {
+                if (core_node(tree, edge.src) == block_node)
+                    return edge.src;
+                if (core_node(tree, edge.dst) == block_node)
+                    return edge.dst;
+                return invalid;
+            }
+
+            void add_child_state(State &state, Id child) const
+            {
+                if (is_macro(child))
+                {
+                    merge_state(state,
+                                macro_states_[checked_size(macro_id(child), "wide macro id")]);
+                }
+                else
+                {
+                    add_edge_to_state(state, edge_id(child));
+                }
+            }
+
+            static void add_state_degrees(const State &state, Id source, Id sink,
+                                          std::vector<Count> &in, std::vector<Count> &out)
+            {
+                out[checked_size(source, "wide skeleton node")] = add_count(
+                    out[checked_size(source, "wide skeleton node")], state.local_out_source);
+                in[checked_size(source, "wide skeleton node")] = add_count(
+                    in[checked_size(source, "wide skeleton node")], state.local_in_source);
+                out[checked_size(sink, "wide skeleton node")] =
+                    add_count(out[checked_size(sink, "wide skeleton node")], state.local_out_sink);
+                in[checked_size(sink, "wide skeleton node")] =
+                    add_count(in[checked_size(sink, "wide skeleton node")], state.local_in_sink);
+            }
+
+            Id add_state_graph(const State &state, Id tree, const SkeletonEdge64 &edge,
+                               FlatGraph &graph, std::vector<Count> &in, std::vector<Count> &out,
+                               bool zero_forward) const
+            {
+                const Id source = local_endpoint(tree, edge, state.source);
+                const Id sink = local_endpoint(tree, edge, state.sink);
+                if (source == invalid || sink == invalid)
+                    return invalid;
+                Id forward = invalid;
+                const int direction = state.direction();
+                if (direction == 1 || (direction == 0 && zero_forward))
+                {
+                    forward = graph.add_edge(source, sink);
+                }
+                else if (direction == -1)
+                {
+                    graph.add_edge(sink, source);
+                }
+                add_state_degrees(state, source, sink, in, out);
+                return forward;
+            }
+
+            Id add_child_graph(Id child, Id tree, const SkeletonEdge64 &skeleton, FlatGraph &graph,
+                               std::vector<Count> &in, std::vector<Count> &out,
+                               bool zero_forward) const
+            {
+                if (is_macro(child))
+                {
+                    return add_state_graph(
+                        macro_states_[checked_size(macro_id(child), "wide macro id")], tree,
+                        skeleton, graph, in, out, zero_forward);
+                }
+                const Id edge = edge_id(child);
+                const Id source = local_endpoint(tree, skeleton, edge_source(edge));
+                const Id sink = local_endpoint(tree, skeleton, edge_target(edge));
+                if (source == invalid || sink == invalid)
+                    return invalid;
+                out[checked_size(source, "wide skeleton node")] =
+                    add_count(out[checked_size(source, "wide skeleton node")], 1);
+                in[checked_size(sink, "wide skeleton node")] =
+                    add_count(in[checked_size(sink, "wide skeleton node")], 1);
+                return graph.add_edge(source, sink);
+            }
+
+            static void bump(std::uint8_t &count, Id &last, Id node)
+            {
+                if (count != std::numeric_limits<std::uint8_t>::max())
+                    ++count;
+                last = node;
+            }
+
+            void try_bubble(const State &current, const State &back, bool swap,
+                            bool additional_check)
+            {
+                if (current.source == invalid || current.sink == invalid ||
+                    back.source == invalid || back.sink == invalid)
+                {
+                    return;
+                }
+                const Id source = swap ? current.sink : current.source;
+                const Id sink = swap ? current.source : current.sink;
+                Count out_source = swap ? current.local_out_sink : current.local_out_source;
+                Count out_sink = swap ? current.local_out_source : current.local_out_sink;
+                Count in_source = swap ? current.local_in_sink : current.local_in_source;
+                Count in_sink = swap ? current.local_in_source : current.local_in_sink;
+
+                if (back.direct_forward && !swap)
+                {
+                    out_source = add_count(out_source, 1);
+                    in_sink = add_count(in_sink, 1);
+                }
+                if (back.direct_reverse && swap)
+                {
+                    out_source = add_count(out_source, 1);
+                    in_sink = add_count(in_sink, 1);
+                }
+
+                const bool pass = current.acyclic && !current.global_source_sink &&
+                                  !current.leakage && out_source != 0 && in_sink != 0 &&
+                                  in_source == 0 && out_sink == 0 &&
+                                  global_out(source) == out_source && global_in(sink) == in_sink;
+                if (!pass)
+                    return;
+
+                if (!additional_check)
+                {
+                    if (back.global_source_sink && back.acyclic && !back.leakage)
+                    {
+                        result_.risky.emplace_back(source, sink);
+                    }
+                    result_.bubbles.emplace_back(source, sink);
+                }
+                else if ((!swap && back.direct_forward) || (swap && back.direct_reverse))
+                {
+                    result_.bubbles.emplace_back(source, sink);
+                }
+            }
+
+            void try_macro_parallel(Id macro_id_value)
+            {
+                const auto &view = macro_view();
+                const SpCompressNode64 &macro = view.macros_ptr[macro_id_value];
+                if (macro.kind != SP_COMPRESS_KIND_PARALLEL)
+                    return;
+
+                Id source = macro.left;
+                Id sink = macro.right;
+                const State &whole = macro_states_[checked_size(macro_id_value, "wide macro id")];
+                const bool first_possible = whole.local_out_source == global_out(source) &&
+                                            whole.local_in_sink == global_in(sink);
+                const bool second_possible = whole.local_out_sink == global_out(sink) &&
+                                             whole.local_in_source == global_in(source);
+                if (!first_possible && !second_possible)
+                    return;
+
+                Count direct_forward = 0;
+                Count direct_reverse = 0;
+                for (Id index = 0; index < macro.children_count; ++index)
+                {
+                    const Id child = view.children_ptr[macro.children_offset + index];
+                    if (is_macro(child))
+                        continue;
+                    const Id edge = edge_id(child);
+                    if (edge_source(edge) == source && edge_target(edge) == sink)
+                    {
+                        direct_forward = add_count(direct_forward, 1);
+                    }
+                    else
+                    {
+                        direct_reverse = add_count(direct_reverse, 1);
+                    }
+                }
+
+                for (unsigned pass = 0; pass < 2; ++pass)
+                {
+                    if ((pass == 0 && !first_possible) || (pass == 1 && !second_possible))
+                    {
+                        std::swap(direct_forward, direct_reverse);
+                        std::swap(source, sink);
+                        continue;
+                    }
+                    Count good_source_count = 0;
+                    Id single_good = invalid;
+                    Count out_sum = direct_forward;
+                    Count in_sum = direct_forward;
+                    bool good = true;
+                    bool same_set = true;
+                    Count bad_source_pole_without_back = 0;
+                    Count bad_sink_pole_without_back = 0;
+                    Count bad_acyclic_without_back = 0;
+                    Count bad_global_source_sink = 0;
+                    Count bad_leakage = 0;
+
+                    for (Id index = 0; index < macro.children_count; ++index)
+                    {
+                        const Id child = view.children_ptr[macro.children_offset + index];
+                        if (!is_macro(child))
+                            continue;
+                        const State &state =
+                            macro_states_[checked_size(macro_id(child), "wide macro id")];
+                        const Count local_out =
+                            state.source == source ? state.local_out_source : state.local_out_sink;
+                        const Count local_in =
+                            state.sink == sink ? state.local_in_sink : state.local_in_source;
+                        out_sum = add_count(out_sum, local_out);
+                        in_sum = add_count(in_sum, local_in);
+                        const Count reverse_in =
+                            state.source == source ? state.local_in_source : state.local_in_sink;
+                        const Count reverse_out =
+                            state.sink == sink ? state.local_out_sink : state.local_out_source;
+                        const bool weak_back = local_out == 0 && local_in == 0 && reverse_in != 0 &&
+                                               reverse_out != 0 && state.acyclic &&
+                                               !state.global_source_sink && !state.leakage;
+                        if (weak_back)
+                            continue;
+                        const bool has_source = local_out != 0;
+                        const bool has_sink = local_in != 0;
+                        same_set = same_set && has_source == has_sink;
+                        if (has_source)
+                        {
+                            good_source_count = add_count(good_source_count, 1);
+                            single_good = index;
+                        }
+                        if ((state.source == source && state.local_in_source != 0) ||
+                            (state.source == sink && state.local_in_sink != 0))
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_source_pole_without_back =
+                                    add_count(bad_source_pole_without_back, 1);
+                            }
+                        }
+                        if ((state.sink == sink && state.local_out_sink != 0) ||
+                            (state.sink == source && state.local_out_source != 0))
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_sink_pole_without_back =
+                                    add_count(bad_sink_pole_without_back, 1);
+                            }
+                        }
+                        if (!state.acyclic)
+                        {
+                            good = false;
+                            if (!state.direct_forward && !state.direct_reverse)
+                            {
+                                bad_acyclic_without_back = add_count(bad_acyclic_without_back, 1);
+                            }
+                        }
+                        if (state.global_source_sink)
+                        {
+                            good = false;
+                            bad_global_source_sink = add_count(bad_global_source_sink, 1);
+                        }
+                        if (state.leakage)
+                        {
+                            good = false;
+                            bad_leakage = add_count(bad_leakage, 1);
+                        }
+                    }
+                    const bool non_empty = good_source_count != 0 || direct_forward > 1;
+                    bool singleton = true;
+                    if (good_source_count == 1 && single_good != invalid)
+                    {
+                        const Id child = view.children_ptr[macro.children_offset + single_good];
+                        if (is_macro(child))
+                        {
+                            singleton =
+                                view.macros_ptr[macro_id(child)].kind != SP_COMPRESS_KIND_SERIES ||
+                                direct_forward != 0;
+                        }
+                    }
+                    const bool counts_good =
+                        out_sum == global_out(source) && in_sum == global_in(sink);
+                    good = good && same_set && non_empty && singleton && counts_good;
+                    const bool only_weak_back_failures =
+                        bad_global_source_sink == 0 && bad_leakage == 0 &&
+                        bad_acyclic_without_back == 0 && bad_source_pole_without_back == 0 &&
+                        bad_sink_pole_without_back == 0;
+                    if (!good && counts_good && same_set && non_empty && singleton &&
+                        good_source_count > 1 && only_weak_back_failures)
+                    {
+                        good = true;
+                    }
+                    if (good)
+                        result_.bubbles.emplace_back(source, sink);
+                    std::swap(direct_forward, direct_reverse);
+                    std::swap(source, sink);
+                }
+            }
+
+            void collect_macro_candidates()
+            {
+                for (Id macro = 0; macro < macro_view().macros_len; ++macro)
+                {
+                    try_macro_parallel(macro);
+                }
+            }
+
+            const SpCompressTreeView64 &macro_view() const noexcept { return view_->view(); }
+
+            void build_core_context()
+            {
+                core_.columns = &view_->core_columns();
+                core_.inverse = view_->core_node_inv();
+                core_.inverse_size = view_->core_node_inv_size();
+                const auto &core = core_columns();
+                if (core.tree_nodes == 0 || core.root >= core.tree_nodes)
+                {
+                    throw std::runtime_error("empty wide core SPQR tree");
+                }
+                const std::size_t trees = checked_size(core.tree_nodes, "too many wide core trees");
+                std::vector<std::uint8_t> entered(trees, 0);
+                std::vector<Id> stack;
+                stack.reserve(trees);
+                core_.postorder.clear();
+                core_.postorder.reserve(trees);
+                stack.push_back(core.root);
+                while (!stack.empty())
+                {
+                    const Id tree = stack.back();
+                    const std::size_t index = checked_size(tree, "wide core tree node");
+                    if (!entered[index])
+                    {
+                        entered[index] = 1;
+                        for (Id child = core.children_offsets[tree];
+                             child < core.children_offsets[tree + 1]; ++child)
+                        {
+                            const Id next = core.child_nodes[child];
+                            if (next >= core.tree_nodes)
+                            {
+                                throw std::runtime_error("wide core child is out of range");
+                            }
+                            stack.push_back(next);
+                        }
+                    }
+                    else
+                    {
+                        stack.pop_back();
+                        core_.postorder.push_back(tree);
+                    }
+                }
+                if (core_.postorder.size() != trees)
+                {
+                    throw std::runtime_error("wide core SPQR tree is disconnected");
+                }
+            }
+
+            void compute_core_down()
+            {
+                const auto &core = core_columns();
+                const std::size_t trees = checked_size(core.tree_nodes, "too many wide core trees");
+                down_.assign(trees, State{});
+                up_.assign(trees, State{});
+                node_states_.assign(trees, NodeState{});
+
+                for (const Id tree : core_.postorder)
+                {
+                    if (tree == core.root)
+                        continue;
+                    const Id parent = core.node_parents[tree];
+                    const Id begin = core.skeleton_offsets[tree];
+                    const Id end = core.skeleton_offsets[tree + 1];
+                    Id parent_edge = invalid;
+                    for (Id edge = begin; edge < end; ++edge)
+                    {
+                        Id other = invalid;
+                        if (core_twin(core.skeleton[edge], other) && other == parent)
+                        {
+                            parent_edge = edge;
+                            break;
+                        }
+                    }
+                    if (parent_edge == invalid)
+                    {
+                        throw std::runtime_error("wide core tree edge has no skeleton twin");
+                    }
+
+                    const SkeletonEdge64 &pole = core.skeleton[parent_edge];
+                    State &state = down_[checked_size(tree, "wide core tree node")];
+                    reset_state(state, core_node(tree, pole.dst), core_node(tree, pole.src));
+                    const Id local_nodes =
+                        core.node_mapping_offsets[tree + 1] - core.node_mapping_offsets[tree];
+                    const std::size_t local_size =
+                        checked_size(local_nodes, "wide core skeleton nodes");
+                    in_.assign(local_size, 0);
+                    out_.assign(local_size, 0);
+                    graph_.reset(local_nodes, end - begin);
+
+                    for (Id edge = begin; edge < end; ++edge)
+                    {
+                        if (edge == parent_edge)
+                            continue;
+                        const SkeletonEdge64 &skeleton = core.skeleton[edge];
+                        Id child = invalid;
+                        if (core_child(skeleton, child))
+                        {
+                            add_child_state(state, child);
+                            add_child_graph(child, tree, skeleton, graph_, in_, out_, true);
+                            if (core.node_types[tree] == SPQR_NODE_TYPE_P && !is_macro(child))
+                            {
+                                const Id real = edge_id(child);
+                                const Id source = edge_source(real);
+                                const Id sink = edge_target(real);
+                                if (source == state.source && sink == state.sink)
+                                {
+                                    state.direct_forward = true;
+                                }
+                                if (source == state.sink && sink == state.source)
+                                {
+                                    state.direct_reverse = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Id subtree = invalid;
+                            if (!core_twin(skeleton, subtree))
+                                continue;
+                            const State &child_state =
+                                down_[checked_size(subtree, "wide core child")];
+                            merge_state(state, child_state);
+                            add_state_graph(child_state, tree, skeleton, graph_, in_, out_, false);
+                        }
+                    }
+
+                    state.local_out_source = out_[checked_size(pole.dst, "wide core pole")];
+                    state.local_in_source = in_[checked_size(pole.dst, "wide core pole")];
+                    state.local_out_sink = out_[checked_size(pole.src, "wide core pole")];
+                    state.local_in_sink = in_[checked_size(pole.src, "wide core pole")];
+                    for (Id local = 0; local < local_nodes; ++local)
+                    {
+                        const Id node = core_node(tree, local);
+                        if (node == state.source || node == state.sink)
+                            continue;
+                        if (global_in(node) != in_[static_cast<std::size_t>(local)] ||
+                            global_out(node) != out_[static_cast<std::size_t>(local)])
                         {
                             state.leakage = true;
                         }
@@ -6597,6 +7605,3914 @@ namespace wide_clsd
     std::vector<Bubble> detect(EdgeList &&edges, Options options, std::vector<Tree> *trees)
     {
         return detect_edges(edges, &edges, options, trees);
+    }
+
+}
+
+// Finds ultrabubbles on the 64 bit SPQR data, one block at a time.
+namespace haplobubble::spqr_topology::query64
+{
+    namespace
+    {
+
+        using BorrowedSpqrSkeleton = spqr_partition_index::query64::SkeletonReader;
+        using BorrowedSpqrTree = spqr_partition_index::query64::KernelTreeReader;
+        using SpqrSkeletonEdgeRecord = spqr_partition_index::query64::SkeletonEdge;
+        namespace topov = spqr_partition_index::topology_view;
+
+        inline constexpr std::uint8_t k_spqr_s_node = 0u;
+        inline constexpr std::uint8_t k_spqr_p_node = 1u;
+        inline constexpr std::uint8_t k_spqr_r_node = 2u;
+        inline constexpr std::uint8_t k_ultrabubble_mask = static_cast<std::uint8_t>(
+            ::haplobubble::TopologyUltrabubble | ::haplobubble::TopologySnarl);
+        inline constexpr std::uint64_t k_no_side = std::numeric_limits<std::uint64_t>::max();
+        inline constexpr std::uint64_t k_conflicting_side = k_no_side - 1u;
+
+        bool use_structural_microtrees(const spqr_partition_index::query64::KernelTreeReader &tree)
+        {
+            return tree.has_transient_parent_edges() &&
+                   std::getenv("BF_DISABLE_UB_MICROTREES") == nullptr &&
+                   (tree.compact_backed() || !tree.microtree_slots().empty() ||
+                    std::getenv("BF_EXPERIMENTAL_UB_MICROTREES") != nullptr);
+        }
+
+        bool
+        four_port_directed_details_enabled(const SignedRawUltrabubbleSink *signed_sink) noexcept
+        {
+
+            if (signed_sink == nullptr || !signed_sink->wants_directed_details())
+                return false;
+            if (std::getenv("BF_TOPVIEW_DISABLE_FOUR_PORT_DIRECTED") != nullptr)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        void checked_add(std::uint64_t &target, std::uint64_t value, const char *detail)
+        {
+            if (value > std::numeric_limits<std::uint64_t>::max() - target)
+            {
+                throw std::overflow_error(std::string("ultrabubble degree overflow: ") + detail);
+            }
+            target += value;
+        }
+
+        std::uint8_t ultrabubble_source_sign(std::uint8_t orientation)
+        {
+            return static_cast<std::uint8_t>(orientation & 1u);
+        }
+
+        std::uint8_t ultrabubble_target_sign(std::uint8_t orientation)
+        {
+            return static_cast<std::uint8_t>((orientation & 2u) == 0u ? 1u : 0u);
+        }
+
+        template <bool Global> class BorrowedBlockNodes
+        {
+          public:
+            using Value = std::conditional_t<Global, std::uint64_t, std::uint32_t>;
+
+            void bind(const topov::QueryMappedTopologyView64 &view,
+                      const topov::TopologyBlockRecord &block)
+            {
+                view_ = &view;
+                nodes_ = view.block_nodes();
+                begin_ = block.node_begin;
+                count_ = block.node_end - block.node_begin;
+            }
+            void clear() noexcept
+            {
+                view_ = nullptr;
+                nodes_ = {};
+                begin_ = count_ = 0u;
+            }
+            std::uint64_t size() const noexcept { return count_; }
+            Value at(std::uint64_t local) const
+            {
+                if (local >= count_ || view_ == nullptr)
+                    throw std::out_of_range("borrowed block node");
+                const auto node = nodes_.at(begin_ + local);
+                if constexpr (Global)
+                    return view_->global_node(node);
+                else
+                    return node;
+            }
+            Value operator[](std::uint64_t local) const { return at(local); }
+
+          private:
+            const topov::QueryMappedTopologyView64 *view_ = nullptr;
+            topov::MappedColumn<std::uint32_t> nodes_{};
+            std::uint64_t begin_ = 0u, count_ = 0u;
+        };
+
+        class BorrowedBlockEdges
+        {
+          public:
+            void bind(const topov::QueryMappedTopologyView64 &view,
+                      const topov::TopologyBlockRecord &block)
+            {
+                endpoints_ = view.block_input_endpoints();
+                orientations_ = view.block_input_orientations();
+                begin_ = block.input_edge_begin;
+                count_ = block.input_edge_end - block.input_edge_begin;
+            }
+            void clear() noexcept
+            {
+                endpoints_ = {};
+                orientations_ = {};
+                begin_ = count_ = 0u;
+            }
+            std::uint64_t size() const noexcept { return count_; }
+            BidirectedEdge at(std::uint64_t local) const
+            {
+                if (local >= count_)
+                    throw std::out_of_range("borrowed block edge");
+                const auto endpoints = endpoints_.at(begin_ + local);
+                const auto orientation = orientations_.at(begin_ + local);
+                return {endpoints.source, endpoints.target, ultrabubble_source_sign(orientation),
+                        ultrabubble_target_sign(orientation), local};
+            }
+            static BidirectedEdge read(const void *context, std::uint64_t local)
+            {
+                return static_cast<const BorrowedBlockEdges *>(context)->at(local);
+            }
+
+          private:
+            topov::MappedColumn<topov::TopologyEndpointRecord> endpoints_{};
+            topov::MappedColumn<std::uint8_t> orientations_{};
+            std::uint64_t begin_ = 0u, count_ = 0u;
+        };
+
+        bool one_bit(std::uint8_t value)
+        {
+            return value != 0u && (value & static_cast<std::uint8_t>(value - 1u)) == 0u;
+        }
+
+        std::uint8_t reach_index(std::uint8_t mask)
+        {
+            if (!one_bit(mask))
+            {
+                throw std::logic_error("acyclic ultrabubble expansion has no unique reachability");
+            }
+            for (std::uint8_t index = 0; index < 4u; ++index)
+            {
+                if ((mask & static_cast<std::uint8_t>(1u << index)) != 0u)
+                {
+                    return index;
+                }
+            }
+            throw std::logic_error("invalid ultrabubble reachability mask");
+        }
+
+        std::uint8_t saturated_degree(std::uint64_t degree)
+        {
+            return static_cast<std::uint8_t>(
+                std::min<std::uint64_t>(degree, topov::block_node_degree_saturated_max));
+        }
+
+        template <class T>
+        std::uint64_t vector_capacity_bytes(const std::vector<T> &values) noexcept
+        {
+            const std::uint64_t capacity = static_cast<std::uint64_t>(values.capacity());
+            if (capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(T))
+            {
+                return std::numeric_limits<std::uint64_t>::max();
+            }
+            return capacity * sizeof(T);
+        }
+
+        void add_scratch(std::uint64_t &total, std::uint64_t amount) noexcept
+        {
+            if (amount > std::numeric_limits<std::uint64_t>::max() - total)
+            {
+                total = std::numeric_limits<std::uint64_t>::max();
+            }
+            else
+            {
+                total += amount;
+            }
+        }
+
+        std::uint64_t scratch_product(std::uint64_t count, std::uint64_t width) noexcept
+        {
+            if (width != 0u && count > std::numeric_limits<std::uint64_t>::max() / width)
+            {
+                return std::numeric_limits<std::uint64_t>::max();
+            }
+            return count * width;
+        }
+
+    }
+
+    struct UltrabubbleBlockWorkspace::Impl
+    {
+        enum class AcyclicValue : std::uint8_t
+        {
+            null_value = 0,
+            false_value = 1,
+            true_value = 2
+        };
+
+        struct ExpansionState
+        {
+            std::array<std::uint32_t, 2> poles{bidirected_invalid_node, bidirected_invalid_node};
+            std::array<std::array<std::uint64_t, 2>, 2> pole_degree{};
+            std::uint8_t reachability_mask = 0u;
+            AcyclicValue acyclic = AcyclicValue::null_value;
+            bool no_inner_extremity = false;
+            bool has_internal_vertex = false;
+            bool leakage = false;
+            bool global_source_sink = false;
+            bool initialized = false;
+            std::uint8_t boundary_p_direct_mask = 0u;
+        };
+        static_assert(sizeof(ExpansionState) == 48u,
+                      "UB shadow state must fit existing aligned footprint");
+
+        struct NodeState
+        {
+            ExpansionState down;
+            ExpansionState up;
+            bool postorder_done = false;
+            bool outgoing_ready = false;
+            bool small_p_ready = false;
+            // Summary of up to six child branches of degree one. 4 bins of real count (3 bits),
+            // virtual count (3 bits) and source or sink (1 bit), then 4 blocked bits
+            std::uint32_t small_p_bins = 0u;
+        };
+        static_assert(sizeof(NodeState) == 104u, "small P summary must not grow UB states");
+
+        struct BranchMeta
+        {
+            std::uint32_t local_edge = bidirected_invalid_node;
+            std::uint32_t neighbor = bidirected_invalid_node;
+            const ExpansionState *state = nullptr;
+            BidirectedEdge summary{};
+            bool has_summary = false;
+        };
+
+        struct PItem
+        {
+            std::array<std::array<std::uint64_t, 2>, 2> degree{};
+            std::uint32_t neighbor = bidirected_invalid_node;
+            bool real = false;
+            bool good = false;
+            bool internal = false;
+            bool leakage = false;
+            bool global_source_sink = false;
+            std::uint8_t signature = 255u;
+        };
+
+        struct SoloRunnerState
+        {
+        };
+
+        struct Shared
+        {
+            const topov::QueryMappedTopologyView64 *topology = nullptr;
+            topov::TopologyBlockRecord block{};
+            const spqr_partition_index::query64::KernelTreeReader *tree = nullptr;
+            const SpqrTraversalPlan *plan = nullptr;
+
+            std::vector<NodeState> node_states;
+            // Experimental order for P nodes and small S nodes. These fields only describe tree shape
+            bool group_requested = false;
+            bool prepare_native_group_summaries = false;
+            std::vector<std::uint32_t> group_slots;
+            std::vector<std::uint8_t> group_roots;
+            spqr_partition_index::spqr_view::BorrowedSpqrSpan<std::uint32_t> group_slot_view;
+            spqr_partition_index::spqr_view::BorrowedSpqrSpan<std::uint8_t> group_root_view;
+            bool persisted_groups = false;
+            // Per leaf states from the downward pass. Kept for this query only, never saved
+            std::vector<std::uint32_t> leaf_down_codes;
+            std::uint64_t grouped_leaves = 0u;
+            BorrowedBlockNodes<false> topology_nodes;
+            BorrowedBlockNodes<true> raw_nodes;
+            std::vector<std::uint32_t> node_flags;
+            std::vector<std::uint8_t> confined_masks;
+            BorrowedBlockEdges block_edges;
+            std::vector<std::array<std::uint64_t, 2>> block_degree;
+            topov::MappedExactBlockDegrees mapped_block_degrees;
+            std::vector<std::uint32_t> virtual_edge_to_parent;
+
+            const topov::TopologyCutRecord *cache_cuts_data = nullptr;
+            std::uint64_t cache_cuts_size = 0;
+            const topov::TopologyCutIncidenceRecord *cache_incidences_data = nullptr;
+            std::uint64_t cache_incidences_size = 0;
+            const topov::TopologyBlockRecord *cache_blocks_data = nullptr;
+            std::uint64_t cache_blocks_size = 0;
+            const std::uint32_t *cache_block_nodes_data = nullptr;
+            std::uint64_t cache_block_nodes_size = 0;
+            const std::uint8_t *cache_degree_codes_data = nullptr;
+            std::uint64_t cache_degree_codes_size = 0;
+            std::unordered_map<std::uint32_t, std::uint64_t> cut_by_node;
+            std::vector<std::uint8_t> cut_side_block_counts;
+            // cut and loop vertices need whole graph degrees, and a loop may be missing from the block
+            std::vector<std::array<std::uint64_t, 2>> cut_global_side_degree;
+            std::unordered_map<std::uint32_t, std::array<std::uint64_t, 2>>
+                global_side_degree_overrides;
+            std::vector<std::uint64_t> global_degree_override_bits;
+            bool global_side_degree_overrides_ready = false;
+            bool four_port_predict = false;
+            // keeps the shared cut cache alive for this query, no DP state is shared
+            std::shared_ptr<Shared> cut_cache_owner;
+            bool cut_cache_frozen = false;
+        };
+        std::shared_ptr<Shared> shared;
+        Impl() : shared(std::make_shared<Shared>()) {}
+        explicit Impl(std::shared_ptr<Shared> backing) : shared(std::move(backing))
+        {
+            if (shared->tree)
+                bind_reader(*shared->tree);
+        }
+        decltype(Shared::topology) &topology = shared->topology;
+        decltype(Shared::block) &block = shared->block;
+        BorrowedSpqrTree reader_view;
+        const BorrowedSpqrTree *tree = nullptr;
+        void bind_reader(const BorrowedSpqrTree &source)
+        {
+            reader_view = source.private_reader();
+            tree = source.compact_backed() ? &reader_view : &source;
+        }
+        decltype(Shared::plan) &plan = shared->plan;
+        decltype(Shared::node_states) &node_states = shared->node_states;
+        decltype(Shared::group_slots) &group_slots = shared->group_slots;
+        decltype(Shared::group_roots) &group_roots = shared->group_roots;
+        decltype(Shared::group_slot_view) &group_slot_view = shared->group_slot_view;
+        decltype(Shared::group_root_view) &group_root_view = shared->group_root_view;
+        decltype(Shared::leaf_down_codes) &leaf_down_codes = shared->leaf_down_codes;
+        std::array<NodeState, 4> group_scratch{};
+        std::array<std::uint32_t, 4> group_nodes{};
+        std::uint32_t group_size = 0u;
+
+        // keep inline, because this runs on every branch state access
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline))
+#endif
+        NodeState &
+        node_state(std::uint32_t node)
+        {
+            if (group_slot_view.empty())
+                return node_states.at(node);
+            const auto slot = group_slot_view.at(node);
+            if (slot != bidirected_invalid_node)
+                return node_states.at(slot);
+            for (std::uint32_t i = 0u; i < group_size; ++i)
+                if (group_nodes[i] == node)
+                    return group_scratch[i];
+            throw std::logic_error("UB microtree leaf accessed outside its group");
+        }
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline))
+#endif
+        const NodeState &
+        node_state(std::uint32_t node) const
+        {
+            return const_cast<Impl *>(this)->node_state(node);
+        }
+
+        void prepare_node_storage()
+        {
+            const auto n = plan->tree_node_count();
+            group_slots.clear();
+            group_roots.clear();
+            leaf_down_codes.clear();
+            group_slot_view = {};
+            group_root_view = {};
+            shared->persisted_groups = false;
+            group_size = 0u;
+            shared->grouped_leaves = 0u;
+            const bool requested = std::exchange(shared->group_requested, false);
+            if (!requested)
+            {
+                node_states.clear();
+                node_states.resize(n);
+                return;
+            }
+            const bool profile = false;
+            const auto begin = profile ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+            if (!tree->microtree_slots().empty())
+            {
+                group_slot_view = tree->microtree_slots();
+                group_root_view = tree->microtree_roots();
+                const auto slots = tree->microtree_preorder().size();
+                if (group_slot_view.size() != n || group_root_view.size() != n || slots == 0u ||
+                    slots >= n || tree->microtree_postorder().size() != slots)
+                    throw std::runtime_error("invalid persisted UB microtree schedule");
+                node_states.clear();
+                node_states.resize(slots);
+                leaf_down_codes.assign(n, 0u);
+                shared->persisted_groups = true;
+                shared->grouped_leaves = n - slots;
+                if (profile)
+                {
+                    const auto seconds =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - begin)
+                            .count();
+                    std::cerr << "[ub-microtrees] source=persisted leaves="
+                              << shared->grouped_leaves << " global_states=" << slots
+                              << " prepare_seconds=" << seconds << '\n';
+                }
+                return;
+            }
+            group_slots.assign(n, 0u);
+            group_roots.assign(n, 0u);
+            leaf_down_codes.assign(n, 0u);
+            std::uint64_t groups = 0u;
+            for (std::uint32_t node = 0u; node < n; ++node)
+            {
+                if (tree->node_type(node) != k_spqr_p_node)
+                    continue;
+                const auto children = plan->children(node);
+                if (children.empty() || children.size() > group_scratch.size())
+                    continue;
+                bool eligible = true;
+                // Keep the parallel leaf math out of the serial preparation
+                bool summarized = shared->prepare_native_group_summaries &&
+                                  tree->compact_backed() && direct_sp_acyclic;
+                std::array<std::uint32_t, 4> codes{};
+                unsigned child_position = 0u;
+                for (auto child : children)
+                {
+                    if (tree->node_type(child) != k_spqr_s_node || !plan->children(child).empty())
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    SpCompressLeafRecipe64 recipe{};
+                    if (tree->leaf_triangle(child, recipe))
+                    {
+                        if (summarized)
+                        {
+                            if (recipe.neighbor != node ||
+                                tree->transient_parent_edge(child) != 2u ||
+                                tree->transient_parent_twin_edge(child) != recipe.twin)
+                                throw std::logic_error("prepared S3 parent binding");
+                            codes[child_position] = pack_leaf_down(compute_leaf_series(recipe));
+                        }
+                    }
+                    else
+                    {
+                        const auto skeleton = tree->skeleton(child);
+                        if (skeleton.node_count() != 3u || skeleton.edge_count() != 3u)
+                        {
+                            eligible = false;
+                            break;
+                        }
+                        summarized = false;
+                    }
+                    ++child_position;
+                }
+                if (!eligible)
+                    continue;
+                group_roots[node] = summarized ? 3u : 1u;
+                ++groups;
+                for (auto child : children)
+                    group_slots[child] = bidirected_invalid_node;
+                if (summarized)
+                {
+                    child_position = 0u;
+                    for (auto child : children)
+                        leaf_down_codes[child] = codes[child_position++];
+                }
+                shared->grouped_leaves += children.size();
+            }
+            if (groups == 0u)
+            {
+                group_slots.clear();
+                group_roots.clear();
+                leaf_down_codes.clear();
+                node_states.clear();
+                node_states.resize(n);
+                return;
+            }
+            std::uint32_t slots = 0u;
+            for (auto &slot : group_slots)
+                if (slot != bidirected_invalid_node)
+                    slot = slots++;
+            node_states.clear();
+            node_states.resize(slots);
+            group_slot_view = {group_slots.data(), static_cast<std::uint32_t>(group_slots.size())};
+            group_root_view = {group_roots.data(), static_cast<std::uint32_t>(group_roots.size())};
+            if (profile)
+            {
+                const auto seconds =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+                std::cerr << "[ub-microtrees] groups=" << groups
+                          << " leaves=" << shared->grouped_leaves << " global_states=" << slots
+                          << " prepare_seconds=" << seconds << '\n';
+            }
+        }
+
+        static std::uint32_t pack_leaf_down(const ExpansionState &state)
+        {
+            if (state.poles[0] == bidirected_invalid_node ||
+                state.poles[1] == bidirected_invalid_node || state.poles[0] == state.poles[1])
+                throw std::logic_error("S3 leaf down poles are invalid");
+            std::uint32_t bits = 0u;
+            for (std::uint32_t pole = 0u; pole < 2u; ++pole)
+                for (std::uint32_t sign = 0u; sign < 2u; ++sign)
+                {
+                    const auto degree = state.pole_degree[pole][sign];
+                    if (degree > 1u)
+                        throw std::logic_error("S3 leaf pole degree exceeds one");
+                    bits |= static_cast<std::uint32_t>(degree) << (2u * pole + sign);
+                }
+            if (state.reachability_mask > 15u || state.boundary_p_direct_mask > 15u)
+                throw std::logic_error("S3 leaf mask overflow");
+            bits |= std::uint32_t(state.reachability_mask) << 4u;
+            bits |= std::uint32_t(state.acyclic) << 8u;
+            bits |= std::uint32_t(state.no_inner_extremity) << 10u;
+            bits |= std::uint32_t(state.has_internal_vertex) << 11u;
+            bits |= std::uint32_t(state.leakage) << 12u;
+            bits |= std::uint32_t(state.global_source_sink) << 13u;
+            bits |= std::uint32_t(state.initialized) << 14u;
+            bits |= std::uint32_t(state.boundary_p_direct_mask) << 15u;
+            // lets the child get its pole order from its P parent without decoding the leaf again
+            bits |= std::uint32_t(state.poles[0] > state.poles[1]) << 19u;
+            return bits;
+        }
+
+        ExpansionState unpack_leaf_down(std::uint32_t node,
+                                        const std::array<std::uint32_t, 2> &ordered_poles) const
+        {
+            const auto bits = leaf_down_codes.at(node);
+            ExpansionState state;
+            state.poles = ordered_poles;
+            if ((bits >> 19u) & 1u)
+                std::swap(state.poles[0], state.poles[1]);
+            for (std::uint32_t pole = 0u; pole < 2u; ++pole)
+                for (std::uint32_t sign = 0u; sign < 2u; ++sign)
+                    state.pole_degree[pole][sign] = (bits >> (2u * pole + sign)) & 1u;
+            state.reachability_mask = (bits >> 4u) & 15u;
+            state.acyclic = static_cast<AcyclicValue>((bits >> 8u) & 3u);
+            state.no_inner_extremity = (bits >> 10u) & 1u;
+            state.has_internal_vertex = (bits >> 11u) & 1u;
+            state.leakage = (bits >> 12u) & 1u;
+            state.global_source_sink = (bits >> 13u) & 1u;
+            state.initialized = (bits >> 14u) & 1u;
+            state.boundary_p_direct_mask = (bits >> 15u) & 15u;
+            if (!state.initialized)
+                throw std::logic_error("S3 leaf down state unavailable");
+            return state;
+        }
+
+        bool grouped_leaf(std::uint32_t node) const
+        {
+            return !group_slot_view.empty() && group_slot_view.at(node) == bidirected_invalid_node;
+        }
+        bool group_root(std::uint32_t node) const
+        {
+            return !group_root_view.empty() && group_root_view.at(node) != 0u;
+        }
+        bool group_summarized(std::uint32_t node) const
+        {
+            return !shared->persisted_groups && !group_root_view.empty() &&
+                   (group_root_view.at(node) & 2u) != 0u;
+        }
+
+        bool can_use_small_p(std::uint32_t node) const
+        {
+            const auto &state = node_state(node);
+            if (!state.small_p_ready)
+                return false;
+            // Overflow check for very large degrees. Real group counts are at most 6
+            for (const auto &pole : state.up.pole_degree)
+                for (auto degree : pole)
+                    if (degree > std::numeric_limits<std::uint64_t>::max() / 8u)
+                        return false;
+            return true;
+        }
+
+        void activate_group(std::uint32_t node, bool reload_down)
+        {
+            group_size = 0u;
+            if (!group_root(node))
+                return;
+            if (reload_down && can_use_small_p(node))
+                return;
+            reload_down = reload_down || group_summarized(node);
+            std::array<std::uint32_t, 2> ordered_poles{};
+            if (reload_down)
+            {
+                ordered_poles = tree->parallel_poles(node);
+                if (ordered_poles[1] < ordered_poles[0])
+                    std::swap(ordered_poles[0], ordered_poles[1]);
+            }
+            for (auto child : plan->children(node))
+            {
+                if (group_size == group_scratch.size() || !grouped_leaf(child))
+                    throw std::logic_error("invalid P/S3 structural group");
+                group_nodes[group_size] = child;
+                auto &state = group_scratch[group_size++];
+                state = NodeState{};
+                if (reload_down)
+                {
+                    state.down = unpack_leaf_down(child, ordered_poles);
+                    state.postorder_done = true;
+                }
+            }
+        }
+        decltype(Shared::topology_nodes) &topology_nodes = shared->topology_nodes;
+        decltype(Shared::raw_nodes) &raw_nodes = shared->raw_nodes;
+        decltype(Shared::node_flags) &node_flags = shared->node_flags;
+        decltype(Shared::confined_masks) &confined_masks = shared->confined_masks;
+        decltype(Shared::block_edges) &block_edges = shared->block_edges;
+        decltype(Shared::block_degree) &block_degree = shared->block_degree;
+        decltype(Shared::mapped_block_degrees) &mapped_block_degrees = shared->mapped_block_degrees;
+        decltype(Shared::virtual_edge_to_parent) &virtual_edge_to_parent =
+            shared->virtual_edge_to_parent;
+        Shared &cut_backing = shared->cut_cache_owner ? *shared->cut_cache_owner : *shared;
+        decltype(Shared::cache_cuts_data) &cache_cuts_data = cut_backing.cache_cuts_data;
+        decltype(Shared::cache_cuts_size) &cache_cuts_size = cut_backing.cache_cuts_size;
+        decltype(Shared::cache_incidences_data) &cache_incidences_data =
+            cut_backing.cache_incidences_data;
+        decltype(Shared::cache_incidences_size) &cache_incidences_size =
+            cut_backing.cache_incidences_size;
+        decltype(Shared::cache_blocks_data) &cache_blocks_data = cut_backing.cache_blocks_data;
+        decltype(Shared::cache_blocks_size) &cache_blocks_size = cut_backing.cache_blocks_size;
+        decltype(Shared::cache_block_nodes_data) &cache_block_nodes_data =
+            cut_backing.cache_block_nodes_data;
+        decltype(Shared::cache_block_nodes_size) &cache_block_nodes_size =
+            cut_backing.cache_block_nodes_size;
+        decltype(Shared::cache_degree_codes_data) &cache_degree_codes_data =
+            cut_backing.cache_degree_codes_data;
+        decltype(Shared::cache_degree_codes_size) &cache_degree_codes_size =
+            cut_backing.cache_degree_codes_size;
+        decltype(Shared::cut_by_node) &cut_by_node = cut_backing.cut_by_node;
+        decltype(Shared::cut_side_block_counts) &cut_side_block_counts =
+            cut_backing.cut_side_block_counts;
+        decltype(Shared::cut_global_side_degree) &cut_global_side_degree =
+            cut_backing.cut_global_side_degree;
+        decltype(Shared::global_side_degree_overrides) &global_side_degree_overrides =
+            cut_backing.global_side_degree_overrides;
+        decltype(Shared::global_degree_override_bits) &global_degree_override_bits =
+            cut_backing.global_degree_override_bits;
+        static constexpr std::uint32_t global_degree_override_flag = 1u << 31u;
+        static_assert((global_degree_override_flag & topov::allowed_node_flags) == 0u);
+        decltype(Shared::global_side_degree_overrides_ready) &global_side_degree_overrides_ready =
+            cut_backing.global_side_degree_overrides_ready;
+        decltype(Shared::four_port_predict) &four_port_predict = shared->four_port_predict;
+        const bool direct_sp_acyclic = std::getenv("BF_DISABLE_DIRECT_SP_UB_ACYCLIC") == nullptr;
+        const bool p_signature_bins_enabled = std::getenv("BF_DISABLE_P_SIGNATURE_BINS") == nullptr;
+        const bool experimental_j1_pipeline = std::getenv("BF_EXPERIMENTAL_J1_PIPELINE") != nullptr;
+
+        std::vector<std::array<std::uint64_t, 2>> local_degree;
+        std::vector<std::array<std::uint64_t, 2>> fallback_degree;
+        std::vector<std::uint8_t> local_extremity;
+        std::vector<BidirectedEdge> effective_edges;
+        std::vector<BranchMeta> branches;
+        std::vector<PItem> p_items;
+        std::vector<std::uint8_t> feedback_marks;
+        std::vector<std::array<std::uint64_t, 2>> side_profiles;
+
+        BidirectedGraphWorkspace acyclic_workspace;
+        BidirectedFeedbackEdgeWorkspace feedback_workspace;
+        SpqrRerootWorkspace<SoloRunnerState> solo_traversal;
+
+        void clear()
+        {
+            topology = nullptr;
+            group_slot_view = {};
+            group_root_view = {};
+            block = {};
+            tree = nullptr;
+            shared->tree = nullptr;
+            reader_view = {};
+            plan = nullptr;
+            node_states.clear();
+            group_slots.clear();
+            group_roots.clear();
+            leaf_down_codes.clear();
+            topology_nodes.clear();
+            raw_nodes.clear();
+            node_flags.clear();
+            confined_masks.clear();
+            block_edges.clear();
+            block_degree.clear();
+            mapped_block_degrees = {};
+            virtual_edge_to_parent.clear();
+            if (!shared->cut_cache_frozen)
+            {
+                cache_cuts_data = nullptr;
+                cache_cuts_size = 0;
+                cache_incidences_data = nullptr;
+                cache_incidences_size = 0;
+                cache_blocks_data = nullptr;
+                cache_blocks_size = 0;
+                cache_block_nodes_data = nullptr;
+                cache_block_nodes_size = 0;
+                cache_degree_codes_data = nullptr;
+                cache_degree_codes_size = 0;
+                cut_by_node.clear();
+                cut_side_block_counts.clear();
+                cut_global_side_degree.clear();
+                global_side_degree_overrides.clear();
+                global_degree_override_bits.clear();
+                global_side_degree_overrides_ready = false;
+            }
+            four_port_predict = false;
+            local_degree.clear();
+            fallback_degree.clear();
+            local_extremity.clear();
+            effective_edges.clear();
+            branches.clear();
+            p_items.clear();
+            feedback_marks.clear();
+            side_profiles.clear();
+            acyclic_workspace.clear();
+            feedback_workspace.clear();
+        }
+
+        bool cache_matches(const topov::QueryMappedTopologyView64 &view) const
+        {
+            const auto cuts = view.cuts();
+            const auto incidences = view.cut_incidences();
+            const auto blocks = view.blocks();
+            const auto nodes = view.block_nodes();
+            const auto degrees = view.block_node_degree_codes();
+            return cache_cuts_data == cuts.data && cache_cuts_size == cuts.size &&
+                   cache_incidences_data == incidences.data &&
+                   cache_incidences_size == incidences.size && cache_blocks_data == blocks.data &&
+                   cache_blocks_size == blocks.size && cache_block_nodes_data == nodes.data &&
+                   cache_block_nodes_size == nodes.size &&
+                   cache_degree_codes_data == degrees.data &&
+                   cache_degree_codes_size == degrees.size;
+        }
+
+        // Degree of each node side in the whole graph, counting parallel edges and both ends of a loop
+        // With unique_destinations, each neighbour counts once
+        std::array<std::uint64_t, 2>
+        exact_global_side_degree(const topov::QueryMappedTopologyView64 &view, std::uint32_t node,
+                                 bool unique_destinations = false) const
+        {
+            const auto offsets = view.csr_offsets();
+            const auto arcs = view.query_csr_arcs();
+            const auto edges = view.query_edges();
+            const auto begin = offsets.at(node);
+            const auto end = offsets.at(std::uint64_t(node) + 1u);
+            const auto visit = [&](const auto &append)
+            {
+                for (auto at = begin; at != end; ++at)
+                {
+                    const auto &arc = arcs.at(at);
+                    const auto &edge = edges.at(arc.edge);
+                    const bool from_source =
+                        edge.source == node && (edge.source != edge.target ||
+                                                arc.flags == topov::arc_self_loop_first_flag);
+                    const auto side = from_source ? ultrabubble_source_sign(edge.orientation)
+                                                  : ultrabubble_target_sign(edge.orientation);
+                    const auto arrival = from_source ? ultrabubble_target_sign(edge.orientation)
+                                                     : ultrabubble_source_sign(edge.orientation);
+                    append(side, 2u * std::uint64_t(arc.neighbor) + (arrival ^ 1u));
+                }
+            };
+            std::array<std::uint64_t, 2> result{};
+            if (end >= begin && end - begin <= 16u)
+            {
+                std::array<std::array<std::uint64_t, 16>, 2> destinations;
+                std::array<std::size_t, 2> sizes{};
+                visit([&](unsigned side, std::uint64_t destination)
+                      { destinations[side][sizes[side]++] = destination; });
+                for (unsigned side = 0; side != 2u; ++side)
+                {
+                    auto first = destinations[side].begin();
+                    auto last = first + sizes[side];
+                    std::sort(first, last);
+                    result[side] =
+                        unique_destinations
+                            ? static_cast<std::uint64_t>(std::unique(first, last) - first)
+                            : static_cast<std::uint64_t>(sizes[side]);
+                }
+                return result;
+            }
+            std::vector<std::uint64_t> destinations[2];
+            visit([&](unsigned side, std::uint64_t destination)
+                  { destinations[side].push_back(destination); });
+            for (unsigned side = 0; side != 2u; ++side)
+            {
+                auto &values = destinations[side];
+                std::sort(values.begin(), values.end());
+                result[side] = unique_destinations
+                                   ? static_cast<std::uint64_t>(
+                                         std::unique(values.begin(), values.end()) - values.begin())
+                                   : static_cast<std::uint64_t>(values.size());
+            }
+            return result;
+        }
+
+        void prepare_cut_cache(const topov::QueryMappedTopologyView64 &view)
+        {
+            const auto cuts = view.cuts();
+            if (cache_matches(view) && global_side_degree_overrides_ready &&
+                (!four_port_predict || cut_global_side_degree.size() == cuts.size))
+            {
+                return;
+            }
+            if (shared->cut_cache_frozen)
+                throw std::logic_error("shared ultrabubble cache used outside its mapped shard");
+
+            const auto incidences = view.cut_incidences();
+            const auto blocks = view.blocks();
+            const auto block_nodes_column = view.block_nodes();
+            const auto degree_codes = view.block_node_degree_codes();
+            const auto csr_offsets = view.csr_offsets();
+            const auto csr_arcs = view.query_csr_arcs();
+            const auto edges = view.query_edges();
+            if (degree_codes.size != block_nodes_column.size)
+            {
+                throw std::runtime_error("ultrabubble kernel requires block-node degree codes");
+            }
+
+            cut_by_node.clear();
+            if (cuts.size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                throw std::overflow_error("TOPOLOGY cut cache exceeds addressable storage");
+            }
+            const std::size_t cut_count = static_cast<std::size_t>(cuts.size);
+            const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+            const std::size_t reserve_count =
+                cut_count > (maximum - 1u) / 2u ? maximum : cut_count * 2u + 1u;
+            cut_by_node.reserve(reserve_count);
+            cut_side_block_counts.assign(static_cast<std::size_t>(cuts.size), 0u);
+            global_side_degree_overrides.clear();
+            const auto global_nodes = view.nodes().size;
+            const auto override_words = global_nodes / 64u + (global_nodes % 64u != 0u);
+            if (override_words > std::numeric_limits<std::size_t>::max())
+                throw std::length_error("global degree membership exceeds addressable storage");
+            global_degree_override_bits.assign(static_cast<std::size_t>(override_words), 0u);
+            global_side_degree_overrides_ready = false;
+            if (four_port_predict)
+            {
+                if (csr_offsets.size != view.nodes().size + 1u)
+                {
+                    throw std::runtime_error("four-port predictor requires complete TOPOLOGY CSR");
+                }
+                cut_global_side_degree.assign(static_cast<std::size_t>(cuts.size), {0u, 0u});
+            }
+            else
+            {
+                cut_global_side_degree.clear();
+            }
+            for (std::uint64_t cut_index = 0; cut_index < cuts.size; ++cut_index)
+            {
+                const topov::TopologyCutRecord &cut = cuts.at(cut_index);
+                if (!cut_by_node.emplace(cut.node, cut_index).second)
+                {
+                    throw std::runtime_error("TOPOLOGY repeats a cut node");
+                }
+                if (four_port_predict)
+                {
+                    if (static_cast<std::uint64_t>(cut.node) + 1u >= csr_offsets.size)
+                    {
+                        throw std::runtime_error(
+                            "four-port predictor cut node is outside TOPOLOGY CSR");
+                    }
+                    auto &global = cut_global_side_degree[static_cast<std::size_t>(cut_index)];
+                    const std::uint64_t begin = csr_offsets.at(cut.node);
+                    const std::uint64_t end =
+                        csr_offsets.at(static_cast<std::uint64_t>(cut.node) + 1u);
+                    for (std::uint64_t at = begin; at != end; ++at)
+                    {
+                        const auto &arc = csr_arcs.at(at);
+                        if (arc.edge >= edges.size)
+                        {
+                            throw std::runtime_error(
+                                "four-port predictor CSR edge is outside TOPOLOGY");
+                        }
+                        const auto &edge = edges.at(arc.edge);
+                        std::uint8_t sign = 0u;
+                        if (edge.source == edge.target)
+                        {
+                            if (edge.source != cut.node)
+                            {
+                                throw std::runtime_error(
+                                    "four-port predictor self-loop incidence changed");
+                            }
+                            if (arc.flags == topov::arc_self_loop_first_flag)
+                            {
+                                sign = ultrabubble_source_sign(edge.orientation);
+                            }
+                            else if (arc.flags == topov::arc_self_loop_second_flag)
+                            {
+                                sign = ultrabubble_target_sign(edge.orientation);
+                            }
+                            else
+                            {
+                                throw std::runtime_error(
+                                    "four-port predictor self-loop flag changed");
+                            }
+                        }
+                        else if (edge.source == cut.node)
+                        {
+                            sign = ultrabubble_source_sign(edge.orientation);
+                        }
+                        else if (edge.target == cut.node)
+                        {
+                            sign = ultrabubble_target_sign(edge.orientation);
+                        }
+                        else
+                        {
+                            throw std::runtime_error("four-port predictor CSR incidence changed");
+                        }
+                        checked_add(global[sign], 1u, "four-port predictor global side degree");
+                    }
+                }
+                std::uint8_t plus_blocks = 0u;
+                std::uint8_t minus_blocks = 0u;
+                for (std::uint64_t at = cut.incidence_begin; at < cut.incidence_end; ++at)
+                {
+                    const topov::TopologyCutIncidenceRecord &incidence = incidences.at(at);
+                    const topov::TopologyBlockRecord &incident_block = blocks.at(incidence.block);
+                    const std::uint64_t local_count =
+                        incident_block.node_end - incident_block.node_begin;
+                    if (incidence.block_local >= local_count)
+                    {
+                        throw std::runtime_error("TOPOLOGY cut incidence is outside its block");
+                    }
+                    const std::uint64_t column = incident_block.node_begin + incidence.block_local;
+                    if (block_nodes_column.at(column) != cut.node)
+                    {
+                        throw std::runtime_error("TOPOLOGY cut incidence names a different node");
+                    }
+                    const std::uint8_t code = degree_codes.at(column);
+                    if (topov::decode_block_node_degree_plus(code) != 0u)
+                    {
+                        plus_blocks =
+                            static_cast<std::uint8_t>(std::min<unsigned>(2u, plus_blocks + 1u));
+                    }
+                    if (topov::decode_block_node_degree_minus(code) != 0u)
+                    {
+                        minus_blocks =
+                            static_cast<std::uint8_t>(std::min<unsigned>(2u, minus_blocks + 1u));
+                    }
+                }
+                cut_side_block_counts[static_cast<std::size_t>(cut_index)] =
+                    static_cast<std::uint8_t>(plus_blocks | (minus_blocks << 2u));
+            }
+
+            {
+                // Always needed, because self loop blocks may be missing from the cut table
+                if (csr_offsets.size != view.nodes().size + 1u)
+                    throw std::runtime_error("ultrabubble closure requires TOPOLOGY CSR");
+                global_side_degree_overrides.reserve(reserve_count);
+                for (std::uint64_t i = 0; i != cuts.size; ++i)
+                {
+                    const auto node = cuts.at(i).node;
+                    global_side_degree_overrides.emplace(node,
+                                                         exact_global_side_degree(view, node));
+                }
+                if ((view.header().flags & topov::has_self_loop_incidences_flag) != 0u)
+                {
+                    for (std::uint64_t i = 0; i != edges.size; ++i)
+                    {
+                        const auto &edge = edges.at(i);
+                        if (edge.source == edge.target &&
+                            global_side_degree_overrides.find(edge.source) ==
+                                global_side_degree_overrides.end())
+                        {
+                            global_side_degree_overrides.emplace(
+                                edge.source, exact_global_side_degree(view, edge.source));
+                        }
+                    }
+                }
+                for (const auto &entry : global_side_degree_overrides)
+                {
+                    if (entry.first >= view.nodes().size)
+                        throw std::logic_error("global degree override vertex is out of range");
+                    global_degree_override_bits[entry.first / 64u] |= std::uint64_t{1}
+                                                                      << (entry.first % 64u);
+                }
+                global_side_degree_overrides_ready = true;
+            }
+
+            cache_cuts_data = cuts.data;
+            cache_cuts_size = cuts.size;
+            cache_incidences_data = incidences.data;
+            cache_incidences_size = incidences.size;
+            cache_blocks_data = blocks.data;
+            cache_blocks_size = blocks.size;
+            cache_block_nodes_data = block_nodes_column.data;
+            cache_block_nodes_size = block_nodes_column.size;
+            cache_degree_codes_data = degree_codes.data;
+            cache_degree_codes_size = degree_codes.size;
+        }
+
+        void prepare(const topov::QueryMappedTopologyView64 &view,
+                     const topov::TopologyBlockRecord &block_record,
+                     const spqr_partition_index::query64::KernelTreeReader &bound_tree,
+                     const SpqrTraversalPlan &bound_plan, bool want_four_port_directed_details)
+        {
+            spqr_partition_index::query64::require_kernel_plan_binding(bound_tree, bound_plan);
+            four_port_predict = want_four_port_directed_details;
+            if (!view.valid() || !bound_tree.valid())
+            {
+                throw std::invalid_argument("ultrabubble kernel received an unbound mapped view");
+            }
+            if (block_record.block != bound_tree.block() ||
+                bound_plan.block() != bound_tree.block())
+            {
+                throw std::invalid_argument("ultrabubble block, tree and traversal plan disagree");
+            }
+
+            const auto view_nodes = view.nodes();
+            const auto block_nodes_column = view.block_nodes();
+            const auto degree_codes = view.block_node_degree_codes();
+            const auto input_orientations = view.block_input_orientations();
+            const auto input_endpoints = view.block_input_endpoints();
+            const auto input_ids = view.query_block_input_edge_ids();
+            if (block_record.node_begin > block_record.node_end ||
+                block_record.node_end > block_nodes_column.size ||
+                block_record.input_edge_begin > block_record.input_edge_end ||
+                block_record.input_edge_end > input_orientations.size ||
+                block_record.input_edge_end > input_endpoints.size ||
+                block_record.input_edge_end > input_ids.size ||
+                degree_codes.size != block_nodes_column.size)
+            {
+                throw std::invalid_argument("ultrabubble block ranges are invalid");
+            }
+
+            const std::uint64_t local_node_count = block_record.node_end - block_record.node_begin;
+            const std::uint64_t local_edge_count =
+                block_record.input_edge_end - block_record.input_edge_begin;
+            if (local_node_count > std::numeric_limits<std::uint32_t>::max() ||
+                bound_tree.input_edge_count() != local_edge_count)
+            {
+                throw std::overflow_error("ultrabubble block does not fit SPQR local ids");
+            }
+
+            prepare_cut_cache(view);
+            topology = &view;
+            block = block_record;
+            shared->tree = &bound_tree;
+            bind_reader(bound_tree);
+            plan = &bound_plan;
+            if (bound_tree.has_transient_parent_edges())
+            {
+                virtual_edge_to_parent.clear();
+            }
+            else
+            {
+                virtual_edge_to_parent.assign(bound_plan.tree_node_count(),
+                                              bidirected_invalid_node);
+            }
+
+            const std::size_t node_count = static_cast<std::size_t>(local_node_count);
+            topology_nodes.bind(view, block_record);
+            raw_nodes.bind(view, block_record);
+            node_flags.resize(node_count);
+            confined_masks.assign(node_count, 0u);
+            mapped_block_degrees = view.exact_block_degrees();
+            if (mapped_block_degrees.empty())
+                block_degree.assign(node_count, {0u, 0u});
+            else
+                std::vector<std::array<std::uint64_t, 2>>().swap(block_degree);
+            for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
+                 ++local)
+            {
+                const std::uint32_t topology_node =
+                    block_nodes_column.at(block_record.node_begin + local);
+                if (topology_node >= view_nodes.size)
+                {
+                    throw std::runtime_error("ultrabubble block node is outside TOPOLOGY nodes");
+                }
+                (void)view.global_node(topology_node); // called only for its check
+                node_flags[local] = view_nodes.at(topology_node).flags;
+                if ((global_degree_override_bits.at(topology_node / 64u) >> (topology_node % 64u)) &
+                    1u)
+                    node_flags[local] |= global_degree_override_flag;
+
+                if ((node_flags[local] & topov::node_cut_flag) == 0u)
+                {
+                    confined_masks[local] = 3u;
+                }
+                else
+                {
+                    const auto found = cut_by_node.find(topology_node);
+                    if (found == cut_by_node.end())
+                    {
+                        throw std::runtime_error("TOPOLOGY cut flag has no cut record");
+                    }
+                    const std::uint8_t counts =
+                        cut_side_block_counts[static_cast<std::size_t>(found->second)];
+                    const std::uint8_t plus = static_cast<std::uint8_t>(counts & 3u);
+                    const std::uint8_t minus = static_cast<std::uint8_t>((counts >> 2u) & 3u);
+                    confined_masks[local] =
+                        static_cast<std::uint8_t>((plus == 1u ? 1u : 0u) | (minus == 1u ? 2u : 0u));
+                }
+            }
+
+            block_edges.bind(view, block_record);
+            if (mapped_block_degrees.empty())
+                for (std::uint64_t edge = 0; edge < local_edge_count; ++edge)
+                {
+                    const std::uint64_t column = block_record.input_edge_begin + edge;
+                    const topov::TopologyEndpointRecord &endpoints = input_endpoints.at(column);
+                    const std::uint8_t orientation = input_orientations.at(column);
+                    if (endpoints.source >= local_node_count ||
+                        endpoints.target >= local_node_count || orientation > 3u)
+                    {
+                        throw std::runtime_error(
+                            "ultrabubble input edge has invalid endpoints/signs");
+                    }
+                    BidirectedEdge item{endpoints.source, endpoints.target,
+                                        ultrabubble_source_sign(orientation),
+                                        ultrabubble_target_sign(orientation), edge};
+                    checked_add(block_degree[item.first][item.first_sign], 1u, "block source");
+                    checked_add(block_degree[item.second][item.second_sign], 1u, "block target");
+                }
+
+            for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
+                 ++local)
+            {
+                const std::uint8_t code = degree_codes.at(block_record.node_begin + local);
+                if (topov::decode_block_node_degree_plus(code) !=
+                        saturated_degree(block_degree_at(local)[0]) ||
+                    topov::decode_block_node_degree_minus(code) !=
+                        saturated_degree(block_degree_at(local)[1]))
+                {
+                    throw std::runtime_error("ultrabubble degree codes disagree with input signs");
+                }
+                // a self loop elsewhere can hide a tip in this loop free block, so mark tips here
+                if (block_degree_at(local)[0] == 0u || block_degree_at(local)[1] == 0u)
+                {
+                    node_flags[local] |= topov::node_tip_flag;
+                }
+            }
+
+            prepare_node_storage();
+
+            // with indexed parent edges, non root nodes are checked in the first down pass.
+            // The root has no down pass, so check it here
+            const bool indexed_parents = bound_tree.has_transient_parent_edges();
+            for (std::uint32_t visit = 0;
+                 visit < (indexed_parents ? 1u : bound_tree.tree_node_count()); ++visit)
+            {
+                const auto node = indexed_parents ? bound_plan.root() : visit;
+                if (bound_tree.node_type(node) > k_spqr_r_node)
+                {
+                    throw std::runtime_error("ultrabubble tree has an unknown SPQR node type");
+                }
+                const bool has_parent = node != bound_plan.root();
+                const std::uint32_t parent =
+                    has_parent ? bound_plan.parent(node) : bidirected_invalid_node;
+                const BorrowedSpqrSkeleton skeleton = tree->skeleton(node);
+                if (skeleton.mapping().size() != skeleton.node_count())
+                {
+                    throw std::runtime_error("ultrabubble skeleton mapping size disagrees");
+                }
+                for (std::uint32_t local = 0; local < skeleton.node_count(); ++local)
+                {
+                    if (skeleton.original(local) >= local_node_count)
+                    {
+                        throw std::runtime_error("ultrabubble skeleton original is outside block");
+                    }
+                }
+                for (std::uint32_t edge = 0; edge < skeleton.edge_count(); ++edge)
+                {
+                    const SpqrSkeletonEdgeRecord &item = skeleton.edge(edge);
+                    if (item.source >= skeleton.node_count() ||
+                        item.target >= skeleton.node_count())
+                    {
+                        throw std::runtime_error("ultrabubble skeleton edge endpoint is invalid");
+                    }
+                    if (skeleton.is_virtual(edge))
+                    {
+                        const auto twin = skeleton.twin(edge);
+                        if (!twin.valid())
+                        {
+                            throw std::runtime_error("ultrabubble virtual edge has no twin");
+                        }
+                        if (has_parent && twin.tree_node == parent)
+                        {
+                            if (bound_tree.has_transient_parent_edges())
+                            {
+                                if (bound_tree.transient_parent_edge(node) != edge ||
+                                    bound_tree.transient_parent_twin_edge(node) != twin.edge_index)
+                                {
+                                    throw std::runtime_error(
+                                        "persisted UB parent edge disagrees with skeleton");
+                                }
+                            }
+                            else if (virtual_edge_to_parent.at(node) != bidirected_invalid_node)
+                            {
+                                throw std::runtime_error(
+                                    "SPQR tree repeats its parent virtual edge");
+                            }
+                            else
+                            {
+                                virtual_edge_to_parent.at(node) = edge;
+                            }
+                        }
+                    }
+                    else if (skeleton.real_edge(edge) >= local_edge_count)
+                    {
+                        throw std::runtime_error("ultrabubble real edge id is outside block");
+                    }
+                }
+            }
+            if (!indexed_parents)
+            {
+                for (std::uint32_t node = 0; node < bound_tree.tree_node_count(); ++node)
+                {
+                    if (node != bound_plan.root())
+                        (void)parent_edge(node);
+                }
+            }
+
+            local_degree.clear();
+            local_extremity.clear();
+            effective_edges.clear();
+            branches.clear();
+            p_items.clear();
+            feedback_marks.clear();
+            side_profiles.clear();
+        }
+
+        // Blocks with no SPQR tree still need the checks done before the SPQR step
+        // (Algorithm 4 of the ultrabubble paper)
+        void prepare_non_tree(const topov::QueryMappedTopologyView64 &view,
+                              const topov::TopologyBlockRecord &block_record,
+                              bool want_four_port_directed_details)
+        {
+            if (!view.valid())
+            {
+                throw std::invalid_argument("non-tree ultrabubble kernel received an unbound view");
+            }
+            const auto blocks = view.blocks();
+            if (block_record.block >= blocks.size)
+            {
+                throw std::invalid_argument("non-tree ultrabubble block id is outside TOPOLOGY");
+            }
+            const topov::TopologyBlockRecord &canonical = blocks.at(block_record.block);
+            if (canonical.block != block_record.block ||
+                canonical.component != block_record.component ||
+                canonical.node_begin != block_record.node_begin ||
+                canonical.node_end != block_record.node_end ||
+                canonical.input_edge_begin != block_record.input_edge_begin ||
+                canonical.input_edge_end != block_record.input_edge_end)
+            {
+                throw std::invalid_argument("non-tree ultrabubble block record is not canonical");
+            }
+
+            const auto view_nodes = view.nodes();
+            const auto block_nodes_column = view.block_nodes();
+            const auto degree_codes = view.block_node_degree_codes();
+            const auto input_orientations = view.block_input_orientations();
+            const auto input_endpoints = view.block_input_endpoints();
+            const auto input_ids = view.query_block_input_edge_ids();
+            if (block_record.node_begin > block_record.node_end ||
+                block_record.node_end > block_nodes_column.size ||
+                block_record.input_edge_begin > block_record.input_edge_end ||
+                block_record.input_edge_end > input_orientations.size ||
+                block_record.input_edge_end > input_endpoints.size ||
+                block_record.input_edge_end > input_ids.size ||
+                degree_codes.size != block_nodes_column.size)
+            {
+                throw std::invalid_argument("non-tree ultrabubble block ranges are invalid");
+            }
+
+            const std::uint64_t local_node_count = block_record.node_end - block_record.node_begin;
+            const std::uint64_t local_edge_count =
+                block_record.input_edge_end - block_record.input_edge_begin;
+            if (local_node_count > std::numeric_limits<std::uint32_t>::max())
+            {
+                throw std::overflow_error("non-tree ultrabubble block does not fit local ids");
+            }
+
+            four_port_predict = want_four_port_directed_details;
+            prepare_cut_cache(view);
+            topology = &view;
+            block = block_record;
+            tree = nullptr;
+            shared->tree = nullptr;
+            reader_view = {};
+            plan = nullptr;
+            node_states.clear();
+
+            const std::size_t node_count = static_cast<std::size_t>(local_node_count);
+            topology_nodes.bind(view, block_record);
+            raw_nodes.bind(view, block_record);
+            node_flags.resize(node_count);
+            confined_masks.assign(node_count, 0u);
+            mapped_block_degrees = view.exact_block_degrees();
+            if (mapped_block_degrees.empty())
+                block_degree.assign(node_count, {0u, 0u});
+            else
+                std::vector<std::array<std::uint64_t, 2>>().swap(block_degree);
+            for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
+                 ++local)
+            {
+                const std::uint32_t topology_node =
+                    block_nodes_column.at(block_record.node_begin + local);
+                if (topology_node >= view_nodes.size)
+                {
+                    throw std::runtime_error("non-tree block node is outside TOPOLOGY nodes");
+                }
+                (void)view.global_node(topology_node); // called only for its check
+                node_flags[local] = view_nodes.at(topology_node).flags;
+                if ((global_degree_override_bits.at(topology_node / 64u) >> (topology_node % 64u)) &
+                    1u)
+                    node_flags[local] |= global_degree_override_flag;
+
+                if ((node_flags[local] & topov::node_cut_flag) == 0u)
+                {
+                    confined_masks[local] = 3u;
+                }
+                else
+                {
+                    const auto found = cut_by_node.find(topology_node);
+                    if (found == cut_by_node.end())
+                    {
+                        throw std::runtime_error("TOPOLOGY cut flag has no cut record");
+                    }
+                    const std::uint8_t counts =
+                        cut_side_block_counts[static_cast<std::size_t>(found->second)];
+                    const std::uint8_t plus = static_cast<std::uint8_t>(counts & 3u);
+                    const std::uint8_t minus = static_cast<std::uint8_t>((counts >> 2u) & 3u);
+                    confined_masks[local] =
+                        static_cast<std::uint8_t>((plus == 1u ? 1u : 0u) | (minus == 1u ? 2u : 0u));
+                }
+            }
+
+            block_edges.bind(view, block_record);
+            if (mapped_block_degrees.empty())
+                for (std::uint64_t edge = 0; edge < local_edge_count; ++edge)
+                {
+                    const std::uint64_t column = block_record.input_edge_begin + edge;
+                    const topov::TopologyEndpointRecord &endpoints = input_endpoints.at(column);
+                    const std::uint8_t orientation = input_orientations.at(column);
+                    if (endpoints.source >= local_node_count ||
+                        endpoints.target >= local_node_count || orientation > 3u)
+                    {
+                        throw std::runtime_error("non-tree input edge has invalid endpoints/signs");
+                    }
+                    const BidirectedEdge item{endpoints.source, endpoints.target,
+                                              ultrabubble_source_sign(orientation),
+                                              ultrabubble_target_sign(orientation), edge};
+                    checked_add(block_degree[item.first][item.first_sign], 1u,
+                                "non-tree block source");
+                    checked_add(block_degree[item.second][item.second_sign], 1u,
+                                "non-tree block target");
+                }
+
+            for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
+                 ++local)
+            {
+                const std::uint8_t code = degree_codes.at(block_record.node_begin + local);
+                if (topov::decode_block_node_degree_plus(code) !=
+                        saturated_degree(block_degree_at(local)[0]) ||
+                    topov::decode_block_node_degree_minus(code) !=
+                        saturated_degree(block_degree_at(local)[1]))
+                {
+                    throw std::runtime_error("non-tree degree codes disagree with input signs");
+                }
+                if (block_degree_at(local)[0] == 0u || block_degree_at(local)[1] == 0u)
+                {
+                    node_flags[local] |= topov::node_tip_flag;
+                }
+            }
+
+            local_degree.clear();
+            local_extremity.clear();
+            effective_edges.clear();
+            branches.clear();
+            p_items.clear();
+            feedback_marks.clear();
+            side_profiles.clear();
+        }
+
+        bool is_extremity(std::uint32_t block_local) const
+        {
+            const std::uint32_t flags = node_flags.at(block_local);
+            return (flags & (topov::node_tip_flag | topov::node_cut_flag)) != 0u;
+        }
+
+        bool side_confined(std::uint32_t block_local, std::uint8_t sign) const
+        {
+            return (confined_masks.at(block_local) & static_cast<std::uint8_t>(1u << sign)) != 0u;
+        }
+
+        BidirectedEdge real_skeleton_edge(const BorrowedSpqrSkeleton &skeleton,
+                                          std::uint32_t local_edge) const
+        {
+            const SpqrSkeletonEdgeRecord &edge = skeleton.edge(local_edge);
+            const BidirectedEdge &input = block_edges.at(skeleton.real_edge(local_edge));
+            const std::uint32_t first_original = skeleton.original(edge.source);
+            const std::uint32_t second_original = skeleton.original(edge.target);
+            if (first_original == input.first && second_original == input.second)
+            {
+                return {edge.source, edge.target, input.first_sign, input.second_sign, local_edge};
+            }
+            if (first_original == input.second && second_original == input.first)
+            {
+                return {edge.source, edge.target, input.second_sign, input.first_sign, local_edge};
+            }
+            throw std::runtime_error("SPQR real edge endpoints disagree with TOPOLOGY input");
+        }
+
+        const ExpansionState &branch_state(std::uint32_t current, std::uint32_t neighbor) const
+        {
+            if (plan->parent(neighbor) == current)
+            {
+                const ExpansionState &result = node_state(neighbor).down;
+                if (!result.initialized)
+                {
+                    throw std::logic_error("ultrabubble child state is not initialized");
+                }
+                return result;
+            }
+            if (plan->parent(current) == neighbor)
+            {
+                const ExpansionState &result = node_state(current).up;
+                if (!result.initialized)
+                {
+                    throw std::logic_error("ultrabubble parent-side state is not initialized");
+                }
+                return result;
+            }
+            throw std::logic_error("ultrabubble virtual twin is not a traversal neighbor");
+        }
+
+        static std::uint32_t pole_index(const ExpansionState &state, std::uint32_t block_local)
+        {
+            if (state.poles[0] == block_local)
+                return 0u;
+            if (state.poles[1] == block_local)
+                return 1u;
+            throw std::runtime_error("ultrabubble branch poles disagree with skeleton edge");
+        }
+
+        static std::uint64_t degree_at(const ExpansionState &state, std::uint32_t block_local,
+                                       std::uint8_t sign)
+        {
+            return state.pole_degree[pole_index(state, block_local)][sign];
+        }
+
+        static std::uint8_t signature_bit(std::uint8_t first_sign, std::uint8_t second_sign)
+        {
+            if (first_sign > 1u || second_sign > 1u)
+            {
+                throw std::logic_error("invalid signed direct-edge signature");
+            }
+            return static_cast<std::uint8_t>(1u << (2u * first_sign + second_sign));
+        }
+
+        std::uint8_t signature_bit_for_state(const ExpansionState &state,
+                                             const BorrowedSpqrSkeleton &skeleton,
+                                             const BidirectedEdge &edge) const
+        {
+            const std::uint32_t first_original = skeleton.original(edge.first);
+            const std::uint32_t second_original = skeleton.original(edge.second);
+            if (first_original == state.poles[0] && second_original == state.poles[1])
+            {
+                return signature_bit(edge.first_sign, edge.second_sign);
+            }
+            if (first_original == state.poles[1] && second_original == state.poles[0])
+            {
+                return signature_bit(edge.second_sign, edge.first_sign);
+            }
+            throw std::logic_error("P direct edge does not match expansion poles");
+        }
+
+        static std::uint8_t remap_direct_signature_mask(std::uint8_t mask, std::uint32_t mask_first,
+                                                        std::uint32_t mask_second,
+                                                        std::uint32_t out_first,
+                                                        std::uint32_t out_second)
+        {
+            if (mask_first == out_first && mask_second == out_second)
+            {
+                return mask;
+            }
+            if (mask_first != out_second || mask_second != out_first)
+            {
+                throw std::logic_error(
+                    "cannot remap P direct signature mask across unrelated poles");
+            }
+            std::uint8_t remapped = 0u;
+            for (std::uint8_t first = 0; first < 2u; ++first)
+            {
+                for (std::uint8_t second = 0; second < 2u; ++second)
+                {
+                    if ((mask & signature_bit(first, second)) != 0u)
+                    {
+                        remapped |= signature_bit(second, first);
+                    }
+                }
+            }
+            return remapped;
+        }
+
+        bool has_direct_signature(const ExpansionState &state, std::uint32_t first,
+                                  std::uint8_t first_sign, std::uint32_t second,
+                                  std::uint8_t second_sign) const
+        {
+            if (first == state.poles[0] && second == state.poles[1])
+            {
+                return (state.boundary_p_direct_mask & signature_bit(first_sign, second_sign)) !=
+                       0u;
+            }
+            if (first == state.poles[1] && second == state.poles[0])
+            {
+                return (state.boundary_p_direct_mask & signature_bit(second_sign, first_sign)) !=
+                       0u;
+            }
+            return false;
+        }
+
+        static void encode_rejection_mask(std::uint32_t mask, std::uint8_t &detail0,
+                                          std::uint8_t &detail1, std::uint8_t &detail2)
+        {
+            detail0 = static_cast<std::uint8_t>(mask & 0xffu);
+            detail1 = static_cast<std::uint8_t>((mask >> 8u) & 0xffu);
+            detail2 = static_cast<std::uint8_t>((mask >> 16u) & 0xffu);
+        }
+
+        BidirectedEdge summary_edge(const BorrowedSpqrSkeleton &skeleton, std::uint32_t local_edge,
+                                    const ExpansionState &state) const
+        {
+            if (state.acyclic != AcyclicValue::true_value)
+            {
+                throw std::logic_error("cannot summarize a cyclic ultrabubble branch");
+            }
+            const std::uint8_t index = reach_index(state.reachability_mask);
+            const std::uint8_t first_state_sign = static_cast<std::uint8_t>(index >> 1u);
+            const std::uint8_t second_state_sign = static_cast<std::uint8_t>(index & 1u);
+            const SpqrSkeletonEdgeRecord &edge = skeleton.edge(local_edge);
+            const std::uint32_t first_original = skeleton.original(edge.source);
+            const std::uint32_t second_original = skeleton.original(edge.target);
+            const std::uint32_t first_pole = pole_index(state, first_original);
+            const std::uint32_t second_pole = pole_index(state, second_original);
+            const std::array<std::uint8_t, 2> signs{first_state_sign, second_state_sign};
+            return {edge.source, edge.target, signs[first_pole], signs[second_pole], local_edge};
+        }
+
+        void add_real_degrees(const BidirectedEdge &edge,
+                              std::vector<std::array<std::uint64_t, 2>> &degrees)
+        {
+            checked_add(degrees.at(edge.first)[edge.first_sign], 1u,
+                        "real skeleton first endpoint");
+            checked_add(degrees.at(edge.second)[edge.second_sign], 1u,
+                        "real skeleton second endpoint");
+        }
+
+        void add_branch_degrees(const BorrowedSpqrSkeleton &skeleton, std::uint32_t local_edge,
+                                const ExpansionState &state,
+                                std::vector<std::array<std::uint64_t, 2>> &degrees)
+        {
+            const SpqrSkeletonEdgeRecord &edge = skeleton.edge(local_edge);
+            const std::uint32_t first_original = skeleton.original(edge.source);
+            const std::uint32_t second_original = skeleton.original(edge.target);
+            for (std::uint8_t sign = 0; sign < 2u; ++sign)
+            {
+                checked_add(degrees.at(edge.source)[sign], degree_at(state, first_original, sign),
+                            "virtual skeleton first endpoint");
+                checked_add(degrees.at(edge.target)[sign], degree_at(state, second_original, sign),
+                            "virtual skeleton second endpoint");
+            }
+        }
+
+        std::array<std::uint64_t, 2> block_degree_at(std::uint32_t local) const
+        {
+            return mapped_block_degrees.empty() ? block_degree.at(local)
+                                                : mapped_block_degrees.at(block.node_begin + local);
+        }
+
+        std::array<std::uint64_t, 2> reference_side_degree_at(std::uint32_t block_local) const
+        {
+            const auto block_value = block_degree_at(block_local);
+            // Only cut and self loop vertices have a different global degree
+            // The flag skips the hash lookup for all other vertices
+            if ((node_flags.at(block_local) & global_degree_override_flag) == 0u)
+                return block_value;
+            const std::uint32_t topology_node = topology_nodes.at(block_local);
+            const auto found = global_side_degree_overrides.find(topology_node);
+            if (found == global_side_degree_overrides.end())
+                throw std::logic_error("global degree membership lost its exact override");
+            return found->second;
+        }
+
+        bool global_directed_arc(std::uint32_t from_local, std::uint8_t from_split_side,
+                                 std::uint32_t to_local, std::uint8_t to_split_side) const
+        {
+            if (!four_port_predict || topology == nullptr || from_split_side > 1u ||
+                to_split_side > 1u)
+            {
+                return false;
+            }
+            const std::uint32_t from = topology_nodes.at(from_local);
+            const std::uint32_t to = topology_nodes.at(to_local);
+            const auto offsets = topology->csr_offsets();
+            const auto arcs = topology->query_csr_arcs();
+            const auto edges = topology->query_edges();
+            if (static_cast<std::uint64_t>(from) + 1u >= offsets.size)
+            {
+                throw std::logic_error("four-port predictor directed-arc CSR is incomplete");
+            }
+            for (std::uint64_t at = offsets.at(from);
+                 at != offsets.at(static_cast<std::uint64_t>(from) + 1u); ++at)
+            {
+                const auto &arc = arcs.at(at);
+                if (arc.edge >= edges.size)
+                {
+                    throw std::logic_error("four-port predictor directed-arc edge is invalid");
+                }
+                const auto &edge = edges.at(arc.edge);
+                if (edge.source == from && edge.target == to &&
+                    ultrabubble_source_sign(edge.orientation) == from_split_side &&
+                    static_cast<std::uint8_t>(ultrabubble_target_sign(edge.orientation) ^ 1u) ==
+                        to_split_side)
+                {
+                    return true;
+                }
+                if (edge.target == from && edge.source == to &&
+                    ultrabubble_target_sign(edge.orientation) == from_split_side &&
+                    static_cast<std::uint8_t>(ultrabubble_source_sign(edge.orientation) ^ 1u) ==
+                        to_split_side)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::uint32_t four_port_edge_rejection(const ExpansionState &current,
+                                               const ExpansionState &back,
+                                               bool additional_check) const
+        {
+            std::uint32_t rejection = 0u;
+            if (!current.initialized || current.acyclic != AcyclicValue::true_value ||
+                !one_bit(current.reachability_mask))
+            {
+                rejection |= probe_reject_current_cyclic;
+            }
+            if (current.global_source_sink)
+            {
+                rejection |= probe_reject_current_source_sink;
+            }
+            if (current.leakage)
+            {
+                rejection |= probe_reject_current_leakage;
+            }
+            if (!one_bit(current.reachability_mask))
+            {
+                return rejection;
+            }
+
+            const std::uint8_t index = reach_index(current.reachability_mask);
+            const std::uint8_t ultrabubble_source_sign = static_cast<std::uint8_t>(index >> 1u);
+            const std::uint8_t target_arrival_sign = static_cast<std::uint8_t>(index & 1u);
+            const std::uint32_t source = current.poles[0];
+            const std::uint32_t target = current.poles[1];
+
+            std::uint64_t source_out = current.pole_degree[0][ultrabubble_source_sign];
+            std::uint64_t source_in = current.pole_degree[0][ultrabubble_source_sign ^ 1u];
+            std::uint64_t target_in = current.pole_degree[1][target_arrival_sign];
+            std::uint64_t target_out = current.pole_degree[1][target_arrival_sign ^ 1u];
+
+            const bool back_forward = has_direct_signature(back, source, ultrabubble_source_sign,
+                                                           target, target_arrival_sign);
+            const bool back_reverse = has_direct_signature(
+                back, source, ultrabubble_source_sign ^ 1u, target, target_arrival_sign ^ 1u);
+            if (back_forward)
+            {
+                checked_add(source_out, 1u, "four-port source direct out");
+                checked_add(target_in, 1u, "four-port target direct in");
+            }
+            if (back_reverse)
+            {
+                checked_add(source_in, 1u, "four-port source direct in");
+                checked_add(target_out, 1u, "four-port target direct out");
+                rejection |= probe_reject_back_direct;
+            }
+
+            if (source_out == 0u)
+            {
+                rejection |= probe_reject_source_out_zero;
+            }
+            if (target_in == 0u)
+            {
+                rejection |= probe_reject_target_in_zero;
+            }
+            if (source_in != 0u)
+            {
+                rejection |= probe_reject_source_in_nonzero;
+            }
+            if (target_out != 0u)
+            {
+                rejection |= probe_reject_target_out_nonzero;
+            }
+            if (source_out != reference_side_degree_at(source)[ultrabubble_source_sign])
+            {
+                rejection |= probe_reject_source_global_degree;
+            }
+            if (target_in != reference_side_degree_at(target)[target_arrival_sign])
+            {
+                rejection |= probe_reject_target_global_degree;
+            }
+            if (additional_check && !back_forward)
+            {
+                rejection |= probe_reject_additional_direct;
+            }
+            return rejection;
+        }
+
+        bool local_leakage_at(const BorrowedSpqrSkeleton &skeleton, std::uint32_t local) const
+        {
+            const std::uint32_t original = skeleton.original(local);
+            const auto &full = reference_side_degree_at(original);
+            const auto &inside = local_degree.at(local);
+            return inside[0] != full[0] || inside[1] != full[1];
+        }
+
+        bool local_global_source_sink_at(const BorrowedSpqrSkeleton &skeleton,
+                                         std::uint32_t local) const
+        {
+            const auto &full = reference_side_degree_at(skeleton.original(local));
+            // in the doubled directed graph, side s has out degree full[s] and in degree full[s^1],
+            // so a zero on either side makes a source or a sink
+            return full[0] == 0u || full[1] == 0u;
+        }
+
+        std::uint32_t parent_edge(std::uint32_t node) const
+        {
+            if (node == plan->root())
+                return bidirected_invalid_node;
+            if (tree->has_transient_parent_edges())
+            {
+                const std::uint32_t edge = tree->transient_parent_edge(node);
+                const auto twin = tree->skeleton(node).virtual_twin(edge);
+                if (twin.tree_node != plan->parent(node) ||
+                    twin.edge_index != tree->transient_parent_twin_edge(node))
+                {
+                    throw std::runtime_error("persisted UB parent edge disagrees with tree");
+                }
+                return edge;
+            }
+            if (node >= virtual_edge_to_parent.size())
+            {
+                throw std::logic_error("ultrabubble parent-edge lookup is unprepared");
+            }
+            const std::uint32_t found = virtual_edge_to_parent.at(node);
+            if (found == bidirected_invalid_node)
+            {
+                throw std::runtime_error("SPQR tree parent has no virtual edge");
+            }
+            return found;
+        }
+
+        ExpansionState compute_leaf_series(const SpCompressLeafRecipe64 &recipe)
+        {
+            const std::array<std::uint32_t, 3> series{
+                {recipe.pole_a, recipe.middle, recipe.pole_b}};
+            const std::array<std::uint64_t, 2> input_edges{{recipe.first, recipe.second}};
+            const auto oriented_edge = [&](std::uint32_t e) -> BidirectedEdge
+            {
+                const auto input = block_edges.at(input_edges[e]);
+                if (input.first == series[e] && input.second == series[e + 1u])
+                    return {e, e + 1u, input.first_sign, input.second_sign, e};
+                if (input.second == series[e] && input.first == series[e + 1u])
+                    return {e, e + 1u, input.second_sign, input.first_sign, e};
+                throw std::runtime_error("series recipe real edge disagrees with TOPOLOGY input");
+            };
+            const auto first = oriented_edge(0u);
+            const auto second = oriented_edge(1u);
+            ExpansionState result;
+            result.initialized = true;
+            result.poles = {series[0], series[2]};
+            result.pole_degree[0][first.first_sign] = 1u;
+            result.pole_degree[1][second.second_sign] = 1u;
+            result.has_internal_vertex = true;
+            result.no_inner_extremity = !is_extremity(series[1]);
+            std::array<std::uint64_t, 2> middle_degree{};
+            ++middle_degree[first.second_sign];
+            ++middle_degree[second.first_sign];
+            const auto full = reference_side_degree_at(series[1]);
+            result.leakage = middle_degree != full;
+            result.global_source_sink = full[0] == 0u || full[1] == 0u;
+            if (!result.no_inner_extremity)
+                return result;
+            if (middle_degree[0] == 0u || middle_degree[1] == 0u)
+                throw std::logic_error("series expansion has an internal tip");
+            set_acyclic_reach(result);
+            return result;
+        }
+
+        ExpansionState compute_leaf_series(const std::uint32_t *series)
+        {
+            if (!series)
+                throw std::logic_error("series summary requires a native recipe");
+            const SpCompressLeafRecipe64 recipe{series[0], series[1], series[2], series[3],
+                                                series[4], series[5], series[6], UINT64_MAX};
+            return compute_leaf_series(recipe);
+        }
+
+        // Fast path. Reuse the codes saved when grouping the children, instead of rebuilding leaf states
+        bool postorder_native_group_codes(std::uint32_t node)
+        {
+            if (node == plan->root() || !group_summarized(node) || !p_signature_bins_enabled)
+                return false;
+            const auto skeleton = tree->skeleton(node);
+            // the pair is checked below, so don't decode the skeleton again just for its edge id
+            const auto excluded_id = tree->has_transient_parent_edges()
+                                         ? tree->transient_parent_edge(node)
+                                         : parent_edge(node);
+            if (skeleton.node_count() != 2u || skeleton.edge_count() > 7u ||
+                excluded_id >= skeleton.edge_count() || !skeleton.is_virtual(excluded_id))
+                return false;
+            const auto excluded = skeleton.edge(excluded_id);
+            if (excluded.source != 0u || excluded.target != 1u)
+                return false;
+            const auto twin = skeleton.twin(excluded_id);
+            if (twin.tree_node != plan->parent(node) ||
+                twin.edge_index != tree->transient_parent_twin_edge(node))
+                throw std::logic_error("native coded P parent binding");
+            auto &owner = node_state(node);
+            if (owner.postorder_done)
+                throw std::logic_error("native coded P visited twice");
+            ExpansionState result;
+            result.poles = {skeleton.original(0u), skeleton.original(1u)};
+            if (result.poles[0] >= raw_nodes.size() || result.poles[1] >= raw_nodes.size() ||
+                result.poles[0] == result.poles[1])
+                throw std::logic_error("native coded P poles");
+            result.initialized = result.no_inner_extremity = true;
+            std::uint32_t bins = 0u, leaves = 0u, included = 0u;
+            bool cyclic = false;
+            constexpr unsigned left_masks[4] = {0u, 3u, 12u, 15u};
+            constexpr unsigned right_masks[4] = {0u, 5u, 10u, 15u};
+            const auto add = [&](unsigned left, unsigned right, bool real, bool good, bool leakage,
+                                 bool source_sink)
+            {
+                for (unsigned sign = 0; sign < 2u; ++sign)
+                {
+                    result.pole_degree[0][sign] += (left >> sign) & 1u;
+                    result.pole_degree[1][sign] += (right >> sign) & 1u;
+                }
+                bins |= (left_masks[left] ^ right_masks[right]) << 28u;
+                if ((left != 1u && left != 2u) || (right != 1u && right != 2u) || !good || leakage)
+                {
+                    bins |= (left_masks[left] & right_masks[right]) << 28u;
+                    return;
+                }
+                const unsigned q = 2u * unsigned(left == 2u) + unsigned(right == 2u);
+                const unsigned shift = 7u * q;
+                bins += 1u << (shift + (real ? 0u : 3u));
+                if (source_sink)
+                    bins |= 1u << (shift + 6u);
+            };
+            for (std::uint32_t edge_id = 0u; edge_id < skeleton.edge_count(); ++edge_id)
+            {
+                if (edge_id == excluded_id)
+                    continue;
+                const auto edge = skeleton.edge(edge_id);
+                if (edge.source != 0u || edge.target != 1u)
+                    throw std::logic_error("native coded P edge incidence");
+                ++included;
+                if (edge.real_edge != spqr_partition_index::query64::no_edge)
+                {
+                    const auto real = real_skeleton_edge(skeleton, edge_id);
+                    result.boundary_p_direct_mask |=
+                        signature_bit(real.first_sign, real.second_sign);
+                    add(1u << real.first_sign, 1u << real.second_sign, true, true, false, false);
+                    continue;
+                }
+                const auto child = edge.twin_tree_node;
+                if (plan->parent(child) != node || !grouped_leaf(child))
+                    throw std::logic_error("native coded P child ownership");
+                const auto code = leaf_down_codes.at(child);
+                if ((code & (1u << 14u)) == 0u)
+                    throw std::logic_error("native coded P missing validated leaf");
+                unsigned left = code & 3u, right = (code >> 2u) & 3u;
+                if (((code >> 19u) & 1u) != unsigned(result.poles[0] > result.poles[1]))
+                    std::swap(left, right);
+                const bool no_inner = ((code >> 10u) & 1u) != 0u;
+                const bool acyclic = ((code >> 8u) & 3u) == unsigned(AcyclicValue::true_value);
+                const bool leakage = ((code >> 12u) & 1u) != 0u;
+                const bool source_sink = ((code >> 13u) & 1u) != 0u;
+                if (acyclic)
+                    (void)reach_index((code >> 4u) & 15u);
+                result.no_inner_extremity &= no_inner;
+                result.has_internal_vertex |= ((code >> 11u) & 1u) != 0u;
+                result.leakage |= leakage;
+                result.global_source_sink |= source_sink;
+                cyclic |= !acyclic;
+                add(left, right, false, no_inner && acyclic, leakage, source_sink);
+                ++leaves;
+            }
+            if (included == 0u || leaves != plan->children(node).size())
+                throw std::logic_error("native coded P complete leaf coverage");
+            if (result.no_inner_extremity)
+            {
+                const auto pure = [](const auto &d) { return (d[0] != 0u) != (d[1] != 0u); };
+                if (cyclic || !pure(result.pole_degree[0]) || !pure(result.pole_degree[1]))
+                    result.acyclic = AcyclicValue::false_value;
+                else
+                    set_acyclic_reach(result);
+            }
+            owner.down = result;
+            owner.small_p_bins = bins;
+            owner.small_p_ready = owner.postorder_done = true;
+            return true;
+        }
+
+        ExpansionState compute_direct(std::uint32_t node, std::uint32_t excluded_edge)
+        {
+            SpCompressLeafRecipe64 recipe{};
+            if (direct_sp_acyclic && excluded_edge == 2u && tree->leaf_triangle(node, recipe))
+            {
+                if (!node_state(node).postorder_done && tree->has_transient_parent_edges() &&
+                    (recipe.neighbor != plan->parent(node) ||
+                     recipe.twin != tree->transient_parent_twin_edge(node)))
+                    throw std::runtime_error("native series parent edge disagrees with skeleton");
+                return compute_leaf_series(recipe);
+            }
+            const BorrowedSpqrSkeleton skeleton = tree->skeleton(node);
+            if (skeleton.mapping().size() != skeleton.node_count())
+                throw std::runtime_error("ultrabubble skeleton mapping size disagrees");
+            if (excluded_edge >= skeleton.edge_count() || !skeleton.is_virtual(excluded_edge))
+            {
+                throw std::invalid_argument("ultrabubble state exclusion is not virtual");
+            }
+            const SpqrSkeletonEdgeRecord &excluded = skeleton.edge(excluded_edge);
+            const bool first_down = !node_state(node).postorder_done;
+            if (first_down && tree->has_transient_parent_edges())
+            {
+                const auto twin = skeleton.twin(excluded_edge);
+                if (twin.tree_node != plan->parent(node) ||
+                    twin.edge_index != tree->transient_parent_twin_edge(node))
+                    throw std::runtime_error("persisted UB parent edge disagrees with skeleton");
+            }
+            if (direct_sp_acyclic && excluded_edge == 2u &&
+                skeleton.leaf_series_recipe() != nullptr)
+            {
+                return compute_leaf_series(skeleton.leaf_series_recipe());
+            }
+            ExpansionState result;
+            result.initialized = true;
+            result.poles = {skeleton.original(excluded.source), skeleton.original(excluded.target)};
+            result.no_inner_extremity = true;
+            result.has_internal_vertex = skeleton.node_count() > 2u;
+            const bool is_p_node = tree->node_type(node) == k_spqr_p_node;
+            const bool summary_only =
+                direct_sp_acyclic && (is_p_node || tree->node_type(node) == k_spqr_s_node);
+            // For a small group of P and S3 nodes, keep only the child signatures
+            // so the preorder pass does not decode it again
+            bool small_p = first_down && tree->compact_backed() && group_root(node) &&
+                           excluded_edge == parent_edge(node) && skeleton.edge_count() <= 7u &&
+                           excluded.source == 0u && excluded.target == 1u &&
+                           p_signature_bins_enabled;
+            std::uint32_t small_bins = 0u;
+            const auto keep_small_branch =
+                [&](const auto &degree, bool real, bool good, bool leakage, bool source_sink)
+            {
+                if (!small_p)
+                    return;
+                for (const auto &pole : degree)
+                    for (auto value : pole)
+                        if (value > 1u)
+                        {
+                            small_p = false;
+                            return;
+                        }
+                constexpr unsigned left_masks[4] = {0u, 3u, 12u, 15u};
+                constexpr unsigned right_masks[4] = {0u, 5u, 10u, 15u};
+                const unsigned l =
+                    unsigned(degree[0][0] != 0u) | (unsigned(degree[0][1] != 0u) << 1u);
+                const unsigned r =
+                    unsigned(degree[1][0] != 0u) | (unsigned(degree[1][1] != 0u) << 1u);
+                small_bins |= (left_masks[l] ^ right_masks[r]) << 28u;
+                const bool pure = (l == 1u || l == 2u) && (r == 1u || r == 2u);
+                if (!pure || !good || leakage)
+                {
+                    small_bins |= (left_masks[l] & right_masks[r]) << 28u;
+                    return;
+                }
+                const unsigned q = 2u * unsigned(l == 2u) + unsigned(r == 2u);
+                const unsigned shift = 7u * q;
+                small_bins += 1u << (shift + (real ? 0u : 3u));
+                if (source_sink)
+                    small_bins |= 1u << (shift + 6u);
+            };
+
+            if (direct_sp_acyclic && tree->compact_backed() && is_p_node &&
+                skeleton.node_count() == 2u && excluded.source == 0u && excluded.target == 1u)
+            {
+                // P has no inner vertex. Fold branch summaries straight into four degree counters
+                if (result.poles[0] >= raw_nodes.size() || result.poles[1] >= raw_nodes.size())
+                    throw std::runtime_error("parallel macro pole outside block");
+                bool cyclic = false;
+                std::uint32_t included = 0u;
+                for (std::uint32_t local_edge = 0; local_edge < skeleton.edge_count(); ++local_edge)
+                {
+                    if (local_edge == excluded_edge)
+                        continue;
+                    const auto edge = skeleton.edge(local_edge);
+                    if (edge.source != 0u || edge.target != 1u)
+                        throw std::runtime_error("parallel macro incidence is not on its poles");
+                    ++included;
+                    if (edge.real_edge != spqr_partition_index::query64::no_edge)
+                    {
+                        const auto real = real_skeleton_edge(skeleton, local_edge);
+                        checked_add(result.pole_degree[0][real.first_sign], 1u,
+                                    "parallel real first degree");
+                        checked_add(result.pole_degree[1][real.second_sign], 1u,
+                                    "parallel real second degree");
+                        result.boundary_p_direct_mask |=
+                            signature_bit(real.first_sign, real.second_sign);
+                        if (small_p)
+                        {
+                            std::array<std::array<std::uint64_t, 2>, 2> degree{};
+                            degree[0][real.first_sign] = degree[1][real.second_sign] = 1u;
+                            keep_small_branch(degree, true, true, false, false);
+                        }
+                        continue;
+                    }
+                    const auto neighbor = edge.twin_tree_node;
+                    if (first_down && neighbor == plan->parent(node))
+                        throw std::runtime_error("SPQR tree repeats its parent virtual edge");
+                    const auto &sub = branch_state(node, neighbor);
+                    const std::array<std::array<std::uint64_t, 2>, 2> degree{
+                        {sub.pole_degree[pole_index(sub, result.poles[0])],
+                         sub.pole_degree[pole_index(sub, result.poles[1])]}};
+                    for (unsigned p = 0; p < 2u; ++p)
+                        for (unsigned s = 0; s < 2u; ++s)
+                            checked_add(result.pole_degree[p][s], degree[p][s],
+                                        "parallel virtual degree");
+                    result.no_inner_extremity &= sub.no_inner_extremity;
+                    result.has_internal_vertex |= sub.has_internal_vertex;
+                    result.leakage |= sub.leakage;
+                    result.global_source_sink |= sub.global_source_sink;
+                    const bool acyclic = sub.acyclic == AcyclicValue::true_value;
+                    if (acyclic)
+                        (void)reach_index(sub.reachability_mask);
+                    else
+                        cyclic = true;
+                    if (small_p)
+                        keep_small_branch(degree, false, sub.no_inner_extremity && acyclic,
+                                          sub.leakage, sub.global_source_sink);
+                }
+                if (small_p)
+                {
+                    auto &owner = node_state(node);
+                    owner.small_p_bins = small_bins;
+                    owner.small_p_ready = true;
+                }
+                if (!result.no_inner_extremity)
+                    return result;
+                if (!included)
+                    throw std::logic_error("empty parallel macro expansion");
+                if (cyclic ||
+                    !((result.pole_degree[0][0] != 0u) != (result.pole_degree[0][1] != 0u)) ||
+                    !((result.pole_degree[1][0] != 0u) != (result.pole_degree[1][1] != 0u)))
+                {
+                    result.acyclic = AcyclicValue::false_value;
+                    return result;
+                }
+                set_acyclic_reach(result);
+                return result;
+            }
+
+            local_degree.assign(static_cast<std::size_t>(skeleton.node_count()), {0u, 0u});
+            for (std::uint32_t local = 0; local < skeleton.node_count(); ++local)
+            {
+                const std::uint32_t original = skeleton.original(local);
+                if (original >= raw_nodes.size())
+                    throw std::runtime_error("ultrabubble skeleton original is outside block");
+                if (original != result.poles[0] && original != result.poles[1] &&
+                    is_extremity(original))
+                {
+                    result.no_inner_extremity = false;
+                }
+            }
+
+            effective_edges.clear();
+            bool included_cyclic = false;
+            // a bad inner vertex or cyclic branch rejects this. Then only degrees are needed
+            bool retain_effective_edges = !summary_only && result.no_inner_extremity;
+            std::uint32_t effective_count = 0u;
+            for (std::uint32_t local_edge = 0; local_edge < skeleton.edge_count(); ++local_edge)
+            {
+                if (local_edge == excluded_edge)
+                    continue;
+                if (!skeleton.is_virtual(local_edge))
+                {
+                    const BidirectedEdge edge = real_skeleton_edge(skeleton, local_edge);
+                    if (is_p_node)
+                    {
+                        result.boundary_p_direct_mask |=
+                            signature_bit_for_state(result, skeleton, edge);
+                    }
+                    if (small_p)
+                    {
+                        std::array<std::array<std::uint64_t, 2>, 2> degree{};
+                        const auto signature = normalized_signature(edge);
+                        degree[0][signature >> 1u] = 1u;
+                        degree[1][signature & 1u] = 1u;
+                        keep_small_branch(degree, true, true, false, false);
+                    }
+                    add_real_degrees(edge, local_degree);
+                    ++effective_count;
+                    if (retain_effective_edges)
+                        effective_edges.push_back(edge);
+                    continue;
+                }
+                const std::uint32_t neighbor = skeleton.twin(local_edge).tree_node;
+                if (first_down && neighbor == plan->parent(node))
+                    throw std::runtime_error("SPQR tree repeats its parent virtual edge");
+                const ExpansionState &sub = branch_state(node, neighbor);
+                if (small_p)
+                    keep_small_branch(state_degrees_in_poles(skeleton, local_edge, sub), false,
+                                      sub.no_inner_extremity &&
+                                          sub.acyclic == AcyclicValue::true_value,
+                                      sub.leakage, sub.global_source_sink);
+                result.no_inner_extremity &= sub.no_inner_extremity;
+                result.has_internal_vertex |= sub.has_internal_vertex;
+                result.leakage = result.leakage || sub.leakage;
+                result.global_source_sink = result.global_source_sink || sub.global_source_sink;
+                add_branch_degrees(skeleton, local_edge, sub, local_degree);
+                if (!result.no_inner_extremity && retain_effective_edges)
+                {
+                    effective_edges.clear();
+                    retain_effective_edges = false;
+                }
+                if (sub.acyclic == AcyclicValue::true_value)
+                {
+                    ++effective_count;
+                    if (summary_only)
+                        (void)reach_index(sub.reachability_mask);
+                    else
+                    {
+                        // still called for its checks, even when the edge is not kept
+                        const auto edge = summary_edge(skeleton, local_edge, sub);
+                        if (retain_effective_edges)
+                            effective_edges.push_back(edge);
+                    }
+                }
+                else
+                {
+                    included_cyclic = true;
+                    if (retain_effective_edges)
+                    {
+                        effective_edges.clear();
+                        retain_effective_edges = false;
+                    }
+                }
+            }
+
+            for (std::uint32_t local = 0u; local != skeleton.node_count(); ++local)
+            {
+                if (local == excluded.source || local == excluded.target)
+                    continue;
+                if (result.leakage && result.global_source_sink)
+                    break;
+                const auto full = reference_side_degree_at(skeleton.original(local));
+                result.leakage |= local_degree.at(local) != full;
+                result.global_source_sink |= full[0] == 0u || full[1] == 0u;
+            }
+
+            if (small_p)
+            {
+                auto &owner = node_state(node);
+                owner.small_p_bins = small_bins;
+                owner.small_p_ready = true;
+            }
+
+            for (std::uint8_t sign = 0; sign < 2u; ++sign)
+            {
+                result.pole_degree[0][sign] = local_degree.at(excluded.source)[sign];
+                result.pole_degree[1][sign] = local_degree.at(excluded.target)[sign];
+            }
+
+            if (!result.no_inner_extremity)
+            {
+                result.acyclic = AcyclicValue::null_value;
+                return result;
+            }
+            if (included_cyclic)
+            {
+                result.acyclic = AcyclicValue::false_value;
+                return result;
+            }
+
+            // without the excluded edge, S is a path and P is parallel edges, so no graph code is needed
+            const auto node_type = tree->node_type(node);
+            if (direct_sp_acyclic && (node_type == k_spqr_s_node || node_type == k_spqr_p_node))
+            {
+                const auto single_side = [](const auto &degree)
+                { return (degree[0] != 0u) != (degree[1] != 0u); };
+                const bool two_pole_tips =
+                    single_side(result.pole_degree[0]) && single_side(result.pole_degree[1]);
+                if (node_type == k_spqr_p_node)
+                {
+                    if (skeleton.node_count() != 2u || effective_count == 0u)
+                        throw std::logic_error("invalid parallel split expansion");
+                    // parallel edges with mixed signs make a cycle, and same signs at both poles mean no cycle
+                    if (!two_pole_tips)
+                    {
+                        result.acyclic = AcyclicValue::false_value;
+                        return result;
+                    }
+                }
+                else
+                {
+                    if (std::uint64_t(effective_count) + 1u != skeleton.node_count())
+                        throw std::logic_error("invalid series split expansion");
+                    if (!two_pole_tips)
+                        throw std::logic_error("series expansion lacks pole tips");
+                    for (std::uint32_t local = 0; local < skeleton.node_count(); ++local)
+                    {
+                        if (local == excluded.source || local == excluded.target)
+                            continue;
+                        if (!local_degree[local][0] || !local_degree[local][1])
+                            throw std::logic_error("series expansion has an internal tip");
+                    }
+                }
+                set_acyclic_reach(result);
+                return result;
+            }
+
+            const BidirectedGraphView graph{
+                skeleton.node_count(), effective_edges.empty() ? nullptr : effective_edges.data(),
+                static_cast<std::uint64_t>(effective_edges.size())};
+            const BidirectedTwoTipResult analysis = analyze_bidirected_two_tip_acyclic(
+                graph, excluded.source, excluded.target, acyclic_workspace);
+            if (!analysis.connected)
+            {
+                throw std::runtime_error("SPQR split expansion is disconnected");
+            }
+            if (!analysis.acyclic)
+            {
+                result.acyclic = AcyclicValue::false_value;
+                return result;
+            }
+            if (!analysis.has_expected_tips || !one_bit(analysis.reachability_mask))
+            {
+                throw std::logic_error("acyclic SPQR expansion lacks its two pole tips");
+            }
+            result.acyclic = AcyclicValue::true_value;
+            result.reachability_mask = analysis.reachability_mask;
+            return result;
+        }
+
+        void postorder(std::uint32_t node)
+        {
+            if (tree->node_type(node) > k_spqr_r_node)
+                throw std::runtime_error("ultrabubble tree has an unknown SPQR node type");
+            NodeState &state = node_state(node);
+            if (state.postorder_done)
+            {
+                throw std::logic_error("ultrabubble postorder node was visited twice");
+            }
+            for (const std::uint32_t child : plan->children(node))
+            {
+                if (!node_state(child).postorder_done)
+                {
+                    throw std::logic_error("ultrabubble postorder is not child-first");
+                }
+            }
+            if (node != plan->root())
+            {
+                state.down = compute_direct(node, parent_edge(node));
+            }
+            state.postorder_done = true;
+        }
+
+        bool local_no_inner_for_exclusion(const BorrowedSpqrSkeleton &skeleton,
+                                          const BranchMeta &excluded, std::uint64_t local_bad_count,
+                                          std::uint64_t bad_branch_count) const
+        {
+            const ExpansionState &sub = *excluded.state;
+            const std::uint64_t included_bad =
+                bad_branch_count - (sub.no_inner_extremity ? 0u : 1u);
+            if (included_bad != 0u)
+                return false;
+            const SpqrSkeletonEdgeRecord &edge = skeleton.edge(excluded.local_edge);
+            std::uint64_t remaining_local_bad = local_bad_count;
+            if (local_extremity.at(edge.source) != 0u)
+            {
+                --remaining_local_bad;
+            }
+            if (edge.target != edge.source && local_extremity.at(edge.target) != 0u)
+            {
+                --remaining_local_bad;
+            }
+            return remaining_local_bad == 0u;
+        }
+
+        void fill_aggregate_state(const BorrowedSpqrSkeleton &skeleton, const BranchMeta &excluded,
+                                  std::uint64_t internal_branch_count, bool no_inner,
+                                  ExpansionState &output)
+        {
+            const SpqrSkeletonEdgeRecord &edge = skeleton.edge(excluded.local_edge);
+            output = ExpansionState{};
+            output.initialized = true;
+            output.poles = {skeleton.original(edge.source), skeleton.original(edge.target)};
+            output.no_inner_extremity = no_inner;
+            output.has_internal_vertex =
+                skeleton.node_count() > 2u ||
+                internal_branch_count - (excluded.state->has_internal_vertex ? 1u : 0u) != 0u;
+            for (std::uint8_t sign = 0; sign < 2u; ++sign)
+            {
+                const std::uint64_t subtract_first =
+                    degree_at(*excluded.state, output.poles[0], sign);
+                const std::uint64_t subtract_second =
+                    degree_at(*excluded.state, output.poles[1], sign);
+                const std::uint64_t full_first = local_degree.at(edge.source)[sign];
+                const std::uint64_t full_second = local_degree.at(edge.target)[sign];
+                if (subtract_first > full_first || subtract_second > full_second)
+                {
+                    throw std::logic_error("ultrabubble branch degree exceeds full skeleton");
+                }
+                output.pole_degree[0][sign] = full_first - subtract_first;
+                output.pole_degree[1][sign] = full_second - subtract_second;
+            }
+        }
+
+        void set_acyclic_reach(ExpansionState &state)
+        {
+            std::array<std::uint8_t, 2> signs{};
+            for (std::uint32_t pole = 0; pole < 2u; ++pole)
+            {
+                const bool plus = state.pole_degree[pole][0] != 0u;
+                const bool minus = state.pole_degree[pole][1] != 0u;
+                if (plus == minus)
+                {
+                    throw std::logic_error("acyclic complement does not have a pole tip");
+                }
+                signs[pole] = minus ? 1u : 0u;
+            }
+            state.acyclic = AcyclicValue::true_value;
+            state.reachability_mask = static_cast<std::uint8_t>(1u << (2u * signs[0] + signs[1]));
+        }
+
+        std::uint8_t normalized_signature(const BidirectedEdge &edge) const
+        {
+            if (edge.first == 0u && edge.second == 1u)
+            {
+                return static_cast<std::uint8_t>(2u * edge.first_sign + edge.second_sign);
+            }
+            if (edge.first == 1u && edge.second == 0u)
+            {
+                return static_cast<std::uint8_t>(2u * edge.second_sign + edge.first_sign);
+            }
+            throw std::runtime_error("P-node edge does not join its two poles");
+        }
+
+        void prepare_outgoing(std::uint32_t node)
+        {
+            NodeState &node_state = this->node_state(node);
+            if (node_state.outgoing_ready)
+                return;
+            if (!node_state.postorder_done)
+            {
+                throw std::logic_error("ultrabubble reroot began before postorder");
+            }
+            if (node != plan->root() && !node_state.up.initialized)
+            {
+                throw std::logic_error("ultrabubble parent-side state is unavailable");
+            }
+
+            // leaves and whole P/S3 groups have no child side state, nothing reads it
+            if (plan->children(node).empty() || group_root(node))
+            {
+                node_state.outgoing_ready = true;
+                return;
+            }
+
+            const BorrowedSpqrSkeleton skeleton = tree->skeleton(node);
+            local_degree.assign(static_cast<std::size_t>(skeleton.node_count()), {0u, 0u});
+            local_extremity.assign(static_cast<std::size_t>(skeleton.node_count()), 0u);
+            std::uint64_t local_bad_count = 0u;
+            for (std::uint32_t local = 0; local < skeleton.node_count(); ++local)
+            {
+                if (is_extremity(skeleton.original(local)))
+                {
+                    local_extremity[local] = 1u;
+                    ++local_bad_count;
+                }
+            }
+
+            branches.clear();
+            effective_edges.clear();
+            const bool direct_series = direct_sp_acyclic && tree->node_type(node) == k_spqr_s_node;
+            std::uint64_t bad_branch_count = 0u;
+            std::uint64_t cyclic_branch_count = 0u;
+            std::uint64_t internal_branch_count = 0u;
+            std::uint64_t leakage_branch_count = 0u;
+            std::uint64_t source_sink_branch_count = 0u;
+            bool has_child_branch = false;
+            for (std::uint32_t local_edge = 0; local_edge < skeleton.edge_count(); ++local_edge)
+            {
+                if (!skeleton.is_virtual(local_edge))
+                {
+                    const BidirectedEdge edge = real_skeleton_edge(skeleton, local_edge);
+                    add_real_degrees(edge, local_degree);
+                    if (!direct_series)
+                        effective_edges.push_back(edge);
+                    continue;
+                }
+                const std::uint32_t neighbor = skeleton.twin(local_edge).tree_node;
+                has_child_branch |= plan->parent(neighbor) == node;
+                const ExpansionState &sub = branch_state(node, neighbor);
+                add_branch_degrees(skeleton, local_edge, sub, local_degree);
+                BranchMeta branch;
+                branch.local_edge = local_edge;
+                branch.neighbor = neighbor;
+                branch.state = &sub;
+                if (!sub.no_inner_extremity)
+                {
+                    ++bad_branch_count;
+                }
+                else if (sub.acyclic != AcyclicValue::true_value)
+                {
+                    ++cyclic_branch_count;
+                }
+                if (sub.has_internal_vertex)
+                {
+                    ++internal_branch_count;
+                }
+                if (sub.leakage)
+                    ++leakage_branch_count;
+                if (sub.global_source_sink)
+                    ++source_sink_branch_count;
+                if (sub.acyclic == AcyclicValue::true_value)
+                {
+                    branch.summary = summary_edge(skeleton, local_edge, sub);
+                    branch.has_summary = true;
+                    if (!direct_series)
+                        effective_edges.push_back(branch.summary);
+                }
+                branches.push_back(branch);
+            }
+
+            std::uint64_t local_leakage_count = 0u;
+            std::uint64_t local_source_sink_count = 0u;
+            std::uint64_t local_tip_count = 0u;
+            for (std::uint32_t local = 0u; local != skeleton.node_count(); ++local)
+            {
+                if (direct_series && (!local_degree[local][0] || !local_degree[local][1]))
+                    ++local_tip_count;
+                const auto full = reference_side_degree_at(skeleton.original(local));
+                local_leakage_count += local_degree.at(local) != full;
+                local_source_sink_count += full[0] == 0u || full[1] == 0u;
+            }
+
+            const bool is_p = tree->node_type(node) == k_spqr_p_node;
+            if (is_p && skeleton.node_count() != 2u)
+            {
+                throw std::runtime_error("SPQR P-node does not have exactly two poles");
+            }
+
+            std::array<std::uint64_t, 4> p_signature_counts{};
+            std::uint8_t p_real_direct_mask = 0u;
+            if (is_p)
+            {
+                for (const BidirectedEdge &edge : effective_edges)
+                {
+                    checked_add(p_signature_counts[normalized_signature(edge)], 1u,
+                                "P-node signature");
+                }
+                for (std::uint32_t local_edge = 0; local_edge < skeleton.edge_count(); ++local_edge)
+                {
+                    if (skeleton.is_virtual(local_edge))
+                        continue;
+                    const BidirectedEdge edge = real_skeleton_edge(skeleton, local_edge);
+                    p_real_direct_mask |=
+                        signature_bit(static_cast<std::uint8_t>(normalized_signature(edge) >> 1u),
+                                      static_cast<std::uint8_t>(normalized_signature(edge) & 1u));
+                }
+            }
+
+            bool feedback_usable = false;
+            BidirectedFeedbackEdgeResult feedback{};
+            feedback_marks.assign(
+                !is_p && !direct_series ? static_cast<std::size_t>(skeleton.edge_count()) : 0u, 0u);
+            if (!is_p && !direct_series && has_child_branch && bad_branch_count == 0u &&
+                cyclic_branch_count == 0u)
+            {
+                bool tipless = true;
+                for (const auto &degree : local_degree)
+                {
+                    if (degree[0] == 0u || degree[1] == 0u)
+                    {
+                        tipless = false;
+                        break;
+                    }
+                }
+                if (tipless)
+                {
+                    const BidirectedGraphView full_graph{
+                        skeleton.node_count(),
+                        effective_edges.empty() ? nullptr : effective_edges.data(),
+                        static_cast<std::uint64_t>(effective_edges.size())};
+                    feedback =
+                        compute_tipless_bidirected_feedback_edges(full_graph, feedback_workspace);
+                    feedback_usable = true;
+                    for (std::uint64_t index = 0; index < feedback.feedback_edge_count; ++index)
+                    {
+                        const std::uint64_t local_edge =
+                            feedback.feedback_edge_ids[static_cast<std::size_t>(index)];
+                        if (local_edge >= skeleton.edge_count())
+                        {
+                            throw std::logic_error("feedback helper returned an unknown edge");
+                        }
+                        feedback_marks[local_edge] = 1u;
+                    }
+                }
+            }
+
+            for (const BranchMeta &excluded : branches)
+            {
+                if (plan->parent(excluded.neighbor) != node)
+                {
+                    continue;
+                }
+                ExpansionState output;
+                const bool no_inner = local_no_inner_for_exclusion(
+                    skeleton, excluded, local_bad_count, bad_branch_count);
+                fill_aggregate_state(skeleton, excluded, internal_branch_count, no_inner, output);
+                if (is_p)
+                {
+                    output.boundary_p_direct_mask = remap_direct_signature_mask(
+                        p_real_direct_mask, skeleton.original(0u), skeleton.original(1u),
+                        output.poles[0], output.poles[1]);
+                }
+
+                const SpqrSkeletonEdgeRecord &excluded_edge = skeleton.edge(excluded.local_edge);
+                std::uint64_t included_local_leakage = local_leakage_count;
+                std::uint64_t included_local_source_sink = local_source_sink_count;
+                const auto remove_local = [&](std::uint32_t local)
+                {
+                    const auto full = reference_side_degree_at(skeleton.original(local));
+                    included_local_leakage -= local_degree.at(local) != full;
+                    included_local_source_sink -= full[0] == 0u || full[1] == 0u;
+                };
+                remove_local(excluded_edge.source);
+                if (excluded_edge.target != excluded_edge.source)
+                    remove_local(excluded_edge.target);
+                const std::uint64_t included_branch_leakage =
+                    leakage_branch_count - (excluded.state->leakage ? 1u : 0u);
+                const std::uint64_t included_branch_source_sink =
+                    source_sink_branch_count - (excluded.state->global_source_sink ? 1u : 0u);
+                output.leakage = included_local_leakage != 0u || included_branch_leakage != 0u;
+                output.global_source_sink =
+                    included_local_source_sink != 0u || included_branch_source_sink != 0u;
+
+                if (!no_inner)
+                {
+                    output.acyclic = AcyclicValue::null_value;
+                    this->node_state(excluded.neighbor).up = output;
+                    continue;
+                }
+
+                const bool excluded_cyclic = excluded.state->no_inner_extremity &&
+                                             excluded.state->acyclic != AcyclicValue::true_value;
+                const std::uint64_t included_cyclic =
+                    cyclic_branch_count - (excluded_cyclic ? 1u : 0u);
+                if (included_cyclic != 0u)
+                {
+                    output.acyclic = AcyclicValue::false_value;
+                    this->node_state(excluded.neighbor).up = output;
+                    continue;
+                }
+
+                if (direct_series)
+                {
+                    // dropping one cycle edge leaves a path, so derive each child from the same totals
+                    if (skeleton.edge_count() != skeleton.node_count())
+                        throw std::logic_error("invalid series complement shape");
+                    const auto single_side = [](const auto &degree)
+                    { return (degree[0] != 0u) != (degree[1] != 0u); };
+                    if (!single_side(output.pole_degree[0]) || !single_side(output.pole_degree[1]))
+                        throw std::logic_error("series expansion lacks pole tips");
+                    auto inner_tips = local_tip_count;
+                    for (auto local : {excluded_edge.source, excluded_edge.target})
+                    {
+                        if (!local_degree[local][0] || !local_degree[local][1])
+                        {
+                            if (!inner_tips)
+                                throw std::logic_error("series complement tip count underflow");
+                            --inner_tips;
+                        }
+                    }
+                    if (inner_tips)
+                        throw std::logic_error("series expansion has an internal tip");
+                    set_acyclic_reach(output);
+                }
+                else if (is_p)
+                {
+                    std::array<std::uint64_t, 4> counts = p_signature_counts;
+                    if (excluded.has_summary)
+                    {
+                        const std::uint8_t signature = normalized_signature(excluded.summary);
+                        if (counts[signature] == 0u)
+                        {
+                            throw std::logic_error("P-node summary count underflow");
+                        }
+                        --counts[signature];
+                    }
+                    std::uint32_t nonempty = 0u;
+                    for (const std::uint64_t count : counts)
+                    {
+                        nonempty += count != 0u ? 1u : 0u;
+                    }
+                    if (nonempty == 1u)
+                    {
+                        set_acyclic_reach(output);
+                    }
+                    else
+                    {
+                        output.acyclic = AcyclicValue::false_value;
+                    }
+                }
+                else if (feedback_usable)
+                {
+                    const bool acyclic =
+                        feedback.acyclic || feedback_marks.at(excluded.local_edge) != 0u;
+                    if (acyclic)
+                    {
+                        set_acyclic_reach(output);
+                    }
+                    else
+                    {
+                        output.acyclic = AcyclicValue::false_value;
+                    }
+                }
+                else
+                {
+                    // the fallback writes over the full degrees. Put them back for the next child
+                    struct RestoreDegrees
+                    {
+                        decltype(local_degree) &aggregate;
+                        decltype(fallback_degree) &scratch;
+                        RestoreDegrees(decltype(local_degree) &a, decltype(fallback_degree) &s)
+                            : aggregate(a), scratch(s)
+                        {
+                            aggregate.swap(scratch);
+                        }
+                        ~RestoreDegrees() { aggregate.swap(scratch); }
+                    } restore(local_degree, fallback_degree);
+                    output = compute_direct(node, excluded.local_edge);
+                }
+                this->node_state(excluded.neighbor).up = output;
+            }
+
+            node_state.outgoing_ready = true;
+        }
+
+        void emit_pair(RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink,
+                       std::uint32_t first_local, std::uint8_t first_sign,
+                       std::uint32_t second_local, std::uint8_t second_sign, bool nontrivial,
+                       SignedRawUltrabubbleOrigin origin, std::uint8_t origin_detail0 = 0u,
+                       std::uint8_t origin_detail1 = 0u, std::uint8_t origin_detail2 = 0u,
+                       std::uint32_t known_p_owner = bidirected_invalid_node)
+        {
+            if (first_local >= raw_nodes.size() || second_local >= raw_nodes.size())
+            {
+                throw std::out_of_range("ultrabubble output endpoint is outside block");
+            }
+            const std::uint64_t first = raw_nodes[first_local];
+            const std::uint64_t second = raw_nodes[second_local];
+            if (first == second)
+                return;
+            if (signed_sink != nullptr)
+            {
+                if (first_local >= topology_nodes.size() || second_local >= topology_nodes.size() ||
+                    first_sign > 1u || second_sign > 1u)
+                {
+                    throw std::out_of_range("signed ultrabubble endpoint is outside block");
+                }
+                signed_sink->push({topology_nodes[first_local], topology_nodes[second_local], first,
+                                   second, first_sign, second_sign, k_ultrabubble_mask,
+                                   nontrivial ? k_ultrabubble_mask : 0u, origin, origin_detail0,
+                                   origin_detail1, origin_detail2});
+            }
+            const auto pair = make_raw_topology_pair(first, second, k_ultrabubble_mask,
+                                                     nontrivial ? k_ultrabubble_mask : 0u);
+            if (known_p_owner != bidirected_invalid_node && sink.accepts_known_p())
+                sink.push_known_p_pair(known_p_owner, pair);
+            else
+                sink.push_pair(pair);
+        }
+
+        void profile_side(std::uint32_t local, std::uint8_t sign, std::uint32_t other,
+                          std::uint8_t other_sign)
+        {
+            std::uint64_t &profile = side_profiles.at(local)[sign];
+            const std::uint64_t partner = 2u * static_cast<std::uint64_t>(other) + other_sign;
+            if (profile == k_no_side)
+            {
+                profile = partner;
+            }
+            else if (profile != partner)
+            {
+                profile = k_conflicting_side;
+            }
+        }
+
+        void enumerate_trivial(RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink)
+        {
+            DirectedRawSuperbubbleSink *const directed_mini_sink =
+                signed_sink == nullptr ? nullptr : signed_sink->experimental_directed_mini_sink();
+            if (directed_mini_sink != nullptr &&
+                (!four_port_predict || topology == nullptr || !global_side_degree_overrides_ready))
+            {
+                throw std::logic_error(
+                    "experimental directed mini channel requires four-port details and global degree overrides");
+            }
+            side_profiles.assign(raw_nodes.size(), {k_no_side, k_no_side});
+            for (std::uint64_t edge_id = 0u; edge_id < block_edges.size(); ++edge_id)
+            {
+                const BidirectedEdge edge = block_edges.at(edge_id);
+                profile_side(edge.first, edge.first_sign, edge.second, edge.second_sign);
+                profile_side(edge.second, edge.second_sign, edge.first, edge.first_sign);
+            }
+            for (std::uint32_t local = 0; local < raw_nodes.size(); ++local)
+            {
+                for (std::uint8_t sign = 0; sign < 2u; ++sign)
+                {
+                    const std::uint64_t partner = side_profiles[local][sign];
+                    if (partner >= k_conflicting_side || !side_confined(local, sign))
+                    {
+                        continue;
+                    }
+                    const std::uint32_t other = static_cast<std::uint32_t>(partner >> 1u);
+                    const std::uint8_t other_sign = static_cast<std::uint8_t>(partner & 1u);
+                    if (other >= raw_nodes.size() || !side_confined(other, other_sign) ||
+                        side_profiles[other][other_sign] !=
+                            2u * static_cast<std::uint64_t>(local) + sign)
+                    {
+                        continue;
+                    }
+                    const std::uint64_t this_side = 2u * static_cast<std::uint64_t>(local) + sign;
+                    if (this_side >= partner)
+                        continue;
+                    if (directed_mini_sink != nullptr)
+                    {
+                        // don't use the block degree here, parallel copies count as one directed neighbor
+                        const auto source_override =
+                            global_side_degree_overrides.find(topology_nodes.at(local));
+                        const auto target_override =
+                            global_side_degree_overrides.find(topology_nodes.at(other));
+                        const bool source_unique =
+                            source_override == global_side_degree_overrides.end() ||
+                            exact_global_side_degree(*topology, topology_nodes.at(local),
+                                                     true)[sign] == 1u;
+                        const bool target_unique =
+                            target_override == global_side_degree_overrides.end() ||
+                            exact_global_side_degree(*topology, topology_nodes.at(other),
+                                                     true)[other_sign] == 1u;
+                        if (source_unique && target_unique &&
+                            topology_nodes.at(local) != topology_nodes.at(other) &&
+                            raw_nodes.at(local) != raw_nodes.at(other) &&
+                            !global_directed_arc(other, static_cast<std::uint8_t>(other_sign ^ 1u),
+                                                 local, sign))
+                        {
+                            const auto first_raw = raw_nodes.at(local);
+                            const auto second_raw = raw_nodes.at(other);
+                            constexpr auto max_global =
+                                std::numeric_limits<std::uint64_t>::max() / 2u;
+                            if (first_raw > max_global || second_raw > max_global)
+                            {
+                                throw std::overflow_error(
+                                    "experimental directed mini global endpoint width");
+                            }
+                            const auto orientation =
+                                ::haplobubble::partition_ultrabubble_sides_to_handle_orientation(
+                                    sign, other_sign);
+                            DirectedRawSuperbubbleEvent event{};
+                            event.source_raw_ordinal = topology_nodes.at(local);
+                            event.target_raw_ordinal = topology_nodes.at(other);
+                            event.source_global_raw_ordinal = first_raw;
+                            event.target_global_raw_ordinal = second_raw;
+                            event.source_reverse = orientation.first_reverse;
+                            event.target_reverse = orientation.second_reverse;
+                            event.nontrivial = false;
+                            event.origin = DirectedRawSuperbubbleOrigin::mini;
+                            event.kind = DirectedRawSuperbubbleKind::mini;
+                            directed_mini_sink->push(event);
+                            // both orientations are emitted here, so readers must not add the reverse again
+                            std::swap(event.source_raw_ordinal, event.target_raw_ordinal);
+                            std::swap(event.source_global_raw_ordinal,
+                                      event.target_global_raw_ordinal);
+                            event.source_reverse = !orientation.second_reverse;
+                            event.target_reverse = !orientation.first_reverse;
+                            directed_mini_sink->push(event);
+                        }
+                    }
+                    if (reference_side_degree_at(local)[sign] != block_degree_at(local)[sign] ||
+                        reference_side_degree_at(other)[other_sign] !=
+                            block_degree_at(other)[other_sign])
+                    {
+                        continue;
+                    }
+                    std::uint8_t detail0 = 0u;
+                    std::uint8_t detail1 = 0u;
+                    std::uint8_t detail2 = 0u;
+                    if (four_port_predict)
+                    {
+                        // a trivial superbubble s->t needs t as the only out neighbour of s, s as the only
+                        // in neighbour of t, and no arc t->s (Onodera 2013). The first two are checked above
+                        std::uint32_t rejection = 0u;
+                        const std::uint8_t target_split_side =
+                            static_cast<std::uint8_t>(other_sign ^ 1u);
+                        if (global_directed_arc(other, target_split_side, local, sign))
+                        {
+                            rejection |= probe_reject_back_direct;
+                        }
+                        encode_rejection_mask(rejection, detail0, detail1, detail2);
+                    }
+                    emit_pair(sink, signed_sink, local, sign, other, other_sign, false,
+                              SignedRawUltrabubbleOrigin::trivial, detail0, detail1, detail2);
+                }
+            }
+        }
+
+        void enumerate_whole_block(RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink)
+        {
+            if (raw_nodes.size() <= 2u)
+                return;
+            const BidirectedGraphView graph{static_cast<std::uint32_t>(raw_nodes.size()), nullptr,
+                                            block_edges.size(), &block_edges,
+                                            BorrowedBlockEdges::read};
+            const BidirectedTwoTipResult analysis =
+                analyze_bidirected_two_tip_acyclic(graph, acyclic_workspace);
+            if (!analysis.connected || !analysis.acyclic || analysis.tip_count != 2u ||
+                !analysis.has_expected_tips)
+            {
+                return;
+            }
+            std::uint32_t directed_rejection = 0u;
+            for (std::uint32_t local = 0; local < raw_nodes.size(); ++local)
+            {
+                if (local != analysis.first_tip && local != analysis.second_tip &&
+                    is_extremity(local))
+                {
+                    return;
+                }
+                const auto &exact = reference_side_degree_at(local);
+                const auto inside = block_degree_at(local);
+                if (local == analysis.first_tip)
+                {
+                    if (inside[analysis.first_tip_sign] != exact[analysis.first_tip_sign])
+                        return;
+                }
+                else if (local == analysis.second_tip)
+                {
+                    if (inside[analysis.second_tip_sign] != exact[analysis.second_tip_sign])
+                        return;
+                }
+                else if (inside != exact)
+                {
+                    // the missing block or loop is inside the candidate, so this block alone is not enough
+                    return;
+                }
+                if (four_port_predict)
+                {
+                    const auto &global = reference_side_degree_at(local);
+                    const auto degree = block_degree_at(local);
+                    // Same rule as for a whole block. Outside edges may only enter at the entry and leave at the exit.
+                    // Inner nodes must have no outside edges, and even a dropped self loop counts as one
+                    if (local == analysis.first_tip)
+                    {
+                        const auto sign = analysis.first_tip_sign;
+                        if (degree[sign] != global[sign])
+                        {
+                            directed_rejection |= probe_reject_source_global_degree;
+                        }
+                    }
+                    else if (local == analysis.second_tip)
+                    {
+                        const auto sign = analysis.second_tip_sign;
+                        if (degree[sign] != global[sign])
+                        {
+                            directed_rejection |= probe_reject_target_global_degree;
+                        }
+                    }
+                    else if (degree != global)
+                    {
+                        directed_rejection |= probe_reject_current_leakage;
+                    }
+                }
+            }
+            if (!side_confined(analysis.first_tip, analysis.first_tip_sign) ||
+                !side_confined(analysis.second_tip, analysis.second_tip_sign))
+            {
+                return;
+            }
+            std::uint8_t detail0 = 0u, detail1 = 0u, detail2 = 0u;
+            encode_rejection_mask(directed_rejection, detail0, detail1, detail2);
+            emit_pair(sink, signed_sink, analysis.first_tip, analysis.first_tip_sign,
+                      analysis.second_tip, analysis.second_tip_sign, true,
+                      SignedRawUltrabubbleOrigin::whole_block, detail0, detail1, detail2);
+        }
+
+        std::array<std::array<std::uint64_t, 2>, 2>
+        state_degrees_in_poles(const BorrowedSpqrSkeleton &skeleton, std::uint32_t local_edge,
+                               const ExpansionState &state) const
+        {
+            const SpqrSkeletonEdgeRecord &edge = skeleton.edge(local_edge);
+            std::array<std::array<std::uint64_t, 2>, 2> result{};
+            const std::array<std::uint32_t, 2> originals{skeleton.original(0u),
+                                                         skeleton.original(1u)};
+            for (std::uint32_t pole = 0; pole < 2u; ++pole)
+            {
+                for (std::uint8_t sign = 0; sign < 2u; ++sign)
+                {
+                    result[pole][sign] = degree_at(state, originals[pole], sign);
+                }
+            }
+            (void)edge;
+            return result;
+        }
+
+        // Fast path for a P or S3 group and its parent
+        bool preorder_native_group_codes(std::uint32_t node, RawTopologySink &sink,
+                                         SignedRawUltrabubbleSink *signed_sink)
+        {
+            if (!group_summarized(node) || !can_use_small_p(node))
+                return false;
+            auto &owner = node_state(node);
+            const auto &up = owner.up;
+            if (!owner.postorder_done || !up.initialized || node == plan->root())
+                throw std::logic_error("native P boundary operator lacks parent context");
+            const auto poles = owner.down.poles;
+            const auto parent = plan->parent(node);
+            const auto &d0 = up.pole_degree[pole_index(up, poles[0])];
+            const auto &d1 = up.pole_degree[pole_index(up, poles[1])];
+            const unsigned left = unsigned(d0[0] != 0u) | (unsigned(d0[1] != 0u) << 1u);
+            const unsigned right = unsigned(d1[0] != 0u) | (unsigned(d1[1] != 0u) << 1u);
+            constexpr unsigned left_masks[4] = {0u, 3u, 12u, 15u};
+            constexpr unsigned right_masks[4] = {0u, 5u, 10u, 15u};
+            const auto code = owner.small_p_bins;
+            unsigned blocked = (code >> 28u) | (left_masks[left] ^ right_masks[right]);
+            const bool parent_good = (left == 1u || left == 2u) && (right == 1u || right == 2u) &&
+                                     up.no_inner_extremity &&
+                                     up.acyclic == AcyclicValue::true_value && !up.leakage;
+            if (!parent_good)
+                blocked |= left_masks[left] & right_masks[right];
+            const unsigned parent_signature =
+                parent_good ? 2u * unsigned(left == 2u) + unsigned(right == 2u) : 4u;
+            // group children are all S3 leaves, so nothing reads their outgoing state
+            owner.outgoing_ready = true;
+            for (unsigned q = 0u; q < 4u; ++q)
+            {
+                if (blocked & (1u << q))
+                    continue;
+                const auto bits = (code >> (7u * q)) & 127u;
+                const unsigned real = bits & 7u, leaf = (bits >> 3u) & 7u;
+                const bool from_parent = q == parent_signature;
+                const unsigned selected = real + leaf + unsigned(from_parent);
+                if (selected == 0u)
+                    continue;
+                // Skip a single real edge or leaf. A single branch from the parent follows the usual node type rule
+                if (selected == 1u && (!from_parent || parent == bidirected_invalid_node ||
+                                       tree->node_type(parent) == k_spqr_s_node))
+                    continue;
+                const auto first_sign = static_cast<std::uint8_t>(q >> 1u);
+                const auto second_sign = static_cast<std::uint8_t>(q & 1u);
+                std::uint64_t first_sum = real + leaf, second_sum = real + leaf;
+                if (from_parent)
+                {
+                    // can_use_small_p keeps these sums inside the safe u64 range
+                    checked_add(first_sum, d0[first_sign], "native P first pole");
+                    checked_add(second_sum, d1[second_sign], "native P second pole");
+                }
+                if (first_sum != reference_side_degree_at(poles[0])[first_sign] ||
+                    second_sum != reference_side_degree_at(poles[1])[second_sign] ||
+                    !side_confined(poles[0], first_sign) || !side_confined(poles[1], second_sign))
+                    continue;
+                const unsigned virtual_count = leaf + unsigned(from_parent);
+                const bool source_sink =
+                    (bits & 64u) != 0u || (from_parent && up.global_source_sink);
+                const bool nontrivial = leaf != 0u || (from_parent && up.has_internal_vertex);
+                const unsigned opposite_real = (code >> (7u * (q ^ 3u))) & 7u;
+                std::uint8_t detail0 = 0u, detail1 = 0u, detail2 = 0u;
+                if (!four_port_predict)
+                {
+                    detail0 = static_cast<std::uint8_t>(real);
+                    if (source_sink)
+                        detail0 |= 0x80u;
+                    detail1 = static_cast<std::uint8_t>(virtual_count);
+                    detail2 = static_cast<std::uint8_t>(opposite_real);
+                }
+                else
+                {
+                    std::uint32_t rejection = 0u;
+                    if (source_sink)
+                        rejection |= probe_reject_p_branch_source_sink;
+                    if (opposite_real)
+                        rejection |= probe_reject_p_direct_reverse;
+                    if (virtual_count == 0u)
+                        rejection |= probe_reject_p_empty;
+                    encode_rejection_mask(rejection, detail0, detail1, detail2);
+                }
+                emit_pair(sink, signed_sink, poles[0], first_sign, poles[1], second_sign,
+                          nontrivial, SignedRawUltrabubbleOrigin::p_node, detail0, detail1, detail2,
+                          node);
+            }
+            return true;
+        }
+
+        // noinline keeps these callbacks, used in one mode only, out of the shared parallel loop
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((noinline))
+#endif
+        void
+        run_native_compact_passes(const SpqrSubtreeSchedule &schedule, RawTopologySink &sink,
+                                  SignedRawUltrabubbleSink *signed_sink, std::uint64_t &post_visits,
+                                  std::uint64_t &pre_visits, bool profile,
+                                  std::chrono::steady_clock::time_point &post_end,
+                                  std::chrono::steady_clock::time_point &pre_spqr_end)
+        {
+            if (schedule.workers() != 1u || !tree || !tree->compact_backed() ||
+                shared->persisted_groups || group_slot_view.empty())
+                throw std::logic_error("native compact runner admission");
+            schedule.postorder(
+                [&](auto, auto node)
+                {
+                    if (grouped_leaf(node))
+                        return;
+                    if (postorder_native_group_codes(node))
+                    {
+                        post_visits += 1u + plan->children(node).size();
+                        return;
+                    }
+                    activate_group(node, false);
+                    if (group_root(node))
+                    {
+                        for (auto child : plan->children(node))
+                        {
+                            if (!group_summarized(node))
+                            {
+                                postorder(child);
+                                leaf_down_codes.at(child) = pack_leaf_down(node_state(child).down);
+                            }
+                            ++post_visits;
+                        }
+                    }
+                    postorder(node);
+                    ++post_visits;
+                });
+            if (profile)
+                post_end = std::chrono::steady_clock::now();
+            emit_pre_spqr(sink, signed_sink);
+            if (profile)
+                pre_spqr_end = std::chrono::steady_clock::now();
+            schedule.preorder(
+                [&](auto, auto node)
+                {
+                    if (grouped_leaf(node))
+                        return;
+                    if (preorder_native_group_codes(node, sink, signed_sink))
+                    {
+                        pre_visits += 1u + plan->children(node).size();
+                        return;
+                    }
+                    activate_group(node, true);
+                    prepare_outgoing(node);
+                    enumerate_ready_node(node, sink, signed_sink);
+                    ++pre_visits;
+                    if (group_root(node))
+                        pre_visits += plan->children(node).size();
+                });
+        }
+
+        void enumerate_p_node(std::uint32_t node, RawTopologySink &sink,
+                              SignedRawUltrabubbleSink *signed_sink)
+        {
+            if (tree->node_type(node) != k_spqr_p_node)
+                return;
+            const bool small_p = can_use_small_p(node);
+            const BorrowedSpqrSkeleton skeleton =
+                small_p ? BorrowedSpqrSkeleton{} : tree->skeleton(node);
+            if (!small_p && skeleton.node_count() != 2u)
+            {
+                throw std::runtime_error("P-node candidate skeleton has wrong pole count");
+            }
+            const std::array<std::uint32_t, 2> poles =
+                small_p
+                    ? node_state(node).down.poles
+                    : std::array<std::uint32_t, 2>{skeleton.original(0u), skeleton.original(1u)};
+
+            const auto read_item = [&](std::uint32_t local_edge)
+            {
+                PItem item;
+                if (!skeleton.is_virtual(local_edge))
+                {
+                    const BidirectedEdge edge = real_skeleton_edge(skeleton, local_edge);
+                    const std::uint8_t signature = normalized_signature(edge);
+                    item.signature = signature;
+                    item.degree[0][signature >> 1u] = 1u;
+                    item.degree[1][signature & 1u] = 1u;
+                    item.real = true;
+                    item.good = true;
+                }
+                else
+                {
+                    item.neighbor = skeleton.twin(local_edge).tree_node;
+                    const ExpansionState &state = branch_state(node, item.neighbor);
+                    item.degree = state_degrees_in_poles(skeleton, local_edge, state);
+                    item.good =
+                        state.no_inner_extremity && state.acyclic == AcyclicValue::true_value;
+                    item.internal = state.has_internal_vertex;
+                    item.leakage = state.leakage;
+                    item.global_source_sink = state.global_source_sink;
+                }
+                return item;
+            };
+
+            struct SignatureBin
+            {
+                std::uint64_t first_sum = 0, second_sum = 0;
+                std::uint32_t selected = 0, real = 0, virt = 0;
+                PItem singleton{};
+                bool internal = false, global_source_sink = false;
+            };
+            std::array<SignatureBin, 4> bins{};
+            std::array<std::uint64_t, 4> real_signature_counts{};
+            unsigned blocked = 0u;
+            bool use_bins = small_p || ((sink.accepts_known_p() || experimental_j1_pipeline) &&
+                                        p_signature_bins_enabled);
+            const auto add_real_signature = [&](const PItem &item)
+            {
+                if (!item.real)
+                    return;
+                if (item.signature >= real_signature_counts.size())
+                {
+                    throw std::logic_error("P-node real edge signature was not recorded");
+                }
+                checked_add(real_signature_counts[item.signature], 1u,
+                            "P-node real signature count");
+            };
+            if (use_bins)
+            {
+                // One pass over the branches. Very large degrees fall back before anything is written
+                const auto safe_degree =
+                    std::numeric_limits<std::uint64_t>::max() /
+                    (small_p ? 8u : std::max<std::uint64_t>(1u, skeleton.edge_count()));
+                constexpr unsigned left_masks[4] = {0u, 3u, 12u, 15u};
+                constexpr unsigned right_masks[4] = {0u, 5u, 10u, 15u};
+                const auto add_bin = [&](const PItem &item)
+                {
+                    for (const auto &pole : item.degree)
+                        for (auto degree : pole)
+                            if (degree > safe_degree)
+                                use_bins = false;
+                    if (!use_bins)
+                        return;
+                    add_real_signature(item);
+                    const unsigned l = unsigned(item.degree[0][0] != 0u) |
+                                       (unsigned(item.degree[0][1] != 0u) << 1u);
+                    const unsigned r = unsigned(item.degree[1][0] != 0u) |
+                                       (unsigned(item.degree[1][1] != 0u) << 1u);
+                    blocked |= left_masks[l] ^ right_masks[r];
+                    const bool pure = (l == 1u || l == 2u) && (r == 1u || r == 2u);
+                    if (!pure || !item.good || item.leakage)
+                    {
+                        blocked |= left_masks[l] & right_masks[r];
+                        return;
+                    }
+                    const unsigned a = l == 2u, b = r == 2u;
+                    auto &bin = bins[2u * a + b];
+                    checked_add(bin.first_sum, item.degree[0][a], "P-bin first pole");
+                    checked_add(bin.second_sum, item.degree[1][b], "P-bin second pole");
+                    ++bin.selected;
+                    if (item.real)
+                        ++bin.real;
+                    else
+                        ++bin.virt;
+                    bin.singleton = item;
+                    bin.internal |= item.internal;
+                    bin.global_source_sink |= item.global_source_sink;
+                };
+                if (small_p)
+                {
+                    const auto code = node_state(node).small_p_bins;
+                    blocked = code >> 28u;
+                    for (unsigned q = 0; q < 4u; ++q)
+                    {
+                        const auto bits = (code >> (7u * q)) & 127u;
+                        auto &bin = bins[q];
+                        bin.real = bits & 7u;
+                        bin.virt = (bits >> 3u) & 7u;
+                        bin.selected = bin.real + bin.virt;
+                        bin.first_sum = bin.second_sum = bin.selected;
+                        bin.internal = bin.virt != 0u;
+                        bin.global_source_sink = (bits & 64u) != 0u;
+                        bin.singleton.real = bin.real != 0u;
+                        // Grouped virtual children are all the same kind of S node, so only the type matters and no id is written
+                        if (bin.virt != 0u)
+                            bin.singleton.neighbor = *plan->children(node).begin();
+                        real_signature_counts[q] = bin.real;
+                    }
+                    const auto &up = node_state(node).up;
+                    if (!up.initialized || node == plan->root())
+                        throw std::logic_error("small P summary lacks parent context");
+                    PItem parent;
+                    parent.neighbor = plan->parent(node);
+                    for (unsigned p = 0; p < 2u; ++p)
+                        for (unsigned s = 0; s < 2u; ++s)
+                            parent.degree[p][s] = degree_at(up, poles[p], s);
+                    parent.good = up.no_inner_extremity && up.acyclic == AcyclicValue::true_value;
+                    parent.internal = up.has_internal_vertex;
+                    parent.leakage = up.leakage;
+                    parent.global_source_sink = up.global_source_sink;
+                    add_bin(parent);
+                }
+                else
+                    for (std::uint32_t e = 0; e < skeleton.edge_count(); ++e)
+                    {
+                        add_bin(read_item(e));
+                        if (!use_bins)
+                            break;
+                    }
+            }
+            p_items.clear();
+            if (!use_bins)
+            {
+                real_signature_counts = {};
+                p_items.reserve(skeleton.edge_count());
+                for (std::uint32_t e = 0; e < skeleton.edge_count(); ++e)
+                {
+                    p_items.push_back(read_item(e));
+                    add_real_signature(p_items.back());
+                }
+            }
+
+            for (std::uint8_t first_sign = 0; first_sign < 2u; ++first_sign)
+            {
+                for (std::uint8_t second_sign = 0; second_sign < 2u; ++second_sign)
+                {
+                    bool valid = true;
+                    bool nontrivial = false;
+                    std::uint64_t first_sum = 0u;
+                    std::uint64_t second_sum = 0u;
+                    std::uint32_t selected = 0u;
+                    std::uint32_t selected_real = 0u;
+                    std::uint32_t selected_virtual = 0u;
+                    std::uint32_t opposite_real = 0u;
+                    bool selected_leakage = false;
+                    bool selected_global_source_sink = false;
+                    std::uint32_t p_rejection = 0u;
+                    const PItem *singleton = nullptr;
+                    if (use_bins)
+                    {
+                        const unsigned q = 2u * first_sign + second_sign;
+                        const auto &bin = bins[q];
+                        valid = (blocked & (1u << q)) == 0u;
+                        nontrivial = bin.internal;
+                        first_sum = bin.first_sum;
+                        second_sum = bin.second_sum;
+                        selected = bin.selected;
+                        selected_real = bin.real;
+                        selected_virtual = bin.virt;
+                        selected_global_source_sink = bin.global_source_sink;
+                        opposite_real = static_cast<std::uint32_t>(real_signature_counts[q ^ 3u]);
+                        singleton = &bin.singleton;
+                        if (selected_global_source_sink)
+                            p_rejection |= probe_reject_p_branch_source_sink;
+                    }
+                    else
+                    {
+                        for (const PItem &item : p_items)
+                        {
+                            const bool first_present = item.degree[0][first_sign] != 0u;
+                            const bool second_present = item.degree[1][second_sign] != 0u;
+                            if (first_present != second_present)
+                            {
+                                p_rejection |= probe_reject_p_branch_set_mismatch;
+                                valid = false;
+                                break;
+                            }
+                            if (!first_present)
+                            {
+                                if (item.real && item.degree[0][first_sign ^ 1u] != 0u &&
+                                    item.degree[1][second_sign ^ 1u] != 0u)
+                                {
+                                    ++opposite_real;
+                                }
+                                continue;
+                            }
+                            ++selected;
+                            if (item.real)
+                                ++selected_real;
+                            else
+                                ++selected_virtual;
+                            singleton = &item;
+                            nontrivial |= item.internal;
+                            selected_leakage = selected_leakage || item.leakage;
+                            selected_global_source_sink =
+                                selected_global_source_sink || item.global_source_sink;
+                            if (!item.real)
+                            {
+                                if (first_present)
+                                {
+                                    if (item.degree[0][first_sign ^ 1u] != 0u)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_source_in;
+                                    }
+                                    if (!item.good)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_cyclic;
+                                    }
+                                    if (item.global_source_sink)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_source_sink;
+                                    }
+                                    if (item.leakage)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_leakage;
+                                    }
+                                }
+                                if (second_present)
+                                {
+                                    if (item.degree[1][second_sign ^ 1u] != 0u)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_target_out;
+                                    }
+                                    if (!item.good)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_cyclic;
+                                    }
+                                    if (item.global_source_sink)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_source_sink;
+                                    }
+                                    if (item.leakage)
+                                    {
+                                        p_rejection |= probe_reject_p_branch_leakage;
+                                    }
+                                }
+                            }
+                            valid &= item.good && item.degree[0][first_sign ^ 1u] == 0u &&
+                                     item.degree[1][second_sign ^ 1u] == 0u;
+                            checked_add(first_sum, item.degree[0][first_sign],
+                                        "P-node selected first pole");
+                            checked_add(second_sum, item.degree[1][second_sign],
+                                        "P-node selected second pole");
+                        }
+                    }
+                    if (!valid || selected == 0u || selected_leakage)
+                        continue;
+                    if (first_sum != reference_side_degree_at(poles[0])[first_sign] ||
+                        second_sum != reference_side_degree_at(poles[1])[second_sign] ||
+                        !side_confined(poles[0], first_sign) ||
+                        !side_confined(poles[1], second_sign))
+                    {
+                        continue;
+                    }
+                    if (selected == 1u)
+                    {
+                        if (singleton->real)
+                            continue;
+                        if (singleton->neighbor == bidirected_invalid_node ||
+                            tree->node_type(singleton->neighbor) == k_spqr_s_node)
+                        {
+                            continue;
+                        }
+                    }
+                    std::uint8_t detail0 = 0u;
+                    std::uint8_t detail1 = 0u;
+                    std::uint8_t detail2 = 0u;
+                    if (!four_port_predict)
+                    {
+                        detail0 =
+                            static_cast<std::uint8_t>(std::min<std::uint32_t>(selected_real, 63u));
+                        if (selected_leakage)
+                            detail0 |= 0x40u;
+                        if (selected_global_source_sink)
+                            detail0 |= 0x80u;
+                        detail1 = static_cast<std::uint8_t>(
+                            std::min<std::uint32_t>(selected_virtual, 255u));
+                        detail2 =
+                            static_cast<std::uint8_t>(std::min<std::uint32_t>(opposite_real, 255u));
+                    }
+                    else
+                    {
+                        if (selected_leakage)
+                        {
+                            p_rejection |= probe_reject_p_branch_leakage;
+                        }
+                        if (selected_global_source_sink)
+                        {
+                            p_rejection |= probe_reject_p_branch_source_sink;
+                        }
+                        const std::uint8_t reverse_signature =
+                            static_cast<std::uint8_t>(2u * (first_sign ^ 1u) + (second_sign ^ 1u));
+                        if (real_signature_counts[reverse_signature] != 0u)
+                        {
+                            p_rejection |= probe_reject_p_direct_reverse;
+                        }
+                        if (selected_virtual == 0u)
+                        {
+                            p_rejection |= probe_reject_p_empty;
+                        }
+                        if (selected_virtual == 1u && selected_real == 0u &&
+                            (singleton == nullptr ||
+                             singleton->neighbor == bidirected_invalid_node ||
+                             tree->node_type(singleton->neighbor) == k_spqr_s_node))
+                        {
+                            p_rejection |= probe_reject_p_single;
+                        }
+                        if (first_sum != reference_side_degree_at(poles[0])[first_sign])
+                        {
+                            p_rejection |= probe_reject_p_source_global_degree;
+                        }
+                        if (second_sum != reference_side_degree_at(poles[1])[second_sign])
+                        {
+                            p_rejection |= probe_reject_p_target_global_degree;
+                        }
+                        encode_rejection_mask(p_rejection, detail0, detail1, detail2);
+                    }
+                    emit_pair(sink, signed_sink, poles[0], first_sign, poles[1], second_sign,
+                              nontrivial, SignedRawUltrabubbleOrigin::p_node, detail0, detail1,
+                              detail2, node);
+                }
+            }
+        }
+
+        void enumerate_r_expansion(const ExpansionState &state, const ExpansionState &back,
+                                   RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink,
+                                   std::uint8_t direction, std::uint8_t parent_type,
+                                   std::uint8_t child_type, bool additional_check)
+        {
+            if (!state.initialized || !state.no_inner_extremity || state.leakage ||
+                state.acyclic != AcyclicValue::true_value)
+            {
+                return;
+            }
+            const std::uint8_t index = reach_index(state.reachability_mask);
+            const std::array<std::uint8_t, 2> signs{static_cast<std::uint8_t>(index >> 1u),
+                                                    static_cast<std::uint8_t>(index & 1u)};
+            for (std::uint32_t pole = 0; pole < 2u; ++pole)
+            {
+                const std::uint32_t local = state.poles[pole];
+                const std::uint8_t sign = signs[pole];
+                if (local >= raw_nodes.size() || state.pole_degree[pole][sign ^ 1u] != 0u ||
+                    state.pole_degree[pole][sign] != reference_side_degree_at(local)[sign] ||
+                    !side_confined(local, sign))
+                {
+                    return;
+                }
+            }
+            std::uint8_t detail0 = static_cast<std::uint8_t>(direction & 0x03u);
+            std::uint8_t detail1 = parent_type;
+            std::uint8_t detail2 = child_type;
+            if (four_port_predict)
+            {
+                const std::uint32_t rejection =
+                    four_port_edge_rejection(state, back, additional_check);
+                encode_rejection_mask(rejection, detail0, detail1, detail2);
+            }
+            else
+            {
+                if (state.leakage)
+                    detail0 |= 0x40u;
+                if (state.global_source_sink)
+                    detail0 |= 0x80u;
+            }
+            emit_pair(sink, signed_sink, state.poles[0], signs[0], state.poles[1], signs[1],
+                      state.has_internal_vertex, SignedRawUltrabubbleOrigin::r_expansion, detail0,
+                      detail1, detail2);
+        }
+
+        void emit_pre_spqr(RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink)
+        {
+            enumerate_trivial(sink, signed_sink);
+            // quick filter. A whole block candidate needs exactly 2 tips. Check before building graphs
+            if (std::getenv("BF_DISABLE_WHOLE_BLOCK_TIP_PREFILTER") == nullptr)
+            {
+                unsigned tips = 0u;
+                for (const auto &sides : side_profiles)
+                {
+                    if ((sides[0] != k_no_side) != (sides[1] != k_no_side))
+                    {
+                        if (++tips > 2u)
+                            return;
+                    }
+                }
+                if (tips != 2u)
+                    return;
+            }
+            enumerate_whole_block(sink, signed_sink);
+        }
+
+        // called once, when this node's parent side states are ready. Visits each arc once
+        void enumerate_ready_node(std::uint32_t node, RawTopologySink &sink,
+                                  SignedRawUltrabubbleSink *signed_sink)
+        {
+            if (tree == nullptr || plan == nullptr || !node_state(node).outgoing_ready)
+            {
+                throw std::logic_error("ultrabubble node enumerated before reroot state is ready");
+            }
+            enumerate_p_node(node, sink, signed_sink);
+
+            const auto children = plan->children(node);
+            for (const std::uint32_t child : children)
+            {
+                if (plan->parent(child) != node)
+                {
+                    throw std::logic_error("ultrabubble child ownership changed during traversal");
+                }
+                const std::uint8_t child_type = tree->node_type(child);
+                const std::uint8_t parent_type = tree->node_type(node);
+                if (child_type == k_spqr_r_node && parent_type != k_spqr_p_node)
+                {
+                    enumerate_r_expansion(node_state(child).down, node_state(child).up, sink,
+                                          signed_sink, 1u, parent_type, child_type, false);
+                }
+                if (parent_type == k_spqr_r_node && child_type != k_spqr_p_node)
+                {
+                    enumerate_r_expansion(node_state(child).up, node_state(child).down, sink,
+                                          signed_sink, 2u, parent_type, child_type, false);
+                }
+            }
+        }
+
+        std::uint64_t scratch_bytes() const noexcept
+        {
+            std::uint64_t result = 0u;
+            add_scratch(result, vector_capacity_bytes(node_states));
+            add_scratch(result, vector_capacity_bytes(group_slots));
+            add_scratch(result, vector_capacity_bytes(group_roots));
+            add_scratch(result, vector_capacity_bytes(leaf_down_codes));
+            add_scratch(result, vector_capacity_bytes(node_flags));
+            if (!shared->cut_cache_owner)
+                add_scratch(result, vector_capacity_bytes(global_degree_override_bits));
+            add_scratch(result, vector_capacity_bytes(confined_masks));
+            add_scratch(result, vector_capacity_bytes(block_degree));
+            add_scratch(result, vector_capacity_bytes(virtual_edge_to_parent));
+            if (!shared->cut_cache_owner)
+            {
+                add_scratch(result,
+                            scratch_product(static_cast<std::uint64_t>(cut_by_node.bucket_count()),
+                                            sizeof(void *)));
+                add_scratch(result,
+                            scratch_product(static_cast<std::uint64_t>(cut_by_node.size()),
+                                            sizeof(decltype(Shared::cut_by_node)::value_type) +
+                                                2u * sizeof(void *)));
+                add_scratch(result, vector_capacity_bytes(cut_side_block_counts));
+                add_scratch(result, vector_capacity_bytes(cut_global_side_degree));
+            }
+            add_scratch(result, vector_capacity_bytes(local_degree));
+            add_scratch(result, vector_capacity_bytes(fallback_degree));
+            add_scratch(result, vector_capacity_bytes(local_extremity));
+            add_scratch(result, vector_capacity_bytes(effective_edges));
+            add_scratch(result, vector_capacity_bytes(branches));
+            add_scratch(result, vector_capacity_bytes(p_items));
+            add_scratch(result, vector_capacity_bytes(feedback_marks));
+            add_scratch(result, vector_capacity_bytes(side_profiles));
+            add_scratch(result, acyclic_workspace.scratch_bytes());
+            add_scratch(result, feedback_workspace.scratch_bytes());
+            add_scratch(result,
+                        scratch_product(static_cast<std::uint64_t>(solo_traversal.capacity()),
+                                        sizeof(SoloRunnerState)));
+            return result;
+        }
+    };
+
+    UltrabubbleBlockWorkspace::UltrabubbleBlockWorkspace() : impl_(std::make_unique<Impl>()) {}
+
+    UltrabubbleBlockWorkspace::~UltrabubbleBlockWorkspace() = default;
+
+    UltrabubbleBlockWorkspace::UltrabubbleBlockWorkspace(UltrabubbleBlockWorkspace &&) noexcept =
+        default;
+
+    UltrabubbleBlockWorkspace &
+    UltrabubbleBlockWorkspace::operator=(UltrabubbleBlockWorkspace &&) noexcept = default;
+
+    void UltrabubbleBlockWorkspace::clear() noexcept
+    {
+        if (impl_)
+            impl_->clear();
+    }
+
+    void UltrabubbleBlockWorkspace::share_shard_cache_from(
+        UltrabubbleBlockWorkspace &owner, const topov::QueryMappedTopologyView64 &topology,
+        bool directed_details)
+    {
+        if (this == &owner || !impl_ || !owner.impl_ || impl_->topology ||
+            impl_->shared->cut_cache_owner || owner.impl_->topology ||
+            owner.impl_->shared->cut_cache_owner)
+            throw std::logic_error("shard cache sharing requires fresh independent workspaces");
+        // fill only the fields this query needs, before any thread starts
+        auto &source = *owner.impl_;
+        const bool prior = source.four_port_predict;
+        source.four_port_predict = directed_details;
+        try
+        {
+            source.prepare_cut_cache(topology);
+        }
+        catch (...)
+        {
+            source.four_port_predict = prior;
+            throw;
+        }
+        source.four_port_predict = prior;
+        source.shared->cut_cache_frozen = true;
+        auto backing = std::make_shared<Impl::Shared>();
+        backing->cut_cache_owner = source.shared;
+        backing->cut_cache_frozen = true;
+        impl_ = std::make_unique<Impl>(std::move(backing));
+    }
+
+    std::uint64_t UltrabubbleBlockWorkspace::scratch_bytes() const noexcept
+    {
+        return impl_ ? impl_->scratch_bytes() : 0u;
+    }
+
+    UltrabubblePolicy::UltrabubblePolicy(const QueryMappedTopologyView64 &topology,
+                                         const TopologyBlockRecord &block,
+                                         UltrabubbleBlockWorkspace &workspace,
+                                         SignedRawUltrabubbleSink *signed_sink) noexcept
+        : topology_(&topology), block_(block), workspace_(&workspace), signed_sink_(signed_sink)
+    {
+    }
+
+    void UltrabubblePolicy::prepare_block(const BorrowedSpqrTree &tree,
+                                          const SpqrTraversalPlan &plan)
+    {
+        if (topology_ == nullptr || workspace_ == nullptr || workspace_->impl_ == nullptr)
+        {
+            throw std::logic_error("ultrabubble policy is not bound");
+        }
+        workspace_->impl_->prepare(*topology_, block_, tree, plan,
+                                   four_port_directed_details_enabled(signed_sink_));
+        tree_ = &tree;
+        plan_ = &plan;
+        prepared_ = true;
+        pre_spqr_emitted_ = false;
+        traversal_complete_ = false;
+        finished_ = false;
+    }
+
+    void UltrabubblePolicy::postorder(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                                      std::uint32_t node, RawTopologySink &)
+    {
+        if (!prepared_ || tree_ != &tree || plan_ != &plan)
+        {
+            throw std::logic_error("ultrabubble postorder binding changed");
+        }
+        workspace_->impl_->postorder(node);
+    }
+
+    void UltrabubblePolicy::begin_reroot(const BorrowedSpqrTree &tree,
+                                         const SpqrTraversalPlan &plan, std::uint32_t root,
+                                         RawTopologySink &sink)
+    {
+        if (!prepared_ || tree_ != &tree || plan_ != &plan || root != plan.root() ||
+            pre_spqr_emitted_)
+        {
+            throw std::logic_error("ultrabubble reroot binding changed");
+        }
+        workspace_->impl_->emit_pre_spqr(sink, signed_sink_);
+        pre_spqr_emitted_ = true;
+        workspace_->impl_->prepare_outgoing(root);
+        workspace_->impl_->enumerate_ready_node(root, sink, signed_sink_);
+        if (plan.tree_arc_count() == 0u)
+        {
+            traversal_complete_ = true;
+            finish(sink);
+        }
+    }
+
+    void UltrabubblePolicy::reroot(const BorrowedSpqrTree &tree, const SpqrTraversalPlan &plan,
+                                   std::uint32_t parent, std::uint32_t child, RawTopologySink &sink)
+    {
+        if (!prepared_ || !pre_spqr_emitted_ || tree_ != &tree || plan_ != &plan ||
+            plan.parent(child) != parent || !workspace_->impl_->node_state(parent).outgoing_ready)
+        {
+            throw std::logic_error("ultrabubble preorder binding/order changed");
+        }
+        workspace_->impl_->prepare_outgoing(child);
+        workspace_->impl_->enumerate_ready_node(child, sink, signed_sink_);
+        const auto preorder = plan.preorder();
+        if (!preorder.empty() && child == preorder.at(preorder.size() - 1u))
+        {
+            traversal_complete_ = true;
+            finish(sink);
+        }
+    }
+
+    void UltrabubblePolicy::finish(RawTopologySink &sink)
+    {
+        if (finished_)
+            return;
+        if (!prepared_ || !traversal_complete_)
+        {
+            throw std::logic_error("ultrabubble finish precedes the shared traversal");
+        }
+        (void)sink;
+        finished_ = true;
+        workspace_->impl_->reader_view = {};
+        workspace_->impl_->tree = nullptr;
+        if (plan_ && plan_->tree_node_count() >= 100000u)
+            std::vector<UltrabubbleBlockWorkspace::Impl::NodeState>().swap(
+                workspace_->impl_->node_states);
+    }
+
+    SpqrTopologyCertificate run_parallel_spqr_ultrabubble_kernel(
+        const spqr_partition_index::query64::KernelTreeReader &tree,
+        const topov::QueryMappedTopologyView64 &topology, const topov::TopologyBlockRecord &block,
+        const SpqrTraversalPlan &plan, const SpqrSubtreeSchedule &schedule,
+        UltrabubbleBlockWorkspace &workspace, const std::vector<RawTopologySink *> &outputs,
+        const std::vector<SignedRawUltrabubbleSink *> &signed_outputs)
+    {
+        if (!workspace.impl_ || outputs.size() != schedule.workers() ||
+            signed_outputs.size() != outputs.size())
+            throw std::invalid_argument("parallel ultrabubble lanes");
+        workspace.impl_->shared->group_requested =
+            use_structural_microtrees(tree) &&
+            (schedule.workers() == 1u ||
+             std::getenv("BF_DISABLE_PARALLEL_UB_MICROTREES") == nullptr);
+        workspace.impl_->shared->prepare_native_group_summaries = schedule.workers() == 1u;
+        const bool profile = false && plan.tree_node_count() >= 100000u;
+        const auto prepare_begin =
+            profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        UltrabubblePolicy policy(topology, block, workspace, signed_outputs[0]);
+        policy.prepare_block(tree, plan);
+        const auto prepare_end =
+            profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto post_end = prepare_end, pre_spqr_end = prepare_end;
+        auto &state = *workspace.impl_;
+        std::vector<std::unique_ptr<UltrabubbleBlockWorkspace::Impl>> forks;
+        std::vector<UltrabubbleBlockWorkspace::Impl *> contexts{&state};
+        std::vector<std::unique_ptr<CountingRawTopologySink>> sinks;
+        for (std::size_t lane = 0; lane < outputs.size(); ++lane)
+        {
+            if (!outputs[lane])
+                throw std::invalid_argument("null parallel UB sink");
+            sinks.emplace_back(std::make_unique<CountingRawTopologySink>(*outputs[lane]));
+            if (lane)
+            {
+                forks.emplace_back(std::make_unique<UltrabubbleBlockWorkspace::Impl>(state.shared));
+                contexts.push_back(forks.back().get());
+            }
+        }
+        std::vector<std::uint64_t> post(outputs.size()), pre(outputs.size());
+        if (tree.compact_backed() && schedule.workers() == 1u && !state.group_slot_view.empty() &&
+            state.shared->prepare_native_group_summaries && state.direct_sp_acyclic &&
+            state.p_signature_bins_enabled && !state.shared->persisted_groups)
+        {
+            state.run_native_compact_passes(schedule, *sinks[0], signed_outputs[0], post[0], pre[0],
+                                            profile, post_end, pre_spqr_end);
+        }
+        else if (state.group_slot_view.empty())
+        {
+            schedule.postorder(
+                [&](auto lane, auto node)
+                {
+                    contexts[lane]->postorder(node);
+                    ++post[lane];
+                });
+            if (profile)
+                post_end = std::chrono::steady_clock::now();
+            state.emit_pre_spqr(*sinks[0], signed_outputs[0]);
+            if (profile)
+                pre_spqr_end = std::chrono::steady_clock::now();
+            schedule.preorder(
+                [&](auto lane, auto node)
+                {
+                    contexts[lane]->prepare_outgoing(node);
+                    contexts[lane]->enumerate_ready_node(node, *sinks[lane], signed_outputs[lane]);
+                    ++pre[lane];
+                });
+        }
+        else
+        {
+            const auto postorder_node = [&](auto lane, auto node)
+            {
+                if (contexts[lane]->grouped_leaf(node))
+                    return;
+                contexts[lane]->activate_group(node, false);
+                if (contexts[lane]->group_root(node))
+                {
+                    for (auto child : plan.children(node))
+                    {
+                        if (!contexts[lane]->group_summarized(node))
+                        {
+                            contexts[lane]->postorder(child);
+                            state.leaf_down_codes.at(child) =
+                                state.pack_leaf_down(contexts[lane]->node_state(child).down);
+                        }
+                        ++post[lane];
+                    }
+                }
+                contexts[lane]->postorder(node);
+                ++post[lane];
+            };
+            // A grouped leaf is handled in its parent's callback, so its own callback does nothing
+            // Only the P parent writes leaf_down_codes, and the join makes them visible before preorder
+            if (state.shared->persisted_groups && schedule.workers() == 1u)
+            {
+                for (auto node : tree.microtree_postorder())
+                    postorder_node(0u, node);
+            }
+            else
+                schedule.postorder(postorder_node);
+            if (profile)
+                post_end = std::chrono::steady_clock::now();
+            state.emit_pre_spqr(*sinks[0], signed_outputs[0]);
+            if (profile)
+                pre_spqr_end = std::chrono::steady_clock::now();
+            const auto preorder_node = [&](auto lane, auto node)
+            {
+                if (contexts[lane]->grouped_leaf(node))
+                    return;
+                contexts[lane]->activate_group(node, true);
+                contexts[lane]->prepare_outgoing(node);
+                contexts[lane]->enumerate_ready_node(node, *sinks[lane], signed_outputs[lane]);
+                ++pre[lane];
+                if (contexts[lane]->group_root(node))
+                    pre[lane] += plan.children(node).size();
+            };
+            if (state.shared->persisted_groups && schedule.workers() == 1u)
+            {
+                for (auto node : tree.microtree_preorder())
+                    preorder_node(0u, node);
+            }
+            else
+                schedule.preorder(preorder_node);
+        }
+        if (profile)
+        {
+            const auto traversal_end = std::chrono::steady_clock::now();
+            const auto seconds = [](auto first, auto last)
+            { return std::chrono::duration<double>(last - first).count(); };
+            std::cerr << "[ub-phases] block=" << block.block << " lanes=" << schedule.workers()
+                      << " grouped_leaves=" << state.shared->grouped_leaves
+                      << " prepare=" << seconds(prepare_begin, prepare_end)
+                      << " postorder=" << seconds(prepare_end, post_end)
+                      << " pre_spqr=" << seconds(post_end, pre_spqr_end)
+                      << " preorder=" << seconds(pre_spqr_end, traversal_end) << '\n';
+        }
+        const auto certificate = subtree_certificate(plan, sinks, post, pre);
+        state.reader_view = {};
+        state.tree = nullptr;
+        // All workers have joined and their events are copied, so free the big DP array
+        if (plan.tree_node_count() >= 100000u)
+        {
+            std::vector<UltrabubbleBlockWorkspace::Impl::NodeState>().swap(state.node_states);
+            std::vector<std::uint32_t>().swap(state.group_slots);
+            std::vector<std::uint8_t>().swap(state.group_roots);
+            std::vector<std::uint32_t>().swap(state.leaf_down_codes);
+            state.group_slot_view = {};
+            state.group_root_view = {};
+        }
+        return certificate;
+    }
+
+    SpqrTopologyCertificate
+    run_spqr_ultrabubble_kernel(const spqr_partition_index::query64::KernelTreeReader &tree,
+                                const topov::QueryMappedTopologyView64 &topology,
+                                const topov::TopologyBlockRecord &block,
+                                const SpqrTraversalPlan &plan, UltrabubbleBlockWorkspace &workspace,
+                                RawTopologySink &sink, SignedRawUltrabubbleSink *signed_sink)
+    {
+        if (workspace.impl_ == nullptr)
+        {
+            throw std::logic_error("ultrabubble workspace was moved from");
+        }
+        if (use_structural_microtrees(tree))
+        {
+            auto schedule =
+                spqr_partition_index::query64::make_kernel_subtree_schedule(tree, plan, 1u);
+            std::vector<RawTopologySink *> sinks{&sink};
+            std::vector<SignedRawUltrabubbleSink *> signed_sinks{signed_sink};
+            return run_parallel_spqr_ultrabubble_kernel(tree, topology, block, plan, schedule,
+                                                        workspace, sinks, signed_sinks);
+        }
+        UltrabubblePolicy policy(topology, block, workspace, signed_sink);
+        policy.prepare_block(tree, plan);
+        return spqr_partition_index::query64::run_kernel_reroot(
+            tree, plan, workspace.impl_->solo_traversal, sink, policy);
+    }
+
+    SpqrTopologyCertificate
+    run_non_tree_ultrabubble_kernel(const topov::QueryMappedTopologyView64 &topology,
+                                    const topov::TopologyBlockRecord &block,
+                                    UltrabubbleBlockWorkspace &workspace, RawTopologySink &sink,
+                                    SignedRawUltrabubbleSink *signed_sink)
+    {
+        if (workspace.impl_ == nullptr)
+        {
+            throw std::logic_error("ultrabubble workspace was moved from");
+        }
+        workspace.impl_->prepare_non_tree(topology, block,
+                                          four_port_directed_details_enabled(signed_sink));
+
+        CountingRawTopologySink counted_sink(sink);
+        workspace.impl_->emit_pre_spqr(counted_sink, signed_sink);
+
+        SpqrTopologyCertificate certificate;
+        certificate.pair_factors = counted_sink.pair_factors();
+        certificate.clique_factors = counted_sink.clique_factors();
+        certificate.clique_endpoints = counted_sink.clique_endpoints();
+        certificate.clique_exceptions = counted_sink.clique_exceptions();
+        return certificate;
     }
 
 }
@@ -9156,29 +14072,6 @@ namespace haplobubble::spqr_topology::query64
     // Finds feedback edges in a bidirected graph with no tips, so removing them leaves no cycle.
     namespace
     {
-
-        template <class T>
-        std::uint64_t vector_capacity_bytes(const std::vector<T> &values) noexcept
-        {
-            const std::uint64_t capacity = static_cast<std::uint64_t>(values.capacity());
-            if (capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(T))
-            {
-                return std::numeric_limits<std::uint64_t>::max();
-            }
-            return capacity * sizeof(T);
-        }
-
-        void add_scratch(std::uint64_t &total, std::uint64_t amount) noexcept
-        {
-            if (amount > std::numeric_limits<std::uint64_t>::max() - total)
-            {
-                total = std::numeric_limits<std::uint64_t>::max();
-            }
-            else
-            {
-                total += amount;
-            }
-        }
 
     }
 

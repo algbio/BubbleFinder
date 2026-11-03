@@ -8,11 +8,14 @@
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "util/spqr64_index_reader.hpp"
 #include "spqr_tree.h"
+#include "util/wide_query_topology_storage.hpp"
 
 // Reads and checks the stored SPQR data of big blocks, where some arrays are packed into 40 bit values.
 namespace spqr_partition_index
@@ -1390,6 +1393,430 @@ namespace spqr_partition_index
                 }
             }
         }
+    }
+
+}
+
+// Checks the graph structure data that queries read, and frees the traversal arrays once they are not needed.
+namespace spqr_partition_index::topology_view
+{
+    namespace
+    {
+        [[noreturn]] void fail(std::string_view what)
+        {
+            throw std::runtime_error(std::string("invalid TOPOLOGY section: ") + std::string(what));
+        }
+        bool is_little_endian() noexcept
+        {
+            const std::uint16_t one = 1;
+            return *reinterpret_cast<const std::uint8_t *>(&one) == 1;
+        }
+        std::uint64_t count(std::size_t value, std::string_view what)
+        {
+            if (value > static_cast<std::size_t>(UINT64_MAX))
+                fail(what);
+            return static_cast<std::uint64_t>(value);
+        }
+        std::uint64_t multiply(std::uint64_t a, std::uint64_t b, std::string_view what)
+        {
+            if (a && b > UINT64_MAX / a)
+                fail(what);
+            return a * b;
+        }
+        void validate_range(std::uint64_t begin, std::uint64_t end, std::uint64_t size,
+                            std::string_view what)
+        {
+            if (begin > end || end > size)
+                fail(what);
+        }
+        template <class Data> void validate_topology_view_structure_impl(const Data &data)
+        {
+            if (!is_little_endian())
+            {
+                throw std::runtime_error("TOPOLOGY requires a little-endian host");
+            }
+            if ((data.flags & ~known_header_flags) != 0)
+                fail("header flags");
+
+            const std::uint64_t component_count = count(data.components.size(), "component count");
+            const std::uint64_t node_count = count(data.nodes.size(), "node count");
+            const std::uint64_t edge_count = count(data.edges.size(), "edge count");
+            const std::uint64_t arc_count = count(data.csr_arcs.size(), "arc count");
+            const std::uint64_t block_count = count(data.blocks.size(), "block count");
+            const std::uint64_t block_nodes = count(data.block_nodes.size(), "block nodes");
+            const std::uint64_t block_input_edges =
+                count(data.block_input_edge_ids.size(), "block input edges");
+            const std::uint64_t cuts = count(data.cuts.size(), "cuts");
+            const std::uint64_t cut_incidences =
+                count(data.cut_incidences.size(), "cut incidences");
+
+            if constexpr (std::is_same_v<Data, QueryTopologyData64>)
+            {
+                // counts must stay below the reserved ids, and edge ids are 64 bit
+                if (node_count >= invalid_id || block_count >= invalid_id ||
+                    component_count >= invalid_id || edge_count == UINT64_MAX ||
+                    data.shard_index != UINT64_MAX || data.shard_offset != 0u ||
+                    data.shard_size != 0u)
+                {
+                    fail("64-bit query identifier/storage domain");
+                }
+            }
+
+            if (data.csr_offsets.size() != data.nodes.size() + 1u || data.csr_offsets.empty() ||
+                data.csr_offsets.front() != 0 || data.csr_offsets.back() != arc_count ||
+                arc_count != multiply(edge_count, 2, "CSR arc count"))
+            {
+                fail("CSR columns");
+            }
+            for (std::size_t i = 1; i < data.csr_offsets.size(); ++i)
+            {
+                if (data.csr_offsets[i - 1] > data.csr_offsets[i] ||
+                    data.csr_offsets[i] > arc_count)
+                    fail("CSR offsets");
+            }
+            if (data.block_input_orientations.size() != data.block_input_edge_ids.size() ||
+                data.block_input_endpoints.size() != data.block_input_edge_ids.size())
+            {
+                fail("block input columns");
+            }
+            const bool has_block_node_degrees =
+                (data.flags & has_block_node_degree_codes_flag) != 0;
+            if (has_block_node_degrees)
+            {
+                if (data.block_node_degree_codes.size() != data.block_nodes.size())
+                {
+                    fail("block node degree column");
+                }
+            }
+            else if (!data.block_node_degree_codes.empty())
+            {
+                fail("unexpected block node degree column");
+            }
+
+            const bool has_snarl_ready_metadata =
+                (data.flags & has_snarl_ready_node_metadata_flag) != 0;
+            for (const TopologyNodeRecord &node : data.nodes)
+            {
+                if ((node.flags & ~allowed_node_flags) != 0)
+                    fail("node flags");
+                if (has_snarl_ready_metadata)
+                {
+                    if ((node.reserved & node_snarl_ready_valid_mask) == 0)
+                    {
+                        fail("snarl-ready node metadata missing");
+                    }
+                    const std::uint32_t bad_class =
+                        (node.reserved & node_snarl_ready_bad_class_mask) >>
+                        node_snarl_ready_bad_class_shift;
+                    if (bad_class > 2u)
+                        fail("snarl-ready node bad class");
+                }
+                else if (node.reserved != 0)
+                {
+                    fail("reserved node metadata");
+                }
+            }
+            for (const auto &edge : data.edges)
+            {
+                if (edge.source >= node_count || edge.target >= node_count)
+                    fail("edge endpoints");
+                if constexpr (std::is_same_v<Data, QueryTopologyData64>)
+                {
+                    if (edge.source_edge_id >= edge_count || edge.orientation > 3u ||
+                        edge.reserved0 != 0u || edge.reserved1 != 0u || edge.reserved2 != 0u)
+                        fail("64-bit query edge identity/signs");
+                }
+            }
+            for (const auto &arc : data.csr_arcs)
+            {
+                if (arc.neighbor >= node_count || arc.edge >= edge_count ||
+                    (arc.flags & ~allowed_arc_flags) != 0)
+                    fail("CSR arc");
+                if constexpr (std::is_same_v<Data, QueryTopologyData64>)
+                {
+                    if (arc.reserved0 != 0u || arc.reserved1 != 0u || arc.reserved2 != 0u)
+                        fail("64-bit query CSR reserved fields");
+                }
+            }
+            for (const TopologyComponentRecord &component : data.components)
+            {
+                validate_range(component.node_begin, component.node_end, node_count,
+                               "component nodes");
+                validate_range(component.edge_begin, component.edge_end, edge_count,
+                               "component edges");
+                validate_range(component.block_begin, component.block_end, block_count,
+                               "component blocks");
+                validate_range(component.cut_begin, component.cut_end, cuts, "component cuts");
+            }
+            for (std::size_t i = 0; i < data.blocks.size(); ++i)
+            {
+                const TopologyBlockRecord &block = data.blocks[i];
+                if (block.block != i || block.component >= component_count)
+                    fail("block identity");
+                validate_range(block.node_begin, block.node_end, block_nodes, "block nodes");
+                const std::uint64_t local_nodes = block.node_end - block.node_begin;
+                validate_range(block.input_edge_begin, block.input_edge_end, block_input_edges,
+                               "block input edges");
+                for (std::uint64_t j = block.node_begin; j != block.node_end; ++j)
+                {
+                    if (data.block_nodes[static_cast<std::size_t>(j)] >= node_count)
+                    {
+                        fail("block node");
+                    }
+                }
+                for (std::uint64_t j = block.input_edge_begin; j != block.input_edge_end; ++j)
+                {
+                    const auto &endpoint = data.block_input_endpoints[static_cast<std::size_t>(j)];
+                    if (endpoint.source >= local_nodes || endpoint.target >= local_nodes)
+                    {
+                        fail("block input endpoints");
+                    }
+                    if (data.block_input_edge_ids[static_cast<std::size_t>(j)] >= edge_count)
+                    {
+                        fail("block input edge id");
+                    }
+                    if constexpr (std::is_same_v<Data, QueryTopologyData64>)
+                    {
+                        if (data.block_input_orientations[static_cast<std::size_t>(j)] > 3u)
+                            fail("64-bit query input orientation");
+                    }
+                }
+                if (has_block_node_degrees)
+                {
+                    for (std::uint64_t j = block.node_begin; j != block.node_end; ++j)
+                    {
+                        const std::uint8_t code =
+                            data.block_node_degree_codes[static_cast<std::size_t>(j)];
+                        if ((code & static_cast<std::uint8_t>(~0x0fu)) != 0u)
+                        {
+                            fail("block node degree code");
+                        }
+                    }
+                }
+            }
+            for (const TopologyCutRecord &cut : data.cuts)
+            {
+                if (cut.node >= node_count || cut.component >= component_count)
+                    fail("cut identity");
+                validate_range(cut.incidence_begin, cut.incidence_end, cut_incidences,
+                               "cut incidences");
+            }
+            for (const TopologyCutIncidenceRecord &incidence : data.cut_incidences)
+            {
+                if (incidence.block >= block_count)
+                    fail("cut incidence block");
+                const TopologyBlockRecord &block =
+                    data.blocks[static_cast<std::size_t>(incidence.block)];
+                const std::uint64_t local_nodes = block.node_end - block.node_begin;
+                if (incidence.block_local >= local_nodes)
+                    fail("cut incidence local node");
+            }
+        }
+
+    }
+
+    QueryMappedTopologyView64
+    QueryMappedTopologyView64::bind_borrowed(const MappedTopologyView &physical)
+    {
+        if (!physical.valid() || !physical.physical_binding())
+            fail("64-bit query borrowed owner must be physical");
+        QueryMappedTopologyView64 view;
+        view.backing_ = physical;
+        view.counts_ = physical.counts();
+        const auto &h = physical.header();
+        view.header_ = {h.flags,      h.component_count,     h.node_count,
+                        h.edge_count, h.block_count,         h.arc_count,
+                        h.cut_count,  h.cut_incidence_count, h.shard_index};
+        return view;
+    }
+
+    QueryMappedTopologyView64
+    QueryMappedTopologyView64::bind_owned_once(const QueryTopologyData64 &data,
+                                               const LiveTopologyLogicalBinding &binding)
+    {
+        validate_topology_view_structure_impl(data);
+        if (binding.shard_index == UINT64_MAX ||
+            data.components.size() != binding.counts.components ||
+            data.nodes.size() != binding.counts.nodes ||
+            data.edges.size() != binding.counts.edges ||
+            data.blocks.size() != binding.counts.blocks)
+            fail("owned logical binding");
+        const auto mapping = binding.local_to_global;
+        if ((mapping.size && (mapping.size != data.nodes.size() || !mapping.data)) ||
+            (!mapping.size && mapping.data))
+            fail("owned mapping binding");
+        if (mapping.empty())
+        {
+            if (binding.global_node_begin > binding.global_node_count ||
+                data.nodes.size() > binding.global_node_count - binding.global_node_begin)
+                fail("owned contiguous mapping range");
+        }
+        else
+        {
+            for (std::uint64_t i = 0; i != mapping.size; ++i)
+                if (mapping.data[static_cast<std::size_t>(i)] >= binding.global_node_count)
+                    fail("owned mapping range");
+            detail::require_injective_mapping(mapping.data, mapping.size,
+                                              "invalid TOPOLOGY section: owned mapping duplicate",
+                                              binding.global_node_count);
+        }
+        QueryMappedTopologyView64 view;
+        view.backing_ = OwnedBinding{&data, binding, binding_detail::next_id()};
+        view.counts_ = binding.counts;
+        view.header_ = {required_header_flags | data.flags,
+                        data.components.size(),
+                        data.nodes.size(),
+                        data.edges.size(),
+                        data.blocks.size(),
+                        data.csr_arcs.size(),
+                        data.cuts.size(),
+                        data.cut_incidences.size(),
+                        binding.shard_index};
+        return view;
+    }
+    bool QueryMappedTopologyView64::valid() const noexcept
+    {
+        return !std::holds_alternative<std::monostate>(backing_);
+    }
+    const ShardCounts &QueryMappedTopologyView64::counts() const
+    {
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        return counts_;
+    }
+    const QueryTopologyLogicalHeader64 &QueryMappedTopologyView64::header() const
+    {
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        return header_;
+    }
+    std::uint64_t QueryMappedTopologyView64::global_node(std::uint64_t local) const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+            return narrow->global_node(local);
+        if (!valid() || local >= header_.node_count)
+            fail("64-bit query mapping index");
+        const auto &b = std::get<OwnedBinding>(backing_).logical;
+        return b.local_to_global.empty() ? b.global_node_begin + local
+                                         : b.local_to_global.at(local);
+    }
+    MappedExactBlockDegrees QueryMappedTopologyView64::exact_block_degrees() const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+            return narrow->exact_block_degrees();
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        return {};
+    }
+#define QUERY64_COLUMN(method, type, field)                                                        \
+    MappedColumn<type> QueryMappedTopologyView64::method() const                                   \
+    {                                                                                              \
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))                       \
+            return narrow->method();                                                               \
+        if (!valid())                                                                              \
+            fail("64-bit query owner is not bound");                                               \
+        const auto &v = std::get<OwnedBinding>(backing_).data->field;                              \
+        return {v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};             \
+    }
+    QUERY64_COLUMN(components, TopologyComponentRecord, components)
+    QUERY64_COLUMN(nodes, TopologyNodeRecord, nodes)
+    QUERY64_COLUMN(blocks, TopologyBlockRecord, blocks)
+    QUERY64_COLUMN(block_nodes, std::uint32_t, block_nodes)
+    QUERY64_COLUMN(block_node_degree_codes, std::uint8_t, block_node_degree_codes)
+    QUERY64_COLUMN(block_input_orientations, std::uint8_t, block_input_orientations)
+    QUERY64_COLUMN(block_input_endpoints, TopologyEndpointRecord, block_input_endpoints)
+    QUERY64_COLUMN(cuts, TopologyCutRecord, cuts)
+    QUERY64_COLUMN(cut_incidences, TopologyCutIncidenceRecord, cut_incidences)
+#undef QUERY64_COLUMN
+    MappedTopologyCsrOffsetColumn QueryMappedTopologyView64::csr_offsets() const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+            return narrow->csr_offsets();
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        const auto &v = std::get<OwnedBinding>(backing_).data->csr_offsets;
+        return {v.empty() ? nullptr : v.data(), nullptr, static_cast<std::uint64_t>(v.size())};
+    }
+    QueryTopologyEdgeColumn QueryMappedTopologyView64::query_edges() const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+        {
+            const auto v = narrow->edges();
+            return {v, nullptr, v.size};
+        }
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        const auto &v = std::get<OwnedBinding>(backing_).data->edges;
+        return {{}, v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
+    }
+    QueryTopologyArcColumn QueryMappedTopologyView64::query_csr_arcs() const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+        {
+            const auto v = narrow->csr_arcs();
+            return {v, nullptr, v.size};
+        }
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        const auto &v = std::get<OwnedBinding>(backing_).data->csr_arcs;
+        return {{}, v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
+    }
+    QueryTopologyInputEdgeColumn QueryMappedTopologyView64::query_block_input_edge_ids() const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+        {
+            const auto v = narrow->block_input_edge_ids();
+            return {v.data, nullptr, v.size};
+        }
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        const auto &v = std::get<OwnedBinding>(backing_).data->block_input_edge_ids;
+        return {nullptr, v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
+    }
+    QueryTopologyEdge64 QueryTopologyEdgeColumn::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            throw std::out_of_range("query TOPOLOGY edge index");
+        if (wide_data != nullptr)
+            return wide_data[static_cast<std::size_t>(index)];
+        const auto value = narrow.at(index);
+        return {value.source,
+                value.target,
+                value.source_edge_id == invalid_id ? UINT64_MAX
+                                                   : std::uint64_t(value.source_edge_id),
+                value.orientation,
+                value.reserved0,
+                value.reserved1,
+                value.reserved2};
+    }
+
+    QueryTopologyArc64 QueryTopologyArcColumn::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            throw std::out_of_range("query TOPOLOGY CSR arc index");
+        if (wide_data != nullptr)
+            return wide_data[static_cast<std::size_t>(index)];
+        const auto value = narrow.at(index);
+        QueryTopologyArc64 arc{};
+        arc.neighbor = value.neighbor;
+        arc.edge = value.edge == invalid_id ? UINT64_MAX : std::uint64_t(value.edge);
+        arc.flags = value.flags;
+        arc.reserved0 = value.reserved0;
+        arc.reserved1 = value.reserved1;
+        arc.reserved2 = value.reserved2;
+        return arc;
+    }
+
+    std::uint64_t QueryTopologyInputEdgeColumn::at(std::uint64_t index) const
+    {
+        if (index >= size)
+            throw std::out_of_range("query TOPOLOGY input edge index");
+        if (wide_data != nullptr)
+            return wide_data[static_cast<std::size_t>(index)];
+        if (narrow_data == nullptr)
+            fail("query input edge access");
+        const auto value = narrow_data[static_cast<std::size_t>(index)];
+        return value == invalid_id ? UINT64_MAX : std::uint64_t(value);
     }
 
 }
