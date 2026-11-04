@@ -25,12 +25,15 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "util/top_view.hpp"
+#include "util/minimality.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "stats/requests.hpp"
 #include "util/spqr_partition_strict_reload.hpp"
@@ -38,6 +41,9 @@
 #include "util/spqr_bubbles.hpp"
 #include "util/spqri_builder.hpp"
 #include "util/spqr64_index_reader.hpp"
+#include "util/wide_partition_query_source64.hpp"
+#include "util/wide_query_width_selector.hpp"
+#include "util/query64_owned_raw_orchestrator.hpp"
 #include "io/graph_io.hpp"
 #include "io/snarl_clique_cover.hpp"
 #include "util/index_haplotypes.hpp"
@@ -3083,17 +3089,77 @@ namespace haplobubble
             const PartitionAllNameAppender append_name = [&](NameId id, std::string &row)
             { namespace_view.append_name(id, row); };
             bool producer_called = false;
-            result.writer = write_partition_all_streams_atomic_mapped(
-                sinks, namespace_view.size(), append_name, include_trivial,
-                [&](PartitionAllStreamWriter &writer)
+            const auto native_producer = [&](PartitionAllStreamWriter &writer)
+            {
+                if (producer_called)
+                    fail("TOPVIEW stream producer replay");
+                producer_called = true;
+                timer.mark("stream_prepare");
+                stream_factorized_rows(views, namespace_view, writer, result.merge, workers);
+                timer.mark("stream_rows_total");
+            };
+            if (bf_private_minimality::query_enabled())
+            {
+                auto raw = bf_private_minimality::take_raw_pairs_after_join();
+                // the name ranks come from the stored node data, not from sorting the names again
+                std::vector<std::uint32_t> ranks(names.count(), tv::invalid_id);
+                for (const auto &view : views)
+                    for (std::uint64_t i = 0; i < view.atoms().size; ++i)
+                    {
+                        const auto &atom = view.atoms().at(i);
+                        const auto rank = atom.canonical_name_rank;
+                        const auto bind = [&](std::uint64_t value)
+                        {
+                            if (value >= ranks.size() ||
+                                (ranks[value] != tv::invalid_id && ranks[value] != rank))
+                                fail("minimum raw/native namespace binding");
+                            ranks[value] = rank;
+                        };
+                        if (view.header().capabilities & tv::implicit_singleton_aliases_capability)
+                            bind(atom.representative_global_raw);
+                        else
+                            for (auto j = view.alias_offsets().at(i);
+                                 j < view.alias_offsets().at(i + 1); ++j)
+                                bind(view.alias_raws().at(j));
+                    }
+                std::vector<std::pair<NameId, NameId>> selected;
+                selected.reserve(raw.size());
+                for (const auto &pair : raw)
                 {
-                    if (producer_called)
-                        fail("TOPVIEW stream producer replay");
-                    producer_called = true;
-                    timer.mark("stream_prepare");
-                    stream_factorized_rows(views, namespace_view, writer, result.merge, workers);
-                    timer.mark("stream_rows_total");
-                });
+                    if (pair.second >= ranks.size() || ranks[pair.first] == tv::invalid_id ||
+                        ranks[pair.second] == tv::invalid_id)
+                        fail("minimum raw endpoint absent from native namespace");
+                    const auto a = ranks[pair.first], b = ranks[pair.second];
+                    if (a != b)
+                        selected.emplace_back(std::min(a, b), std::max(a, b));
+                }
+                std::sort(selected.begin(), selected.end());
+                selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+                bf_private_minimality::SparseNativeMinimumJoin join(views);
+                const auto rows = join.resolve_ordered(selected, [&](NameId a, NameId b)
+                                                       { return namespace_view.classify(a, b); });
+                const auto minimum = write_partition_all_minimum_streams_atomic_mapped(
+                    sinks, namespace_view.size(), append_name, include_trivial,
+                    "serial-region-F-initial-catalogue-exists-private-full-v1", native_producer,
+                    [&](PartitionAllStreamWriter &writer)
+                    {
+                        for (const auto &row : rows)
+                            writer.push(row);
+                    });
+                result.writer = minimum.native;
+                // for isobubbles/allobubbles, report the counts of the rows actually selected
+                if (selection != CompactSelection::All)
+                    result.writer.sinks = minimum.minimum.sinks;
+                std::cerr << "[minimum-private] physical_named_pairs=" << selected.size()
+                          << " oriented_rows=" << rows.size()
+                          << " isobubble=" << minimum.minimum.iso_pairs
+                          << " allobubble=" << minimum.minimum.allo_pairs << '\n';
+            }
+            else
+            {
+                result.writer = write_partition_all_streams_atomic_mapped(
+                    sinks, namespace_view.size(), append_name, include_trivial, native_producer);
+            }
             timer.mark("writer_finish");
             if (!producer_called)
                 fail("TOPVIEW stream producer not called");
@@ -3147,7 +3213,9 @@ namespace haplobubble
                 certificate.final_rows - certificate.iso_rows - certificate.allo_rows ||
             certificate.profile_cache_misses > certificate.canonical_names ||
             certificate.union_profiles > certificate.profile_cache_misses ||
-            writer.writer_version != 3u || writer.canonical_names != certificate.canonical_names ||
+            (writer.writer_version != 3u &&
+             !(bf_private_minimality::query_enabled() && writer.writer_version == 4u)) ||
+            writer.canonical_names != certificate.canonical_names ||
             writer.input_pairs != certificate.final_rows ||
             writer.iso_pairs != certificate.iso_rows ||
             writer.allo_pairs != certificate.allo_rows ||
@@ -3189,12 +3257,41 @@ namespace haplobubble
         {
             return true;
         }
+        bool query_logical_source(const spqr_partition_index::WidePartitionQuerySource64 &)
+        {
+            return true;
+        }
+
+        template <class Source>
+        inline constexpr bool query_edge64_source =
+            std::is_same_v<Source, spqr_partition_index::WidePartitionQuerySource64>;
+
+        template <class Callback>
+        decltype(auto)
+        with_wide_query_source(const spqr_partition_index::MappedPartitionViews &mapped,
+                               std::uint64_t trash_begin, Callback &&callback)
+        {
+            namespace spi = spqr_partition_index;
+            // The headers tell if 64 bit edge ids are needed. If not, keep all the 32 bit size checks
+            if (spi::wide_width::probe_complete_component_headers(mapped.index()) ==
+                spi::wide_width::Probe::edge64_required)
+            {
+                const spi::WidePartitionQuerySource64 source(mapped, trash_begin);
+                return callback(source);
+            }
+            const spi::WidePartitionQuerySource source(mapped, trash_begin);
+            return callback(source);
+        }
 
         template <class Source> bool query_materializes_wide(const Source &)
         {
             return false;
         }
         bool query_materializes_wide(const spqr_partition_index::WidePartitionQuerySource &)
+        {
+            return true;
+        }
+        bool query_materializes_wide(const spqr_partition_index::WidePartitionQuerySource64 &)
         {
             return true;
         }
@@ -3214,6 +3311,67 @@ namespace haplobubble
         query_shard_descriptor(const spqr_partition_index::WidePartitionQuerySource::Shard &shard)
         {
             return {0u, 0u, shard.topology.counts()};
+        }
+
+        spqr_partition_index::ShardDescriptor
+        query_shard_descriptor(const spqr_partition_index::WidePartitionQuerySource64::Shard &shard)
+        {
+            return {0u, 0u, shard.topology.counts()};
+        }
+
+        std::optional<spqr_partition_index::WidePartitionQuerySource64::QueryTree>
+        query_raw_tree(const spqr_partition_index::WidePartitionQuerySource64::Shard &shard,
+                       std::uint32_t block, std::uint64_t ordinal = UINT64_MAX)
+        {
+            return shard.tree(block, ordinal);
+        }
+
+        std::uint32_t query_tree_node_count(
+            const std::optional<spqr_partition_index::WidePartitionQuerySource64::QueryTree> &tree)
+        {
+            if (!tree)
+                fail("unbound 64-bit query tree size probe");
+            return std::visit([](const auto &typed) { return typed.tree_node_count(); }, *tree);
+        }
+
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree *query_narrow_tree(
+            const std::optional<spqr_partition_index::WidePartitionQuerySource64::QueryTree> &tree)
+        {
+            return tree ? std::get_if<spqr_partition_index::spqr_view::BorrowedSpqrTree>(&*tree)
+                        : nullptr;
+        }
+
+        std::uint32_t query_tree_node_count(
+            const std::optional<spqr_partition_index::spqr_view::BorrowedSpqrTree> &tree)
+        {
+            if (!tree)
+                fail("unbound narrow query tree size probe");
+            return tree->tree_node_count();
+        }
+
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree *query_narrow_tree(
+            const std::optional<spqr_partition_index::spqr_view::BorrowedSpqrTree> &tree)
+        {
+            return tree ? &*tree : nullptr;
+        }
+
+        spqr_partition_index::query64::KernelTreeReader query_wide_kernel_tree(
+            const spqr_partition_index::WidePartitionQuerySource64::Shard &shard,
+            const std::optional<spqr_partition_index::WidePartitionQuerySource64::QueryTree> &tree,
+            std::uint32_t block)
+        {
+            namespace q64 = spqr_partition_index::query64;
+            if (!tree)
+                fail("64-bit query kernel tree absent");
+            const auto *owned = shard.owned_tree(block);
+            const auto *borrowed = query_narrow_tree(tree);
+            if (bool(owned) == bool(borrowed))
+                fail("64-bit query kernel backing association");
+            const auto reader = owned ? q64::KernelTreeReader::bind_owned(*owned)
+                                      : q64::KernelTreeReader::bind_borrowed(*borrowed);
+            if (reader.block() != block || reader.tree_node_count() != query_tree_node_count(tree))
+                fail("64-bit query kernel block binding");
+            return reader;
         }
 
         std::optional<spqr_partition_index::spqr_view::BorrowedSpqrTree>
@@ -3376,10 +3534,14 @@ namespace haplobubble
                   << " seconds=" << namespace_seconds << '\n';
         if (spi::wide_query_detail::has_complete_components(outer))
         {
-            const spi::WidePartitionQuerySource source(mapped, names.trash_begin());
-            return compute_structural_partition_spqr_to_tsv(
-                source, GlobalNamesRef::borrow(names), ProfileRef::borrow(postings), namespace_view,
-                output_path, selection, include_trivial, workers, begin);
+            return with_wide_query_source(
+                mapped, names.trash_begin(),
+                [&](const auto &source)
+                {
+                    return compute_structural_partition_spqr_to_tsv(
+                        source, GlobalNamesRef::borrow(names), ProfileRef::borrow(postings),
+                        namespace_view, output_path, selection, include_trivial, workers, begin);
+                });
         }
         if (const auto *section = outer.find_unique_section(spi::block_cut_section_type))
         {
@@ -3390,10 +3552,15 @@ namespace haplobubble
             if (std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
                             { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; }))
             {
-                const spi::WidePartitionQuerySource source(mapped, names.trash_begin());
-                return compute_structural_partition_spqr_to_tsv(
-                    source, GlobalNamesRef::borrow(names), ProfileRef::borrow(postings),
-                    namespace_view, output_path, selection, include_trivial, workers, begin);
+                return with_wide_query_source(mapped, names.trash_begin(),
+                                              [&](const auto &source)
+                                              {
+                                                  return compute_structural_partition_spqr_to_tsv(
+                                                      source, GlobalNamesRef::borrow(names),
+                                                      ProfileRef::borrow(postings), namespace_view,
+                                                      output_path, selection, include_trivial,
+                                                      workers, begin);
+                                              });
             }
         }
         return compute_structural_partition_spqr_to_tsv(
@@ -3476,7 +3643,7 @@ namespace haplobubble
                             split_small_blocks = false;
                             break;
                         }
-                        if (tree->tree_node_count() >= 100000u)
+                        if (query_tree_node_count(tree) >= 100000u)
                         {
                             is_large[b] = 1u;
                             large_blocks.push_back(b);
@@ -3484,7 +3651,7 @@ namespace haplobubble
                         else
                         {
                             ++small_trees;
-                            add(small_nodes, tree->tree_node_count(), "small block node count");
+                            add(small_nodes, query_tree_node_count(tree), "small block node count");
                         }
                     }
                     split_small_blocks =
@@ -3514,18 +3681,33 @@ namespace haplobubble
                 tw::ShardWorkerBuffers facts(namespace_view, cells, lane_count);
                 std::vector<spqr_topology::OwnedRawTopologyWorkspace> workspaces(
                     split_small_blocks ? lane_count : cells);
+                // Only the 64 bit edge source needs 64 bit scratch space. Others use their usual pools
+                std::vector<spqr_topology::query64::QueryOwnedRawWorkspace> wide_workspaces(
+                    query_edge64_source<Source> ? workspaces.size() : 0u);
                 if (split_small_blocks)
                 {
                     if (cells != 1u || lane_count > workers)
                         fail("mixed block worker budget");
-                    for (std::uint32_t worker = 1u; worker < lane_count; ++worker)
-                        workspaces[worker].share_shard_cache_from(workspaces[0], topology);
+                    if constexpr (!query_edge64_source<Source>)
+                        for (std::uint32_t worker = 1u; worker < lane_count; ++worker)
+                            workspaces[worker].share_shard_cache_from(workspaces[0], topology);
+                    if constexpr (query_edge64_source<Source>)
+                        for (std::uint32_t worker = 1u; worker < lane_count; ++worker)
+                            wide_workspaces[worker].share_shard_cache_from(wide_workspaces[0],
+                                                                           topology);
                 }
                 const auto components = topology.components();
                 for (std::uint64_t c = 0u; c != components.size; ++c)
-                    spqr_topology::emit_owned_cut_snarl_component(topology, components.at(c),
-                                                                  global_component_base + c,
-                                                                  workspaces[0], facts.at(0));
+                {
+                    if constexpr (query_edge64_source<Source>)
+                        spqr_topology::query64::emit_owned_query64_cut_snarl_component(
+                            topology, components.at(c), global_component_base + c,
+                            wide_workspaces[0], facts.at(0));
+                    else
+                        spqr_topology::emit_owned_cut_snarl_component(topology, components.at(c),
+                                                                      global_component_base + c,
+                                                                      workspaces[0], facts.at(0));
+                }
                 add(global_component_base, components.size, "global component count");
                 std::atomic<std::uint64_t> next{0u}, tree_nodes{0u};
                 std::atomic<bool> failed{false};
@@ -3574,15 +3756,15 @@ namespace haplobubble
                             if (small_phase && is_large[b])
                                 continue;
                             const auto block = blocks.at(b);
-                            std::optional<sv::BorrowedSpqrTree> tree;
+                            decltype(query_raw_tree(bound, block.block, b)) raw_tree;
                             if (block.node_end - block.node_begin >= 3u &&
                                 block.input_edge_end - block.input_edge_begin >= 2u)
                             {
-                                tree = query_raw_tree(bound, block.block, b);
-                                if (!tree)
+                                raw_tree = query_raw_tree(bound, block.block, b);
+                                if (!raw_tree)
                                     fail("index has snapshot-only SPQR; recreate it with "
                                          "the direct-navigation writer (no hidden reload rebuild)");
-                                add(local_tree_nodes, tree->tree_node_count(),
+                                add(local_tree_nodes, query_tree_node_count(raw_tree),
                                     "worker tree node count");
                             }
                             auto &sink = small_phase ? facts.at_lane(0u, worker) : facts.at(worker);
@@ -3590,42 +3772,85 @@ namespace haplobubble
                             auto &factor_sink = parallel_two_sep_factors && !small_phase
                                                     ? facts.at_lane(worker, policy_lane_count)
                                                     : sink;
+                            if (shard > UINT32_MAX)
+                                fail("global query shard identifier width");
                             const auto global_block = (shard << 32u) | block.block;
-                            std::unique_ptr<tw::QueryKnownPPairs> owned_known_p;
-                            tw::QueryKnownPPairs *known_p = nullptr;
-                            // Cheap checks first, so this path doesn't scan tree data for every small block
-                            const bool direct_owner_j1 =
-                                sequential_phased && !query_logical_source(mapped) && tree &&
-                                namespace_view.canonical_names() == node_count &&
-                                tree->tree_node_count() >= 100000u &&
-                                tree->microtree_slots().size() == tree->tree_node_count() &&
-                                !tree->microtree_preorder().empty() &&
-                                tree->microtree_preorder().size() <= tree->tree_node_count() &&
-                                tree->tree_node_count() - tree->microtree_preorder().size() >=
-                                    tree->tree_node_count() / 4u;
-                            if (tree &&
-                                ((sequential_phased &&
-                                  (direct_owner_j1 ||
-                                   std::getenv("BF_EXPERIMENTAL_J1_PIPELINE"))) ||
-                                 (parallel_policies &&
-                                  !std::getenv("BF_DISABLE_PARALLEL_LOCAL_FACTORS"))) &&
-                                !std::getenv("BF_DISABLE_KNOWN_P_PAIRS"))
+                            if constexpr (query_edge64_source<Source>)
                             {
-                                if (small_phase || direct_owner_j1)
+                                if (bf_private_minimality::query_enabled())
+                                    fail(
+                                        "private full minimum 64-bit query integration not qualified");
+                                const auto *owner = bound.owned_tree(block.block);
+                                const auto *narrow = query_narrow_tree(raw_tree);
+                                if (raw_tree && !owner && !narrow)
+                                    fail("64-bit query raw tree lacks typed backing");
                                 {
-                                    tw::prepare_known_p_pairs_into(
-                                        *tree, topology, block, namespace_view, global_block,
-                                        names.trash_begin(), 1u, false,
-                                        !std::getenv("BF_DISABLE_QUERY_S3") &&
-                                            !bubblefinder::stats::query_expanded_pairs &&
-                                            !bubblefinder::stats::query_count_unique_pairs,
-                                        reusable_known_p);
-                                    known_p = &reusable_known_p;
+                                    auto &snarl = small_phase ? sink : facts.at_lane(worker, 1u);
+                                    auto &ultra =
+                                        small_phase
+                                            ? sink
+                                            : facts.at_lane(
+                                                  worker, intra_enabled ? 1u + intra_workers : 2u);
+                                    const bool has_tree = owner || narrow;
+                                    const bool use_intra =
+                                        has_tree && !small_phase && intra_enabled &&
+                                        (sequential_phased ||
+                                         query_tree_node_count(raw_tree) >= 100000u ||
+                                         std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
+                                    spqr_topology::query64::run_owned_query64_raw_block(
+                                        owner, topology, block, node_count, global_block,
+                                        wide_workspaces[worker], use_intra ? sink : factor_sink,
+                                        has_tree ? snarl : sink, has_tree ? ultra : sink,
+                                        has_tree ? &ultra : &sink, use_intra ? &outputs : nullptr,
+                                        has_tree &&
+                                            (query_tree_node_count(raw_tree) >= 100000u ||
+                                             std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr),
+                                        narrow);
+                                    // This path skips the known P pair shortcut on purpose,
+                                    // so the plain factor fallback stays on
+                                    continue;
                                 }
-                                else
+                            }
+                            else
+                            {
+                                const auto *tree = query_narrow_tree(raw_tree);
+                                if (raw_tree && !tree)
+                                    fail("query tree lacks typed dispatch");
+                                std::unique_ptr<tw::QueryKnownPPairs> owned_known_p;
+                                tw::QueryKnownPPairs *known_p = nullptr;
+                                // Cheap checks first, so this path doesn't scan tree data for every small block
+                                const bool direct_owner_j1 =
+                                    sequential_phased && !query_logical_source(mapped) && tree &&
+                                    namespace_view.canonical_names() == node_count &&
+                                    tree->tree_node_count() >= 100000u &&
+                                    tree->microtree_slots().size() == tree->tree_node_count() &&
+                                    !tree->microtree_preorder().empty() &&
+                                    tree->microtree_preorder().size() <= tree->tree_node_count() &&
+                                    tree->tree_node_count() - tree->microtree_preorder().size() >=
+                                        tree->tree_node_count() / 4u;
+                                if (tree &&
+                                    ((sequential_phased &&
+                                      (direct_owner_j1 ||
+                                       std::getenv("BF_EXPERIMENTAL_J1_PIPELINE"))) ||
+                                     (parallel_policies &&
+                                      !std::getenv("BF_DISABLE_PARALLEL_LOCAL_FACTORS"))) &&
+                                    !std::getenv("BF_DISABLE_KNOWN_P_PAIRS"))
                                 {
-                                    owned_known_p = std::make_unique<tw::QueryKnownPPairs>(
-                                        tw::prepare_known_p_pairs(
+                                    if (small_phase || direct_owner_j1)
+                                    {
+                                        tw::prepare_known_p_pairs_into(
+                                            *tree, topology, block, namespace_view, global_block,
+                                            names.trash_begin(), 1u, false,
+                                            !std::getenv("BF_DISABLE_QUERY_S3") &&
+                                                !bubblefinder::stats::query_expanded_pairs &&
+                                                !bubblefinder::stats::query_count_unique_pairs,
+                                            reusable_known_p);
+                                        known_p = &reusable_known_p;
+                                    }
+                                    else
+                                    {
+                                        owned_known_p = std::make_unique<
+                                            tw::QueryKnownPPairs>(tw::prepare_known_p_pairs(
                                             *tree, topology, block, namespace_view, global_block,
                                             names.trash_begin(),
                                             parallel_policies && tree->tree_node_count() >= 100000u
@@ -3635,60 +3860,62 @@ namespace haplobubble
                                             !std::getenv("BF_DISABLE_QUERY_S3") &&
                                                 !bubblefinder::stats::query_expanded_pairs &&
                                                 !bubblefinder::stats::query_count_unique_pairs));
-                                    known_p = owned_known_p.get();
+                                        known_p = owned_known_p.get();
+                                    }
+                                    if (small_phase)
+                                        sink.bind_known_p(known_p);
+                                    else
+                                        for (unsigned lane = 0; lane < lane_count; ++lane)
+                                            facts.at_lane(worker, lane).bind_known_p(known_p);
                                 }
-                                if (small_phase)
-                                    sink.bind_known_p(known_p);
+                                if ((parallel_policies || sequential_phased) && tree)
+                                {
+                                    // Run the snarl and ultrabubble passes later on this worker, so they share one collector
+                                    auto &snarl = small_phase ? sink : facts.at_lane(worker, 1u);
+                                    auto &ultra =
+                                        small_phase
+                                            ? sink
+                                            : facts.at_lane(
+                                                  worker, intra_enabled ? 1u + intra_workers : 2u);
+                                    const bool use_intra =
+                                        !small_phase && intra_enabled &&
+                                        (sequential_phased || tree->tree_node_count() >= 100000u ||
+                                         std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
+                                    spqr_topology::run_owned_parallel_raw_block(
+                                        &*tree, topology, block, node_count, global_block,
+                                        workspaces[worker], use_intra ? sink : factor_sink, snarl,
+                                        ultra, &ultra, use_intra ? &outputs : nullptr,
+                                        // Small blocks. Run the passes here, don't start two threads per tiny tree
+                                        tree->tree_node_count() >= 100000u ||
+                                            std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
+                                }
                                 else
-                                    for (unsigned lane = 0; lane < lane_count; ++lane)
-                                        facts.at_lane(worker, lane).bind_known_p(known_p);
-                            }
-                            if ((parallel_policies || sequential_phased) && tree)
-                            {
-                                // Run the snarl and ultrabubble passes later on this worker, so they share one collector
-                                auto &snarl = small_phase ? sink : facts.at_lane(worker, 1u);
-                                auto &ultra =
-                                    small_phase
-                                        ? sink
-                                        : facts.at_lane(worker,
-                                                        intra_enabled ? 1u + intra_workers : 2u);
-                                const bool use_intra =
-                                    !small_phase && intra_enabled &&
-                                    (sequential_phased || tree->tree_node_count() >= 100000u ||
-                                     std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
-                                spqr_topology::run_owned_parallel_raw_block(
-                                    &*tree, topology, block, node_count, global_block,
-                                    workspaces[worker], use_intra ? sink : factor_sink, snarl,
-                                    ultra, &ultra, use_intra ? &outputs : nullptr,
-                                    // Small blocks. Run the passes here, don't start two threads per tiny tree
-                                    tree->tree_node_count() >= 100000u ||
-                                        std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
-                            }
-                            else
-                            {
-                                spqr_topology::run_owned_combined_raw_block(
-                                    tree ? &*tree : nullptr, topology, block, node_count,
-                                    global_block, workspaces[worker], factor_sink, sink, &sink);
-                            }
-                            if (known_p)
-                            {
-                                sink.finish_known_p(*known_p);
-                                if (tree->tree_node_count() >= 100000u)
-                                    std::cerr << "[query-known-p] block=" << global_block
-                                              << " owners=" << known_p->raw_poles.size()
-                                              << " logical_pairs="
-                                              << sink.counts().pair_factors +
-                                                     (parallel_two_sep_factors
-                                                          ? facts.at_lane(worker, policy_lane_count)
-                                                                .counts()
-                                                                .pair_factors
-                                                          : 0u)
-                                              << '\n';
-                                if (small_phase)
-                                    sink.bind_known_p(nullptr);
-                                else
-                                    for (unsigned lane = 0; lane < lane_count; ++lane)
-                                        facts.at_lane(worker, lane).bind_known_p(nullptr);
+                                {
+                                    spqr_topology::run_owned_combined_raw_block(
+                                        tree ? &*tree : nullptr, topology, block, node_count,
+                                        global_block, workspaces[worker], factor_sink, sink, &sink);
+                                }
+                                if (known_p)
+                                {
+                                    sink.finish_known_p(*known_p);
+                                    if (tree->tree_node_count() >= 100000u)
+                                        std::cerr
+                                            << "[query-known-p] block=" << global_block
+                                            << " owners=" << known_p->raw_poles.size()
+                                            << " logical_pairs="
+                                            << sink.counts().pair_factors +
+                                                   (parallel_two_sep_factors
+                                                        ? facts.at_lane(worker, policy_lane_count)
+                                                              .counts()
+                                                              .pair_factors
+                                                        : 0u)
+                                            << '\n';
+                                    if (small_phase)
+                                        sink.bind_known_p(nullptr);
+                                    else
+                                        for (unsigned lane = 0; lane < lane_count; ++lane)
+                                            facts.at_lane(worker, lane).bind_known_p(nullptr);
+                                }
                             }
                         }
                         tree_nodes.fetch_add(local_tree_nodes, std::memory_order_relaxed);
@@ -3733,6 +3960,7 @@ namespace haplobubble
                 visited_tree_nodes += tree_nodes.load();
                 // All producers are joined and the next index part makes new workspaces, so free these now
                 workspaces.clear();
+                wide_workspaces.clear();
                 // Wait for the previous finish step first. This keeps the part order, and only one runs at a time
                 finish_pending();
                 tw::ShardBinding binding;
@@ -3792,6 +4020,14 @@ namespace haplobubble
                                                  include_trivial, workers,
                                                  logical_unbound ? nullptr : &namespace_view);
         }
+#ifdef BF_PRIVATE_QUERY64_INSTANTIATION
+        template PartitionTopViewStreamResult
+        compute_structural_partition_spqr_to_tsv<spqr_partition_index::WidePartitionQuerySource64>(
+            const spqr_partition_index::WidePartitionQuerySource64 &, GlobalNamesRef, ProfileRef,
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView &,
+            const std::string &, CompactSelection, bool, std::uint32_t,
+            std::chrono::steady_clock::time_point);
+#endif
     }
 
     PartitionTopViewStreamResult compute_partition_spqr_to_tsv(const std::string &path,
@@ -4982,9 +5218,27 @@ namespace haplobubble
                                         std::getenv("BF_TEST_INTRA_SPQR_SMALL") == nullptr;
             const auto block_workers = block_parallel ? threads : 1u;
             std::vector<spqr_topology::UltrabubbleBlockWorkspace> workspaces(block_workers);
+            std::vector<spqr_topology::query64::UltrabubbleBlockWorkspace> wide_workspaces(
+                query_edge64_source<Source> ? block_workers : 0u);
             auto &workspace = workspaces[0];
-            for (std::uint32_t lane = 1u; lane < block_workers; ++lane)
-                workspaces[lane].share_shard_cache_from(workspace, bound.topology, false);
+            if constexpr (!query_edge64_source<Source>)
+                for (std::uint32_t lane = 1u; lane < block_workers; ++lane)
+                    workspaces[lane].share_shard_cache_from(workspace, bound.topology, false);
+            if constexpr (query_edge64_source<Source>)
+            {
+                for (std::uint32_t lane = 1u; lane < block_workers; ++lane)
+                    wide_workspaces[lane].share_shard_cache_from(wide_workspaces[0], bound.topology,
+                                                                 false);
+            }
+            const auto run_non_tree = [&](const auto &block, std::uint32_t lane, auto &output)
+            {
+                if constexpr (query_edge64_source<Source>)
+                    spqr_topology::query64::run_non_tree_ultrabubble_kernel(
+                        bound.topology, block, wide_workspaces[lane], unused, &output);
+                else
+                    spqr_topology::run_non_tree_ultrabubble_kernel(
+                        bound.topology, block, workspaces[lane], unused, &output);
+            };
             std::vector<std::uint64_t> large_blocks;
             if (block_parallel)
             {
@@ -5002,25 +5256,37 @@ namespace haplobubble
                         if (block.node_end - block.node_begin < 3u ||
                             block.input_edge_end - block.input_edge_begin < 2u)
                         {
-                            spqr_topology::run_non_tree_ultrabubble_kernel(
-                                bound.topology, block, workspaces[lane], unused, &lanes[lane]);
+                            run_non_tree(block, lane, lanes[lane]);
                         }
                         else
                         {
                             const auto tree = query_raw_tree(bound, block.block, i);
                             if (!tree)
                                 fail("small ultrabubble tree changed after admission");
-                            if (tree->tree_node_count() >= 100000u)
+                            if (query_tree_node_count(tree) >= 100000u)
                             {
                                 large_by_lane[lane].push_back(i);
                                 return;
                             }
-                            add(small_nodes[lane], tree->tree_node_count(),
+                            add(small_nodes[lane], query_tree_node_count(tree),
                                 "small query node count");
-                            const auto plan = spqr_topology::build_spqr_traversal_plan(*tree);
-                            spqr_topology::run_spqr_ultrabubble_kernel(*tree, bound.topology, block,
-                                                                       plan, workspaces[lane],
-                                                                       unused, &lanes[lane]);
+                            if constexpr (query_edge64_source<Source>)
+                            {
+                                const auto wide = query_wide_kernel_tree(bound, tree, block.block);
+                                const auto plan = spi::query64::build_kernel_traversal_plan(wide);
+                                spqr_topology::query64::run_spqr_ultrabubble_kernel(
+                                    wide, bound.topology, block, plan, wide_workspaces[lane],
+                                    unused, &lanes[lane]);
+                            }
+                            else if (const auto *narrow = query_narrow_tree(tree))
+                            {
+                                const auto plan = spqr_topology::build_spqr_traversal_plan(*narrow);
+                                spqr_topology::run_spqr_ultrabubble_kernel(
+                                    *narrow, bound.topology, block, plan, workspaces[lane], unused,
+                                    &lanes[lane]);
+                            }
+                            else
+                                fail("small ultrabubble unexpected query tree type");
                         }
                     });
                 std::size_t count = sink.pairs.size();
@@ -5054,53 +5320,91 @@ namespace haplobubble
                 if (block.node_end - block.node_begin < 3u ||
                     block.input_edge_end - block.input_edge_begin < 2u)
                 {
-                    spqr_topology::run_non_tree_ultrabubble_kernel(bound.topology, block, workspace,
-                                                                   unused, &sink);
+                    run_non_tree(block, 0u, sink);
                 }
                 else
                 {
                     const auto borrowed = query_raw_tree(bound, block.block, i);
                     if (!borrowed)
                         fail("ultrabubbles requires direct-navigation SPQR; recreate the index");
-                    const auto &tree = *borrowed;
-                    const auto plan = spqr_topology::build_spqr_traversal_plan(tree);
-                    if (threads >= 2u && std::getenv("BF_DISABLE_INTRA_SPQR") == nullptr &&
-                        (tree.tree_node_count() >= 100000u ||
-                         std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr))
+                    const auto run_tree = [&](const auto &tree, auto &tree_workspace)
                     {
-                        const spqr_topology::SpqrSubtreeSchedule schedule(tree, plan, threads);
-                        std::vector<RawUltrabubbleSink> lanes;
-                        lanes.reserve(threads);
-                        for (std::uint32_t w = 0; w < threads; ++w)
-                            lanes.emplace_back(include_trivial, true);
-                        // DiscardFactors has no state, so threads can share it. The rest is per thread
-                        std::vector<spqr_topology::RawTopologySink *> factors(threads, &unused);
-                        std::vector<spqr_topology::SignedRawUltrabubbleSink *> outputs;
-                        for (auto &lane : lanes)
-                            outputs.push_back(&lane);
-                        spqr_topology::run_parallel_spqr_ultrabubble_kernel(
-                            tree, bound.topology, block, plan, schedule, workspace, factors,
-                            outputs);
-                        std::size_t count = sink.pairs.size();
-                        for (const auto &lane : lanes)
-                            for (const auto &page : lane.pages)
-                                count += page.size();
-                        sink.pairs.reserve(count);
-                        for (auto &lane : lanes)
+                        constexpr bool edge64 = std::is_same_v<std::decay_t<decltype(tree)>,
+                                                               spi::query64::KernelTreeReader>;
+                        const auto plan = [&]
                         {
-                            for (auto &page : lane.pages)
+                            if constexpr (edge64)
+                                return spi::query64::build_kernel_traversal_plan(tree);
+                            else
+                                return spqr_topology::build_spqr_traversal_plan(tree);
+                        }();
+                        if (threads >= 2u && std::getenv("BF_DISABLE_INTRA_SPQR") == nullptr &&
+                            (tree.tree_node_count() >= 100000u ||
+                             std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr))
+                        {
+                            const auto schedule = [&]
                             {
-                                sink.pairs.insert(sink.pairs.end(), page.begin(), page.end());
-                                std::vector<RawSuperbubblePair>().swap(page);
+                                if constexpr (edge64)
+                                    return spi::query64::make_kernel_subtree_schedule(tree, plan,
+                                                                                      threads);
+                                else
+                                    return spqr_topology::SpqrSubtreeSchedule(tree, plan, threads);
+                            }();
+                            std::vector<RawUltrabubbleSink> lanes;
+                            lanes.reserve(threads);
+                            for (std::uint32_t w = 0; w < threads; ++w)
+                                lanes.emplace_back(include_trivial, true);
+                            // DiscardFactors has no state, so threads can share it. The rest is per thread
+                            std::vector<spqr_topology::RawTopologySink *> factors(threads, &unused);
+                            std::vector<spqr_topology::SignedRawUltrabubbleSink *> outputs;
+                            for (auto &lane : lanes)
+                                outputs.push_back(&lane);
+                            if constexpr (edge64)
+                                spqr_topology::query64::run_parallel_spqr_ultrabubble_kernel(
+                                    tree, bound.topology, block, plan, schedule, tree_workspace,
+                                    factors, outputs);
+                            else
+                                spqr_topology::run_parallel_spqr_ultrabubble_kernel(
+                                    tree, bound.topology, block, plan, schedule, tree_workspace,
+                                    factors, outputs);
+                            std::size_t count = sink.pairs.size();
+                            for (const auto &lane : lanes)
+                                for (const auto &page : lane.pages)
+                                    count += page.size();
+                            sink.pairs.reserve(count);
+                            for (auto &lane : lanes)
+                            {
+                                for (auto &page : lane.pages)
+                                {
+                                    sink.pairs.insert(sink.pairs.end(), page.begin(), page.end());
+                                    std::vector<RawSuperbubblePair>().swap(page);
+                                }
                             }
                         }
+                        else
+                        {
+                            if constexpr (edge64)
+                                spqr_topology::query64::run_spqr_ultrabubble_kernel(
+                                    tree, bound.topology, block, plan, tree_workspace, unused,
+                                    &sink);
+                            else
+                                spqr_topology::run_spqr_ultrabubble_kernel(
+                                    tree, bound.topology, block, plan, tree_workspace, unused,
+                                    &sink);
+                        }
+                        tree_nodes += tree.tree_node_count();
+                    };
+                    if constexpr (query_edge64_source<Source>)
+                    {
+                        const auto wide = query_wide_kernel_tree(bound, borrowed, block.block);
+                        run_tree(wide, wide_workspaces[0]);
+                    }
+                    else if (const auto *narrow = query_narrow_tree(borrowed))
+                    {
+                        run_tree(*narrow, workspace);
                     }
                     else
-                    {
-                        spqr_topology::run_spqr_ultrabubble_kernel(tree, bound.topology, block,
-                                                                   plan, workspace, unused, &sink);
-                    }
-                    tree_nodes += tree.tree_node_count();
+                        fail("ultrabubble unexpected query tree type");
                 }
             }
         }
@@ -5132,9 +5436,13 @@ namespace haplobubble
             spi::MappedGlobalNodeNamesView::bind_shallow(outer.section_payload(*section));
         if (spi::wide_query_detail::has_complete_components(outer))
         {
-            const spi::WidePartitionQuerySource source(mapped, names.trash_begin());
-            return query_structural_ultrabubbles(source, GlobalNamesRef::borrow(names), output_path,
-                                                 include_trivial, threads);
+            return with_wide_query_source(mapped, names.trash_begin(),
+                                          [&](const auto &source)
+                                          {
+                                              return query_structural_ultrabubbles(
+                                                  source, GlobalNamesRef::borrow(names),
+                                                  output_path, include_trivial, threads);
+                                          });
         }
         if (const auto *blockcut = outer.find_unique_section(spi::block_cut_section_type))
         {
@@ -5145,9 +5453,13 @@ namespace haplobubble
             if (std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
                             { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; }))
             {
-                const spi::WidePartitionQuerySource source(mapped, names.trash_begin());
-                return query_structural_ultrabubbles(source, GlobalNamesRef::borrow(names),
-                                                     output_path, include_trivial, threads);
+                return with_wide_query_source(mapped, names.trash_begin(),
+                                              [&](const auto &source)
+                                              {
+                                                  return query_structural_ultrabubbles(
+                                                      source, GlobalNamesRef::borrow(names),
+                                                      output_path, include_trivial, threads);
+                                              });
             }
         }
         return query_structural_ultrabubbles(mapped, GlobalNamesRef::borrow(names), output_path,
@@ -5233,6 +5545,62 @@ namespace haplobubble
             pairs.end());
     }
 
+    static void remove_covered_signed_snarl_pairs64(
+        std::vector<RawSuperbubblePair> &pairs,
+        const std::vector<std::vector<std::uint64_t>> &cliques,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology)
+    {
+        if (pairs.empty() || cliques.empty())
+            return;
+        using Membership = std::pair<std::uint64_t, std::size_t>;
+        std::size_t count = 0;
+        for (const auto &clique : cliques)
+        {
+            if (clique.size() > std::numeric_limits<std::size_t>::max() - count)
+                fail("snarl clique membership overflow");
+            count += clique.size();
+        }
+        std::vector<Membership> memberships;
+        memberships.reserve(count);
+        for (std::size_t id = 0; id < cliques.size(); ++id)
+            for (const auto endpoint : cliques[id])
+                memberships.emplace_back(endpoint, id);
+        std::sort(memberships.begin(), memberships.end());
+        const auto range = [&](std::uint64_t endpoint)
+        {
+            return std::make_pair(
+                std::lower_bound(memberships.begin(), memberships.end(), Membership{endpoint, 0}),
+                std::upper_bound(memberships.begin(), memberships.end(),
+                                 Membership{endpoint, std::numeric_limits<std::size_t>::max()}));
+        };
+        const auto global = [&](std::uint64_t local)
+        {
+            const auto raw = topology.global_node(local >> 1u);
+            if (raw > (std::numeric_limits<std::uint64_t>::max() >> 1u))
+                fail("snarl global signed endpoint overflow");
+            return (raw << 1u) | (local & 1u);
+        };
+        pairs.erase(
+            std::remove_if(pairs.begin(), pairs.end(),
+                           [&](const auto &pair)
+                           {
+                               const auto a = global(pair.first), b = global(pair.second);
+                               if (a == b)
+                                   return false;
+                               auto x = range(a), y = range(b);
+                               if (x.second - x.first > y.second - y.first)
+                                   std::swap(x, y);
+                               if (x.first == x.second)
+                                   return false;
+                               for (auto it = x.first; it != x.second; ++it)
+                                   if (std::binary_search(y.first, y.second,
+                                                          Membership{y.first->first, it->second}))
+                                       return true;
+                               return false;
+                           }),
+            pairs.end());
+    }
+
     template <class Source>
     static std::optional<std::uint64_t>
     query_structural_snarls(const Source &mapped, GlobalNamesRef names,
@@ -5254,8 +5622,22 @@ namespace haplobubble
                 const auto borrowed = query_raw_tree(bound, block.block, i);
                 if (!borrowed)
                     return false;
-                const auto &tree = *borrowed;
-                if (!tree.has_transient_parent_edges() || !tree.has_s_memberships())
+                if (const auto *narrow = query_narrow_tree(borrowed))
+                {
+                    if (!narrow->has_transient_parent_edges() || !narrow->has_s_memberships())
+                        return false;
+                }
+                else if constexpr (query_edge64_source<Source>)
+                {
+                    if (!std::visit(
+                            [](const auto &tree) {
+                                return tree.has_transient_parent_edges() &&
+                                       tree.has_s_memberships();
+                            },
+                            *borrowed))
+                        return false;
+                }
+                else
                     return false;
             }
             return true;
@@ -5329,9 +5711,18 @@ namespace haplobubble
                 return std::nullopt;
             Sink sink(include_trivial, names.count(), bound.topology.counts().nodes);
             st::SnarlWorkspace workspace;
+            std::vector<st::query64::SnarlWorkspace> wide_workspaces(
+                query_edge64_source<Source> ? 1u : 0u);
             const auto components = bound.topology.components();
             for (std::uint64_t c = 0; c < components.size; ++c)
-                st::emit_cut_snarl_factors(bound.topology, components.at(c), c, workspace, sink);
+            {
+                if constexpr (query_edge64_source<Source>)
+                    st::query64::emit_cut_snarl_factors(bound.topology, components.at(c), c,
+                                                        wide_workspaces[0], sink);
+                else
+                    st::emit_cut_snarl_factors(bound.topology, components.at(c), c, workspace,
+                                               sink);
+            }
             const auto blocks = bound.topology.blocks();
             const bool block_parallel = threads > 1u && blocks.size >= 10000u &&
                                         std::getenv("BF_DISABLE_INTRA_SPQR") == nullptr &&
@@ -5342,6 +5733,8 @@ namespace haplobubble
                 std::vector<std::vector<std::uint64_t>> large_by_lane(threads);
                 std::vector<std::uint64_t> small_nodes(threads, 0u);
                 std::vector<st::SnarlWorkspace> scratch(threads);
+                std::vector<st::query64::SnarlWorkspace> wide_scratch(
+                    query_edge64_source<Source> ? threads : 0u);
                 std::vector<Sink> lanes;
                 lanes.reserve(threads);
                 for (std::uint32_t lane = 0u; lane < threads; ++lane)
@@ -5355,8 +5748,12 @@ namespace haplobubble
                         if (block.node_end - block.node_begin == 2u &&
                             block.input_edge_end - block.input_edge_begin >= 2u)
                         {
-                            scratch[lane].emit_native_two_pole_block(bound.topology, block,
-                                                                     lanes[lane]);
+                            if constexpr (query_edge64_source<Source>)
+                                wide_scratch[lane].emit_native_two_pole_block(bound.topology, block,
+                                                                              lanes[lane]);
+                            else
+                                scratch[lane].emit_native_two_pole_block(bound.topology, block,
+                                                                         lanes[lane]);
                             return;
                         }
                         if (block.node_end - block.node_begin < 3u ||
@@ -5365,17 +5762,33 @@ namespace haplobubble
                         const auto tree = query_raw_tree(bound, block.block, i);
                         if (!tree)
                             fail("small snarl tree changed after admission");
-                        if (tree->tree_node_count() >= 100000u)
+                        if (query_tree_node_count(tree) >= 100000u)
                         {
                             large_by_lane[lane].push_back(i);
                             return;
                         }
-                        add(small_nodes[lane], tree->tree_node_count(), "small query node count");
-                        const auto plan = st::build_spqr_traversal_plan(*tree);
-                        const st::SpqrSubtreeSchedule schedule(*tree, plan, 1u);
+                        add(small_nodes[lane], query_tree_node_count(tree),
+                            "small query node count");
                         const std::vector<st::RawTopologySink *> outputs{&lanes[lane]};
-                        st::run_parallel_spqr_snarl_kernel(*tree, bound.topology, block, plan,
-                                                           schedule, scratch[lane], outputs);
+                        if constexpr (query_edge64_source<Source>)
+                        {
+                            const auto wide = query_wide_kernel_tree(bound, tree, block.block);
+                            const auto plan = spi::query64::build_kernel_traversal_plan(wide);
+                            const auto schedule =
+                                spi::query64::make_kernel_subtree_schedule(wide, plan, 1u);
+                            st::query64::run_parallel_spqr_snarl_kernel(
+                                wide, bound.topology, block, plan, schedule, wide_scratch[lane],
+                                outputs);
+                        }
+                        else if (const auto *narrow = query_narrow_tree(tree))
+                        {
+                            const auto plan = st::build_spqr_traversal_plan(*narrow);
+                            const st::SpqrSubtreeSchedule schedule(*narrow, plan, 1u);
+                            st::run_parallel_spqr_snarl_kernel(*narrow, bound.topology, block, plan,
+                                                               schedule, scratch[lane], outputs);
+                        }
+                        else
+                            fail("small snarl unexpected query tree type");
                     });
                 std::size_t pairs = sink.pairs.size(), cliques = sink.cliques.size();
                 for (const auto &lane : lanes)
@@ -5411,7 +5824,10 @@ namespace haplobubble
                 if (block.node_end - block.node_begin == 2u &&
                     block.input_edge_end - block.input_edge_begin >= 2u)
                 {
-                    workspace.emit_native_two_pole_block(bound.topology, block, sink);
+                    if constexpr (query_edge64_source<Source>)
+                        wide_workspaces[0].emit_native_two_pole_block(bound.topology, block, sink);
+                    else
+                        workspace.emit_native_two_pole_block(bound.topology, block, sink);
                     continue;
                 }
                 if (block.node_end - block.node_begin < 3u ||
@@ -5420,31 +5836,62 @@ namespace haplobubble
                 const auto borrowed = query_raw_tree(bound, block.block, i);
                 if (!borrowed)
                     fail("standalone snarl tree changed after preflight");
-                const auto &tree = *borrowed;
-                const auto plan = st::build_spqr_traversal_plan(tree);
-                const auto workers = tree.tree_node_count() >= 100000u ? threads : 1u;
-                const st::SpqrSubtreeSchedule schedule(tree, plan, workers);
-                std::vector<Sink> lanes;
-                lanes.reserve(workers);
-                std::vector<st::RawTopologySink *> outputs;
-                outputs.reserve(workers);
-                outputs.push_back(&sink);
-                for (std::uint32_t w = 1; w < workers; ++w)
+                const auto run_tree = [&](const auto &tree, auto &tree_workspace)
                 {
-                    lanes.emplace_back(include_trivial, names.count(),
-                                       bound.topology.counts().nodes);
-                    outputs.push_back(&lanes.back());
-                }
-                st::run_parallel_spqr_snarl_kernel(tree, bound.topology, block, plan, schedule,
-                                                   workspace, outputs);
-                for (auto &lane : lanes)
+                    constexpr bool edge64 = std::is_same_v<std::decay_t<decltype(tree)>,
+                                                           spi::query64::KernelTreeReader>;
+                    const auto plan = [&]
+                    {
+                        if constexpr (edge64)
+                            return spi::query64::build_kernel_traversal_plan(tree);
+                        else
+                            return st::build_spqr_traversal_plan(tree);
+                    }();
+                    const auto workers = tree.tree_node_count() >= 100000u ? threads : 1u;
+                    const auto schedule = [&]
+                    {
+                        if constexpr (edge64)
+                            return spi::query64::make_kernel_subtree_schedule(tree, plan, workers);
+                        else
+                            return st::SpqrSubtreeSchedule(tree, plan, workers);
+                    }();
+                    std::vector<Sink> lanes;
+                    lanes.reserve(workers);
+                    std::vector<st::RawTopologySink *> outputs;
+                    outputs.reserve(workers);
+                    outputs.push_back(&sink);
+                    for (std::uint32_t w = 1; w < workers; ++w)
+                    {
+                        lanes.emplace_back(include_trivial, names.count(),
+                                           bound.topology.counts().nodes);
+                        outputs.push_back(&lanes.back());
+                    }
+                    if constexpr (edge64)
+                        st::query64::run_parallel_spqr_snarl_kernel(
+                            tree, bound.topology, block, plan, schedule, tree_workspace, outputs);
+                    else
+                        st::run_parallel_spqr_snarl_kernel(tree, bound.topology, block, plan,
+                                                           schedule, tree_workspace, outputs);
+                    for (auto &lane : lanes)
+                    {
+                        sink.pairs.insert(sink.pairs.end(), lane.pairs.begin(), lane.pairs.end());
+                        std::vector<RawSuperbubblePair>().swap(lane.pairs);
+                        for (auto &clique : lane.cliques)
+                            sink.cliques.push_back(std::move(clique));
+                    }
+                    add(tree_nodes, tree.tree_node_count(), "snarl tree node count");
+                };
+                if constexpr (query_edge64_source<Source>)
                 {
-                    sink.pairs.insert(sink.pairs.end(), lane.pairs.begin(), lane.pairs.end());
-                    std::vector<RawSuperbubblePair>().swap(lane.pairs);
-                    for (auto &clique : lane.cliques)
-                        sink.cliques.push_back(std::move(clique));
+                    const auto wide = query_wide_kernel_tree(bound, borrowed, block.block);
+                    run_tree(wide, wide_workspaces[0]);
                 }
-                add(tree_nodes, tree.tree_node_count(), "snarl tree node count");
+                else if (const auto *narrow = query_narrow_tree(borrowed))
+                {
+                    run_tree(*narrow, workspace);
+                }
+                else
+                    fail("snarl unexpected query tree type");
             }
             std::sort(sink.pairs.begin(), sink.pairs.end());
             sink.pairs.erase(std::unique(sink.pairs.begin(), sink.pairs.end()), sink.pairs.end());
@@ -5453,7 +5900,10 @@ namespace haplobubble
             std::sort(sink.cliques.begin(), sink.cliques.end());
             sink.cliques.erase(std::unique(sink.cliques.begin(), sink.cliques.end()),
                                sink.cliques.end());
-            remove_covered_signed_snarl_pairs(sink.pairs, sink.cliques, bound.topology);
+            if constexpr (query_edge64_source<Source>)
+                remove_covered_signed_snarl_pairs64(sink.pairs, sink.cliques, bound.topology);
+            else
+                remove_covered_signed_snarl_pairs(sink.pairs, sink.cliques, bound.topology);
             if (query_materializes_wide(mapped))
             {
                 // Map endpoints to global ids before this index part is freed, and never decode it again
@@ -5484,8 +5934,11 @@ namespace haplobubble
             for (std::size_t shard = 0; shard < results.size(); ++shard)
             {
                 std::optional<spi::topology_view::MappedTopologyView> topology;
-                if (!query_materializes_wide(mapped))
-                    topology = mapped.bind_shard(shard).topology;
+                if constexpr (!query_edge64_source<Source>)
+                {
+                    if (!query_materializes_wide(mapped))
+                        topology = mapped.bind_shard(shard).topology;
+                }
                 for (const auto &clique : results[shard].cliques)
                 {
                     for (std::size_t i = 0; i < clique.size(); ++i)
@@ -5589,9 +6042,13 @@ namespace haplobubble
             fail("standalone snarl name count");
         if (spi::wide_query_detail::has_complete_components(outer))
         {
-            const spi::WidePartitionQuerySource source(mapped, names.trash_begin());
-            return query_structural_snarls(source, GlobalNamesRef::borrow(names), output_path,
-                                           include_trivial, threads);
+            return with_wide_query_source(mapped, names.trash_begin(),
+                                          [&](const auto &source)
+                                          {
+                                              return query_structural_snarls(
+                                                  source, GlobalNamesRef::borrow(names),
+                                                  output_path, include_trivial, threads);
+                                          });
         }
         if (const auto *blockcut = outer.find_unique_section(spi::block_cut_section_type))
         {
@@ -5602,9 +6059,13 @@ namespace haplobubble
             if (std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
                             { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; }))
             {
-                const spi::WidePartitionQuerySource source(mapped, names.trash_begin());
-                return query_structural_snarls(source, GlobalNamesRef::borrow(names), output_path,
-                                               include_trivial, threads);
+                return with_wide_query_source(mapped, names.trash_begin(),
+                                              [&](const auto &source)
+                                              {
+                                                  return query_structural_snarls(
+                                                      source, GlobalNamesRef::borrow(names),
+                                                      output_path, include_trivial, threads);
+                                              });
             }
         }
         return query_structural_snarls(mapped, GlobalNamesRef::borrow(names), output_path,

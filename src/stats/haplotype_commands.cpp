@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <streambuf>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -38,11 +40,14 @@
 #include "util/safe_files.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "stats/provenance/provenance.hpp"
+#include "util/spqri_builder.hpp"
+#include "stats/requests.hpp"
 #include "io/graph_io.hpp"
 #include "util/context.hpp"
 #include "util/haplobubble.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
 #include "util/spqr_bubbles.hpp"
+#include "util/spqr64_index_reader.hpp"
 
 // Runs the command line tools that build and check the SPQR index files, and times each stage.
 namespace bubblefinder::stats
@@ -588,9 +593,9 @@ namespace bubblefinder::stats
                     "source, mapping, output and staging paths are required");
             require_identifier(options.binding.dataset_id, "dataset_id");
             require_identifier(options.binding.physical_input_id, "physical_input_id");
-            if (options.binding.candidate_universe != provenance_candidate_universe)
-                throw std::invalid_argument(
-                    "unsupported stats candidate universe; current all is a different contract");
+            if (options.binding.candidate_universe != provenance_candidate_universe &&
+                options.binding.candidate_universe != current_all_candidate_universe)
+                throw std::invalid_argument("unsupported stats candidate universe");
             p::validate_mapping_policy({options.binding.biological_release,
                                         options.binding.cohort_id,
                                         options.binding.required_haplotype_slots});
@@ -1238,9 +1243,9 @@ namespace bubblefinder::stats
                     if (raw >= raw_to_endpoint.size())
                         throw std::invalid_argument("classes GLOBHAPS node outside names");
                     const auto endpoint = raw_to_endpoint[static_cast<std::size_t>(raw)];
-                    if (endpoint == absent || seen[static_cast<std::size_t>(endpoint)] == p)
+                    if (endpoint == absent || seen[static_cast<std::size_t>(endpoint)] == carrier)
                         continue;
-                    seen[static_cast<std::size_t>(endpoint)] = p;
+                    seen[static_cast<std::size_t>(endpoint)] = carrier;
                     result.endpoints[static_cast<std::size_t>(endpoint)].carriers.push_back(
                         carrier);
                 }
@@ -1404,6 +1409,130 @@ namespace bubblefinder::stats
             bool sealed_ = false;
         };
 
+        std::optional<int> maybe_run_query_factor_export(int argc, char **argv)
+        {
+            if (argc < 3 || std::string_view(argv[1]) != "stats" ||
+                std::string_view(argv[2]) != "export")
+                return std::nullopt;
+            bool requested = false;
+            for (int i = 3; i + 1 < argc; ++i)
+                if (std::string_view(argv[i]) == "--records" &&
+                    (std::string_view(argv[i + 1]) == "query-factors" ||
+                     std::string_view(argv[i + 1]) == "query-sites"))
+                    requested = true;
+            if (!requested)
+                return std::nullopt;
+            std::map<std::string, std::string> opts;
+            for (int i = 3; i < argc; ++i)
+            {
+                std::string key = argv[i];
+                if (key == "-g")
+                    key = "--source";
+                if (key == "-o")
+                    key = "--output";
+                if (key == "-j")
+                    key = "--threads";
+                if (key != "--records" && key != "--source" && key != "--output" &&
+                    key != "--report" && key != "--source-sha256" && key != "--threads")
+                    throw std::invalid_argument("query-factors: unknown option " + key);
+                if (++i == argc || !opts.emplace(key, argv[i]).second)
+                    throw std::invalid_argument("query-factors: missing/repeated option");
+            }
+            for (const auto *key : {"--source", "--output", "--report", "--source-sha256"})
+                if (!opts.count(key) || opts.at(key).empty())
+                    throw std::invalid_argument("query-factors: missing required option");
+            const bool sites = opts.at("--records") == "query-sites";
+            unsigned threads = 1;
+            if (opts.count("--threads"))
+            {
+                const auto &text = opts.at("--threads");
+                const auto r = std::from_chars(text.data(), text.data() + text.size(), threads);
+                if (r.ec != std::errc{} || r.ptr != text.data() + text.size() || !threads ||
+                    threads > unsigned(INT_MAX))
+                    throw std::invalid_argument("query-factors: invalid threads");
+            }
+            const auto source = fs::absolute(opts.at("--source")).lexically_normal();
+            const auto output = fs::absolute(opts.at("--output")).lexically_normal();
+            const auto report = fs::absolute(opts.at("--report")).lexically_normal();
+            if (output.parent_path() != report.parent_path() || output == report ||
+                source == output || source == report)
+                throw std::invalid_argument("query-factors: distinct sibling outputs required");
+            require_hash(opts.at("--source-sha256"), "source_sha256");
+            const FileStamp source_stamp(source);
+            if (bfcore::sha256_file_hex(source) != opts.at("--source-sha256"))
+                throw std::invalid_argument("query-factors: source binding mismatch");
+            secure_temp::PrivateDirectory directory(output.parent_path().string(),
+                                                    "query factor publication");
+            require_absent_at(directory, output.filename().string());
+            require_absent_at(directory, report.filename().string());
+            struct statfs filesystem
+            {
+            };
+            if (::fstatfs(directory.fd(), &filesystem) != 0 || filesystem.f_type == 0x0bd00bd0)
+                throw std::invalid_argument("query-factors: non-Lustre publication required");
+            std::array<char, 65536> buffer{};
+            StagedClassFile artifact(directory);
+            if (std::setvbuf(artifact.stream(), buffer.data(), _IOFBF, buffer.size()) != 0)
+                throw std::runtime_error("query-factors: buffer binding");
+            secure_temp::PrivateDirectory scratch(output.parent_path().string(),
+                                                  "query factor scratch");
+            struct Descriptor
+            {
+                const secure_temp::PrivateDirectory &dir;
+                secure_temp::CreatedFile file;
+                ~Descriptor()
+                {
+                    if (file.fd >= 0)
+                        ::close(file.fd);
+                    ::unlinkat(dir.fd(), file.name.c_str(), 0);
+                }
+            } descriptor{scratch, scratch.create_temp(".bf-query-factors-", ".scratch")};
+            bool consumed = false;
+            ::spqr_set_thread_count(threads);
+            spqr_index::build_transient_top_view_in_memory(
+                source.string(), scratch.child_path(descriptor.file.name), threads, 0u, "raw",
+                false, true,
+                [&](const gfa_wide::Graph &graph,
+                    const spi::haplotype_postings::PreparedProfileView &profiles,
+                    const std::vector<spi::top_view::TopViewData> &views)
+                {
+                    if (consumed)
+                        throw std::logic_error("query-factors: producer replay");
+                    consumed = true;
+                    if (sites)
+                        haplobubble::export_prepared_top_view_query_sites(views, graph, profiles,
+                                                                          artifact.stream());
+                    else
+                        haplobubble::export_prepared_top_view_query_factors(views, graph, profiles,
+                                                                            artifact.stream());
+                });
+            if (!consumed)
+                throw std::runtime_error("query-factors: missing producer");
+            artifact.seal();
+            source_stamp.require_unchanged(source);
+            const std::string receipt =
+                "{\"schema\":" +
+                p::json_string(sites ? "bubblefinder.query-sites/v1"
+                                     : "bubblefinder.query-factors/v1") +
+                ",\"status\":\"PASS\",\"completed\":true,\"analysis\":\"all\",\"pair_output\":" +
+                p::json_string(sites ? "native-classified-sites" : "native-classified-factors") +
+                ",\"include_trivial\":false,\"input\":" + p::json_string(source.string()) +
+                ",\"source_sha256\":" + p::json_string(opts.at("--source-sha256")) +
+                ",\"output\":" + p::json_string(output.string()) +
+                ",\"output_sha256\":" + p::json_string(artifact.sha256) +
+                ",\"output_bytes\":" + std::to_string(artifact.bytes) +
+                ",\"threads\":" + std::to_string(threads) + ",\"global_pair_count\":null}\n";
+            StagedClassFile receipt_file(directory);
+            if (std::fwrite(receipt.data(), 1, receipt.size(), receipt_file.stream()) !=
+                receipt.size())
+                throw std::runtime_error("query-factors: receipt write");
+            receipt_file.seal();
+            source_stamp.require_unchanged(source);
+            artifact.publish(output.filename().string());
+            receipt_file.publish(report.filename().string());
+            return 0;
+        }
+
         ci::Factors class_factors_before_products(const Context &context)
         {
             const auto native = haplobubble::extract_snarl_factors(context);
@@ -1463,153 +1592,449 @@ namespace bubblefinder::stats
         {
             std::vector<p::SiteExportRecord> sites;
             std::vector<p::NativeRegionExportRecord> natives;
-            std::vector<p::PairTraversals> traversals;
             std::string atom_universe;
         };
 
-        Products collect_products(const Context &context, const ProvenanceExportOptions &options,
-                                  const p::IndividualHaplotypeMapping &mapping,
-                                  const std::vector<p::source::Path> &physical,
-                                  p::NativeProvenanceCollector &collector)
+        struct CurrentAllSite
+        {
+            std::string haplotype_class;
+            bool native_snarl = false;
+            p::TraversalBoundaryContext traversal;
+        };
+        using CurrentAllSites = std::map<p::Pair, CurrentAllSite>;
+
+        CurrentAllSites collect_current_all_sites(const ProvenanceExportOptions &options)
+        {
+            secure_temp::PrivateDirectory directory(options.staging_parent.string(),
+                                                    "current all export scratch");
+            struct Temporary
+            {
+                const secure_temp::PrivateDirectory &directory;
+                secure_temp::CreatedFile file;
+                ~Temporary()
+                {
+                    if (file.fd >= 0)
+                        ::close(file.fd);
+                    ::unlinkat(directory.fd(), file.name.c_str(), 0);
+                }
+                std::string path() const { return directory.child_path(file.name); }
+            } descriptor{directory, directory.create_temp(".bf-native-all-", ".scratch")};
+            CurrentAllSites result;
+            bool consumed = false;
+            ::spqr_set_thread_count(options.threads);
+            spqr_index::build_transient_top_view_in_memory(
+                options.source.string(), descriptor.path(), options.threads, 0u, "raw", false, true,
+                [&](const gfa_wide::Graph &graph,
+                    const spqr_partition_index::haplotype_postings::PreparedProfileView &profiles,
+                    const std::vector<spqr_partition_index::top_view::TopViewData> &views)
+                {
+                    if (consumed)
+                        throw std::logic_error("current all export replay");
+                    consumed = true;
+                    haplobubble::visit_prepared_top_view_pairs(
+                        views, graph, profiles,
+                        [&](const haplobubble::PartitionAllRow &row, std::string_view first_name,
+                            std::string_view second_name)
+                        {
+                            const p::Endpoint first{std::string(first_name), row.first_reverse};
+                            const p::Endpoint second{std::string(second_name), row.second_reverse};
+                            const auto pair = p::canonical_pair(first, second);
+                            CurrentAllSite site;
+                            switch (row.strength)
+                            {
+                            case haplobubble::StrengthClass::Iso:
+                                site.haplotype_class = "isobubble";
+                                break;
+                            case haplobubble::StrengthClass::Allo:
+                                site.haplotype_class = "allobubble";
+                                break;
+                            case haplobubble::StrengthClass::Unknown:
+                                site.haplotype_class = "unknown";
+                                break;
+                            default:
+                                throw std::runtime_error("current all haplotype class changed");
+                            }
+                            // Use the same mask rules as the nontrivial TSV output
+                            const auto mask = row.nontrivial_topology_mask;
+                            namespace tv = spqr_partition_index::top_view;
+                            site.native_snarl = (mask & tv::predicate_snarl) != 0u;
+                            site.traversal.kind =
+                                (mask & (tv::predicate_snarl | tv::predicate_two_sep))
+                                    ? p::TraversalBoundaryContext::Kind::UnorientedNodes
+                                    : p::TraversalBoundaryContext::Kind::DirectedWalkStates;
+                            site.traversal.walk_source_is_first = first == pair.first;
+                            if (!result.emplace(pair, std::move(site)).second)
+                                throw std::runtime_error(
+                                    "current all export contains a duplicate oriented pair");
+                        });
+                });
+            if (!consumed)
+                throw std::runtime_error("current all explicit export did not complete");
+            return result;
+        }
+
+        p::ExportBundlePublication collect_and_export_products(
+            const Context &context, const ProvenanceExportOptions &options,
+            const p::IndividualHaplotypeMapping &mapping,
+            const std::vector<p::source::Path> &physical, p::NativeProvenanceCollector &collector,
+            CurrentAllSites *current_all, const std::function<void()> &before_commit)
         {
             if (!context.statsProvenanceSolverEntered || !context.fastSnarlPairsEnabled ||
                 context.fastTwoSepPairsEnabled || !context.fastTwoSepPairs.empty())
                 throw std::runtime_error(
                     "production stats-native solve evidence is absent or mixed with strict all");
 
-            std::set<p::SourceCarrierKey> carrier_set;
-            std::vector<p::SourcePathCarrierBinding> bindings;
-            for (const auto &path : physical)
+            // Only the supports are needed below, so free the rest before building regions
+            auto support = [&]
             {
-                const p::SourceCarrierKey key{path.sample, path.haplotype};
-                carrier_set.insert(key);
-                bindings.push_back({std::string(1u, path.record_type), path.source_record_ordinal,
-                                    path.name, key, path.eligible});
-            }
-            const std::vector<p::SourceCarrierKey> carriers(carrier_set.begin(), carrier_set.end());
-            const auto projection = p::project_source_carriers(mapping, carriers, bindings);
-            std::map<std::string, std::vector<p::SourceCarrierKey>> endpoint_source;
-            for (const auto &path : physical)
-            {
-                if (!path.eligible)
-                    continue;
-                const p::SourceCarrierKey key{path.sample, path.haplotype};
-                for (const auto &step : path.endpoints)
-                    endpoint_source[step.name].push_back(key);
-            }
-            std::map<std::string, std::vector<p::CohortCarrierKey>> support;
-            for (auto &item : endpoint_source)
-            {
-                auto &keys = item.second;
-                std::sort(keys.begin(), keys.end());
-                keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-                support.emplace(item.first,
-                                p::project_endpoint_carriers(keys, carriers, projection));
-            }
-
-            // Use this extractor because it keeps the original graph, which later steps need
-            const auto factors = haplobubble::extract_snarl_factors(context);
-            std::map<p::Pair, bool> sites;
-            std::set<p::Pair> native_pairs;
-            const auto add = [&](const p::Pair &pair, bool nontrivial, bool native)
-            {
-                p::validate_canonical_pair(pair);
-                auto inserted = sites.emplace(pair, nontrivial);
-                if (!inserted.second)
-                    inserted.first->second |= nontrivial;
-                if (native)
-                    native_pairs.insert(pair);
-            };
-            for (const auto &clique : factors.snarls)
-            {
-                for (std::size_t i = 0; i < clique.endpoints.size(); ++i)
+                std::set<p::SourceCarrierKey> carrier_set;
+                std::vector<p::SourcePathCarrierBinding> bindings;
+                for (const auto &path : physical)
                 {
-                    for (std::size_t j = i + 1; j < clique.endpoints.size(); ++j)
+                    const p::SourceCarrierKey key{path.sample, path.haplotype};
+                    carrier_set.insert(key);
+                    bindings.push_back({std::string(1u, path.record_type),
+                                        path.source_record_ordinal, path.name, key, path.eligible});
+                }
+                const std::vector<p::SourceCarrierKey> carriers(carrier_set.begin(),
+                                                                carrier_set.end());
+                const auto projection = p::project_source_carriers(mapping, carriers, bindings);
+                const p::CarrierSupportProjector support_projector(carriers, projection);
+                std::map<std::string, std::vector<p::SourceCarrierKey>> endpoint_source;
+                for (const auto &path : physical)
+                {
+                    if (!path.eligible)
+                        continue;
+                    const p::SourceCarrierKey key{path.sample, path.haplotype};
+                    for (const auto &step : path.endpoints)
                     {
-                        const auto &a = clique.endpoints[i];
-                        const auto &b = clique.endpoints[j];
-                        add(p::canonical_pair({a.name, a.reverse}, {b.name, b.reverse}),
-                            p::clique_pair_nontrivial(clique.endpoints.size(),
-                                                      clique.default_nontrivial,
-                                                      clique.trivial_pairs, i, j),
-                            true);
+                        auto &keys = endpoint_source[step.name];
+                        if (keys.empty() || !(keys.back() == key))
+                            keys.push_back(key);
                     }
                 }
-            }
-            for (const auto &candidate : factors.explicit_pairs)
-            {
-                if (candidate.topology_mask != haplobubble::TopologySnarl)
-                    throw std::runtime_error(
-                        "named native factor extractor exposed an unexpected factor kind");
-                const auto pair =
-                    p::canonical_pair({candidate.first.name, candidate.first.reverse},
-                                      {candidate.second.name, candidate.second.reverse});
-                add(pair,
-                    p::explicit_pair_nontrivial(pair, p::FactorKind::NativeSnarl,
-                                                candidate.topology_mask,
-                                                candidate.nontrivial_topology_mask),
-                    true);
-            }
-            for (const auto &raw : context.statsProvenanceRawPairs)
-            {
-                const auto pair = p::canonical_pair(
-                    {GraphIO::contextGraphNodeName(context, spqr_compat::node{raw.first}), false},
-                    {GraphIO::contextGraphNodeName(context, spqr_compat::node{raw.second}), false});
-                add(pair,
-                    p::explicit_pair_nontrivial(pair, p::FactorKind::RawSeparatorCandidate, 0u, 0u),
-                    false);
-            }
-            if (sites.empty())
-                throw std::runtime_error("source solve produced no export site pairs");
-            auto native =
-                collector.finish(std::vector<p::Pair>(native_pairs.begin(), native_pairs.end()));
-            std::map<p::Pair, const p::NativeRegionExportRecord *> native_by_pair;
-            for (const auto &record : native.native_regions)
-                if (!native_by_pair.emplace(record.boundaries, &record).second)
-                    throw std::logic_error("duplicate native provenance pair");
+                std::map<std::string, std::vector<p::CohortCarrierKey>> support;
+                for (auto &item : endpoint_source)
+                {
+                    auto &keys = item.second;
+                    std::sort(keys.begin(), keys.end());
+                    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+                    support.emplace(item.first, support_projector.project(keys));
+                }
+                return support;
+            }();
 
             Products products;
-            products.atom_universe = native.region_atom_universe_sha256;
             std::vector<p::Pair> pairs;
-            for (const auto &item : sites)
+            std::vector<p::TraversalBoundaryContext> traversal_contexts;
+            // Inner scope so these tables are freed before path matching and export
             {
-                p::SiteExportRecord site;
-                site.site_id = p::pair_id(item.first);
-                site.boundaries = item.first;
-                site.nontrivial = item.second;
-                site.boundary_1_carrier_keys = support[item.first.first.node];
-                site.boundary_2_carrier_keys = support[item.first.second.node];
-                site.haplotype_class = p::classify_boundary_support(site.boundary_1_carrier_keys,
-                                                                    site.boundary_2_carrier_keys);
-                site.support_sets_complete = true;
-                const auto region = native_by_pair.find(item.first);
-                if (region != native_by_pair.end() && region->second->complete_region_atoms &&
-                    region->second->complete_hierarchy)
+                // Use this extractor because it keeps the original graph, which later steps need
+                const auto factors = haplobubble::extract_snarl_factors(context);
+                std::map<p::Pair, bool> sites;
+                std::set<p::Pair> native_pairs;
+                p::NativePairFactors native_context;
+                const auto add =
+                    [&](const p::Pair &pair, bool nontrivial, bool native, bool evaluated)
                 {
-                    site.region_atoms = region->second->region_atoms;
-                    site.complete_region_atoms = true;
+                    p::validate_canonical_pair(pair);
+                    if (evaluated)
+                    {
+                        auto inserted = sites.emplace(pair, nontrivial);
+                        if (!inserted.second)
+                            inserted.first->second |= nontrivial;
+                    }
+                    if (native)
+                        native_pairs.insert(pair);
+                };
+                for (const auto &clique : factors.snarls)
+                {
+                    if (current_all)
+                    {
+                        if (clique.default_nontrivial && clique.endpoints.size() > 1u)
+                            for (const auto &exception : clique.trivial_pairs)
+                                if (exception.first >= clique.endpoints.size() ||
+                                    exception.second >= clique.endpoints.size() ||
+                                    exception.first == exception.second)
+                                    throw std::invalid_argument("invalid trivial-pair exception");
+                        std::vector<p::Endpoint> endpoints;
+                        endpoints.reserve(clique.endpoints.size());
+                        for (const auto &endpoint : clique.endpoints)
+                            endpoints.push_back({endpoint.name, endpoint.reverse});
+                        native_context.cliques.push_back(std::move(endpoints));
+                        continue;
+                    }
+                    for (std::size_t i = 0; i < clique.endpoints.size(); ++i)
+                    {
+                        for (std::size_t j = i + 1; j < clique.endpoints.size(); ++j)
+                        {
+                            const auto &a = clique.endpoints[i];
+                            const auto &b = clique.endpoints[j];
+                            add(p::canonical_pair({a.name, a.reverse}, {b.name, b.reverse}),
+                                p::clique_pair_nontrivial(clique.endpoints.size(),
+                                                          clique.default_nontrivial,
+                                                          clique.trivial_pairs, i, j),
+                                true, current_all == nullptr);
+                        }
+                    }
+                }
+                for (const auto &candidate : factors.explicit_pairs)
+                {
+                    if (candidate.topology_mask != haplobubble::TopologySnarl)
+                        throw std::runtime_error(
+                            "named native factor extractor exposed an unexpected factor kind");
+                    const auto pair =
+                        p::canonical_pair({candidate.first.name, candidate.first.reverse},
+                                          {candidate.second.name, candidate.second.reverse});
+                    const auto nontrivial = p::explicit_pair_nontrivial(
+                        pair, p::FactorKind::NativeSnarl, candidate.topology_mask,
+                        candidate.nontrivial_topology_mask);
+                    if (current_all)
+                        native_context.explicit_pairs.push_back(pair);
+                    else
+                        add(pair, nontrivial, true, true);
+                }
+                for (const auto &raw : context.statsProvenanceRawPairs)
+                {
+                    const auto pair = p::canonical_pair(
+                        {GraphIO::contextGraphNodeName(context, spqr_compat::node{raw.first}),
+                         false},
+                        {GraphIO::contextGraphNodeName(context, spqr_compat::node{raw.second}),
+                         false});
+                    add(pair,
+                        p::explicit_pair_nontrivial(pair, p::FactorKind::RawSeparatorCandidate, 0u,
+                                                    0u),
+                        false, current_all == nullptr);
+                }
+                // current_all is used directly below, don't copy its map into sites
+                if (!current_all && sites.empty())
+                {
+                    throw std::runtime_error("source solve produced no export site pairs");
+                }
+                // The graph is still in memory here, so build the incidence index now
+                // Only the optional geometry output uses it
+                std::map<std::string, std::uint32_t> source_nodes;
+                std::set<std::string> ambiguous_names;
+                if (current_all)
+                    for (auto node : context.G.nodes)
+                    {
+                        auto name = GraphIO::contextGraphNodeName(context, node);
+                        if (!source_nodes.emplace(name, node.idx).second)
+                            ambiguous_names.insert(name);
+                    }
+                std::vector<p::RegionSourceEdge> source_edges;
+                if (current_all)
+                    source_edges.reserve(context.G.numberOfEdges());
+                if (current_all)
+                    for (auto edge : context.G.edges)
+                    {
+                        const auto sides = edgePartTypes(context, edge);
+                        if (sides.first == EdgePartType::NONE || sides.second == EdgePartType::NONE)
+                            throw std::runtime_error(
+                                "region source graph has an unoriented incidence");
+                        source_edges.push_back({edge.idx, context.G.source(edge).idx,
+                                                context.G.target(edge).idx,
+                                                sides.first == EdgePartType::MINUS,
+                                                sides.second == EdgePartType::MINUS});
+                    }
+                p::ClosedRegionIndex geometry(current_all ? context.G.numberOfNodes() : 0,
+                                              std::move(source_edges));
+                const auto resolve = [&](const p::Pair &pair, const CurrentAllSite *current)
+                {
+                    const auto a = source_nodes.find(pair.first.node),
+                               b = source_nodes.find(pair.second.node);
+                    if (a == source_nodes.end() || b == source_nodes.end() ||
+                        ambiguous_names.count(pair.first.node) ||
+                        ambiguous_names.count(pair.second.node))
+                        return p::incomplete_region_evidence(
+                            "BOUNDARY", {}, "region_source_node_mapping_ambiguous_or_missing");
+                    if (current && current->traversal.kind ==
+                                       p::TraversalBoundaryContext::Kind::UnorientedNodes)
+                        return geometry.resolve_unoriented(a->second, b->second);
+                    bool ar = pair.first.reverse, br = pair.second.reverse;
+                    if (current)
+                    {
+                        // The target side is the opposite of the inward side. Which endpoint flips depends on where the walk starts
+                        if (current->traversal.walk_source_is_first)
+                            br = !br;
+                        else
+                            ar = !ar;
+                    }
+                    return geometry.resolve(a->second, ar, b->second, br);
+                };
+                auto native =
+                    current_all
+                        ? collector.finish_stream(
+                              [&](const p::NativePairVisitor &consume)
+                              {
+                                  // Borrow the pairs from current_all. Copying them would cost too much memory
+                                  auto next = current_all->begin();
+                                  const auto skip_non_native = [&]
+                                  {
+                                      while (next != current_all->end() &&
+                                             !next->second.native_snarl)
+                                          ++next;
+                                  };
+                                  skip_non_native();
+                                  native_context.visit(
+                                      [&](const p::Pair &pair)
+                                      {
+                                          while (next != current_all->end() && next->first < pair)
+                                          {
+                                              consume(next->first);
+                                              ++next;
+                                              skip_non_native();
+                                          }
+                                          if (next != current_all->end() && next->first == pair)
+                                          {
+                                              ++next;
+                                              skip_non_native();
+                                          }
+                                          consume(pair);
+                                      });
+                                  while (next != current_all->end())
+                                  {
+                                      consume(next->first);
+                                      ++next;
+                                      skip_non_native();
+                                  }
+                              },
+                              [&](const p::Pair &pair) { return resolve(pair, nullptr); })
+                        : collector.finish(
+                              std::vector<p::Pair>(native_pairs.begin(), native_pairs.end()));
+                std::vector<const p::NativeRegionExportRecord *> native_by_pair;
+                native_by_pair.reserve(native.native_regions.size());
+                for (const auto &record : native.native_regions)
+                    native_by_pair.push_back(&record);
+                std::sort(native_by_pair.begin(), native_by_pair.end(),
+                          [](const auto *a, const auto *b)
+                          { return a->boundaries < b->boundaries; });
+                for (std::size_t i = 1; i < native_by_pair.size(); ++i)
+                    if (native_by_pair[i - 1u]->boundaries == native_by_pair[i]->boundaries)
+                        throw std::logic_error("duplicate native provenance pair");
+
+                products.atom_universe = native.region_atom_universe_sha256;
+                const auto site_count = current_all ? current_all->size() : sites.size();
+                pairs.reserve(site_count);
+                products.sites.reserve(site_count);
+                if (current_all)
+                    traversal_contexts.reserve(site_count);
+                std::size_t native_cursor = 0;
+                const auto append_site =
+                    [&](const p::Pair &pair, bool nontrivial, const CurrentAllSite *current)
+                {
+                    p::SiteExportRecord site;
+                    site.site_id = p::pair_id(pair);
+                    site.boundaries = pair;
+                    if (current != nullptr)
+                    {
+                        const auto &traversal = current->traversal;
+                        traversal_contexts.push_back(traversal);
+                        site.boundary_convention =
+                            traversal.kind == p::TraversalBoundaryContext::Kind::UnorientedNodes
+                                ? "unoriented_nodes"
+                                : "directed_walk_states";
+                        site.walk_source_is_boundary_1 = traversal.walk_source_is_first;
+                    }
+                    site.nontrivial = nontrivial;
+                    site.boundary_1_carrier_keys = support[pair.first.node];
+                    site.boundary_2_carrier_keys = support[pair.second.node];
+                    site.haplotype_class = p::classify_boundary_support(
+                        site.boundary_1_carrier_keys, site.boundary_2_carrier_keys);
+                    if (current != nullptr && site.haplotype_class != current->haplotype_class)
+                        throw std::runtime_error(
+                            "cohort carrier support differs from current all; population cannot be relabelled");
+                    site.support_sets_complete = true;
+                    // Both lists are sorted by Pair, so merge without copying strings
+                    while (native_cursor < native_by_pair.size() &&
+                           native_by_pair[native_cursor]->boundaries < pair)
+                        ++native_cursor;
+                    const auto *region = native_cursor < native_by_pair.size() &&
+                                                 native_by_pair[native_cursor]->boundaries == pair
+                                             ? native_by_pair[native_cursor]
+                                             : nullptr;
+                    if (region && region->complete_region_atoms && region->complete_hierarchy)
+                    {
+                        // current_all fills its own region data below, so don't copy it here
+                        if (!current)
+                            site.region_atoms = region->region_atoms;
+                        site.complete_region_atoms = true;
+                    }
+                    else
+                    {
+                        site.technical_exclusions = {"site_region_atoms_unavailable"};
+                        if (region)
+                        {
+                            site.technical_exclusions.insert(site.technical_exclusions.end(),
+                                                             region->technical_exclusions.begin(),
+                                                             region->technical_exclusions.end());
+                            std::sort(site.technical_exclusions.begin(),
+                                      site.technical_exclusions.end());
+                            site.technical_exclusions.erase(
+                                std::unique(site.technical_exclusions.begin(),
+                                            site.technical_exclusions.end()),
+                                site.technical_exclusions.end());
+                        }
+                    }
+                    if (current != nullptr)
+                    {
+                        // Two endpoints with the same name can still be different boundaries, so always resolve the pair
+                        auto proven = resolve(pair, current);
+                        if (proven.complete_region_atoms)
+                        {
+                            site.region_atoms = std::move(proven.stable_atom_ids);
+                            site.complete_region_atoms = true;
+                            site.technical_exclusions.clear();
+                        }
+                        else
+                        {
+                            site.region_atoms.clear();
+                            site.complete_region_atoms = false;
+                            site.technical_exclusions.insert(
+                                site.technical_exclusions.end(),
+                                proven.technical_exclusion_codes.begin(),
+                                proven.technical_exclusion_codes.end());
+                            std::sort(site.technical_exclusions.begin(),
+                                      site.technical_exclusions.end());
+                            site.technical_exclusions.erase(
+                                std::unique(site.technical_exclusions.begin(),
+                                            site.technical_exclusions.end()),
+                                site.technical_exclusions.end());
+                        }
+                    }
+                    pairs.push_back(pair);
+                    products.sites.push_back(std::move(site));
+                };
+                if (current_all)
+                {
+                    for (const auto &item : *current_all)
+                        append_site(item.first, true, &item.second);
                 }
                 else
                 {
-                    site.technical_exclusions = {"site_region_atoms_unavailable"};
-                    if (region != native_by_pair.end())
-                    {
-                        site.technical_exclusions.insert(
-                            site.technical_exclusions.end(),
-                            region->second->technical_exclusions.begin(),
-                            region->second->technical_exclusions.end());
-                        std::sort(site.technical_exclusions.begin(),
-                                  site.technical_exclusions.end());
-                        site.technical_exclusions.erase(
-                            std::unique(site.technical_exclusions.begin(),
-                                        site.technical_exclusions.end()),
-                            site.technical_exclusions.end());
-                    }
+                    for (const auto &item : sites)
+                        append_site(item.first, item.second, nullptr);
                 }
-                pairs.push_back(item.first);
-                products.sites.push_back(std::move(site));
+                products.natives = std::move(native.native_regions);
+                if (current_all)
+                {
+                    std::vector<std::string_view> all_atoms;
+                    for (const auto &site : products.sites)
+                        if (site.complete_region_atoms)
+                            all_atoms.insert(all_atoms.end(), site.region_atoms.begin(),
+                                             site.region_atoms.end());
+                    for (const auto &region : products.natives)
+                        if (region.complete_region_atoms)
+                            all_atoms.insert(all_atoms.end(), region.region_atoms.begin(),
+                                             region.region_atoms.end());
+                    products.atom_universe =
+                        p::region_atom_universe_sha256_views(std::move(all_atoms));
+                }
             }
-            products.natives = std::move(native.native_regions);
+            support.clear();
+            // nothing reads current_all after this, so clear it
+            if (current_all)
+                current_all->clear();
 
             if (context.inputHaplotypePaths.size() != physical.size() ||
                 context.inputHaplotypeSteps.empty())
@@ -1627,8 +2052,13 @@ namespace bubblefinder::stats
             for (std::uint64_t node = 0; node <= maximum_node; ++node)
                 corpus.node_names.push_back(GraphIO::contextGraphNodeName(
                     context, spqr_compat::node{static_cast<std::uint32_t>(node)}));
-            for (const auto &step : context.inputHaplotypeSteps)
-                corpus.steps.push_back({step.node, step.is_reverse != 0u});
+            const p::HaplotypeCorpusView corpus_view{
+                corpus.node_names, corpus.paths, context.inputHaplotypeSteps.size(),
+                [&](std::uint64_t position)
+                {
+                    const auto &step = context.inputHaplotypeSteps.at(position);
+                    return p::HaplotypeStep{step.node, step.is_reverse != 0u};
+                }};
             std::set<std::string> required_nodes;
             std::set<std::uint64_t> seen;
             for (const auto &path : context.inputHaplotypePaths)
@@ -1642,13 +2072,12 @@ namespace bubblefinder::stats
                 const auto &observed = *found->second;
                 if (path.kind != observed.record_type || context_path_name(path) != observed.name ||
                     path.eligible != observed.eligible || path.step_begin > path.step_end ||
-                    path.step_end > corpus.steps.size() ||
+                    path.step_end > corpus_view.step_count ||
                     path.step_end - path.step_begin != observed.endpoints.size())
                     throw std::invalid_argument("Context/source physical path binding differs");
                 for (std::size_t i = 0; i < observed.endpoints.size(); ++i)
                 {
-                    const auto &step =
-                        corpus.steps.at(static_cast<std::size_t>(path.step_begin) + i);
+                    const auto step = corpus_view.step_at(path.step_begin + i);
                     const auto &evidence = observed.endpoints[i];
                     if (corpus.node_names.at(step.node) != evidence.name ||
                         step.reverse != evidence.reverse)
@@ -1670,9 +2099,101 @@ namespace bubblefinder::stats
             const auto sequences = p::GfaSequenceIndex::build_required(
                 options.source,
                 std::vector<std::string>(required_nodes.begin(), required_nodes.end()));
-            products.traversals = p::enumerate_pair_traversals(pairs, corpus, sequences);
-            return products;
+            auto binding = options.binding;
+            binding.source_sha256 = options.source_sha256;
+            binding.mapping_sha256 = options.mapping_sha256;
+            binding.region_atom_universe_sha256 = products.atom_universe;
+            return p::write_export_bundle_streamed_no_clobber(
+                options.output_directory, options.staging_parent, binding, options.names,
+                products.sites, products.natives,
+                [&](const p::PairTraversalVisitor &visitor) {
+                    p::visit_pair_traversals(pairs, corpus_view, sequences, visitor,
+                                             traversal_contexts);
+                },
+                before_commit);
         }
+    }
+
+    // Factors come straight from the decomposition, in order cut pairs, SPQR pairs, big cliques
+    // Parts with 64 bit ids need full block cut data. Each component is read once
+    static ci::Factors wide_partition_native_factors(const spi::MappedPartitionViews &mapped,
+                                                     const spi::MappedGlobalNodeNamesView &names,
+                                                     unsigned threads)
+    {
+        const auto &outer = mapped.index();
+        if (outer.find_unique_section(spi::oriented_shards_section_type))
+            throw std::invalid_argument("native wide factors require raw shards");
+        if (const auto *profile = outer.find_unique_section(spi::graph_profile_section_type))
+        {
+            const auto bytes = outer.section_payload(*profile);
+            if (bytes.size != 3u || std::memcmp(bytes.data, "raw", 3u) != 0)
+                throw std::invalid_argument("native wide factors require raw profile");
+        }
+        spi::WidePartitionQuerySource source(mapped, names.trash_begin());
+        ci::Factors result;
+        std::vector<ci::NativeClique> block_pairs, cut_cliques, block_cliques;
+        std::uint64_t edge_count = 0u, block_count = 0u;
+        const auto append = [&](PartitionClassNativeSink &sink, bool cut)
+        {
+            auto &destination = cut ? result.native_cliques : block_pairs;
+            for (auto &pair : sink.pairs)
+                destination.push_back(std::move(pair));
+            auto &cliques = cut ? cut_cliques : block_cliques;
+            for (auto &clique : sink.cliques)
+                cliques.push_back(std::move(clique));
+        };
+        for (std::size_t shard = 0; shard < source.shard_count(); ++shard)
+        {
+            const auto bound = source.bind_shard(shard);
+            edge_count += bound.topology.counts().edges;
+            st::SnarlWorkspace workspace;
+            PartitionClassNativeSink cut(names);
+            const auto components = bound.topology.components();
+            for (std::uint64_t c = 0; c < components.size; ++c)
+                st::emit_cut_snarl_factors(bound.topology, components.at(c), c, workspace, cut);
+            append(cut, true);
+            const auto blocks = bound.topology.blocks();
+            for (std::uint64_t i = 0; i < blocks.size; ++i)
+            {
+                const auto block = blocks.at(i);
+                ++block_count;
+                if (block.node_end - block.node_begin < 3u ||
+                    block.input_edge_end - block.input_edge_begin < 2u)
+                    continue;
+                const auto tree = bound.tree(block.block, i);
+                if (!tree || !tree->has_transient_parent_edges() || !tree->has_s_memberships() ||
+                    tree->input_edge_count() != block.input_edge_end - block.input_edge_begin)
+                    throw std::invalid_argument(
+                        "native wide factors require bound complete raw tree");
+                const auto plan = st::build_spqr_traversal_plan(*tree);
+                const auto workers = tree->tree_node_count() >= 100000u ? threads : 1u;
+                const st::SpqrSubtreeSchedule schedule(*tree, plan, workers);
+                std::vector<std::unique_ptr<PartitionClassNativeSink>> lanes;
+                std::vector<st::RawTopologySink *> sinks;
+                for (unsigned lane = 0; lane < workers; ++lane)
+                {
+                    lanes.emplace_back(std::make_unique<PartitionClassNativeSink>(names));
+                    sinks.push_back(lanes.back().get());
+                }
+                st::run_parallel_spqr_snarl_kernel(*tree, bound.topology, block, plan, schedule,
+                                                   workspace, sinks);
+                for (auto &lane : lanes)
+                    append(*lane, false);
+            }
+            if (block_count < bound.bridge_blocks)
+                throw std::logic_error("native wide bridge coverage underflow");
+            block_count -= bound.bridge_blocks; // bridges are not stored as SPQR blocks
+        }
+        if (edge_count != outer.global_counts().edges ||
+            block_count != outer.global_counts().blocks)
+            throw std::invalid_argument("native wide factors incomplete structural coverage");
+        for (auto &pair : block_pairs)
+            result.native_cliques.push_back(std::move(pair));
+        for (auto &clique : cut_cliques)
+            result.native_cliques.push_back(std::move(clique));
+        for (auto &clique : block_cliques)
+            result.native_cliques.push_back(std::move(clique));
+        return result;
     }
 
     haplobubble::CompactCandidates
@@ -1690,7 +2211,18 @@ namespace bubblefinder::stats
             names.count() > std::numeric_limits<std::uint32_t>::max())
             throw std::invalid_argument("native partition factor name domain");
         PartitionClassCounters counts;
-        auto factors = partition_class_factors(mapped, names, threads, counts, false);
+        bool wide = spi::wide_query_detail::has_complete_components(outer);
+        if (const auto *section = outer.find_unique_section(spi::block_cut_section_type))
+        {
+            const auto bytes = outer.section_payload(*section);
+            const auto manifest = spi::wide_query_detail::read(
+                bytes, [&](std::istream &input)
+                { return spi::BlockCutManifest::read(input, bytes.size); });
+            for (const auto &block : manifest.blocks)
+                wide |= (block.flags & spi::block_cut_wide_spqr_flag) != 0u;
+        }
+        auto factors = wide ? wide_partition_native_factors(mapped, names, threads)
+                            : partition_class_factors(mapped, names, threads, counts, false);
         if (!factors.raw_pairs.empty())
             throw std::logic_error("native partition factors acquired raw separators");
         haplobubble::CompactCandidates result;
@@ -1898,19 +2430,22 @@ namespace bubblefinder::stats
         const auto physical = p::source::read_gfa_paths(options.source);
         if (physical.empty())
             throw std::invalid_argument("source GFA has no physical P/W evidence");
-        auto products = with_native_source_solve(
+        std::optional<CurrentAllSites> current_all;
+        if (options.binding.candidate_universe == current_all_candidate_universe)
+            current_all.emplace(collect_current_all_sites(options));
+        return with_native_source_solve(
             options.source, options.output_directory, options.threads, solve_native,
             [&](const Context &context, p::NativeProvenanceCollector &collector)
-            { return collect_products(context, options, mapping, physical, collector); });
-        source_stamp.require_unchanged(options.source);
-        mapping_stamp.require_unchanged(options.mapping);
-        auto binding = options.binding;
-        binding.source_sha256 = options.source_sha256;
-        binding.mapping_sha256 = options.mapping_sha256;
-        binding.region_atom_universe_sha256 = products.atom_universe;
-        return p::write_export_bundle_no_clobber(options.output_directory, options.staging_parent,
-                                                 binding, options.names, products.sites,
-                                                 products.natives, products.traversals);
+            {
+                return collect_and_export_products(
+                    context, options, mapping, physical, collector,
+                    current_all ? &*current_all : nullptr,
+                    [&]
+                    {
+                        source_stamp.require_unchanged(options.source);
+                        mapping_stamp.require_unchanged(options.mapping);
+                    });
+            });
     }
 
     std::optional<ClassExportOptions> parse_class_export_cli(int argc, char **argv)
@@ -2204,7 +2739,8 @@ namespace bubblefinder::stats
         for (const auto &flag : allowed)
             if (!values.count(flag) || values.at(flag).empty())
                 throw std::invalid_argument("stats build requires " + flag);
-        if (values.at("--representation") != "raw-monolithic")
+        const bool partitioned = values.at("--representation") == "partitioned";
+        if (!partitioned && values.at("--representation") != "raw-monolithic")
             throw std::invalid_argument("stats build: unsupported structure representation");
         const bool carriers = values.at("--profile") == "carriers";
         if (!carriers && values.at("--profile") != "topology")
@@ -2214,8 +2750,10 @@ namespace bubblefinder::stats
         if (output.extension() != ".spqri")
             throw std::invalid_argument("stats build output must end with .spqri");
         const auto extension = source.extension().string();
-        if (extension != ".gfa" && extension != ".gfa1" && extension != ".gfa2")
-            throw std::invalid_argument("stats build currently requires uncompressed GFA source");
+        if (extension != ".gfa" && extension != ".gfa1" && extension != ".gfa2" &&
+            !(partitioned && extension == ".gbz"))
+            throw std::invalid_argument(
+                "stats build requires GFA, or GBZ with partitioned representation");
         unsigned threads = 0;
         const auto &number = values.at("--threads");
         const auto parsed = std::from_chars(number.data(), number.data() + number.size(), threads);
@@ -2244,6 +2782,128 @@ namespace bubblefinder::stats
         if (bfcore::sha256_file_hex(source) != values.at("--source-sha256"))
             throw std::invalid_argument("stats build source SHA mismatch");
         const auto verified = StatsClock::now();
+        if (partitioned)
+        {
+            spqr_index::NativeStructuralReadyRequest request;
+            request.input_path = source.string();
+            request.scratch_anchor_path = output.string();
+            request.threads = threads;
+            request.include_haplotypes = carriers;
+            request.include_directed = true;
+            request.retain_serialization_state = true;
+            request.allow_wide_components = true;
+            auto ready = spqr_index::build_native_gfa_structural_ready(request);
+            const auto prepared = StatsClock::now();
+            before.require_unchanged(source);
+            struct PrivateOutput
+            {
+                const secure_temp::PrivateDirectory &directory;
+                secure_temp::CreatedFile file;
+                ~PrivateOutput()
+                {
+                    if (file.fd >= 0)
+                        ::close(file.fd);
+                    if (!file.name.empty())
+                        ::unlinkat(directory.fd(), file.name.c_str(), 0);
+                }
+            } staged{directory, directory.create_temp(".bf-structure-", ".spqri")};
+            const int reservation = std::exchange(staged.file.fd, -1);
+            if (::close(reservation) != 0)
+                throw std::runtime_error("cannot close structure reservation");
+            const auto path = directory.child_path(staged.file.name);
+            const auto resident_bytes = []() -> std::uint64_t
+            {
+                std::ifstream statm("/proc/self/statm");
+                std::uint64_t virtual_pages = 0, resident_pages = 0;
+                const long page_size = ::sysconf(_SC_PAGESIZE);
+                if (!(statm >> virtual_pages >> resident_pages) || page_size <= 0 ||
+                    resident_pages > std::numeric_limits<std::uint64_t>::max() /
+                                         static_cast<std::uint64_t>(page_size))
+                    throw std::runtime_error("cannot observe serialization resident memory");
+                return resident_pages * static_cast<std::uint64_t>(page_size);
+            };
+            const auto rss_before = resident_bytes();
+            const auto write_begin = StatsClock::now();
+            ready.write_partitioned(path, threads);
+            // Time includes flush and close, but not hashing or report writing
+            const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+            if (fd < 0)
+                throw std::runtime_error("cannot reopen serialized structure");
+            const int sync_status = ::fsync(fd);
+            const int close_status = ::close(fd);
+            if (sync_status || close_status)
+                throw std::runtime_error("cannot durably close serialized structure");
+            const auto written = StatsClock::now();
+            const auto rss_after = resident_bytes();
+            const auto bytes = fs::file_size(path);
+            const auto digest = bfcore::sha256_file_hex(path);
+            const auto &cert = ready.certificate();
+            struct rusage usage
+            {
+            };
+            if (::getrusage(RUSAGE_SELF, &usage) != 0)
+                throw std::runtime_error("cannot read process RSS");
+            const auto mono_ns = [](auto point) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           point.time_since_epoch())
+                    .count();
+            };
+            std::string receipt =
+                "{\"schema\":\"bubblefinder.stats.structure-build-receipt/v1\",\"status\":\"PASS\"";
+            receipt += ",\"representation\":\"partitioned\",\"format\":\"outer-v4\",\"profile\":" +
+                       p::json_string(values.at("--profile"));
+            receipt += ",\"source_path\":" + p::json_string(source.string()) +
+                       ",\"source_sha256\":" + p::json_string(values.at("--source-sha256"));
+            receipt += ",\"artifact_path\":" +
+                       p::json_string(directory.child_path(output.filename().string()));
+            receipt += ",\"artifact_sha256\":" + p::json_string(digest) +
+                       ",\"artifact_bytes\":" + std::to_string(bytes);
+            receipt +=
+                ",\"threads\":" + std::to_string(threads) + ",\"bubble_answers_persisted\":false";
+            receipt += ",\"raw_tree_blocks\":" + std::to_string(cert.raw_tree_blocks) +
+                       ",\"directed_tree_blocks\":" + std::to_string(cert.directed_blocks);
+            receipt += ",\"bubble_kernel_calls\":" + std::to_string(cert.bubble_kernel_calls);
+            receipt += ",\"wide_components\":" + std::to_string(cert.wide_components);
+            receipt += ",\"directed_omitted_wide_components\":" +
+                       std::to_string(cert.directed_omitted_wide_components);
+            receipt +=
+                ",\"directed_coverage\":" +
+                p::json_string(cert.directed_omitted_wide_components
+                                   ? "narrow-components-only;wide-raw-WBSPQR-and-WGRAPH-complete"
+                                   : "complete");
+            receipt +=
+                ",\"serialization_begin_monotonic_ns\":" + std::to_string(mono_ns(write_begin));
+            receipt += ",\"serialization_end_monotonic_ns\":" + std::to_string(mono_ns(written));
+            receipt += ",\"phase_times_s\":{\"source_validation\":" +
+                       std::to_string(phase_seconds(begin, verified));
+            receipt += ",\"prepare_complete_structure\":" +
+                       std::to_string(phase_seconds(verified, prepared));
+            receipt +=
+                ",\"serialization\":" + std::to_string(phase_seconds(write_begin, written)) + "}";
+            receipt += ",\"write_time_s\":" + std::to_string(phase_seconds(write_begin, written));
+            receipt += ",\"process_peak_rss_bytes\":" +
+                       std::to_string(static_cast<std::uint64_t>(usage.ru_maxrss) * 1024u);
+            receipt += ",\"serialization_rss_before_bytes\":" + std::to_string(rss_before);
+            receipt += ",\"serialization_rss_after_bytes\":" + std::to_string(rss_after);
+            receipt +=
+                ",\"rss_scope\":\"whole-process-including-preparation;not-serialization-only\"";
+            receipt +=
+                ",\"timing_scope\":\"complete-prepared-structures-through-file-fsync-and-close;excludes-source-read-decomposition-hash-owner-release\"}\n";
+            StagedClassFile report_file(directory);
+            if (std::fwrite(receipt.data(), 1, receipt.size(), report_file.stream()) !=
+                receipt.size())
+                throw std::runtime_error("cannot write partitioned structure report");
+            report_file.seal();
+            before.require_unchanged(source);
+            if (::linkat(directory.fd(), staged.file.name.c_str(), directory.fd(),
+                         output.filename().c_str(), 0) != 0)
+                throw std::runtime_error(
+                    "cannot publish partitioned structure without replacement");
+            if (::fsync(directory.fd()) != 0)
+                throw std::runtime_error("cannot sync structure publication");
+            report_file.publish(report.filename().string());
+            return 0;
+        }
         auto physical =
             carriers ? p::source::read_gfa_paths(source) : std::vector<p::source::Path>{};
         const auto evidence_read = StatsClock::now();
@@ -2428,6 +3088,8 @@ namespace bubblefinder::stats
     std::optional<int> maybe_run_provenance_cli(int argc, char **argv,
                                                 const std::function<void()> &solve_native)
     {
+        if (const auto factors = maybe_run_query_factor_export(argc, argv))
+            return factors;
         if (const auto build = maybe_run_structure_build(argc, argv, solve_native))
             return build;
         if (const auto classes = parse_class_export_cli(argc, argv))

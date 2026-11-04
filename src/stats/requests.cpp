@@ -4,6 +4,7 @@
 #include "util/mem_time.hpp"
 #include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
+#include "util/regular_file_publication.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/index_haplotypes.hpp"
 #include <algorithm>
@@ -520,10 +521,13 @@ namespace bubblefinder::stats
                 << "Usage: BubbleFinder stats query --analysis all|isobubble|allobubble|snarls|superbubbles|ultrabubbles\n"
                    "       -g INPUT -o OUTPUT.tsv --report REPORT.json [-j N] [-T] [--sp-compress on|off|macro-direct]\n"
                    "       [--directed] [--spqr]\n"
+                   "       [--minimality on|off] (all/isobubbles/allobubbles; default: off)\n"
                    "       [--expand-pairs] [--count-unique-pairs] (all/isobubbles/allobubbles only)\n"
                    "       [--factors-out FILE] (lossless transient factors for the external counter)\n"
                    "Exact counting preserves compact TSV output; its additional traversal is timed explicitly.\n"
                    "Explicit export uses the same predicates without a pair count limit.\n"
+                   "Minimality keeps pairs with at least one admitted region lacking an exact series decomposition; it is independent of haplotype class and native snarl minimality.\n"
+                   "Minimality on supports --expand-pairs, but not --count-unique-pairs or --factors-out.\n"
                    "Runs the normal command in this process, including preparation and real TSV output.\n"
                    "Writes no bubbles to the input index. Outputs must not exist. No retained-session claim.\n";
             return std::unique_ptr<QueryRequest>(new QueryRequest);
@@ -564,6 +568,14 @@ namespace bubblefinder::stats
                 q->compression_mode_ = mode;
                 extra.insert(extra.end(), {key, mode});
             }
+            else if (key == "--minimality")
+            {
+                const auto mode = value(i, argc, argv);
+                if (mode != "on" && mode != "off")
+                    throw std::runtime_error("stats query: --minimality must be on or off");
+                q->minimality_mode_ = mode;
+                extra.insert(extra.end(), {key, mode});
+            }
             else
                 throw std::runtime_error("stats query: unknown option " + key);
         }
@@ -571,6 +583,13 @@ namespace bubblefinder::stats
                                              "snarls", "superbubbles", "ultrabubbles"};
         if (!analyses.count(q->analysis_))
             throw std::runtime_error("stats query: unknown or missing analysis");
+        if (q->minimality_mode_ == "on" && q->analysis_ != "all" && q->analysis_ != "isobubbles" &&
+            q->analysis_ != "allobubbles")
+            throw std::runtime_error(
+                "stats query: --minimality on requires all/isobubbles/allobubbles");
+        if (q->minimality_mode_ == "on" && (q->count_unique_pairs_ || seen.count("--factors-out")))
+            throw std::runtime_error(
+                "stats query: --minimality on does not support --count-unique-pairs or --factors-out");
         if ((q->expanded_pairs_ || q->count_unique_pairs_ || !q->factors_output_.empty()) &&
             q->analysis_ != "all" && q->analysis_ != "isobubbles" && q->analysis_ != "allobubbles")
             throw std::runtime_error(
@@ -716,8 +735,10 @@ namespace bubblefinder::stats
              << quote(analysis_) << ",\"input\":" << quote(input_)
              << ",\"output\":" << quote(output_) << ",\"threads\":" << threads_
              << ",\"pair_output\":"
-             << quote(expanded_pairs_ ? "explicit-oriented-unique" : "factorized")
-             << ",\"metrics\":{\"query_time_s\":"
+             << quote(expanded_pairs_ ? "explicit-oriented-unique" : "factorized");
+        if (!minimality_mode_.empty())
+            json << ",\"minimality\":" << quote(minimality_mode_);
+        json << ",\"metrics\":{\"query_time_s\":"
              << std::chrono::duration<double>(stop - start_).count()
              << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes;
         if (count_unique_pairs_)
@@ -889,12 +910,7 @@ namespace bubblefinder::stats
             fs::path(q->progress_).parent_path() != parent)
             throw std::invalid_argument("stats build outputs must be distinct siblings");
         secure_temp::PrivateDirectory safe_parent(parent.string(), "stats build publication");
-        struct statfs filesystem
-        {
-        };
-        if (::fstatfs(safe_parent.fd(), &filesystem) != 0 || filesystem.f_type == 0x0bd00bd0)
-            throw std::invalid_argument(
-                "stats build requires verified non-Lustre publication storage");
+        bfcore::require_regular_file_publication(safe_parent);
         reserve({q->input_}, {q->output_, q->report_, q->progress_}, q->locks_);
         q->input_identity_ = build_input_identity(q->input_);
         auto pattern = (parent / ".stats-build-XXXXXX").string();

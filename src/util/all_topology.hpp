@@ -16,6 +16,8 @@
 #include "util/spqr_topology_types.hpp"
 #include "util/haplobubble.hpp"
 #include "util/spqr_bubbles.hpp"
+#include "spqr64_index_reader.hpp"
+#include "spqr_rust_wrapper.hpp"
 
 // Counters for a run of the all command, kept in one small struct.
 namespace haplobubble
@@ -1218,4 +1220,83 @@ namespace haplobubble
         const spqr_partition_index::MappedPartitionViews &mapped,
         const spqr_partition_index::MappedGlobalNodeNamesView &names, std::uint64_t raw_nodes);
 
+}
+
+// Used only by queries. Never include it in code that writes an index
+namespace haplobubble::query64
+{
+    namespace storage = spqr_partition_index::query64;
+    inline constexpr std::uint64_t no_edge = UINT64_MAX;
+    inline constexpr std::uint32_t no_id = UINT32_MAX;
+
+    // Local and tree ids are u32, edge ids and offsets are u64. UINT32_MAX is a valid id
+    struct GenericSpqrEdge
+    {
+        std::uint32_t source = 0, target = 0;
+        std::uint64_t real_edge = no_edge, virtual_id = no_edge;
+        std::uint32_t twin_tree_node = no_id, twin_edge_index = no_id;
+    };
+    using GenericSpqrEdgeAt = GenericSpqrEdge (*)(const void *, std::uint64_t);
+    struct GenericSpqrTreeView
+    {
+        std::uint64_t tree_nodes = 0;
+        std::uint32_t root = no_id;
+        const std::uint32_t *parents = nullptr;
+        const std::uint32_t *skeleton_node_counts = nullptr;
+        storage::OffsetColumn skeleton_offsets{}, mapping_offsets{};
+        const std::uint32_t *mappings = nullptr;
+        std::uint64_t skeleton_edges = 0, mapping_values = 0;
+        const void *edge_state = nullptr;
+        GenericSpqrEdgeAt edge_at = nullptr;
+        const std::uint8_t *node_types = nullptr;
+        // per worker reader, set only for compact trees
+        std::shared_ptr<storage::TreeReader> compact;
+    };
+    // Inputs must already be checked and stay alive and unchanged. No array is rebuilt
+    GenericSpqrTreeView borrow_owned_generic_spqr_tree(const storage::Tree &);
+    GenericSpqrTreeView borrow_narrow_generic_spqr_tree(const haplobubble::GenericSpqrTreeView &);
+    GenericSpqrTreeView borrow_compact_generic_spqr_tree(const storage::TreeReader &);
+    GenericSpqrTreeView borrow_owned_generic_spqr_tree(storage::Tree &&) = delete;
+    GenericSpqrTreeView
+    borrow_narrow_generic_spqr_tree(haplobubble::GenericSpqrTreeView &&) = delete;
+
+    struct TwoSepInternalFactorScratch
+    {
+        struct ProjectedEndpoint
+        {
+            std::uint64_t raw = 0;
+            std::uint32_t local = 0;
+        };
+        std::vector<ProjectedEndpoint> projected_, projected_scratch_;
+        std::vector<std::uint32_t> local_to_sorted_;
+        std::vector<std::uint64_t> endpoints_;
+        std::vector<spqr_topology::RawTopologyCliqueException> exclusions_, exclusion_scratch_;
+    };
+
+    TwoSepInternalFactorCertificate
+    emit_internal_two_sep_factor(const GenericSpqrTreeView &, std::uint32_t,
+                                 const TwoSepNodeProjection &, std::uint64_t, CanonicalTwoSepSink &,
+                                 TwoSepInternalFactorScratch &);
+
+    // 64 bit version of forEachTreeEdgeTwinPolesFromAccessor, with the same 3 pass order
+    using TreeEdgeTwinPoles = spqr_rust::SpqrTreeFlatView::TreeEdgeTwinPoles;
+    using TwinPoleTraversalCertificate = spqr_rust::SpqrTreeFlatView::TwinPoleTraversalCertificate;
+    TwinPoleTraversalCertificate
+    visit_tree_edge_twin_poles(const GenericSpqrTreeView &, spqr_rust::TwinPoleValidationScratch &,
+                               const std::function<void(const TreeEdgeTwinPoles &)> &validate,
+                               const std::function<void(const TreeEdgeTwinPoles &)> &emit);
+
+    class CanonicalTwoSepFactorView
+    {
+      public:
+        static CanonicalTwoSepFactorView bind(GenericSpqrTreeView, std::uint64_t);
+        TwoSepBlockCertificate visit(const TwoSepNodeProjection &, CanonicalTwoSepSink &) const;
+        TwoSepBlockCertificate visit(const TwoSepNodeProjection &, CanonicalTwoSepSink &,
+                                     spqr_rust::TwinPoleValidationScratch &,
+                                     TwoSepInternalFactorScratch &) const;
+
+      private:
+        GenericSpqrTreeView tree_{};
+        std::uint64_t block_ = 0;
+    };
 }

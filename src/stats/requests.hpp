@@ -117,6 +117,7 @@ namespace bubblefinder::stats
         QueryRequest() = default;
         std::string input_, output_, report_, analysis_, result_tmp_, report_tmp_;
         std::string compression_mode_;
+        std::string minimality_mode_;
         std::string factors_output_, factors_tmp_;
         bool compression_collection_ = false;
         bool expanded_pairs_ = false;

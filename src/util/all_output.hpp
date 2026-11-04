@@ -189,6 +189,10 @@ namespace haplobubble
     // Appends the escaped name of one id in [0, canonical_names). The mapped file must stay open
     using PartitionAllNameAppender = std::function<void(NameId, std::string &)>;
 
+    // Use only when the isobubble or allobubble set is known to be empty. Writes just the header
+    void write_empty_haplotype_selection_atomic(CompactSelection selection,
+                                                const std::string &output_path);
+
     PartitionAllStreamCertificate
     write_partition_all_streams_atomic(const std::vector<PartitionAllStreamSinkSpec> &sinks,
                                        const std::vector<std::string> &names, bool include_trivial,

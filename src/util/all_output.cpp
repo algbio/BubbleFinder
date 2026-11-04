@@ -1810,6 +1810,16 @@ namespace haplobubble
             std::rethrow_exception(error);
     }
 
+    void write_empty_haplotype_selection_atomic(CompactSelection selection,
+                                                const std::string &output_path)
+    {
+        if (selection != CompactSelection::Iso && selection != CompactSelection::Allo)
+            writer_fail("empty haplotype projection requires isobubble or allobubble");
+        validate_sinks({{selection, output_path}});
+        atomic_output::write_file(output_path, output_description(selection), [](std::FILE *output)
+                                  { write_all(output, tsv_header, sizeof(tsv_header) - 1u); });
+    }
+
     PartitionAllStreamCertificate write_partition_all_streams_atomic_mapped(
         const std::vector<PartitionAllStreamSinkSpec> &sinks, std::uint64_t canonical_names,
         const PartitionAllNameAppender &append_name, bool include_trivial,
