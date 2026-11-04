@@ -4,19 +4,26 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
 #include <istream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "util/spqr_partition_views.hpp"
+#include "query_spqr_tree_storage64.hpp"
+#include "sp_compress_logical64.h"
 #include "util/spqr_partition_index.hpp"
 
 // Builds, checks and writes the SPQR data of blocks too big for 32 bit ids.
@@ -337,8 +344,1351 @@ namespace spqr_partition_index
         p.node_count = p.source_node_count;
         p.validate();
     }
+}
 
-    // Turns the stored SPQR data of a big block into the tree type queries use. Ids must fit in 32 bits.
+// Read only access to the graph structure that queries use (nodes, signed edges, blocks, cut nodes).
+// The data comes from the index file or from memory.
+namespace spqr_partition_index::topology_view
+{
+
+    // in memory query records only, never saved
+    struct QueryTopologyEdge64
+    {
+        std::uint32_t source = invalid_id, target = invalid_id;
+        std::uint64_t source_edge_id = UINT64_MAX;
+        std::uint8_t orientation = 0, reserved0 = 0, reserved1 = 0, reserved2 = 0;
+    };
+    // the edge comes first so the record packs into 16 bytes, not 24
+    // set fields by name only
+    struct QueryTopologyArc64
+    {
+        std::uint64_t edge = UINT64_MAX;
+        std::uint32_t neighbor = invalid_id;
+        std::uint8_t flags = 0, reserved0 = 0, reserved1 = 0, reserved2 = 0;
+    };
+    static_assert(sizeof(QueryTopologyArc64) == 16u, "64-bit query CSR arc must stay 16 bytes");
+    struct QueryTopologyData64;
+    struct QueryTopologyEdgeColumn
+    {
+        MappedTopologyEdgeColumn narrow{};
+        const QueryTopologyEdge64 *wide_data = nullptr;
+        std::uint64_t size = 0;
+        QueryTopologyEdge64 at(std::uint64_t index) const;
+        bool empty() const noexcept { return size == 0; }
+    };
+    struct QueryTopologyArcColumn
+    {
+        MappedTopologyArcColumn narrow{};
+        const QueryTopologyArc64 *wide_data = nullptr;
+        std::uint64_t size = 0;
+        QueryTopologyArc64 at(std::uint64_t index) const;
+        bool empty() const noexcept { return size == 0; }
+    };
+    struct QueryTopologyInputEdgeColumn
+    {
+        const std::uint32_t *narrow_data = nullptr;
+        const std::uint64_t *wide_data = nullptr;
+        std::uint64_t size = 0;
+        std::uint64_t at(std::uint64_t index) const;
+        bool empty() const noexcept { return size == 0; }
+    };
+    // In memory metadata only, not a disk header
+    struct QueryTopologyLogicalHeader64
+    {
+        std::uint64_t flags = 0;
+        std::uint64_t component_count = 0, node_count = 0, edge_count = 0;
+        std::uint64_t block_count = 0, arc_count = 0;
+        std::uint64_t cut_count = 0, cut_incidence_count = 0;
+        std::uint64_t shard_index = UINT64_MAX;
+    };
+
+    // Reads the 64 bit columns directly, with no 32 bit copy
+    // The columns must outlive this object and all workers
+    class QueryMappedTopologyView64 final
+    {
+      public:
+        static QueryMappedTopologyView64 bind_borrowed(const MappedTopologyView &);
+        static QueryMappedTopologyView64 bind_owned_once(const QueryTopologyData64 &,
+                                                         const LiveTopologyLogicalBinding &);
+        bool valid() const noexcept;
+        // Copies of a view keep its id. A view built in memory gets a new id
+        std::uint64_t binding_id() const noexcept
+        {
+            if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+                return narrow->binding_id();
+            if (const auto *owned = std::get_if<OwnedBinding>(&backing_))
+                return owned->binding_id;
+            return 0u;
+        }
+        const ShardCounts &counts() const;
+        const QueryTopologyLogicalHeader64 &header() const;
+        std::uint64_t global_node(std::uint64_t local_node) const;
+        MappedExactBlockDegrees exact_block_degrees() const;
+        MappedColumn<TopologyComponentRecord> components() const;
+        MappedColumn<TopologyNodeRecord> nodes() const;
+        MappedTopologyCsrOffsetColumn csr_offsets() const;
+        MappedColumn<TopologyBlockRecord> blocks() const;
+        MappedColumn<std::uint32_t> block_nodes() const;
+        MappedColumn<std::uint8_t> block_node_degree_codes() const;
+        MappedColumn<std::uint8_t> block_input_orientations() const;
+        MappedColumn<TopologyEndpointRecord> block_input_endpoints() const;
+        MappedColumn<TopologyCutRecord> cuts() const;
+        MappedColumn<TopologyCutIncidenceRecord> cut_incidences() const;
+        QueryTopologyEdgeColumn query_edges() const;
+        QueryTopologyArcColumn query_csr_arcs() const;
+        QueryTopologyInputEdgeColumn query_block_input_edge_ids() const;
+
+      private:
+        struct OwnedBinding
+        {
+            const QueryTopologyData64 *data = nullptr;
+            LiveTopologyLogicalBinding logical{};
+            std::uint64_t binding_id = 0u;
+        };
+        std::variant<std::monostate, MappedTopologyView, OwnedBinding> backing_{};
+        ShardCounts counts_{};
+        QueryTopologyLogicalHeader64 header_{};
+    };
+    static_assert(!std::is_base_of_v<MappedTopologyView, QueryMappedTopologyView64>);
+    static_assert(!std::is_convertible_v<QueryMappedTopologyView64, MappedTopologyView>);
+    static_assert(!std::is_constructible_v<MappedTopologyView, QueryMappedTopologyView64>);
+}
+
+// SPQR tree used only by queries. It shares the main tree data
+// and keeps small private buffers for S and P nodes
+namespace spqr_partition_index::query64
+{
+    class CompactTree
+    {
+        using Plan = std::shared_ptr<SpCompressLogicalPlan64>;
+        struct ReaderDelete
+        {
+            void operator()(SpCompressLogicalReader64 *p) const
+            {
+                sp_compress_logical_reader_free_ffi_u64(p);
+            }
+        };
+        struct NativeDelete
+        {
+            void operator()(SpCompressNativeRigidReader64 *p) const
+            {
+                sp_compress_native_rigid_reader_free_ffi_u64(p);
+            }
+        };
+
+      public:
+        struct Storage
+        {
+            Plan plan;
+            const std::uint32_t *parents = nullptr;
+            std::uint32_t tree_nodes = 0, node = no_id;
+            std::uint8_t kind = 255;
+            std::unique_ptr<SpCompressLogicalReader64, ReaderDelete> reader;
+            std::unique_ptr<SpCompressNativeRigidReader64, NativeDelete> native;
+            SpCompressNativeRigidView64 rigid{};
+            SpCompressLogicalSkeletonView64 logical{};
+            std::array<std::uint32_t, 3> leaf_mapping{};
+            std::array<SpCompressLogicalSkeletonEdge64, 3> leaf_edges{};
+            mutable std::once_flag csr_once;
+            mutable std::vector<std::uint64_t> offsets;
+            mutable std::vector<std::uint32_t> incidences_flat;
+
+            std::uint32_t node_count() const
+            {
+                return native ? rigid.node_count : logical.node_count;
+            }
+            std::uint32_t edge_count() const
+            {
+                return native ? rigid.edge_count : logical.edges_len;
+            }
+            spqr_view::BorrowedSpqrSpan<std::uint32_t> mapping() const
+            {
+                return native ? spqr_view::BorrowedSpqrSpan<std::uint32_t>{rigid.mapping_ptr,
+                                                                           rigid.node_count}
+                              : spqr_view::BorrowedSpqrSpan<std::uint32_t>{logical.mapping_ptr,
+                                                                           logical.mapping_len};
+            }
+            SkeletonEdge edge(std::uint32_t index) const
+            {
+                if (index >= edge_count())
+                    fail("compact64 local edge range");
+                if (native)
+                {
+                    SpCompressNativeRigidEdge64 e{};
+                    if (!sp_compress_native_rigid_reader_edge_ffi_u64(native.get(), index, &e))
+                        fail("compact64 native R recipe");
+                    return {e.source,     e.target,         e.real_edge,
+                            e.virtual_id, e.twin_tree_node, e.twin_edge_index};
+                }
+                const auto &e = logical.edges_ptr[index];
+                std::uint64_t virtual_id = no_edge;
+                if (e.neighbor_tree_node != no_id)
+                {
+                    if (e.neighbor_tree_node >= tree_nodes || e.neighbor_edge_index == no_id ||
+                        e.real_edge != no_edge)
+                        fail("compact64 virtual incidence");
+                    if (parents[node] == e.neighbor_tree_node)
+                        virtual_id = node;
+                    else if (parents[e.neighbor_tree_node] == node)
+                        virtual_id = e.neighbor_tree_node;
+                    else
+                        fail("compact64 non-tree incidence");
+                }
+                else if (e.real_edge == no_edge)
+                    fail("compact64 absent edge identity");
+                return {e.source,
+                        e.target,
+                        e.real_edge,
+                        virtual_id,
+                        e.neighbor_tree_node,
+                        e.neighbor_edge_index};
+            }
+            void fill(std::uint32_t id, std::uint8_t type,
+                      const SpCompressLeafRecipe64 *leaf = nullptr)
+            {
+                if (node != id && logical.edges_len >= 65536u)
+                    reader.reset();
+                node = id;
+                kind = type;
+                if (leaf)
+                {
+                    leaf_mapping = {leaf->pole_a, leaf->middle, leaf->pole_b};
+                    leaf_edges = {
+                        SpCompressLogicalSkeletonEdge64{0, 1, leaf->first, no_id, no_id},
+                        SpCompressLogicalSkeletonEdge64{1, 2, leaf->second, no_id, no_id},
+                        SpCompressLogicalSkeletonEdge64{0, 2, no_edge, leaf->neighbor, leaf->twin}};
+                    logical = {3, leaf_mapping.data(), 3, leaf_edges.data(), 3, 1};
+                    return;
+                }
+                if (type == 2u)
+                {
+                    native.reset(sp_compress_native_rigid_reader_create_ffi_u64(plan.get(), node));
+                    if (!native)
+                        fail("compact64 residual R cannot bind natively");
+                    rigid = sp_compress_native_rigid_reader_view_ffi_u64(native.get());
+                    if (!rigid.mapping_ptr || !rigid.node_count || !rigid.edge_count)
+                        fail("compact64 native R shape");
+                    return;
+                }
+                if (!reader)
+                    reader.reset(sp_compress_logical_reader_create_ffi_u64());
+                if (!reader)
+                    fail("compact64 scratch allocation");
+                logical =
+                    sp_compress_logical_reader_skeleton_ffi_u64(plan.get(), reader.get(), node);
+                if (!logical.mapping_ptr || !logical.edges_ptr || !logical.node_count ||
+                    !logical.edges_len || logical.mapping_len != logical.node_count)
+                    fail("compact64 logical skeleton shape");
+            }
+            bool cyclic_order() const { return kind == 0u && logical.cyclic_order != 0; }
+            spqr_view::SpqrIncidenceView incidences(std::uint32_t vertex) const
+            {
+                if (vertex >= node_count())
+                    fail("compact64 incidence vertex");
+                if (kind == 1u)
+                    return spqr_view::SpqrIncidenceView::parallel(edge_count());
+                if (cyclic_order())
+                {
+                    const auto previous = vertex == 0u ? node_count() - 1u : vertex - 1u;
+                    return spqr_view::SpqrIncidenceView::cycle(std::min(previous, vertex),
+                                                               std::max(previous, vertex));
+                }
+                std::call_once(
+                    csr_once,
+                    [this]
+                    {
+                        offsets.assign(allocation_count(std::uint64_t(node_count()) + 1u, offsets),
+                                       0u);
+                        for (std::uint64_t i = 0; i < edge_count(); ++i)
+                        {
+                            const auto e = edge(count32(i));
+                            if (e.source >= node_count() || e.target >= node_count())
+                                fail("compact64 CSR endpoint");
+                            ++offsets[e.source + 1u];
+                            ++offsets[e.target + 1u];
+                        }
+                        for (std::uint64_t i = 1; i < offsets.size(); ++i)
+                            offsets[i] = add(offsets[i], offsets[i - 1u]);
+                        if (offsets.back() != twice(edge_count()))
+                            fail("compact64 CSR incidence total");
+                        incidences_flat.resize(allocation_count(offsets.back(), incidences_flat));
+                        // Use the prefix sums as write positions, then shift them back
+                        // No extra array is needed, and counts above 2^32 work
+                        for (std::uint64_t i = 0; i < edge_count(); ++i)
+                        {
+                            const auto e = edge(count32(i));
+                            incidences_flat.at(offsets[e.source]++) = count32(i);
+                            incidences_flat.at(offsets[e.target]++) = count32(i);
+                        }
+                        for (std::uint64_t i = node_count(); i > 0; --i)
+                            offsets[i] = offsets[i - 1u];
+                        offsets[0] = 0u;
+                    });
+                return spqr_view::BorrowedSpqrSpan<std::uint32_t>{
+                    incidences_flat.data() + offsets[vertex],
+                    offsets[vertex + 1u] - offsets[vertex]};
+            }
+        };
+
+      private:
+        struct Cache
+        {
+            std::mutex mutex;
+            std::unordered_map<std::uint32_t, std::shared_ptr<Storage>> rigid;
+            std::array<std::shared_ptr<Storage>, 2> large_series;
+            std::once_flag owner_once;
+            std::vector<std::uint32_t> owners;
+        };
+        Plan plan_;
+        std::shared_ptr<Cache> cache_;
+        SpCompressLogicalPlanView view_{};
+        SpCompressLogicalIndexes64 indexes_{};
+        std::uint32_t block_ = no_id;
+        std::uint64_t nodes_ = 0, edges_ = 0;
+        mutable std::array<std::shared_ptr<Storage>, 2> slots_;
+        std::shared_ptr<Storage> fresh() const
+        {
+            auto s = std::make_shared<Storage>();
+            s->plan = plan_;
+            s->parents = view_.node_parents_ptr;
+            s->tree_nodes = view_.node_count;
+            return s;
+        }
+        std::shared_ptr<Storage> scratch() const
+        {
+            for (auto &s : slots_)
+                if (s && s.use_count() == 1 && s->offsets.empty())
+                    return s;
+            for (auto &s : slots_)
+                if (!s)
+                {
+                    s = fresh();
+                    return s;
+                }
+            // Views still in use keep their storage, so never overwrite them
+            slots_[0] = std::move(slots_[1]);
+            slots_[1] = fresh();
+            return slots_[1];
+        }
+
+      public:
+        CompactTree() = default;
+        static CompactTree bind_handle(std::uint32_t block, std::uint64_t nodes,
+                                       std::uint64_t edges, SpCompressHandle *handle)
+        {
+            CompactTree result;
+            result.block_ = block;
+            result.nodes_ = nodes;
+            result.edges_ = edges;
+            result.plan_ = Plan(sp_compress_handle_into_logical_plan_ffi_u64(handle),
+                                sp_compress_logical_plan_free_u64);
+            if (!result.plan_ || block == no_id)
+                fail("compact64 plan binding");
+            std::uint64_t actual_nodes = 0, actual_edges = 0;
+            if (!sp_compress_logical_plan_input_counts_ffi_u64(result.plan_.get(), &actual_nodes,
+                                                               &actual_edges) ||
+                actual_nodes != nodes || actual_edges != edges)
+                fail("compact64 source count binding");
+            result.view_ = sp_compress_logical_plan_get_view_u64(result.plan_.get());
+            const auto &v = result.view_;
+            if (!v.node_count || v.node_count == no_id || v.root >= v.node_count ||
+                !v.node_types_ptr || !v.node_parents_ptr || !v.child_offsets_ptr ||
+                v.node_types_len != v.node_count || v.node_parents_len != v.node_count ||
+                v.child_offsets_len != v.node_count + 1u || v.children_len != v.node_count - 1u ||
+                v.node_parents_ptr[v.root] != no_id || v.child_offsets_ptr[0] != 0u ||
+                v.child_offsets_ptr[v.node_count] != v.children_len)
+                fail("compact64 logical scheduling shape");
+            if (!sp_compress_logical_plan_prepare_readers_ffi_u64(result.plan_.get()))
+                fail("compact64 reciprocal preparation");
+            result.indexes_ = sp_compress_logical_plan_indexes_ffi_u64(result.plan_.get());
+            if (result.indexes_.parent_len != v.node_count || !result.indexes_.parent_edges_ptr ||
+                !result.indexes_.parent_twin_edges_ptr || result.indexes_.edge_in_s_len != edges)
+                fail("compact64 prepared indexes");
+            result.cache_ = std::make_shared<Cache>();
+            return result;
+        }
+        bool valid() const noexcept { return bool(plan_); }
+        std::uint32_t block() const { return block_; }
+        std::uint32_t root() const { return view_.root; }
+        std::uint32_t tree_node_count() const { return view_.node_count; }
+        std::uint64_t input_edge_count() const { return edges_; }
+        std::uint64_t input_node_count() const { return nodes_; }
+        // Lower bound, because shared control blocks and reader caches are not counted
+        std::uint64_t retained_heap_lower_bound() const
+        {
+            return sizeof(CompactTree) + sizeof(Cache) +
+                   sp_compress_logical_plan_heap_bytes_u64(plan_.get());
+        }
+        std::uint64_t real_incidences() const { return indexes_.real_incidences; }
+        std::uint8_t node_type(std::uint32_t n) const
+        {
+            if (n >= view_.node_count)
+                fail("compact64 node type");
+            return view_.node_types_ptr[n];
+        }
+        auto node_parents() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint32_t>{view_.node_parents_ptr,
+                                                              view_.node_parents_len};
+        }
+        auto child_offsets() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint32_t>{view_.child_offsets_ptr,
+                                                              view_.child_offsets_len};
+        }
+        auto children_flat() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint32_t>{view_.children_ptr,
+                                                              view_.children_len};
+        }
+        auto parent_edges() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint32_t>{indexes_.parent_edges_ptr,
+                                                              indexes_.parent_len};
+        }
+        auto parent_twin_edges() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint32_t>{indexes_.parent_twin_edges_ptr,
+                                                              indexes_.parent_len};
+        }
+        auto real_edge_s_memberships() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint8_t>{indexes_.edge_in_s_ptr,
+                                                             indexes_.edge_in_s_len};
+        }
+        CompactTree make_reader() const
+        {
+            auto r = *this;
+            r.slots_ = {};
+            return r;
+        }
+        bool leaf_triangle(std::uint32_t n, std::array<std::uint64_t, 7> &out) const
+        {
+            SpCompressLeafRecipe64 r{};
+            if (!sp_compress_logical_plan_leaf_recipe_ffi_u64(plan_.get(), n, &r))
+                return false;
+            out = {r.pole_a, r.middle, r.pole_b, r.first, r.second, r.neighbor, r.twin};
+            return true;
+        }
+        bool leaf_recipe(std::uint32_t n, SpCompressLeafRecipe64 &out) const
+        {
+            return sp_compress_logical_plan_leaf_recipe_ffi_u64(plan_.get(), n, &out);
+        }
+        std::uint32_t edge_owner(std::uint64_t edge) const
+        {
+            if (edge >= edges_)
+                fail("compact64 owner edge range");
+            std::call_once(
+                cache_->owner_once,
+                [this]
+                {
+                    cache_->owners.assign(allocation_count(edges_, cache_->owners), no_id);
+                    auto reader = make_reader();
+                    for (std::uint32_t n = 0; n < tree_node_count(); ++n)
+                    {
+                        auto s = reader.skeleton(n);
+                        for (std::uint64_t i = 0; i < s->edge_count(); ++i)
+                        {
+                            const auto e = s->edge(count32(i));
+                            if (e.real_edge == no_edge)
+                                continue;
+                            if (e.real_edge >= edges_ || cache_->owners[e.real_edge] != no_id)
+                                fail("compact64 real edge ownership");
+                            cache_->owners[e.real_edge] = n;
+                        }
+                    }
+                });
+            return cache_->owners.at(edge);
+        }
+        std::array<std::uint32_t, 2> parallel_poles(std::uint32_t n) const
+        {
+            std::array<std::uint32_t, 2> out{};
+            if (!sp_compress_logical_plan_parallel_poles_ffi_u64(plan_.get(), n, out.data()))
+                fail("compact64 P poles");
+            return out;
+        }
+        std::shared_ptr<Storage> skeleton(std::uint32_t node) const
+        {
+            const auto type = node_type(node);
+            if (type == 2u)
+            {
+                std::lock_guard<std::mutex> lock(cache_->mutex);
+                auto &item = cache_->rigid[node];
+                if (!item)
+                {
+                    auto complete = fresh();
+                    complete->fill(node, type);
+                    item = std::move(complete);
+                }
+                return item;
+            }
+            SpCompressLeafRecipe64 leaf{};
+            if (type == 0u &&
+                sp_compress_logical_plan_leaf_recipe_ffi_u64(plan_.get(), node, &leaf))
+            {
+                auto s = scratch();
+                s->fill(node, type, &leaf);
+                return s;
+            }
+            // Lock only for S nodes, so two threads never build the same big S node
+            if (type == 0u)
+            {
+                std::lock_guard<std::mutex> lock(cache_->mutex);
+                for (const auto &s : cache_->large_series)
+                    if (s && s->node == node)
+                        return s;
+                auto s = scratch();
+                s->fill(node, type);
+                if (s->edge_count() >= 65536u)
+                {
+                    cache_->large_series[0] = std::move(cache_->large_series[1]);
+                    cache_->large_series[1] = s;
+                }
+                return s;
+            }
+            auto s = scratch();
+            s->fill(node, type);
+            return s;
+        }
+    };
+    inline std::uint64_t retained_tree_heap_bytes(const Tree &d)
+    {
+        const auto bytes = [](const auto &v) {
+            return std::uint64_t(v.capacity()) *
+                   sizeof(typename std::decay_t<decltype(v)>::value_type);
+        };
+        return sizeof(Tree) + bytes(d.node_types) + bytes(d.node_parents) +
+               bytes(d.skeleton_node_counts) + bytes(d.children) + bytes(d.mappings) +
+               bytes(d.child_offsets) + bytes(d.skeleton_offsets) + bytes(d.mapping_offsets) +
+               bytes(d.skeleton_edges) + bytes(d.skeleton_csr_ranges) +
+               bytes(d.skeleton_csr_offsets) + bytes(d.skeleton_csr_incidences) +
+               bytes(d.edge_to_tree_node) + bytes(d.traversal_preorder) +
+               bytes(d.traversal_postorder) + bytes(d.transient_parent_edge) +
+               bytes(d.transient_parent_twin_edge) + bytes(d.s_membership_offsets) +
+               bytes(d.s_membership_nodes) + bytes(d.microtree_slots) +
+               bytes(d.microtree_preorder) + bytes(d.microtree_postorder) +
+               bytes(d.microtree_roots);
+    }
+
+    // For small blocks only. Builds a full Tree only if it uses fewer bytes than the compact one
+    inline std::optional<Tree> develop_small_if_cheaper(const CompactTree &owner,
+                                                        std::uint64_t edge_limit = 256u)
+    {
+        if (!owner.valid() || owner.input_edge_count() > edge_limit)
+            return std::nullopt;
+        Tree d;
+        d.block = owner.block();
+        d.root = owner.root();
+        d.input_edge_count = owner.input_edge_count();
+        d.input_node_count = owner.input_node_count();
+        const auto n = owner.tree_node_count();
+        auto reader = owner.make_reader();
+        d.node_types.reserve(n);
+        d.node_parents.reserve(n);
+        d.skeleton_node_counts.reserve(n);
+        d.child_offsets.reserve(std::uint64_t(n) + 1u);
+        d.children.reserve(n - 1u);
+        d.skeleton_offsets.reserve(std::uint64_t(n) + 1u);
+        d.mapping_offsets.reserve(std::uint64_t(n) + 1u);
+        for (auto v : owner.node_parents())
+            d.node_parents.push_back(v);
+        for (auto v : owner.child_offsets())
+            d.child_offsets.push_back(v);
+        for (auto v : owner.children_flat())
+            d.children.push_back(v);
+        d.skeleton_offsets.push_back(0);
+        d.mapping_offsets.push_back(0);
+        for (std::uint32_t node = 0; node < n; ++node)
+        {
+            auto skeleton = reader.skeleton(node);
+            d.node_types.push_back(owner.node_type(node));
+            d.skeleton_node_counts.push_back(skeleton->node_count());
+            d.skeleton_offsets.push_back(add(d.skeleton_offsets.back(), skeleton->edge_count()));
+            d.mapping_offsets.push_back(add(d.mapping_offsets.back(), skeleton->node_count()));
+        }
+        d.skeleton_edges.reserve(allocation_count(d.skeleton_offsets.back(), d.skeleton_edges));
+        d.mappings.reserve(allocation_count(d.mapping_offsets.back(), d.mappings));
+        d.edge_to_tree_node.assign(allocation_count(d.input_edge_count, d.edge_to_tree_node),
+                                   no_id);
+        for (std::uint32_t node = 0; node < n; ++node)
+        {
+            auto skeleton = reader.skeleton(node);
+            for (auto vertex : skeleton->mapping())
+                d.mappings.push_back(vertex);
+            for (std::uint32_t i = 0; i < skeleton->edge_count(); ++i)
+            {
+                auto e = skeleton->edge(i);
+                d.skeleton_edges.push_back(e);
+                if (e.real_edge != no_edge)
+                {
+                    auto &assigned = d.edge_to_tree_node.at(e.real_edge);
+                    if (assigned != no_id)
+                        fail("small compact64 duplicate real edge");
+                    assigned = node;
+                }
+            }
+        }
+        validate_structure(d);
+        canonicalise_s_cycles(d);
+        validate_structure(d);
+        build_r_csr(d);
+        validate_csr(d);
+        prepare_navigation(d);
+        if (retained_tree_heap_bytes(d) >= owner.retained_heap_lower_bound())
+            return std::nullopt;
+        return d;
+    }
+    static_assert(sizeof(SpCompressLogicalSkeletonEdge64) == 24u, "logical 64-bit-edge ABI");
+    static_assert(sizeof(SpCompressNativeRigidEdge64) == sizeof(SkeletonEdge),
+                  "native 64-bit-edge ABI");
+
+    // Tree reader used only by queries. A 32 bit tree is widened to 64 bit one value at a time
+    template <class T> inline spqr_view::BorrowedSpqrSpan<T> span(const std::vector<T> &v)
+    {
+        return {v.empty() ? nullptr : v.data(), std::uint64_t(v.size())};
+    }
+    // offsets are counts, not ids, so UINT32_MAX widens to 4294967295, not no_edge
+    class OffsetSpan
+    {
+      public:
+        OffsetSpan() = default;
+        explicit OffsetSpan(spqr_view::BorrowedSpqrSpan<std::uint32_t> s) : narrow_(s) {}
+        explicit OffsetSpan(spqr_view::BorrowedSpqrSpan<std::uint64_t> s) : wide_(s) {}
+        std::uint64_t size() const noexcept { return wide_.data() ? wide_.size() : narrow_.size(); }
+        bool empty() const noexcept { return size() == 0u; }
+        std::uint64_t at(std::uint64_t i) const
+        {
+            return wide_.data() ? wide_.at(i) : std::uint64_t(narrow_.at(i));
+        }
+        OffsetSpan subspan(std::uint64_t first, std::uint64_t last) const
+        {
+            return wide_.data() ? OffsetSpan(wide_.subspan(first, last))
+                                : OffsetSpan(narrow_.subspan(first, last));
+        }
+        const std::uint32_t *narrow_data() const noexcept { return narrow_.data(); }
+        const std::uint64_t *wide_data() const noexcept { return wide_.data(); }
+        struct Iterator
+        {
+            const OffsetSpan *view;
+            std::uint64_t index;
+            std::uint64_t operator*() const { return view->at(index); }
+            Iterator &operator++()
+            {
+                ++index;
+                return *this;
+            }
+            bool operator!=(const Iterator &other) const { return index != other.index; }
+        };
+        Iterator begin() const { return {this, 0u}; }
+        Iterator end() const { return {this, size()}; }
+
+      private:
+        spqr_view::BorrowedSpqrSpan<std::uint32_t> narrow_{};
+        spqr_view::BorrowedSpqrSpan<std::uint64_t> wide_{};
+    };
+    class EdgeSpan
+    {
+      public:
+        EdgeSpan() = default;
+        explicit EdgeSpan(spqr_view::BorrowedSpqrSpan<spqr_view::SpqrSkeletonEdgeRecord> s)
+            : narrow_(s)
+        {
+        }
+        explicit EdgeSpan(spqr_view::BorrowedSpqrSpan<SkeletonEdge> s) : wide_(s) {}
+        explicit EdgeSpan(std::shared_ptr<const CompactTree::Storage> s)
+            : compact_(std::move(s)), compact_count_(compact_->edge_count())
+        {
+        }
+        std::uint64_t size() const noexcept
+        {
+            return compact_ ? compact_count_ : wide_.data() ? wide_.size() : narrow_.size();
+        }
+        bool empty() const noexcept { return size() == 0u; }
+        SkeletonEdge at(std::uint64_t i) const
+        {
+            if (compact_)
+            {
+                if (i >= compact_count_)
+                    fail("compact64 edge span range");
+                return compact_->edge(count32(compact_begin_ + i));
+            }
+            return wide_.data() ? wide_.at(i) : normalise(narrow_.at(i));
+        }
+        EdgeSpan subspan(std::uint64_t first, std::uint64_t last) const
+        {
+            if (compact_)
+            {
+                if (first > last || last > compact_count_)
+                    fail("compact64 edge subspan range");
+                auto r = *this;
+                r.compact_begin_ += first;
+                r.compact_count_ = last - first;
+                return r;
+            }
+            return wide_.data() ? EdgeSpan(wide_.subspan(first, last))
+                                : EdgeSpan(narrow_.subspan(first, last));
+        }
+        struct Iterator
+        {
+            const EdgeSpan *view;
+            std::uint64_t index;
+            SkeletonEdge operator*() const { return view->at(index); }
+            Iterator &operator++()
+            {
+                ++index;
+                return *this;
+            }
+            bool operator!=(const Iterator &other) const { return index != other.index; }
+        };
+        Iterator begin() const { return {this, 0u}; }
+        Iterator end() const { return {this, size()}; }
+
+      private:
+        spqr_view::BorrowedSpqrSpan<spqr_view::SpqrSkeletonEdgeRecord> narrow_{};
+        spqr_view::BorrowedSpqrSpan<SkeletonEdge> wide_{};
+        std::shared_ptr<const CompactTree::Storage> compact_;
+        std::uint64_t compact_begin_ = 0, compact_count_ = 0;
+    };
+    class SkeletonReader;
+    class TreeReader
+    {
+      public:
+        using TreeArc = spqr_view::BorrowedSpqrTree::TreeArc;
+        TreeReader() = default;
+        // The tree must already be built. Keep it alive and unchanged while this reader uses it
+        static TreeReader bind_owned(const Tree &d)
+        {
+            if (d.block == no_id || d.node_types.empty() || d.root >= d.node_types.size() ||
+                d.node_parents.size() != d.node_types.size() ||
+                d.skeleton_node_counts.size() != d.node_types.size() ||
+                d.child_offsets.size() != d.node_types.size() + 1u ||
+                d.skeleton_offsets.size() != d.node_types.size() + 1u ||
+                d.mapping_offsets.size() != d.node_types.size() + 1u ||
+                d.skeleton_csr_ranges.size() != d.node_types.size() + 1u ||
+                d.edge_to_tree_node.size() != d.input_edge_count || !d.implicit_sp_csr)
+                fail("reader binding shape");
+            if (d.node_parents[d.root] != no_id || d.child_offsets.front() != 0u ||
+                d.child_offsets.back() != d.children.size() || d.skeleton_offsets.front() != 0u ||
+                d.skeleton_offsets.back() != d.skeleton_edges.size() ||
+                d.mapping_offsets.front() != 0u || d.mapping_offsets.back() != d.mappings.size() ||
+                d.skeleton_csr_ranges.front() != 0u ||
+                d.skeleton_csr_ranges.back() != d.skeleton_csr_offsets.size())
+                fail("reader binding prefixes");
+            if ((d.skeleton_csr_offsets.empty() && !d.skeleton_csr_incidences.empty()) ||
+                (!d.skeleton_csr_offsets.empty() &&
+                 (d.skeleton_csr_offsets.front() != 0u ||
+                  d.skeleton_csr_offsets.back() != d.skeleton_csr_incidences.size())))
+                fail("reader binding CSR");
+            count32(d.node_types.size());
+            TreeReader r;
+            r.data_ = &d;
+            r.block_ = d.block;
+            return r;
+        }
+        static TreeReader bind_owned(Tree &&) = delete;
+        static TreeReader bind_owned(const Tree &&) = delete;
+        // The tree and its columns must stay alive and unchanged while this reader or a copy is used
+        static TreeReader bind_borrowed(const spqr_view::BorrowedSpqrTree &d)
+        {
+            if (!d.valid() || d.compact_backed() || d.block() == no_id || !d.tree_node_count() ||
+                d.root() >= d.tree_node_count())
+                fail("borrowed reader binding");
+            const auto n = std::uint64_t(d.tree_node_count());
+            const auto parents = d.node_parents(), offsets = d.child_offsets(),
+                       links = d.children_flat();
+            if (parents.size() != n || offsets.size() != n + 1u || links.size() != n - 1u ||
+                parents.at(d.root()) != no_id || offsets.at(0u) != 0u ||
+                std::uint64_t(offsets.at(n)) != links.size())
+                fail("borrowed reader tree-link shape");
+            TreeReader r;
+            r.narrow_ = &d;
+            r.block_ = d.block();
+            return r;
+        }
+        static TreeReader bind_borrowed(spqr_view::BorrowedSpqrTree &&) = delete;
+        static TreeReader bind_borrowed(const spqr_view::BorrowedSpqrTree &&) = delete;
+        static TreeReader bind_compact(const CompactTree &d)
+        {
+            if (!d.valid())
+                fail("compact64 reader binding");
+            TreeReader r;
+            r.compact_ = std::make_shared<CompactTree>(d.make_reader());
+            r.block_ = d.block();
+            return r;
+        }
+        bool valid() const noexcept
+        {
+            return data_ != nullptr || narrow_ != nullptr || compact_ != nullptr;
+        }
+        bool borrowed_narrow_backed() const noexcept { return narrow_ != nullptr; }
+        bool compact_backed() const noexcept { return bool(compact_); }
+        std::uint64_t compact_real_incidences() const
+        {
+            if (!compact_)
+                fail("reader lacks compact incidence count");
+            return compact_->real_incidences();
+        }
+        TreeReader private_reader() const
+        {
+            auto r = *this;
+            if (compact_)
+                r.compact_ = std::make_shared<CompactTree>(compact_->make_reader());
+            return r;
+        }
+        TreeReader shared_sequential_reader() const { return *this; }
+        TreeReader with_query_block_id(std::uint32_t block) const
+        {
+            if (!valid() || block == no_id)
+                fail("query block rebind");
+            auto r = *this;
+            r.block_ = block;
+            return r;
+        }
+        std::uint32_t block() const noexcept { return block_; }
+        std::uint32_t root() const
+        {
+            require();
+            return compact_ ? compact_->root() : narrow_ ? narrow_->root() : data_->root;
+        }
+        std::uint32_t tree_node_count() const
+        {
+            require();
+            return compact_  ? compact_->tree_node_count()
+                   : narrow_ ? narrow_->tree_node_count()
+                             : count32(data_->node_types.size());
+        }
+        std::uint64_t input_edge_count() const
+        {
+            require();
+            return compact_  ? compact_->input_edge_count()
+                   : narrow_ ? narrow_->input_edge_count()
+                             : data_->input_edge_count;
+        }
+        std::uint8_t node_type(std::uint32_t node) const
+        {
+            require_node(node);
+            return compact_  ? compact_->node_type(node)
+                   : narrow_ ? narrow_->node_type(node)
+                             : data_->node_types[node];
+        }
+        std::uint32_t raw_parent(std::uint32_t node) const
+        {
+            require_node(node);
+            return compact_  ? compact_->node_parents().at(node)
+                   : narrow_ ? narrow_->raw_parent(node)
+                             : data_->node_parents[node];
+        }
+        std::uint32_t dp_parent(std::uint32_t node) const
+        {
+            const auto p = raw_parent(node);
+            if (node == root())
+                return node;
+            if (p == no_id)
+                fail("reader parent");
+            return p;
+        }
+        spqr_view::BorrowedSpqrSpan<std::uint32_t> children(std::uint32_t node) const
+        {
+            require_node(node);
+            if (compact_)
+            {
+                auto offsets = compact_->child_offsets();
+                return compact_->children_flat().subspan(offsets.at(node), offsets.at(node + 1u));
+            }
+            if (narrow_)
+                return narrow_->children(node);
+            return span(data_->children)
+                .subspan(data_->child_offsets.at(node),
+                         data_->child_offsets.at(std::uint64_t(node) + 1u));
+        }
+        OffsetSpan child_offsets() const
+        {
+            require();
+            return compact_  ? OffsetSpan(compact_->child_offsets())
+                   : narrow_ ? OffsetSpan(narrow_->child_offsets())
+                             : OffsetSpan(span(data_->child_offsets));
+        }
+        auto node_parents() const
+        {
+            require();
+            return compact_  ? compact_->node_parents()
+                   : narrow_ ? narrow_->node_parents()
+                             : span(data_->node_parents);
+        }
+        auto children_flat() const
+        {
+            require();
+            return compact_  ? compact_->children_flat()
+                   : narrow_ ? narrow_->children_flat()
+                             : span(data_->children);
+        }
+        auto traversal_preorder() const
+        {
+            require();
+            if (compact_)
+                return spqr_view::BorrowedSpqrSpan<std::uint32_t>{};
+            return narrow_ ? narrow_->traversal_preorder() : span(data_->traversal_preorder);
+        }
+        auto traversal_postorder() const
+        {
+            require();
+            if (compact_)
+                return spqr_view::BorrowedSpqrSpan<std::uint32_t>{};
+            return narrow_ ? narrow_->traversal_postorder() : span(data_->traversal_postorder);
+        }
+        auto microtree_slots() const
+        {
+            require();
+            if (compact_)
+                return spqr_view::BorrowedSpqrSpan<std::uint32_t>{};
+            return narrow_ ? narrow_->microtree_slots() : span(data_->microtree_slots);
+        }
+        auto microtree_roots() const
+        {
+            require();
+            if (compact_)
+                return spqr_view::BorrowedSpqrSpan<std::uint8_t>{};
+            return narrow_ ? narrow_->microtree_roots() : span(data_->microtree_roots);
+        }
+        auto microtree_preorder() const
+        {
+            require();
+            if (compact_)
+                return spqr_view::BorrowedSpqrSpan<std::uint32_t>{};
+            return narrow_ ? narrow_->microtree_preorder() : span(data_->microtree_preorder);
+        }
+        auto microtree_postorder() const
+        {
+            require();
+            if (compact_)
+                return spqr_view::BorrowedSpqrSpan<std::uint32_t>{};
+            return narrow_ ? narrow_->microtree_postorder() : span(data_->microtree_postorder);
+        }
+        bool has_transient_parent_edges() const
+        {
+            require();
+            if (compact_)
+                return true;
+            return narrow_
+                       ? narrow_->has_transient_parent_edges()
+                       : data_->transient_parent_edge.size() == data_->node_types.size() &&
+                             data_->transient_parent_twin_edge.size() == data_->node_types.size();
+        }
+        std::uint32_t transient_parent_edge(std::uint32_t node) const
+        {
+            require_node(node);
+            return compact_  ? compact_->parent_edges().at(node)
+                   : narrow_ ? narrow_->transient_parent_edge(node)
+                             : data_->transient_parent_edge.at(node);
+        }
+        std::uint32_t transient_parent_twin_edge(std::uint32_t node) const
+        {
+            require_node(node);
+            return compact_  ? compact_->parent_twin_edges().at(node)
+                   : narrow_ ? narrow_->transient_parent_twin_edge(node)
+                             : data_->transient_parent_twin_edge.at(node);
+        }
+        bool has_s_memberships() const
+        {
+            require();
+            return compact_  ? false
+                   : narrow_ ? narrow_->has_s_memberships()
+                             : !data_->s_membership_offsets.empty();
+        }
+        spqr_view::BorrowedSpqrSpan<std::uint8_t> real_edge_s_memberships() const
+        {
+            require();
+            return compact_  ? compact_->real_edge_s_memberships()
+                   : narrow_ ? narrow_->real_edge_s_memberships()
+                             : spqr_view::BorrowedSpqrSpan<std::uint8_t>{};
+        }
+        spqr_view::BorrowedSpqrSpan<std::uint32_t> s_memberships(std::uint32_t vertex) const
+        {
+            if (!has_s_memberships())
+                fail("reader memberships absent");
+            if (narrow_)
+                return narrow_->s_memberships(vertex);
+            if (std::uint64_t(vertex) + 1u >= data_->s_membership_offsets.size())
+                return {};
+            return span(data_->s_membership_nodes)
+                .subspan(data_->s_membership_offsets.at(vertex),
+                         data_->s_membership_offsets.at(std::uint64_t(vertex) + 1u));
+        }
+        std::uint32_t edge_owner(std::uint64_t edge) const
+        {
+            require();
+            if (edge >= input_edge_count())
+                fail("reader input edge");
+            return compact_  ? compact_->edge_owner(edge)
+                   : narrow_ ? narrow_->edge_owner(edge)
+                             : data_->edge_to_tree_node.at(edge);
+        }
+        TreeArc arc_between(std::uint32_t a, std::uint32_t b) const
+        {
+            require_node(a);
+            require_node(b);
+            if (raw_parent(a) == b)
+                return {b, a};
+            if (raw_parent(b) == a)
+                return {a, b};
+            return {};
+        }
+        SkeletonReader skeleton(std::uint32_t node) const;
+        TreeArc arc_for_virtual(std::uint32_t node, std::uint32_t edge) const;
+        std::array<std::uint32_t, 2> parallel_poles(std::uint32_t node) const;
+        bool leaf_triangle(std::uint32_t node, std::array<std::uint64_t, 7> &out) const
+        {
+            require_node(node);
+            return compact_ && compact_->leaf_triangle(node, out);
+        }
+        bool leaf_triangle(std::uint32_t node, SpCompressLeafRecipe64 &out) const
+        {
+            require_node(node);
+            return compact_ && compact_->leaf_recipe(node, out);
+        }
+        bool leaf_triangle(std::uint32_t node, std::array<std::uint32_t, 7> &out) const
+        {
+            std::array<std::uint64_t, 7> wide{};
+            if (!leaf_triangle(node, wide))
+                return false;
+            for (std::size_t i = 0; i < wide.size(); ++i)
+                if (wide[i] > no_id || ((i == 3u || i == 4u) && wide[i] >= no_id))
+                    return false;
+            for (std::size_t i = 0; i < wide.size(); ++i)
+                out[i] = count32(wide[i]);
+            return true;
+        }
+
+      private:
+        friend class SkeletonReader;
+        void require() const
+        {
+            if (!valid())
+                fail("unbound reader");
+        }
+        void require_node(std::uint32_t node) const
+        {
+            require();
+            if (node >= tree_node_count())
+                fail("reader node");
+        }
+        const Tree *data_ = nullptr;
+        const spqr_view::BorrowedSpqrTree *narrow_ = nullptr;
+        std::shared_ptr<CompactTree> compact_;
+        std::uint32_t block_ = no_id;
+    };
+    class SkeletonReader
+    {
+      public:
+        using VirtualTwin = spqr_view::BorrowedSpqrSkeleton::VirtualTwin;
+        SkeletonReader() = default;
+        bool valid() const noexcept
+        {
+            return data_ != nullptr || narrow_.valid() || compact_ != nullptr;
+        }
+        std::uint32_t tree_node() const noexcept { return node_; }
+        std::uint32_t node_count() const
+        {
+            require();
+            return compact_          ? compact_->node_count()
+                   : narrow_.valid() ? narrow_.node_count()
+                                     : data_->skeleton_node_counts.at(node_);
+        }
+        std::uint32_t edge_count() const
+        {
+            require();
+            return compact_ ? compact_->edge_count()
+                   : narrow_.valid()
+                       ? narrow_.edge_count()
+                       : count32(data_->skeleton_offsets.at(std::uint64_t(node_) + 1u) -
+                                 data_->skeleton_offsets.at(node_));
+        }
+        auto mapping() const
+        {
+            require();
+            if (compact_)
+                return compact_->mapping();
+            if (narrow_.valid())
+                return narrow_.mapping();
+            return span(data_->mappings)
+                .subspan(data_->mapping_offsets.at(node_),
+                         data_->mapping_offsets.at(std::uint64_t(node_) + 1u));
+        }
+        std::uint32_t original(std::uint32_t node) const
+        {
+            if (node >= node_count())
+                fail("reader skeleton vertex");
+            return mapping().at(node);
+        }
+        EdgeSpan edges() const
+        {
+            require();
+            if (compact_)
+                return EdgeSpan(compact_);
+            if (narrow_.valid())
+                return EdgeSpan(narrow_.edges());
+            return EdgeSpan(span(data_->skeleton_edges)
+                                .subspan(data_->skeleton_offsets.at(node_),
+                                         data_->skeleton_offsets.at(std::uint64_t(node_) + 1u)));
+        }
+        SkeletonEdge edge(std::uint32_t local) const
+        {
+            if (local >= edge_count())
+                fail("reader local edge");
+            return edges().at(local);
+        }
+        bool is_virtual(std::uint32_t local) const { return edge(local).real_edge == no_edge; }
+        std::uint64_t real_edge(std::uint32_t local) const { return edge(local).real_edge; }
+        std::uint64_t virtual_id(std::uint32_t local) const { return edge(local).virtual_id; }
+        VirtualTwin twin(std::uint32_t local) const
+        {
+            require();
+            if (compact_)
+            {
+                const auto e = edge(local);
+                if (e.real_edge != no_edge || e.twin_tree_node >= compact_->tree_nodes ||
+                    e.twin_edge_index == no_id)
+                    fail("compact64 virtual twin");
+                return {e.twin_tree_node, e.twin_edge_index};
+            }
+            if (narrow_.valid())
+                return narrow_.twin(local);
+            const auto e = edge(local);
+            if (e.real_edge != no_edge || e.twin_tree_node >= data_->node_types.size() ||
+                e.twin_edge_index == no_id)
+                fail("reader virtual twin");
+            const auto begin = data_->skeleton_offsets.at(e.twin_tree_node),
+                       end = data_->skeleton_offsets.at(std::uint64_t(e.twin_tree_node) + 1u);
+            if (e.twin_edge_index >= end - begin)
+                fail("reader twin local edge");
+            const auto &back = data_->skeleton_edges.at(add(begin, e.twin_edge_index));
+            if (back.real_edge != no_edge || back.twin_tree_node != node_ ||
+                back.twin_edge_index != local || back.virtual_id != e.virtual_id)
+                fail("reader twin reciprocity");
+            return {e.twin_tree_node, e.twin_edge_index};
+        }
+        VirtualTwin virtual_twin(std::uint32_t local) const { return twin(local); }
+        bool has_cyclic_order() const
+        {
+            require();
+            return compact_          ? compact_->cyclic_order()
+                   : narrow_.valid() ? narrow_.has_cyclic_order()
+                                     : data_->node_types.at(node_) == 0u;
+        }
+        const std::uint32_t *leaf_series_recipe() const noexcept { return nullptr; }
+        spqr_view::SpqrIncidenceView incidences(std::uint32_t vertex) const
+        {
+            if (vertex >= node_count())
+                fail("reader incidence vertex");
+            if (compact_)
+                return compact_->incidences(vertex);
+            if (narrow_.valid())
+                return narrow_.incidences(vertex);
+            const auto kind = data_->node_types.at(node_);
+            if (kind == 1u)
+                return spqr_view::SpqrIncidenceView::parallel(edge_count());
+            if (kind == 0u)
+            {
+                const auto previous = vertex == 0u ? node_count() - 1u : vertex - 1u;
+                return spqr_view::SpqrIncidenceView::cycle(std::min(previous, vertex),
+                                                           std::max(previous, vertex));
+            }
+            const auto base = data_->skeleton_csr_ranges.at(node_);
+            return span(data_->skeleton_csr_incidences)
+                .subspan(data_->skeleton_csr_offsets.at(base + vertex),
+                         data_->skeleton_csr_offsets.at(base + std::uint64_t(vertex) + 1u));
+        }
+
+      private:
+        friend class TreeReader;
+        SkeletonReader(const Tree &d, std::uint32_t node) : data_(&d), node_(node) {}
+        explicit SkeletonReader(spqr_view::BorrowedSpqrSkeleton narrow)
+            : narrow_(narrow), node_(narrow.tree_node())
+        {
+        }
+        explicit SkeletonReader(std::shared_ptr<const CompactTree::Storage> s)
+            : compact_(std::move(s)), node_(compact_->node)
+        {
+        }
+        void require() const
+        {
+            if (!valid())
+                fail("unbound skeleton reader");
+        }
+        const Tree *data_ = nullptr;
+        spqr_view::BorrowedSpqrSkeleton narrow_{};
+        std::shared_ptr<const CompactTree::Storage> compact_;
+        std::uint32_t node_ = no_id;
+    };
+    inline SkeletonReader TreeReader::skeleton(std::uint32_t node) const
+    {
+        require_node(node);
+        if (compact_)
+            return SkeletonReader(compact_->skeleton(node));
+        return narrow_ ? SkeletonReader(narrow_->skeleton(node)) : SkeletonReader(*data_, node);
+    }
+    inline TreeReader::TreeArc TreeReader::arc_for_virtual(std::uint32_t node,
+                                                           std::uint32_t edge) const
+    {
+        const auto t = skeleton(node).twin(edge);
+        const auto arc = arc_between(node, t.tree_node);
+        if (!arc.valid())
+            fail("reader virtual arc");
+        return arc;
+    }
+    inline std::array<std::uint32_t, 2> TreeReader::parallel_poles(std::uint32_t node) const
+    {
+        if (compact_)
+            return compact_->parallel_poles(node);
+        if (node_type(node) != 1u)
+            fail("reader parallel poles");
+        const auto m = skeleton(node).mapping();
+        if (m.size() != 2u)
+            fail("reader pole mapping");
+        return {{m.at(0), m.at(1)}};
+    }
+
+    // Lets query code run the shared SPQR tree algorithms on its 64 bit tree
+
+    // tree node ids fit 32 bits. Edge ids and skeleton offsets need 64
+    // nothing is copied, so the source tree must stay alive and not change
+    class KernelTreeReader : public TreeReader
+    {
+      public:
+        KernelTreeReader() = default;
+        static KernelTreeReader bind_owned(const Tree &owner)
+        {
+            const auto reader = TreeReader::bind_owned(owner);
+            const auto n = reader.tree_node_count();
+            // SpqrTraversalColumns stores n+1 in u32, so n = UINT32_MAX would wrap. Fail early
+            if (n == no_id)
+                fail("kernel scheduling prefix length exceeds u32");
+            const auto offsets = reader.child_offsets();
+            const auto links = reader.children_flat();
+            if (offsets.size() != std::uint64_t(n) + 1u || links.size() != std::uint64_t(n) - 1u ||
+                offsets.at(0) != 0u || offsets.at(n) != links.size())
+                fail("kernel scheduling tree-link certificate");
+            auto projection = std::make_shared<std::vector<std::uint32_t>>();
+            projection->reserve(allocation_count(offsets.size(), *projection));
+            std::uint64_t previous = 0u;
+            for (std::uint64_t i = 0; i < offsets.size(); ++i)
+            {
+                const auto value = offsets.at(i);
+                if (value < previous || value > links.size())
+                    fail("kernel scheduling prefix order/range");
+                projection->push_back(count32(value));
+                previous = value;
+            }
+            return KernelTreeReader(reader, std::move(projection));
+        }
+        static KernelTreeReader bind_owned(Tree &&) = delete;
+        static KernelTreeReader bind_owned(const Tree &&) = delete;
+
+        // No allocation or copies. The tree must stay alive and must not move
+        static KernelTreeReader bind_borrowed(const spqr_view::BorrowedSpqrTree &owner)
+        {
+            const auto reader = TreeReader::bind_borrowed(owner);
+            if (reader.tree_node_count() == no_id)
+                fail("kernel scheduling prefix length exceeds u32");
+            return KernelTreeReader(reader, {}, owner.child_offsets());
+        }
+        static KernelTreeReader bind_borrowed(spqr_view::BorrowedSpqrTree &&) = delete;
+        static KernelTreeReader bind_borrowed(const spqr_view::BorrowedSpqrTree &&) = delete;
+
+        static KernelTreeReader bind_compact(const CompactTree &owner)
+        {
+            const auto reader = TreeReader::bind_compact(owner);
+            const auto prefix = reader.child_offsets();
+            return KernelTreeReader(reader, {}, {prefix.narrow_data(), prefix.size()});
+        }
+        KernelTreeReader private_reader() const
+        {
+            return KernelTreeReader(TreeReader::private_reader(), offsets_, borrowed_offsets_);
+        }
+        KernelTreeReader shared_sequential_reader() const { return *this; }
+        KernelTreeReader with_query_block_id(std::uint32_t block) const
+        {
+            return KernelTreeReader(TreeReader::with_query_block_id(block), offsets_,
+                                    borrowed_offsets_);
+        }
+        auto scheduling_child_offsets() const
+        {
+            if (!valid())
+                fail("unbound kernel scheduling projection");
+            if (borrowed_narrow_backed() || compact_backed())
+            {
+                if (offsets_ || borrowed_offsets_.size() != std::uint64_t(tree_node_count()) + 1u)
+                    fail("borrowed kernel scheduling prefix");
+                return borrowed_offsets_;
+            }
+            if (!offsets_)
+                fail("unbound kernel scheduling projection");
+            return span(*offsets_);
+        }
+        haplobubble::spqr_topology::SpqrTraversalColumns traversal_columns() const
+        {
+            const auto parents = node_parents();
+            const auto offsets = scheduling_child_offsets();
+            const auto links = children_flat();
+            return {block(),           root(),
+                    tree_node_count(), parents.data(),
+                    offsets.data(),    count32(offsets.size()),
+                    links.data(),      count32(links.size())};
+        }
+        std::uint64_t scheduling_projection_bytes() const
+        {
+            return (borrowed_narrow_backed() || compact_backed())
+                       ? 0u
+                       : scheduling_child_offsets().size() * sizeof(std::uint32_t);
+        }
+
+      private:
+        KernelTreeReader(TreeReader base, std::shared_ptr<const std::vector<std::uint32_t>> offsets,
+                         spqr_view::BorrowedSpqrSpan<std::uint32_t> borrowed_offsets = {})
+            : TreeReader(base), offsets_(std::move(offsets)), borrowed_offsets_(borrowed_offsets)
+        {
+        }
+        std::shared_ptr<const std::vector<std::uint32_t>> offsets_;
+        spqr_view::BorrowedSpqrSpan<std::uint32_t> borrowed_offsets_{};
+    };
+
+    inline haplobubble::spqr_topology::SpqrTraversalPlan
+    build_kernel_traversal_plan(const KernelTreeReader &tree)
+    {
+        return haplobubble::spqr_topology::build_spqr_traversal_plan(tree.traversal_columns());
+    }
+    inline void
+    require_kernel_plan_binding(const KernelTreeReader &tree,
+                                const haplobubble::spqr_topology::SpqrTraversalPlan &plan)
+    {
+        haplobubble::spqr_topology::require_spqr_traversal_plan_binding(tree.traversal_columns(),
+                                                                        plan);
+    }
+    inline haplobubble::spqr_topology::SpqrSubtreeSchedule
+    make_kernel_subtree_schedule(const KernelTreeReader &tree,
+                                 const haplobubble::spqr_topology::SpqrTraversalPlan &plan,
+                                 std::uint32_t workers)
+    {
+        require_kernel_plan_binding(tree, plan);
+        return haplobubble::spqr_topology::SpqrSubtreeSchedule(
+            plan, workers, [&tree](std::uint32_t node) -> std::uint64_t
+            { return std::uint64_t{1} + tree.skeleton(node).edge_count(); });
+    }
+    template <class State, class Policy>
+    inline haplobubble::spqr_topology::SpqrTopologyCertificate
+    run_kernel_reroot(const KernelTreeReader &tree,
+                      const haplobubble::spqr_topology::SpqrTraversalPlan &plan,
+                      haplobubble::spqr_topology::SpqrRerootWorkspace<State> &workspace,
+                      haplobubble::spqr_topology::RawTopologySink &sink, Policy &policy)
+    {
+        return haplobubble::spqr_topology::run_compact_spqr_reroot(tree, tree.traversal_columns(),
+                                                                   plan, workspace, sink, policy);
+    }
+}
+
+// Turns the stored SPQR data of a big block into the tree type queries use. Ids must fit in 32 bits.
+namespace spqr_partition_index
+{
 
     // Uses an existing SPQR tree for one query, without building or saving anything.
     // The caller must also pass the graph and block cut data
