@@ -289,6 +289,9 @@ namespace haplobubble::spqr_topology
                               bool second_minus, bool p_factor, std::uint64_t factor_id,
                               RawTopologySink &output);
         bool native_mixed_self_loop(std::uint32_t node);
+        // same as the topology record, except at self loop nodes (see bind_loop_records)
+        const spqr_partition_index::topology_view::TopologyNodeRecord &
+        native_node_record(std::uint32_t node) const;
         void bind_native_p_owner(std::uint32_t owner, std::uint32_t first, std::uint32_t second);
         bool native_verify_small_component(std::uint32_t first, bool first_minus,
                                            std::uint32_t second, bool second_minus);

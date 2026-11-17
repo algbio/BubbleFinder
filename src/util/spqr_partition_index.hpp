@@ -248,7 +248,323 @@ namespace spqr_partition_index
                                          const std::vector<BlockCutBlock> &blocks,
                                          std::uint64_t cut_count, std::uint64_t incidence_count);
 
-    // Reads and checks only the header of the stored SPQR data of a big block, without loading the rest.
+}
+
+// Checks id widths for queries only. It doesn't include the Source header,
+// so no graph is built just to check limits
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace spqr_partition_index::wide_width
+{
+
+    enum class Width
+    {
+        narrow,
+        edge64
+    };
+    // Metadata alone can't choose 32 bit ids, because a flat array may still overflow 32 bits
+    enum class Probe
+    {
+        needs_exact_preparation,
+        edge64_required
+    };
+    inline constexpr std::uint64_t u32_max = UINT32_MAX;
+    inline constexpr std::uint64_t narrow_component_edges_max = u32_max - 1u;
+    inline constexpr std::uint64_t u64_component_edges_max = UINT64_MAX - 1u;
+    inline constexpr std::uint64_t no_edge = UINT64_MAX;
+    // matches node_snarl_ready_bad_class_shift == 29 in spqr64_index_reader.hpp
+    inline constexpr std::uint64_t last_query_block_max = (std::uint64_t{1} << 29u) - 1u;
+
+    constexpr bool narrow_component_edges(std::uint64_t value) noexcept
+    {
+        return value <= narrow_component_edges_max;
+    }
+    constexpr bool narrow_column_count(std::uint64_t value) noexcept
+    {
+        return value <= u32_max;
+    }
+    constexpr bool narrow_id(std::uint64_t value) noexcept
+    {
+        return value < u32_max;
+    }
+    constexpr bool narrow_optional_edge_id(std::uint64_t value) noexcept
+    {
+        return value == no_edge || narrow_id(value);
+    }
+    // Vertex ids must fit in 32 bits. Edge ids may not, because leaf ids share a 64 bit value with a tag
+    inline Width compression_source_width(std::uint64_t global_nodes, std::uint64_t component_nodes,
+                                          std::uint64_t component_edges)
+    {
+        if (!narrow_id(global_nodes) || !narrow_id(component_nodes) ||
+            component_nodes > global_nodes)
+            throw std::overflow_error("wide compression unsupported source vertex domain");
+        if (component_edges >= (std::uint64_t{1} << 63u))
+            throw std::overflow_error("wide compression source edge IDs overlap the macro tag");
+        return narrow_component_edges(component_edges) ? Width::narrow : Width::edge64;
+    }
+    inline std::uint64_t checked_add(std::uint64_t a, std::uint64_t b)
+    {
+        if (b > UINT64_MAX - a)
+            throw std::overflow_error("wide width u64 addition");
+        return a + b;
+    }
+    inline std::uint64_t checked_twice(std::uint64_t a)
+    {
+        if (a > UINT64_MAX / 2u)
+            throw std::overflow_error("wide width u64 incidence count");
+        return 2u * a;
+    }
+    inline void require_retained_id(std::uint64_t value)
+    {
+        if (!narrow_id(value))
+            throw std::overflow_error("wide width unsupported retained node/tree/local-edge id");
+    }
+    inline void require_retained_optional_id(std::uint64_t value)
+    {
+        if (value != no_edge)
+            require_retained_id(value);
+    }
+    inline void require_retained_count(std::uint64_t value)
+    {
+        if (!narrow_column_count(value))
+            throw std::overflow_error("wide width unsupported retained local count");
+    }
+    inline void require_component_edge64_count(std::uint64_t value)
+    {
+        if (value > u64_component_edges_max)
+            throw std::overflow_error("wide width unsupported component edge count");
+    }
+
+    // Counted after mapping back to the source graph, not read from the stored summary
+    // Missing ids are no_edge
+    struct ProjectedSummary
+    {
+        std::uint64_t graph_nodes = 0, tree_nodes = 0;
+        std::uint64_t input_edges = 0, skeleton_edges = 0, mappings = 0, children = 0;
+        std::uint64_t max_child_end = 0, max_skeleton_end = 0, max_mapping_end = 0;
+        std::uint64_t max_real_edge = no_edge, max_virtual_id = no_edge;
+        std::uint64_t r_offset_count = 0, r_incidence_count = 0;
+        std::uint64_t max_local_skeleton_edges = 0, max_local_skeleton_nodes = 0;
+        // The 64 bit source does not widen these ids
+        std::uint64_t max_endpoint = 0, max_mapping = 0;
+        std::uint64_t max_twin_tree = 0, max_twin_edge = 0;
+    };
+
+    inline Width projected_width(const ProjectedSummary &s)
+    {
+        require_retained_id(s.graph_nodes);
+        require_retained_id(s.tree_nodes);
+        require_retained_count(s.max_local_skeleton_edges);
+        require_retained_count(s.max_local_skeleton_nodes);
+        require_retained_id(s.max_endpoint);
+        require_retained_id(s.max_mapping);
+        require_retained_id(s.max_twin_tree);
+        require_retained_id(s.max_twin_edge);
+        require_component_edge64_count(s.input_edges);
+        const bool fits =
+            narrow_column_count(s.input_edges) && narrow_column_count(s.skeleton_edges) &&
+            narrow_column_count(s.mappings) && narrow_column_count(s.children) &&
+            narrow_column_count(s.max_child_end) && narrow_column_count(s.max_skeleton_end) &&
+            narrow_column_count(s.max_mapping_end) && narrow_optional_edge_id(s.max_real_edge) &&
+            narrow_optional_edge_id(s.max_virtual_id) && narrow_column_count(s.r_offset_count) &&
+            narrow_column_count(s.r_incidence_count);
+        return fits ? Width::narrow : Width::edge64;
+    }
+
+    inline void include_optional_max(std::uint64_t &out, std::uint64_t value)
+    {
+        if (value != no_edge && (out == no_edge || value > out))
+            out = value;
+    }
+    inline void include_max(std::uint64_t &out, std::uint64_t value)
+    {
+        if (value > out)
+            out = value;
+    }
+
+    // Call it on the same WideSpqrPayload object that the build will use.
+    // Nothing is decoded or copied, but validate() needs scratch the size of the tree
+    template <class Payload> ProjectedSummary measure_projected_payload(const Payload &p)
+    {
+        p.validate();
+        if (p.node_count != p.source_node_count || p.sources.size() != p.source_edge_count)
+            throw std::invalid_argument("wide width requires source-projected payload");
+        ProjectedSummary s;
+        s.graph_nodes = p.node_count;
+        s.tree_nodes = p.tree_node_types.size();
+        s.input_edges = p.sources.size();
+        s.skeleton_edges = p.skeleton_edges.size();
+        s.mappings = p.node_mapping.size();
+        s.children = p.tree_children.size();
+        for (auto v : p.tree_child_offsets)
+            include_max(s.max_child_end, v);
+        for (auto v : p.skeleton_offsets)
+            include_max(s.max_skeleton_end, v);
+        for (auto v : p.node_mapping_offsets)
+            include_max(s.max_mapping_end, v);
+        require_retained_id(p.root);
+        for (auto v : p.tree_node_parents)
+            require_retained_optional_id(v);
+        for (auto v : p.tree_children)
+            require_retained_id(v);
+        for (auto v : p.node_mapping)
+            include_max(s.max_mapping, v);
+        for (std::size_t n = 0; n < p.tree_node_types.size(); ++n)
+        {
+            const auto edges = p.skeleton_offsets.at(n + 1u) - p.skeleton_offsets.at(n);
+            include_max(s.max_local_skeleton_edges, edges);
+            include_max(s.max_local_skeleton_nodes, p.skeleton_node_counts.at(n));
+            if (p.tree_node_types[n] == 2u)
+            {
+                s.r_offset_count =
+                    checked_add(s.r_offset_count, checked_add(p.skeleton_node_counts[n], 1u));
+                s.r_incidence_count = checked_add(s.r_incidence_count, checked_twice(edges));
+            }
+        }
+        for (const auto &e : p.skeleton_edges)
+        {
+            include_max(s.max_endpoint, e.src);
+            include_max(s.max_endpoint, e.dst);
+            include_optional_max(s.max_real_edge, e.real_edge);
+            include_optional_max(s.max_virtual_id, e.virtual_id);
+            require_retained_optional_id(e.twin_tree_node);
+            require_retained_optional_id(e.twin_edge);
+            if (e.twin_tree_node != no_edge)
+                include_max(s.max_twin_tree, e.twin_tree_node);
+            if (e.twin_edge != no_edge)
+                include_max(s.max_twin_edge, e.twin_edge);
+        }
+        // S membership rows can't exceed the mapping count checked above, so they fit,
+        // and topology CSR counts are u64 and are not checked here
+        (void)projected_width(s); // throws early if the ids are too big
+        return s;
+    }
+
+    // Use one per whole component, not per index part, and add all its blocks and bridges.
+    // finish() is only correct after the caller's own structure checks passed
+    class ComponentWidths
+    {
+        std::uint64_t edges_ = 0, blocks_ = 0;
+        Width width_ = Width::narrow;
+
+      public:
+        explicit ComponentWidths(std::uint64_t nodes) { require_retained_id(nodes); }
+        void append_block(std::uint64_t original_edges)
+        {
+            if (blocks_ > last_query_block_max)
+                throw std::overflow_error("wide width unsupported query block metadata domain");
+            const auto next_edges = checked_add(edges_, original_edges);
+            require_component_edge64_count(next_edges);
+            edges_ = next_edges;
+            ++blocks_;
+            if (!narrow_component_edges(edges_))
+                width_ = Width::edge64;
+        }
+        void append_missing_bridges(std::uint64_t exact_bridge_count)
+        {
+            if (exact_bridge_count > last_query_block_max + 1u - blocks_)
+                throw std::overflow_error(
+                    "wide width unsupported bridge/query block metadata domain");
+            const auto next_edges = checked_add(edges_, exact_bridge_count);
+            require_component_edge64_count(next_edges);
+            edges_ = next_edges;
+            blocks_ += exact_bridge_count;
+            if (!narrow_component_edges(edges_))
+                width_ = Width::edge64;
+        }
+        void include_projected_tree(const ProjectedSummary &s)
+        {
+            if (projected_width(s) == Width::edge64)
+                width_ = Width::edge64;
+        }
+        Width finish() const noexcept { return width_; }
+        std::uint64_t edges() const noexcept { return edges_; }
+        std::uint64_t blocks() const noexcept { return blocks_; }
+        void require_complete_edge_coverage(std::uint64_t complete_edges) const
+        {
+            if (edges_ != complete_edges)
+                throw std::invalid_argument("wide width component edge coverage mismatch");
+        }
+    };
+
+    struct CompleteHeader
+    {
+        std::uint64_t root = 0, nodes = 0, edges = 0, cuts = 0, cut_offset = 0, edge_offset = 0;
+        bool identity = false;
+    };
+    template <class Bytes>
+    std::uint64_t read_le(const Bytes &bytes, std::uint64_t offset, unsigned count)
+    {
+        if (count > 8u || offset > bytes.size || count > bytes.size - offset)
+            throw std::invalid_argument("wide width truncated component header");
+        std::uint64_t value = 0;
+        for (unsigned i = 0; i < count; ++i)
+            value |= std::uint64_t(bytes.at(offset + i)) << (8u * i);
+        return value;
+    }
+    // Checks only the fixed header and length. Source64 checks the rest later
+    template <class Bytes>
+    CompleteHeader validate_complete_header(const Bytes &bytes, std::uint64_t global_nodes)
+    {
+        require_retained_id(global_nodes);
+        constexpr std::array<unsigned char, 8> magic = {'B', 'F', 'W', 'C', 'O', 'M', 'P', 0};
+        if (bytes.size < 48u)
+            throw std::invalid_argument("wide width truncated complete header");
+        for (unsigned i = 0; i < magic.size(); ++i)
+            if (bytes.at(i) != magic[i])
+                throw std::invalid_argument("wide width complete header magic");
+        if (read_le(bytes, 8u, 4u) != 1u)
+            throw std::invalid_argument("wide width complete header version");
+        const auto flags = read_le(bytes, 12u, 4u);
+        if (flags > 1u)
+            throw std::invalid_argument("wide width complete header flags");
+        CompleteHeader h;
+        h.identity = flags != 0u;
+        h.root = read_le(bytes, 16u, 8u);
+        h.nodes = read_le(bytes, 24u, 8u);
+        h.edges = read_le(bytes, 32u, 8u);
+        h.cuts = read_le(bytes, 40u, 8u);
+        require_retained_id(h.nodes);
+        require_component_edge64_count(h.edges);
+        if (!h.nodes || !h.edges || h.nodes > global_nodes || h.cuts > h.nodes ||
+            h.root >= global_nodes || (h.identity && h.root >= h.nodes))
+            throw std::invalid_argument("wide width complete component counts");
+        h.cut_offset = 48u + (h.identity ? 0u : 8u * h.nodes);
+        h.edge_offset = checked_add(h.cut_offset, 8u * h.cuts);
+        if (h.edge_offset > bytes.size || h.edges > (bytes.size - h.edge_offset) / 17u ||
+            h.edges * 17u != bytes.size - h.edge_offset)
+            throw std::invalid_argument("wide width complete component size");
+        return h;
+    }
+    inline Probe complete_header_probe(const CompleteHeader &h) noexcept
+    {
+        return narrow_component_edges(h.edges) ? Probe::needs_exact_preparation
+                                               : Probe::edge64_required;
+    }
+    // Call only for 64 bit components. Reads every header, so a bad later one is not missed
+    template <class Index> Probe probe_complete_component_headers(const Index &index)
+    {
+        constexpr std::array<char, 8> type = {'W', 'I', 'D', 'E', 'C', 'O', 'M', 'P'};
+        Probe result = Probe::needs_exact_preparation;
+        for (const auto &section : index.sections())
+            if (section.descriptor.type == type)
+            {
+                const auto h = validate_complete_header(index.section_payload(section),
+                                                        index.global_counts().nodes);
+                if (complete_header_probe(h) == Probe::edge64_required)
+                    result = Probe::edge64_required;
+            }
+        return result;
+    }
+}
+
+// Reads and checks only the header of the stored SPQR data of a big block, without loading the rest.
+namespace spqr_partition_index
+{
 
     // checks only the directory and header. No graph rebuild or allocation
     struct WideSpqrEnvelope

@@ -20,6 +20,12 @@ namespace haplobubble
         const spqr_partition_index::haplotype_postings::View &postings,
         std::uint64_t expected_graph_nodes);
 
+    // If no haplotype supports anything, write only the isobubbles/allobubbles header
+    // Returns false and writes nothing otherwise (always false for all)
+    bool try_write_empty_partition_haplotype_selection(const std::string &index_path,
+                                                       const std::string &output_path,
+                                                       CompactSelection selection);
+
     struct PartitionStrictMappedCertificate
     {
         std::uint32_t reload_version = 1;

@@ -332,6 +332,106 @@ namespace secure_temp
 
 }
 
+// Checks that a path is a regular file before it is published.
+namespace bfcore
+{
+    namespace regular_publication_detail
+    {
+
+        // Try a link and a sync in the real output folder before the long solve
+        template <class Link, class Sync>
+        void verify(const secure_temp::PrivateDirectory &directory, Link link, Sync sync)
+        {
+            struct Probe
+            {
+                const secure_temp::PrivateDirectory &directory;
+                secure_temp::CreatedFile file;
+                ~Probe()
+                {
+                    if (file.fd >= 0)
+                        ::close(file.fd);
+                    if (!file.name.empty())
+                        ::unlinkat(directory.fd(), file.name.c_str(), 0);
+                }
+            } source{directory, directory.create_temp(".bf-publication-probe-", ".source")},
+                target{directory, directory.create_temp(".bf-publication-probe-", ".target")};
+            const auto fail = [](const char *operation)
+            {
+                const int error = errno;
+                throw std::runtime_error(
+                    std::string("regular-file publication capability check: ") + operation + ": " +
+                    std::strerror(error));
+            };
+            constexpr char payload[] = "bubblefinder publication probe\n";
+            std::size_t offset = 0;
+            while (offset < sizeof(payload) - 1)
+            {
+                const auto count =
+                    ::write(source.file.fd, payload + offset, sizeof(payload) - 1 - offset);
+                if (count < 0 && errno == EINTR)
+                    continue;
+                if (count <= 0)
+                    fail("write private file");
+                offset += static_cast<std::size_t>(count);
+            }
+            if (sync(source.file.fd) != 0)
+                fail("fsync private file");
+            struct stat original
+            {
+            }, existing{}, after{};
+            if (::fstat(source.file.fd, &original) != 0 || ::fstat(target.file.fd, &existing) != 0)
+                fail("inspect private files");
+            const auto same_inode = [](const struct stat &first, const struct stat &second)
+            {
+                return S_ISREG(second.st_mode) && first.st_dev == second.st_dev &&
+                       first.st_ino == second.st_ino && first.st_size == second.st_size;
+            };
+            if (link(directory.fd(), source.file.name.c_str(), directory.fd(),
+                     target.file.name.c_str(), 0) == 0 ||
+                errno != EEXIST)
+                throw std::runtime_error(
+                    "regular-file publication capability check: existing target not rejected");
+            if (::fstatat(directory.fd(), target.file.name.c_str(), &after, AT_SYMLINK_NOFOLLOW) !=
+                    0 ||
+                !same_inode(existing, after))
+                throw std::runtime_error(
+                    "regular-file publication capability check: existing target changed");
+            if (::unlinkat(directory.fd(), target.file.name.c_str(), 0) != 0)
+                fail("remove private placeholder");
+            if (link(directory.fd(), source.file.name.c_str(), directory.fd(),
+                     target.file.name.c_str(), 0) != 0)
+                fail("link complete file without replacement");
+            if (::fstatat(directory.fd(), target.file.name.c_str(), &after, AT_SYMLINK_NOFOLLOW) !=
+                    0 ||
+                !same_inode(original, after))
+                throw std::runtime_error(
+                    "regular-file publication capability check: published inode differs");
+            if (link(directory.fd(), source.file.name.c_str(), directory.fd(),
+                     target.file.name.c_str(), 0) == 0 ||
+                errno != EEXIST)
+                throw std::runtime_error(
+                    "regular-file publication capability check: repeated link not rejected");
+            if (sync(directory.fd()) != 0)
+                fail("fsync publication directory");
+            if (::unlinkat(directory.fd(), target.file.name.c_str(), 0) != 0)
+                fail("remove private link");
+            target.file.name.clear();
+            if (::unlinkat(directory.fd(), source.file.name.c_str(), 0) != 0)
+                fail("remove private source");
+            source.file.name.clear();
+            if (sync(directory.fd()) != 0)
+                fail("fsync probe cleanup");
+        }
+
+    }
+
+    inline void require_regular_file_publication(const secure_temp::PrivateDirectory &directory)
+    {
+        regular_publication_detail::verify(directory, ::linkat, ::fsync);
+    }
+
+}
+
 // Temp space counters for one request. Counts logical file sizes, not disk blocks
 #include <algorithm>
 #include <atomic>

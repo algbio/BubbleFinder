@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "util/spqri_builder.hpp"
+#include "util/minimality.hpp"
 #include "util/run_reports.hpp"
 
 // Builds the .spqri index from a GFA or GBZ graph.
@@ -52,6 +53,7 @@ namespace
 #include "io/gbz_parser.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/all_topology.hpp"
+#include "util/spqr_bubbles.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_partition_embedded_gbwt.hpp"
 #include "util/top_view.hpp"
@@ -59,11 +61,13 @@ namespace
 
 #include "spqr_tree.h"
 #include "sp_compress.h"
+#include "util/spqr64_index_reader.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/mark_scope.hpp"
 #include "util/spqr_index.hpp"
 #include "util/spqr64_bubbles.hpp"
-#include "util/spqr64_index_reader.hpp"
+#include "util/query_memory_profile.hpp"
+#include "util/query64_owned_raw_orchestrator.hpp"
 
 #include "util/safe_files.hpp"
 #include <gbwtgraph/gbz.h>
@@ -99,7 +103,15 @@ namespace spqr_index
     namespace
     {
         std::atomic<bool> construction_sp_reduction{true};
+        std::atomic<bool> wide_retain_all_compact{false};
+        // A 3 or 4 node cycle is cheaper as a plain SPQR tree, so skip the S/P reduction
+        bool skip_edge64_tiny_cycle_reduction(std::uint64_t nodes, std::uint64_t edges)
+        {
+            return nodes >= 3u && nodes <= 4u && edges == nodes &&
+                   !wide_retain_all_compact.load(std::memory_order_relaxed);
+        }
         std::atomic<haplobubble::spqr_topology::MacroSnarlRunner> command_macro_snarl{nullptr};
+        std::atomic<bool> command_macro_snarl_requires_core_owner_index{true};
     }
     ScopedSpReductionPolicy::ScopedSpReductionPolicy(bool enabled)
         : previous_(construction_sp_reduction.exchange(enabled))
@@ -109,14 +121,18 @@ namespace spqr_index
     {
         construction_sp_reduction.store(previous_);
     }
+
     ScopedMacroSnarlRunner::ScopedMacroSnarlRunner(
-        haplobubble::spqr_topology::MacroSnarlRunner runner)
-        : previous_(command_macro_snarl.exchange(runner))
+        haplobubble::spqr_topology::MacroSnarlRunner runner, bool requires_core_owner_index)
+        : previous_(command_macro_snarl.exchange(runner)),
+          previous_requires_core_owner_index_(
+              command_macro_snarl_requires_core_owner_index.exchange(requires_core_owner_index))
     {
     }
     ScopedMacroSnarlRunner::~ScopedMacroSnarlRunner()
     {
         command_macro_snarl.store(previous_);
+        command_macro_snarl_requires_core_owner_index.store(previous_requires_core_owner_index_);
     }
     namespace
     {
@@ -986,6 +1002,8 @@ namespace spqr_index
                     sp_compress_free(handle);
             }
         };
+        using LocalSpReductionHandle =
+            std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>;
 
         struct LocalSpReductionInput
         {
@@ -1024,6 +1042,20 @@ namespace spqr_index
         }
 
         std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>
+        build_local_sp_reduction_handle(std::uint32_t node_count,
+                                        const LocalSpReductionInput &input)
+        {
+            const std::uint32_t edge_count =
+                checked_u32(input.edges.size(), "too many SPQRVIEW compression input edges");
+            SpCompressHandle *raw = sp_compress_direct_input_edges_ffi(
+                node_count, input.edges.empty() ? nullptr : input.edges.data(), edge_count,
+                edge_count - 1u, input.contractible.empty() ? nullptr : input.contractible.data(),
+                node_count, 1);
+
+            return std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>(raw);
+        }
+
+        std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>
         make_local_sp_reduction_handle(std::uint32_t node_count,
                                        const std::vector<GraphEdgeRecord> &input_local_endpoints)
         {
@@ -1032,16 +1064,9 @@ namespace spqr_index
             if (!construction_sp_reduction.load(std::memory_order_relaxed) || node_count < 3 ||
                 edge_count < 2)
                 return {};
-
             LocalSpReductionInput input =
                 prepare_local_sp_reduction_input(node_count, input_local_endpoints);
-
-            SpCompressHandle *raw = sp_compress_direct_input_edges_ffi(
-                node_count, input.edges.empty() ? nullptr : input.edges.data(), edge_count,
-                edge_count - 1u, input.contractible.empty() ? nullptr : input.contractible.data(),
-                node_count, 1);
-
-            return std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>(raw);
+            return build_local_sp_reduction_handle(node_count, input);
         }
 
         spqrv::CompactSpqrTree
@@ -6017,6 +6042,7 @@ namespace spqr_index
         std::uint64_t source_node_count = 0;
         std::uint64_t source_edge_count = 0;
         Graph graph{nullptr, spqr_graph_free_u64};
+        spqr_partition_index::WideSpqrGraph query_source_graph;
     };
 
     struct WideComponentInput
@@ -6549,7 +6575,9 @@ namespace spqr_index
         const std::uint64_t *component_node_mapping, std::uint64_t component_node_count,
         bool identity_mapping, WideComponentInput &input, WideBlocks &forest, std::size_t block,
         const CutIndex *cut_index, CutIncidenceCollector *cut_incidences,
-        std::uint64_t manifest_block, std::uint32_t threads, bool release_input_columns)
+        std::uint64_t manifest_block, std::uint32_t threads, bool release_input_columns,
+        spqrv::CompactSpqrTree *query_compact_tree = nullptr,
+        LocalSpReductionHandle *query_edge64_reduction = nullptr)
     {
         check_wide_block(forest, block);
         const std::uint64_t node_begin = forest.node_offsets[block];
@@ -6709,6 +6737,118 @@ namespace spqr_index
             }
             return edge;
         };
+
+        // only the 64 bit edge query path uses this. No 32 bit copy is made
+        const bool reduce_edge64 = query_edge64_reduction != nullptr &&
+                                   construction_sp_reduction.load(std::memory_order_relaxed) &&
+                                   !skip_edge64_tiny_cycle_reduction(node_count, edge_count);
+        if (query_edge64_reduction != nullptr &&
+            (reduce_edge64 || node_count < 3u || edge_count < 2u))
+        {
+            auto &source = fragment.query_source_graph;
+            source.source_node_count = source.node_count = node_count;
+            source.source_edge_count = edge_count;
+            source.sources.resize(edge_count);
+            source.targets.resize(edge_count);
+            source.orientations.resize(edge_count);
+            parallel_ranges(edge_count, threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (auto e = begin; e < end; ++e)
+                                {
+                                    const auto original = block_edge(e);
+                                    source.sources[e] = local_node(input.source(original));
+                                    source.targets[e] = local_node(input.target(original));
+                                    source.orientations[e] = input.orientation(original);
+                                }
+                            });
+            if (release_input_columns)
+            {
+                input.release_source();
+                input.release_target();
+                input.release_orientation();
+            }
+            if (local_by_component)
+                local_by_component->release();
+            if (reduce_edge64 && node_count >= 3u && edge_count >= 2u)
+            {
+                if (edge_count >= SP_COMPRESS_TAG_BIT)
+                    throw std::overflow_error(
+                        "64-bit-edge compression source exceeds leaf tag domain");
+                std::vector<std::uint8_t> contractible(node_count, 0u);
+                for (std::size_t e = 0; e < edge_count; ++e)
+                {
+                    for (auto v : {source.sources[e], source.targets[e]})
+                        if (contractible[v] < 3u)
+                            ++contractible[v];
+                }
+                for (auto &degree : contractible)
+                    degree = degree == 2u;
+                if (edge_count >= 1000000u)
+                    std::cerr << "[wide-query-compress64] start nodes=" << node_count
+                              << " edges=" << edge_count << '\n';
+                query_edge64_reduction->reset(sp_compress_indexed_ffi_u64(
+                    node_count, source.sources.data(), source.targets.data(), edge_count,
+                    contractible.data(), contractible.size(), 1u));
+                if (!*query_edge64_reduction || !sp_compress_success(query_edge64_reduction->get()))
+                    throw std::runtime_error("64-bit-edge query source reduction failed");
+            }
+            return fragment;
+        }
+
+        // Only for queries. Reduce the original edges before parallel edges are split
+        if (query_compact_tree != nullptr && node_count >= 3u && edge_count >= 2u &&
+            node_count < UINT32_MAX && edge_count < UINT32_MAX)
+        {
+            if (!construction_sp_reduction.load(std::memory_order_relaxed))
+                throw std::logic_error("wide compact query requested with compression OFF");
+            auto &source = fragment.query_source_graph;
+            source.source_node_count = source.node_count = node_count;
+            source.source_edge_count = edge_count;
+            source.sources.resize(edge_count);
+            source.targets.resize(edge_count);
+            source.orientations.resize(edge_count);
+            std::vector<GraphEdgeRecord> endpoints(edge_count);
+            parallel_ranges(edge_count, threads,
+                            [&](std::size_t begin, std::size_t end)
+                            {
+                                for (std::size_t e = begin; e < end; ++e)
+                                {
+                                    const auto original = block_edge(e);
+                                    const auto x = local_node(input.source(original));
+                                    const auto y = local_node(input.target(original));
+                                    source.sources[e] = x;
+                                    source.targets[e] = y;
+                                    source.orientations[e] = input.orientation(original);
+                                    endpoints[e] = GraphEdgeRecord{static_cast<std::uint32_t>(x),
+                                                                   static_cast<std::uint32_t>(y)};
+                                }
+                            });
+            // all rows are copied, so on the last block the input columns and map can go
+            if (release_input_columns)
+            {
+                input.release_source();
+                input.release_target();
+                input.release_orientation();
+            }
+            if (local_by_component)
+                local_by_component->release();
+            auto handle = [&]
+            {
+                auto reduction_input = prepare_local_sp_reduction_input(
+                    static_cast<std::uint32_t>(node_count), endpoints);
+                // The Rust call only reads reduction_input, so free the endpoint pairs now
+                std::vector<GraphEdgeRecord>().swap(endpoints);
+                return build_local_sp_reduction_handle(static_cast<std::uint32_t>(node_count),
+                                                       reduction_input);
+            }();
+            if (!handle)
+                throw std::runtime_error("cannot reduce wide query source block");
+            *query_compact_tree = spqrv::CompactSpqrTree::bind_handle(
+                checked_u32(manifest_block, "too many wide query blocks"),
+                static_cast<std::uint32_t>(edge_count), handle.release());
+            return fragment;
+        }
 
         const auto edge_pair = [&](std::uint64_t local_edge)
         {
@@ -6875,28 +7015,56 @@ namespace spqr_index
         return fragment;
     }
 
-    void write_wide_block_payload(std::ostream &out, WideFragment &fragment)
+    void write_wide_block_payload(std::ostream &out, WideFragment &fragment,
+                                  bfcore::spqr_live::Writer *progress = nullptr)
     {
+        if (progress)
+            progress->set_phase_deferred("prepare_spqr_blocks");
         if (!spqr_graph_finalize_edge_storage_u64(fragment.graph.get()))
         {
             throw std::runtime_error("cannot finalize wide local SPQR graph");
         }
+        if (progress)
+            progress->set_phase_deferred("write_spqri_payload");
         const std::streampos root_position =
             spqr_partition_index::write_wide_spqr_payload_prefix_from_graph(
                 out, fragment.graph.get(), fragment.source_node_count, fragment.source_edge_count,
                 spqr_graph_num_nodes_u64(fragment.graph.get()), fragment.orientations);
         std::vector<std::uint8_t>().swap(fragment.orientations);
+        if (progress)
+            progress->set_phase_deferred("build_spqr_trees");
         WideFragment::Result result{spqr_build_u64_payload_releasing(fragment.graph.get()),
                                     spqr_payload_result_free_u64};
         if (!result)
             throw std::runtime_error("cannot build wide local SPQR tree");
+        if (progress)
+            progress->set_phase_deferred("write_spqri_payload");
         fragment.graph.reset();
         spqr_partition_index::finish_wide_spqr_payload_from_graph(
             out, spqr_payload_result_tree_u64(result.get()), root_position);
     }
 
+    struct WideBlockPayloadWriter
+    {
+        WideFragment &fragment;
+        bfcore::spqr_live::Writer *progress;
+
+        void operator()(std::ostream &out) const
+        {
+            std::vector<std::uint64_t>().swap(fragment.local_to_global);
+            write_wide_block_payload(out, fragment, progress);
+        }
+    };
+
     WideSnarlBlock keep_wide_snarl_block(WideFragment &&fragment)
     {
+        if (!fragment.graph && fragment.query_source_graph.source_edge_count != 0u)
+        {
+            WideSnarlBlock block;
+            block.local_to_global = std::move(fragment.local_to_global);
+            block.graph = std::move(fragment.query_source_graph);
+            return block;
+        }
         if (!spqr_graph_finalize_edge_storage_u64(fragment.graph.get()))
         {
             throw std::runtime_error("cannot finalize wide local SPQR graph");
@@ -7074,13 +7242,18 @@ namespace spqr_index
                                spqr_partition_index::BlockCutManifest &manifest,
                                std::vector<std::uint8_t> &manifest_degrees,
                                std::vector<std::uint64_t> &shard_nodes,
-                               std::vector<std::uint8_t> &oriented_shards, std::string_view profile)
+                               std::vector<std::uint8_t> &oriented_shards, std::string_view profile,
+                               bfcore::spqr_live::Writer *progress)
     {
+        if (progress)
+            progress->set_phase_deferred("prepare_spqr_blocks");
         const auto &component = partition.components[component_index];
         const std::uint64_t *mapping =
             component.identity_mapping ? nullptr : component_nodes(partition, component);
         WideComponentInput input =
             prepare_wide_component_input(partition, component, graph.node_count(), threads);
+        if (progress)
+            progress->set_phase_deferred("find_biconnected_blocks");
         WideBlocks forest = build_component_blocks(component.node_count, input, true);
         if (forest.component_count != 1)
         {
@@ -7090,6 +7263,8 @@ namespace spqr_index
         {
             throw std::runtime_error("invalid wide BC-tree layout");
         }
+        if (progress)
+            progress->set_phase_deferred("write_spqri_payload");
         writer.add_section(spqr_partition_index::wide_graph_component_section_type,
                            [&](std::ostream &out)
                            {
@@ -7098,6 +7273,8 @@ namespace spqr_index
                                    forest.cut_vertices.length);
                            });
 
+        if (progress)
+            progress->set_phase_deferred("prepare_spqr_blocks");
         const std::size_t block_count = forest.node_offsets.size() - 1;
         if (block_count != 0)
         {
@@ -7156,6 +7333,8 @@ namespace spqr_index
         bool keep_component_nodes = false;
         for (std::size_t position = 0; position < block_count;)
         {
+            if (progress)
+                progress->set_phase_deferred("prepare_spqr_blocks");
             const std::size_t block = output_block(position);
             if (block_needs_wide_payload(forest, block))
             {
@@ -7183,12 +7362,10 @@ namespace spqr_index
                 }
                 const std::uint64_t shard = writer.shards().size();
                 const spqr_partition_index::ShardCounts counts{node_count, edge_count, 1, 1};
-                const auto write_payload = [&](std::ostream &out)
-                {
-                    std::vector<std::uint64_t>().swap(fragment.local_to_global);
-                    write_wide_block_payload(out, fragment);
-                };
+                const WideBlockPayloadWriter write_payload{fragment, progress};
                 const bool full_component = node_count == component.node_count;
+                if (progress)
+                    progress->set_phase_deferred("write_spqri_payload");
                 if (component.identity_mapping && full_component)
                 {
                     writer.add_identity_shard(counts, write_payload);
@@ -7226,6 +7403,8 @@ namespace spqr_index
             }
             std::vector<std::future<Fragment>> fragments;
             fragments.reserve(batch_end - position);
+            if (progress)
+                progress->set_phase_deferred("prepare_build_and_write_spqr_fragments");
             for (std::size_t current = position; current < batch_end; ++current)
             {
                 const std::size_t current_block = output_block(current);
@@ -7242,6 +7421,7 @@ namespace spqr_index
             for (std::size_t current = position; current < batch_end; ++current)
             {
                 const std::size_t current_block = output_block(current);
+                // join one piece at a time, because joining the whole batch would use more memory
                 Fragment fragment = fragments[current - position].get();
                 const std::uint64_t shard = writer.shards().size();
                 std::unique_ptr<spqrv::SpqrViewStreamWriter> stream =
@@ -7266,6 +7446,8 @@ namespace spqr_index
             position = batch_end;
         }
 
+        if (progress)
+            progress->set_phase_deferred("prepare_spqr_blocks");
         finish_cuts();
         if (release_wide_input)
         {
@@ -7349,9 +7531,94 @@ namespace spqr_index
         spqr_graph_free_u64(graph);
     }
 
-    WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
-                                            std::size_t component_index, std::uint32_t threads,
-                                            bool include_bridges)
+    namespace
+    {
+        // Only small blocks can be smaller as a full tree than in compressed form
+        constexpr std::uint64_t wide_developed_choice_edge_limit = 256u;
+
+        template <class T> std::uint64_t column_bytes(const std::vector<T> &v)
+        {
+            return static_cast<std::uint64_t>(v.capacity()) * sizeof(T);
+        }
+
+        std::uint64_t spqr_block_heap_bytes(const spqrv::SpqrTreeBlockData &d)
+        {
+            return column_bytes(d.node_types) + column_bytes(d.node_parents) +
+                   column_bytes(d.skeleton_node_counts) + column_bytes(d.child_offsets) +
+                   column_bytes(d.children) + column_bytes(d.skeleton_offsets) +
+                   column_bytes(d.skeleton_edges) + column_bytes(d.mapping_offsets) +
+                   column_bytes(d.mappings) + column_bytes(d.skeleton_csr_ranges) +
+                   column_bytes(d.skeleton_csr_offsets) + column_bytes(d.skeleton_csr_incidences) +
+                   column_bytes(d.edge_to_tree_node) + column_bytes(d.traversal_preorder) +
+                   column_bytes(d.traversal_postorder) + column_bytes(d.transient_parent_edge) +
+                   column_bytes(d.transient_parent_twin_edge) +
+                   column_bytes(d.s_membership_offsets) + column_bytes(d.s_membership_nodes) +
+                   column_bytes(d.microtree_slots) + column_bytes(d.microtree_roots) +
+                   column_bytes(d.microtree_preorder) + column_bytes(d.microtree_postorder);
+        }
+
+        // small blocks share one buffer. Many small frees left memory stuck in malloc
+        // big blocks keep their own columns, they go back to the OS when freed
+        struct SmallBlockSourcePool
+        {
+            static constexpr std::uint64_t max_block_edges = 4096u;
+            std::vector<std::uint64_t> sources, targets;
+            std::vector<std::uint8_t> orientations;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges; // (begin, count)
+            static constexpr std::uint64_t absent = std::numeric_limits<std::uint64_t>::max();
+            void absorb(std::size_t block, spqr_partition_index::WideSpqrGraph &graph)
+            {
+                if (graph.sources.size() != graph.targets.size() ||
+                    graph.sources.size() != graph.orientations.size())
+                    throw std::logic_error("small block source rows differ in length");
+                ranges.at(block) = {sources.size(), graph.sources.size()};
+                sources.insert(sources.end(), graph.sources.begin(), graph.sources.end());
+                targets.insert(targets.end(), graph.targets.begin(), graph.targets.end());
+                orientations.insert(orientations.end(), graph.orientations.begin(),
+                                    graph.orientations.end());
+                std::vector<std::uint64_t>().swap(graph.sources);
+                std::vector<std::uint64_t>().swap(graph.targets);
+                std::vector<std::uint8_t>().swap(graph.orientations);
+            }
+            bool has(std::size_t block) const
+            {
+                return block < ranges.size() && ranges[block].first != absent;
+            }
+        };
+        template <class T> struct PooledColumn
+        {
+            const T *data;
+            std::size_t count;
+            std::size_t size() const noexcept { return count; }
+            const T &operator[](std::size_t i) const noexcept { return data[i]; }
+        };
+
+        std::optional<std::pair<spqrv::SpqrTreeBlockData, SpCompressStats>>
+        develop_if_cheaper(const spqrv::CompactSpqrTree &owner, std::uint64_t source_edges)
+        {
+            if (!owner.valid() || source_edges > wide_developed_choice_edge_limit)
+                return std::nullopt;
+            const auto *native = owner.native_macro_view();
+            if (native == nullptr)
+                return std::nullopt;
+            auto candidate = make_spqr_view_block_from_compact_tree(
+                owner.block(), owner.input_edge_count(), owner);
+            const std::uint64_t developed_bytes = spqr_block_heap_bytes(candidate) +
+                                                  sizeof(spqrv::SpqrTreeBlockData) +
+                                                  sizeof(std::pair<std::uint64_t, SpCompressStats>);
+            if (developed_bytes >= owner.retained_heap_bytes())
+                return std::nullopt;
+            return std::make_pair(std::move(candidate), native->tree.stats);
+        }
+    }
+
+    static WideSnarlBlocks build_wide_snarl_blocks_impl(
+        gfa_wide::Graph &graph, gfa_wide::Partition &partition, std::size_t component_index,
+        std::uint32_t threads, bool include_bridges, CompactTreeSlots *compact_trees,
+        std::vector<LocalSpReductionHandle> *edge64_reductions = nullptr,
+        TreeSlots *early_developed = nullptr,
+        std::vector<std::pair<std::uint64_t, SpCompressStats>> *early_stats = nullptr,
+        SmallBlockSourcePool *source_pool = nullptr)
     {
         if (component_index >= partition.components.size())
         {
@@ -7373,6 +7640,55 @@ namespace spqr_index
         WideSnarlBlocks result;
         const std::size_t block_count = forest.node_offsets.size() - 1;
         result.blocks.reserve(block_count);
+        if (compact_trees != nullptr)
+        {
+            if (!compact_trees->empty())
+                throw std::logic_error("wide compact owners reused");
+            compact_trees->resize(block_count);
+        }
+        if (early_developed != nullptr)
+        {
+            if (compact_trees == nullptr || early_stats == nullptr || !early_developed->empty())
+                throw std::logic_error("early developed trees require compact owners");
+            early_developed->resize(block_count);
+            if (source_pool != nullptr)
+                source_pool->ranges.assign(block_count, {SmallBlockSourcePool::absent, 0u});
+        }
+        if (edge64_reductions != nullptr)
+        {
+            if (compact_trees || !edge64_reductions->empty())
+                throw std::logic_error("ambiguous or reused wide reduction owners");
+            edge64_reductions->resize(block_count);
+        }
+        // do the biggest block last so its input can be freed first. Output order is kept
+        std::size_t release_block = block_count;
+        std::uint64_t release_edges = 0;
+        if ((compact_trees != nullptr ||
+             (edge64_reductions != nullptr &&
+              construction_sp_reduction.load(std::memory_order_relaxed))) &&
+            input.owns_all_edges())
+        {
+            for (std::size_t block = 0; block < block_count; ++block)
+            {
+                const auto nodes = forest.node_offsets[block + 1] - forest.node_offsets[block];
+                const auto edges = forest.edge_offsets[block + 1] - forest.edge_offsets[block];
+                if (nodes >= 3u && nodes < UINT32_MAX && edges >= 2u &&
+                    (edge64_reductions != nullptr || edges < UINT32_MAX) &&
+                    (edge64_reductions == nullptr ||
+                     !skip_edge64_tiny_cycle_reduction(nodes, edges)) &&
+                    edges > release_edges)
+                {
+                    release_block = block;
+                    release_edges = edges;
+                }
+            }
+        }
+        const bool releasing = release_block != block_count;
+        if (releasing)
+        {
+            result.blocks.resize(block_count);
+            result.manifest.blocks.resize(block_count);
+        }
         if (block_count != 0)
         {
             result.manifest.components.push_back({0, static_cast<std::uint64_t>(block_count)});
@@ -7401,16 +7717,44 @@ namespace spqr_index
 
         std::vector<std::uint64_t> shard_nodes;
         shard_nodes.reserve(block_count);
-        for (std::size_t block = 0; block < block_count; ++block)
+        if (releasing)
+            shard_nodes.resize(block_count);
+        for (std::size_t position = 0; position < block_count; ++position)
         {
+            const std::size_t block = !releasing || position < release_block ? position
+                                      : position + 1 == block_count          ? release_block
+                                                                             : position + 1;
             const std::uint64_t node_count =
                 forest.node_offsets[block + 1] - forest.node_offsets[block];
             const std::uint64_t edge_count =
                 forest.edge_offsets[block + 1] - forest.edge_offsets[block];
+            spqrv::CompactSpqrTree staged_compact;
             WideFragment fragment = prepare_wide_block_payload(
                 mapping, component.node_count, component.identity_mapping, input, forest, block,
-                cut_index.get(), cut_incidences.get(), block, threads, false);
+                cut_index.get(), cut_incidences.get(), block, threads,
+                releasing && block == release_block,
+                compact_trees == nullptr ? nullptr : &staged_compact,
+                edge64_reductions == nullptr ? nullptr : &edge64_reductions->at(block));
+            const bool staged_compact_bound = staged_compact.valid();
+            if (compact_trees != nullptr && staged_compact.valid())
+            {
+                // Decide now if this compressed tree should be expanded, so small blocks never keep
+                // a compressed copy next to the full trees
+                auto developed = early_developed == nullptr
+                                     ? std::nullopt
+                                     : develop_if_cheaper(staged_compact, edge_count);
+                if (developed)
+                {
+                    early_stats->emplace_back(static_cast<std::uint64_t>(block), developed->second);
+                    early_developed->emplace(block, std::move(developed->first));
+                }
+                else
+                    compact_trees->emplace(block, std::move(staged_compact));
+            }
             WideSnarlBlock stored = keep_wide_snarl_block(std::move(fragment));
+            if (source_pool != nullptr && staged_compact_bound &&
+                stored.graph.source_edge_count <= SmallBlockSourcePool::max_block_edges)
+                source_pool->absorb(block, stored.graph);
             if (stored.local_to_global.empty())
             {
                 if (component.identity_mapping)
@@ -7429,10 +7773,20 @@ namespace spqr_index
             {
                 throw std::runtime_error("wide BC-tree block count changed");
             }
-            shard_nodes.push_back(node_count);
-            result.blocks.push_back(std::move(stored));
-            result.manifest.blocks.push_back({static_cast<std::uint64_t>(block),
-                                              spqr_partition_index::block_cut_wide_spqr_flag});
+            if (releasing)
+            {
+                shard_nodes[block] = node_count;
+                result.blocks[block] = std::move(stored);
+                result.manifest.blocks[block] = {static_cast<std::uint64_t>(block),
+                                                 spqr_partition_index::block_cut_wide_spqr_flag};
+            }
+            else
+            {
+                shard_nodes.push_back(node_count);
+                result.blocks.push_back(std::move(stored));
+                result.manifest.blocks.push_back({static_cast<std::uint64_t>(block),
+                                                  spqr_partition_index::block_cut_wide_spqr_flag});
+            }
         }
         if (cut_incidences)
             cut_incidences->finish();
@@ -7442,6 +7796,14 @@ namespace spqr_index
         }
         result.manifest.validate(graph.node_count(), shard_nodes);
         return result;
+    }
+
+    WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
+                                            std::size_t component_index, std::uint32_t threads,
+                                            bool include_bridges)
+    {
+        return build_wide_snarl_blocks_impl(graph, partition, component_index, threads,
+                                            include_bridges, nullptr);
     }
 
     spqr_partition_index::WideSpqrPayload
@@ -7464,42 +7826,430 @@ namespace spqr_index
             std::move(graph.targets), std::move(graph.orientations));
     }
 
+    // One tree per block, full or compressed. Bridges get null
+    struct Edge64QueryTreeOwner
+    {
+        using Reader = spqr_partition_index::query64::KernelTreeReader;
+        virtual ~Edge64QueryTreeOwner() = default;
+        virtual Reader reader() const = 0;
+        virtual std::uint32_t tree_node_count() const = 0;
+        virtual const spqr_partition_index::query64::Tree *developed() const { return nullptr; }
+    };
+    struct Edge64DevelopedTree final : Edge64QueryTreeOwner
+    {
+        spqr_partition_index::query64::Tree value;
+        explicit Edge64DevelopedTree(spqr_partition_index::query64::Tree tree)
+            : value(std::move(tree))
+        {
+        }
+        Reader reader() const override { return Reader::bind_owned(value); }
+        std::uint32_t tree_node_count() const override
+        {
+            return spqr_partition_index::query64::count32(value.node_types.size());
+        }
+        const spqr_partition_index::query64::Tree *developed() const override { return &value; }
+    };
+    struct Edge64CompactTree final : Edge64QueryTreeOwner
+    {
+        spqr_partition_index::query64::CompactTree value;
+        explicit Edge64CompactTree(spqr_partition_index::query64::CompactTree tree)
+            : value(std::move(tree))
+        {
+        }
+        Reader reader() const override { return Reader::bind_compact(value); }
+        std::uint32_t tree_node_count() const override { return value.tree_node_count(); }
+    };
+    static_assert(sizeof(std::unique_ptr<Edge64QueryTreeOwner>) == sizeof(void *),
+                  "64-bit-edge sparse slot footprint");
+
+    struct PreparedWideQueryEdge64
+    {
+        topov::QueryTopologyData64 topology_data;
+        std::optional<topov::QueryMappedTopologyView64> topology;
+        std::vector<std::unique_ptr<Edge64QueryTreeOwner>> trees;
+        // stats only for blocks that went through the reducer, in block order
+        std::vector<std::pair<std::uint64_t, SpCompressStats64>> reduction_stats;
+        std::uint64_t block_count() const { return trees.size(); }
+        const Edge64QueryTreeOwner *tree(std::size_t block) const { return trees.at(block).get(); }
+        spqr_partition_index::query64::KernelTreeReader reader(std::size_t block) const
+        {
+            const auto *result = tree(block);
+            if (!result)
+                throw std::logic_error("nontrivial 64-bit-edge block lacks SPQR tree");
+            return result->reader();
+        }
+    };
+
+    PreparedWideQueryComponent::PreparedWideQueryComponent() = default;
+    PreparedWideQueryComponent::~PreparedWideQueryComponent() = default;
+
+    spqr_partition_index::ShardCounts PreparedWideQueryComponent::counts() const
+    {
+        if (edge64 && edge64->topology)
+            return edge64->topology->counts();
+        if (topology)
+            return topology->counts();
+        throw std::logic_error("unbound wide query component counts");
+    }
+
     std::unique_ptr<PreparedWideQueryComponent>
-    build_wide_query_component(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
-                               std::size_t component_index, std::uint32_t threads,
-                               std::uint64_t logical_shard)
+    build_wide_query_component_edge64(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
+                                      std::size_t component_index, std::uint32_t threads,
+                                      std::uint64_t logical_shard, bool use_query_compression)
     {
         namespace spi = spqr_partition_index;
-        using spi::wide_query_detail::id32;
+        namespace q64 = spi::query64;
         const auto &component = partition.components.at(component_index);
-        id32(graph.node_count());
-        id32(component.node_count);
-        id32(component.edge_count);
+        (void)spi::wide_width::compression_source_width(graph.node_count(), component.node_count,
+                                                        component.edge_count);
+        if (!threads)
+            throw std::invalid_argument("64-bit-edge query requires workers");
+        const bool profile_large = component.edge_count >= (1u << 20u);
+        if (profile_large)
+            bfcore::profile_query_memory("wide_query_begin", component.node_count,
+                                         component.edge_count);
         auto result = std::make_unique<PreparedWideQueryComponent>();
+        result->edge64 = std::make_unique<PreparedWideQueryEdge64>();
+        auto &wide = *result->edge64;
+        const bool compressed =
+            use_query_compression && construction_sp_reduction.load(std::memory_order_relaxed);
+        std::vector<LocalSpReductionHandle> reductions;
+        auto forest = build_wide_snarl_blocks_impl(graph, partition, component_index, threads, true,
+                                                   nullptr, compressed ? &reductions : nullptr);
         result->mapping.resize(component.node_count);
         if (component.identity_mapping)
             std::iota(result->mapping.begin(), result->mapping.end(), std::uint64_t{0});
         else
             std::copy_n(component_nodes(partition, component), component.node_count,
                         result->mapping.begin());
-        std::vector<std::uint32_t> inverse(graph.node_count(), UINT32_MAX);
-        for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
+        std::unique_ptr<LocalNodeMap> inverse;
+        if (!component.identity_mapping)
         {
-            auto &local = inverse.at(result->mapping[v]);
-            if (local != UINT32_MAX)
-                throw std::invalid_argument("wide live component mapping duplicate");
-            local = v;
+            inverse =
+                std::make_unique<LocalNodeMap>(graph.node_count(), component.node_count, threads);
+            for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
+            {
+                const auto global = result->mapping[v];
+                if (global >= graph.node_count() || inverse->get(global) != inverse->missing())
+                    throw std::invalid_argument(
+                        "64-bit-edge component mapping outside graph or duplicated");
+                inverse->set(global, v);
+            }
         }
-        spi::WideQueryTopologyBuilder context(component.node_count);
+        if (profile_large)
+            bfcore::profile_query_memory("source_context_begin", component.node_count,
+                                         component.edge_count);
+        spi::WideQueryTopologyBuilder64 context(component.node_count);
+        std::uint64_t source_memberships = 0u;
+        for (const auto &block : forest.blocks)
+        {
+            const auto count = block.graph.source_node_count;
+            if (count > std::numeric_limits<std::uint64_t>::max() - source_memberships)
+                throw std::overflow_error("64-bit-edge source membership reservation overflow");
+            source_memberships += count;
+        }
+        context.reserve_source_population(source_memberships, component.edge_count,
+                                          forest.blocks.size());
         for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
             if (result->mapping[v] >= graph.trash_node_begin)
                 context.mark_trash(v);
-        auto forest = build_wide_snarl_blocks(graph, partition, component_index, threads, true);
-        result->trees.reserve(forest.blocks.size());
-        for (auto &block : forest.blocks)
+        wide.trees.reserve(forest.blocks.size());
+        for (std::size_t b = 0; b < forest.blocks.size(); ++b)
         {
+            auto &block = forest.blocks[b];
+            auto &raw = block.graph;
+            LocalSpReductionHandle *reduced = compressed ? &reductions.at(b) : nullptr;
+            const bool has_reduction = reduced && bool(*reduced);
+            const bool nontrivial = raw.source_node_count >= 3u && raw.source_edge_count >= 2u;
+            if (compressed && nontrivial && !has_reduction &&
+                !skip_edge64_tiny_cycle_reduction(raw.source_node_count, raw.source_edge_count))
+                throw std::logic_error("64-bit-edge ON lost its reduction owner");
+            SpCompressTreeView64 view{};
+            if (has_reduction)
+            {
+                view = sp_compress_get_tree_u64(reduced->get());
+                if (view.stats.input_nodes != raw.source_node_count ||
+                    view.stats.input_edges != raw.source_edge_count)
+                    throw std::logic_error("64-bit-edge reduction/source population mismatch");
+                wide.reduction_stats.emplace_back(b, view.stats);
+                if (raw.source_edge_count >= 1000000u)
+                    std::cerr << "[wide-query-compress64] reduced input_edges="
+                              << view.stats.input_edges
+                              << " core_edges=" << view.stats.core_edges_count
+                              << " macros=" << view.stats.macro_count << '\n';
+            }
+            if (bfcore::native_metrics::active() || bfcore::native_metrics::query_blocks_active())
+            {
+                const bool eligible =
+                    raw.source_edge_count > 1u ||
+                    (raw.source_edge_count == 1u && raw.sources.at(0) == raw.targets.at(0));
+                if (eligible)
+                {
+                    bfcore::native_metrics::BlockMetrics metrics{
+                        raw.source_node_count, raw.source_edge_count, raw.source_edge_count,
+                        raw.source_node_count, raw.source_edge_count};
+                    if (has_reduction)
+                    {
+                        const auto &s = view.stats;
+                        metrics.spqr_edges = s.core_edges_count;
+                        bfcore::native_metrics::record_compressed_block_metrics(
+                            metrics, s.core_nodes, s.core_edges_count, s.macro_count,
+                            s.series_reductions, s.parallel_reductions, view);
+                    }
+                    else if (compressed)
+                        bfcore::native_metrics::record_compressed_block_metrics(
+                            metrics, metrics.input_nodes, metrics.input_edges, 0u, 0u, 0u);
+                    else
+                        bfcore::native_metrics::record_uncompressed_block_metrics(metrics);
+                }
+            }
+            // with compression off, use the split edges, and with it on, build straight on the original edges
+            std::optional<spi::WideSpqrPayload> payload;
+            // no reduction, so judge by the stored graph (two parallel edges become 4 vertices)
+            const bool stored_nontrivial = raw.node_count >= 3u && raw.sources.size() >= 2u;
+            if (!has_reduction && !stored_nontrivial &&
+                (raw.node_count != raw.source_node_count ||
+                 raw.sources.size() != raw.source_edge_count))
+                throw std::invalid_argument("trivial wide block has unexpected subdivision");
+            if (!has_reduction && stored_nontrivial)
+            {
+                payload.emplace(build_wide_snarl_payload(block, std::move(raw)));
+                spi::project_wide_query_to_source(*payload);
+            }
+            // a trivial block builds no SPQR tree, so free its graph now
+            if (!payload)
+                block.spqr_graph.reset();
+            const auto source_nodes = payload ? payload->source_node_count : raw.source_node_count;
+            std::vector<std::uint32_t> vertices;
+            vertices.reserve(source_nodes);
+            for (std::uint64_t v = 0; v < source_nodes; ++v)
+            {
+                const auto global = block.identity_mapping ? v : block.local_to_global.at(v);
+                if (global >= graph.node_count())
+                    throw std::out_of_range("64-bit-edge block outside graph");
+                const auto local = component.identity_mapping ? global : inverse->get(global);
+                if (local >= component.node_count)
+                    throw std::invalid_argument("64-bit-edge block outside component");
+                vertices.push_back(q64::id32(local));
+            }
+            const auto stage = [&](const char *phase)
+            {
+                if (raw.source_edge_count >= 1000000u)
+                    std::cerr << "[wide-query-compress64] stage=" << phase
+                              << " source_edges=" << raw.source_edge_count << " steady_ns="
+                              << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count()
+                              << '\n';
+            };
+            stage("context_begin");
+            const auto id =
+                payload ? context.append(vertices, payload->sources, payload->targets,
+                                         payload->orientations)
+                        : context.append(vertices, raw.sources, raw.targets, raw.orientations);
+            std::vector<std::uint32_t>().swap(vertices);
+            std::vector<std::uint64_t>().swap(block.local_to_global);
+            // only the context reads orientations, free them before the rebuild below
+            std::vector<std::uint8_t>().swap(raw.orientations);
+            stage("context_complete");
+            const auto release_source = [&]
+            {
+                std::vector<std::uint64_t>().swap(raw.sources);
+                std::vector<std::uint64_t>().swap(raw.targets);
+                std::vector<std::uint8_t>().swap(raw.orientations);
+            };
+            if (has_reduction)
+            {
+                // Attach the endpoints once, then free the input arrays
+                // The big core left after SP compression is never expanded
+                if (!sp_compress_handle_attach_endpoints_ffi_u64(reduced->get(), raw.sources.data(),
+                                                                 raw.targets.data(),
+                                                                 raw.source_edge_count))
+                    throw std::runtime_error("cannot develop 64-bit-edge compressed query tree");
+                release_source();
+                stage("compact_begin_source_released");
+                auto compact_owner = q64::CompactTree::bind_handle(
+                    id, raw.source_node_count, raw.source_edge_count, reduced->release());
+                auto small_developed = wide_retain_all_compact.load(std::memory_order_relaxed)
+                                           ? std::optional<q64::Tree>{}
+                                           : q64::develop_small_if_cheaper(
+                                                 compact_owner, wide_developed_choice_edge_limit);
+                if (small_developed)
+                    wide.trees.push_back(
+                        std::make_unique<Edge64DevelopedTree>(std::move(*small_developed)));
+                else
+                    wide.trees.push_back(
+                        std::make_unique<Edge64CompactTree>(std::move(compact_owner)));
+                stage("compact_complete");
+            }
+            else if (payload && nontrivial)
+                wide.trees.push_back(
+                    std::make_unique<Edge64DevelopedTree>(q64::make_tree(std::move(*payload), id)));
+            else
+            {
+                // A split two vertex block keeps no tree, and readers handle it as a block with no tree
+                wide.trees.emplace_back();
+            }
+            if (wide.trees.back() && wide.trees.back()->tree_node_count() == 0u)
+                wide.trees.back().reset();
+            if (!has_reduction)
+                release_source();
+            stage("query_tree_complete");
+        }
+        std::vector<std::uint32_t> cuts;
+        cuts.reserve(forest.cut_vertices.size());
+        for (auto v : forest.cut_vertices)
+            cuts.push_back(q64::id32(v));
+        std::sort(cuts.begin(), cuts.end());
+        inverse.reset();
+        // free the per block data before finish() builds the CSR
+        {
+            auto consumed = std::move(forest);
+        }
+        std::vector<LocalSpReductionHandle>().swap(reductions);
+        if (profile_large)
+            bfcore::profile_query_memory("source_context_finish_begin", component.node_count,
+                                         component.edge_count);
+        wide.topology_data = context.finish(std::move(cuts));
+        if (wide.topology_data.edges.size() != component.edge_count)
+            throw std::invalid_argument("64-bit-edge live source edge coverage");
+        if (profile_large)
+            bfcore::profile_query_memory("source_context_finished", component.node_count,
+                                         component.edge_count);
+        topov::LiveTopologyLogicalBinding binding;
+        binding.shard_index = logical_shard;
+        binding.global_node_count = graph.node_count();
+        binding.counts = {component.node_count, component.edge_count, 1u, wide.trees.size()};
+        binding.local_to_global = {result->mapping.data(), result->mapping.size()};
+        wide.topology.emplace(
+            topov::QueryMappedTopologyView64::bind_owned_once(wide.topology_data, binding));
+        return result;
+    }
+
+    std::unique_ptr<PreparedWideQueryComponent>
+    build_wide_query_component(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
+                               std::size_t component_index, std::uint32_t threads,
+                               std::uint64_t logical_shard, bool use_query_compression)
+    {
+        namespace spi = spqr_partition_index;
+        using spi::wide_query_detail::id32;
+        const auto &component = partition.components.at(component_index);
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        const bool force_edge64 = !component.uses_u32_local_ids &&
+                                  std::getenv("BF_DIAGNOSTIC_FORCE_EDGE64_QUERY") != nullptr;
+#else
+        constexpr bool force_edge64 = false;
+#endif
+        if (force_edge64 || spi::wide_width::compression_source_width(
+                                graph.node_count(), component.node_count, component.edge_count) ==
+                                spi::wide_width::Width::edge64)
+            return build_wide_query_component_edge64(graph, partition, component_index, threads,
+                                                     logical_shard, use_query_compression);
+        id32(graph.node_count());
+        id32(component.node_count);
+        id32(component.edge_count);
+        auto result = std::make_unique<PreparedWideQueryComponent>();
+        const bool compact =
+            use_query_compression && construction_sp_reduction.load(std::memory_order_relaxed);
+        if (component.edge_count >= (1u << 20u))
+            bfcore::profile_query_memory("wide_query_begin", component.node_count,
+                                         component.edge_count);
+        // When no stats are asked for, pick how each block is stored
+        // while building the trees
+        const bool early_choice =
+            compact && !wide_retain_all_compact.load(std::memory_order_relaxed) &&
+            !bfcore::native_metrics::active() && !bfcore::native_metrics::query_blocks_active();
+        TreeSlots early_trees;
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        const bool use_source_pool = std::getenv("BF_DIAGNOSTIC_WIDE32_NO_SOURCE_POOL") == nullptr;
+        if (!use_source_pool && early_choice)
+            std::cerr << "[diagnostic-memory] wide32_source_pool=0\n";
+#else
+        constexpr bool use_source_pool = true;
+#endif
+        SmallBlockSourcePool source_pool;
+        auto forest = build_wide_snarl_blocks_impl(
+            graph, partition, component_index, threads, true,
+            compact ? &result->compact_trees : nullptr, nullptr,
+            early_choice ? &early_trees : nullptr,
+            early_choice ? &result->developed_reduction_stats : nullptr,
+            early_choice && use_source_pool ? &source_pool : nullptr);
+        std::sort(result->developed_reduction_stats.begin(),
+                  result->developed_reduction_stats.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        // give freed malloc pages back before the context is allocated (glibc only)
+        if (!result->developed_reduction_stats.empty())
+        {
+            if (component.edge_count >= (1u << 20u))
+                bfcore::profile_query_memory("wide32_choice_before_trim", component.node_count,
+                                             component.edge_count);
+#if defined(__GLIBC__)
+            ::malloc_trim(0);
+#endif
+            if (component.edge_count >= (1u << 20u))
+                bfcore::profile_query_memory("wide32_choice_trimmed", component.node_count,
+                                             component.edge_count);
+        }
+        result->mapping.resize(component.node_count);
+        if (component.identity_mapping)
+            std::iota(result->mapping.begin(), result->mapping.end(), std::uint64_t{0});
+        else
+            std::copy_n(component_nodes(partition, component), component.node_count,
+                        result->mapping.begin());
+        // A small component must not clear a map as big as the graph. An identity mapping needs no map
+        std::unique_ptr<LocalNodeMap> inverse;
+        if (!component.identity_mapping)
+        {
+            inverse =
+                std::make_unique<LocalNodeMap>(graph.node_count(), component.node_count, threads);
+            for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
+            {
+                const auto global = result->mapping[v];
+                if (global >= graph.node_count())
+                    throw std::out_of_range("wide live component mapping outside graph");
+                if (inverse->get(global) != inverse->missing())
+                    throw std::invalid_argument("wide live component mapping duplicate");
+                inverse->set(global, v);
+            }
+        }
+        else if (component.node_count > graph.node_count())
+        {
+            throw std::out_of_range("wide live component mapping outside graph");
+        }
+        if (component.edge_count >= (1u << 20u))
+            bfcore::profile_query_memory("source_context_begin", component.node_count,
+                                         component.edge_count);
+        spi::WideQueryTopologyBuilder context(component.node_count);
+        if (compact)
+        {
+            std::uint64_t memberships = 0;
+            for (const auto &block : forest.blocks)
+                add_count(memberships, block.graph.source_node_count,
+                          "wide query source memberships");
+            context.reserve_source_population(memberships, component.edge_count,
+                                              forest.blocks.size());
+        }
+        for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
+            if (result->mapping[v] >= graph.trash_node_begin)
+                context.mark_trash(v);
+        result->trees.reserve(forest.blocks.size());
+        for (std::size_t b = 0; b < forest.blocks.size(); ++b)
+        {
+            auto &block = forest.blocks[b];
             spi::WideSpqrPayload payload;
-            if (block.graph.node_count < 3u || block.graph.sources.size() < 2u)
+            // Take the tree built earlier by pointer. A new 1 KiB copy per block wastes heap memory
+            std::unique_ptr<spqrv::SpqrTreeBlockData> developed;
+            if (early_choice && early_trees.find(b) != nullptr)
+                developed = early_trees.take(b);
+            if (compact && (result->compact_trees.at(b).valid() || developed))
+            {
+                payload.source_node_count = payload.node_count = block.graph.source_node_count;
+                payload.source_edge_count = block.graph.source_edge_count;
+                payload.sources = std::move(block.graph.sources);
+                payload.targets = std::move(block.graph.targets);
+                payload.orientations = std::move(block.graph.orientations);
+            }
+            else if (block.graph.node_count < 3u || block.graph.sources.size() < 2u)
             {
                 if (block.graph.node_count != block.graph.source_node_count ||
                     block.graph.sources.size() != block.graph.source_edge_count)
@@ -7516,24 +8266,92 @@ namespace spqr_index
                 payload = build_wide_snarl_payload(block, std::move(block.graph));
                 spi::project_wide_query_to_source(payload);
             }
+            if (bfcore::native_metrics::active() || bfcore::native_metrics::query_blocks_active())
+            {
+                // stats count only cycles, so keep loops and parallel edges, and skip single edge bridges
+                const bool eligible = payload.source_edge_count > 1u ||
+                                      (payload.source_edge_count == 1u &&
+                                       payload.sources.at(0) == payload.targets.at(0));
+                if (eligible)
+                {
+                    bfcore::native_metrics::BlockMetrics metrics{
+                        payload.source_node_count, payload.source_edge_count,
+                        payload.source_edge_count, payload.source_node_count,
+                        payload.source_edge_count};
+                    if (compact && result->compact_trees.at(b).valid())
+                    {
+                        const auto *native = result->compact_trees[b].native_macro_view();
+                        if (!native || native->tree.stats.input_nodes != metrics.input_nodes ||
+                            native->tree.stats.input_edges != metrics.input_edges)
+                            throw std::logic_error("wide query stats/source owner mismatch");
+                        const auto &stats = native->tree.stats;
+                        metrics.spqr_edges = stats.core_edges_count;
+                        bfcore::native_metrics::record_compressed_block_metrics(
+                            metrics, stats.core_nodes, stats.core_edges_count, stats.macro_count,
+                            stats.series_reductions, stats.parallel_reductions, *native);
+                    }
+                    else if (compact)
+                    {
+                        if (metrics.input_nodes >= 3u && metrics.input_edges >= 2u)
+                            throw std::logic_error("wide ON lost nontrivial compact owner");
+                        bfcore::native_metrics::record_compressed_block_metrics(
+                            metrics, metrics.input_nodes, metrics.input_edges, 0, 0, 0);
+                    }
+                    else
+                    {
+                        bfcore::native_metrics::record_uncompressed_block_metrics(metrics);
+                    }
+                }
+            }
+            // Keep the full tree instead if it is smaller. Both give the same results
+            if (!developed && !early_choice && compact &&
+                !wide_retain_all_compact.load(std::memory_order_relaxed) &&
+                result->compact_trees.at(b).valid())
+            {
+                if (auto chosen =
+                        develop_if_cheaper(result->compact_trees.at(b), payload.source_edge_count))
+                {
+                    result->developed_reduction_stats.emplace_back(b, chosen->second);
+                    developed =
+                        std::make_unique<spqrv::SpqrTreeBlockData>(std::move(chosen->first));
+                    result->compact_trees.reset(b);
+                }
+            }
             std::vector<std::uint32_t> vertices;
             vertices.reserve(payload.source_node_count);
             for (std::uint64_t v = 0; v < payload.source_node_count; ++v)
             {
                 const auto global = block.identity_mapping ? v : block.local_to_global.at(v);
-                const auto local = inverse.at(global);
-                if (local == UINT32_MAX)
+                if (global >= graph.node_count())
+                    throw std::out_of_range("wide live block outside graph");
+                const auto local = component.identity_mapping ? global : inverse->get(global);
+                if (local >= component.node_count)
                     throw std::invalid_argument("wide live block outside component");
-                vertices.push_back(local);
+                vertices.push_back(id32(local));
             }
-            const auto id =
-                context.append(vertices, payload.sources, payload.targets, payload.orientations);
-            if (payload.tree_node_types.empty())
+            const bool pooled = source_pool.has(b);
+            const auto id = !pooled ? context.append(vertices, payload.sources, payload.targets,
+                                                     payload.orientations)
+                                    : [&]
             {
-                spqrv::SpqrTreeBlockData tree;
-                tree.block = id;
-                tree.input_edge_count = payload.source_edge_count;
-                result->trees.push_back(std::move(tree));
+                const auto [begin, count] = source_pool.ranges[b];
+                if (count != payload.source_edge_count)
+                    throw std::logic_error("pooled small block source rows changed");
+                return context.append(
+                    vertices,
+                    PooledColumn<std::uint64_t>{source_pool.sources.data() + begin, count},
+                    PooledColumn<std::uint64_t>{source_pool.targets.data() + begin, count},
+                    PooledColumn<std::uint8_t>{source_pool.orientations.data() + begin, count});
+            }();
+            if (developed)
+            {
+                developed->block = id;
+                result->trees.push_back(std::move(developed));
+            }
+            else if (payload.tree_node_types.empty())
+            {
+                // A bridge, or a block that needs no SPQR tree
+                result->trees.push_back_absent();
             }
             else
                 result->trees.push_back(spi::make_wide_query_tree(payload, id));
@@ -7542,7 +8360,26 @@ namespace spqr_index
         for (auto vertex : forest.cut_vertices)
             cuts.push_back(id32(vertex));
         std::sort(cuts.begin(), cuts.end());
-        std::vector<std::uint32_t>().swap(inverse);
+        inverse.reset();
+        {
+            SmallBlockSourcePool released = std::move(source_pool);
+        } // frees whole buffers at once
+        if (!result->developed_reduction_stats.empty())
+        {
+            // drop the forest and give pages back before finish() builds the CSR (memory peak)
+            {
+                auto consumed = std::move(forest);
+            }
+            if (component.edge_count >= (1u << 20u))
+                bfcore::profile_query_memory("wide32_forest_released", component.node_count,
+                                             component.edge_count);
+#if defined(__GLIBC__)
+            ::malloc_trim(0);
+#endif
+            if (component.edge_count >= (1u << 20u))
+                bfcore::profile_query_memory("wide32_forest_trimmed", component.node_count,
+                                             component.edge_count);
+        }
         result->topology_data = context.finish(std::move(cuts));
         if (result->topology_data.edges.size() != component.edge_count)
             throw std::invalid_argument("wide live source edge coverage");
@@ -7565,16 +8402,6 @@ namespace spqr_index
         result.forest = build_wide_snarl_blocks(graph, partition, component_index, threads, false);
         result.payloads.reserve(result.forest.blocks.size());
         result.trivial_topologies.resize(result.forest.blocks.size());
-        std::vector<std::pair<std::uint64_t, std::uint32_t>> trivial_cuts;
-        for (const auto &incidence : result.forest.manifest.incidences)
-        {
-            const auto &block = result.forest.blocks.at(incidence.block);
-            if (block.graph.node_count < 3u || block.graph.sources.size() < 2u)
-                trivial_cuts.emplace_back(
-                    incidence.block,
-                    checked_u32(incidence.local_node, "trivial block articulation"));
-        }
-        std::sort(trivial_cuts.begin(), trivial_cuts.end());
         for (std::size_t b = 0; b < result.forest.blocks.size(); ++b)
         {
             auto &block = result.forest.blocks[b];
@@ -7588,13 +8415,9 @@ namespace spqr_index
                 spqr_partition_index::WideQueryTopologyBuilder topology(block.graph.node_count);
                 topology.append(vertices, block.graph.sources, block.graph.targets,
                                 block.graph.orientations);
-                std::vector<std::uint32_t> cuts;
-                auto cut = std::lower_bound(
-                    trivial_cuts.begin(), trivial_cuts.end(),
-                    std::make_pair(static_cast<std::uint64_t>(b), std::uint32_t{0}));
-                for (; cut != trivial_cuts.end() && cut->first == b; ++cut)
-                    cuts.push_back(cut->second);
-                result.trivial_topologies[b].emplace(topology.finish(std::move(cuts)));
+                // one block only, so no cut vertices here
+                // component cut vertices are added back when reload joins all blocks
+                result.trivial_topologies[b].emplace(topology.finish({}));
                 result.payloads.emplace_back();
                 block.spqr_graph.reset();
                 continue;
@@ -8116,11 +8939,120 @@ namespace spqr_index
         return data;
     }
 
+    void compute_wide_snarl_component(const PreparedWideQueryComponent &component,
+                                      haplobubble::spqr_topology::RawTopologySink &sink,
+                                      std::uint32_t threads)
+    {
+        namespace algorithm = haplobubble::spqr_topology;
+        if (component.edge64)
+        {
+            namespace aq = algorithm::query64;
+            namespace q = spqr_partition_index::query64;
+            const auto &wide = *component.edge64;
+            if (!threads || !wide.topology || wide.topology->blocks().size != wide.block_count())
+                throw std::invalid_argument("64-bit-edge snarl component binding");
+            const auto &topology = *wide.topology;
+            aq::SnarlWorkspace workspace;
+            for (std::uint64_t c = 0; c < topology.components().size; ++c)
+                aq::emit_cut_snarl_factors(topology, topology.components().at(c), c, workspace,
+                                           sink);
+            for (std::uint32_t b = 0; b < wide.block_count(); ++b)
+            {
+                const auto record = topology.blocks().at(b);
+                const auto nodes = record.node_end - record.node_begin;
+                const auto edges = record.input_edge_end - record.input_edge_begin;
+                if (nodes == 2u && edges >= 2u)
+                {
+                    workspace.emit_native_two_pole_block(topology, record, sink);
+                    continue;
+                }
+                if (nodes < 3u || edges < 2u)
+                    continue;
+                const auto reader = wide.reader(b);
+                const auto plan = q::build_kernel_traversal_plan(reader);
+                const auto schedule = q::make_kernel_subtree_schedule(reader, plan, 1u);
+                aq::run_parallel_spqr_snarl_kernel(reader, topology, record, plan, schedule,
+                                                   workspace, {&sink});
+            }
+            return;
+        }
+        if (!threads || !component.topology ||
+            component.topology->blocks().size != component.trees.size())
+            throw std::invalid_argument("wide snarl component binding");
+        const auto &topology = *component.topology;
+        algorithm::SnarlWorkspace workspace;
+        for (std::uint64_t c = 0; c < topology.components().size; ++c)
+            algorithm::emit_cut_snarl_factors(topology, topology.components().at(c), c, workspace,
+                                              sink);
+        for (std::uint32_t b = 0; b < component.trees.size(); ++b)
+        {
+            const auto record = topology.blocks().at(b);
+            const auto nodes = record.node_end - record.node_begin;
+            const auto edges = record.input_edge_end - record.input_edge_begin;
+            if (nodes == 2u && edges >= 2u)
+            {
+                workspace.emit_native_two_pole_block(topology, record, sink);
+                continue;
+            }
+            if (nodes < 3u || edges < 2u)
+                continue;
+            std::optional<spqrv::BorrowedSpqrTree> tree;
+            if (!component.compact_trees.empty() && component.compact_trees.at(b).valid())
+            {
+                component.compact_trees[b].prepare_readers();
+                tree.emplace(spqrv::BorrowedSpqrTree::bind_compact(component.compact_trees[b]));
+            }
+            else
+            {
+                if (component.trees[b].node_types.empty())
+                    throw std::logic_error("nontrivial wide snarl block lacks SPQR tree");
+                tree.emplace(spqrv::BorrowedSpqrTree::bind_owned(component.trees[b]));
+            }
+            const auto plan = algorithm::build_spqr_traversal_plan(*tree);
+            // One worker only, so the collector never gets calls from several threads at once
+            const algorithm::SpqrSubtreeSchedule schedule(*tree, plan, 1u);
+            const std::vector<algorithm::RawTopologySink *> outputs{&sink};
+            algorithm::run_parallel_spqr_snarl_kernel(*tree, topology, record, plan, schedule,
+                                                      workspace, outputs);
+        }
+    }
+
     void
     compute_wide_ultrabubble_component(const PreparedWideQueryComponent &component,
                                        haplobubble::spqr_topology::SignedRawUltrabubbleSink &sink)
     {
         namespace algorithm = haplobubble::spqr_topology;
+        if (component.edge64)
+        {
+            namespace aq = algorithm::query64;
+            namespace q = spqr_partition_index::query64;
+            const auto &wide = *component.edge64;
+            if (!wide.topology || wide.topology->blocks().size != wide.block_count())
+                throw std::invalid_argument("64-bit-edge ultrabubble component binding");
+            struct Discard64 final : algorithm::RawTopologySink
+            {
+                void push_pair(const algorithm::RawTopologyPair &) override {}
+                void push_clique(const algorithm::RawTopologyCliqueView &) override {}
+            } discard;
+            const auto &topology = *wide.topology;
+            aq::UltrabubbleBlockWorkspace workspace;
+            for (std::uint32_t b = 0; b < wide.block_count(); ++b)
+            {
+                const auto record = topology.blocks().at(b);
+                if (record.node_end - record.node_begin < 3u ||
+                    record.input_edge_end - record.input_edge_begin < 2u)
+                    aq::run_non_tree_ultrabubble_kernel(topology, record, workspace, discard,
+                                                        &sink);
+                else
+                {
+                    const auto reader = wide.reader(b);
+                    const auto plan = q::build_kernel_traversal_plan(reader);
+                    aq::run_spqr_ultrabubble_kernel(reader, topology, record, plan, workspace,
+                                                    discard, &sink);
+                }
+            }
+            return;
+        }
         if (!component.topology || component.topology->blocks().size != component.trees.size())
             throw std::invalid_argument("wide ultrabubble component binding");
         struct Discard final : algorithm::RawTopologySink
@@ -8146,12 +9078,21 @@ namespace spqr_index
             }
             else
             {
-                if (data.node_types.empty())
-                    throw std::invalid_argument(
-                        "nontrivial wide ultrabubble block lacks SPQR tree");
-                const auto tree = spqrv::BorrowedSpqrTree::bind_owned(data);
-                const auto plan = algorithm::build_spqr_traversal_plan(tree);
-                algorithm::run_spqr_ultrabubble_kernel(tree, topology, record, plan, workspace,
+                std::optional<spqrv::BorrowedSpqrTree> tree;
+                if (!component.compact_trees.empty() && component.compact_trees.at(b).valid())
+                {
+                    component.compact_trees[b].prepare_readers();
+                    tree.emplace(spqrv::BorrowedSpqrTree::bind_compact(component.compact_trees[b]));
+                }
+                else
+                {
+                    if (data.node_types.empty())
+                        throw std::invalid_argument(
+                            "nontrivial wide ultrabubble block lacks SPQR tree");
+                    tree.emplace(spqrv::BorrowedSpqrTree::bind_owned(data));
+                }
+                const auto plan = algorithm::build_spqr_traversal_plan(*tree);
+                algorithm::run_spqr_ultrabubble_kernel(*tree, topology, record, plan, workspace,
                                                        discard, &sink);
             }
         }
@@ -8174,11 +9115,11 @@ namespace spqr_index
                          : gfa_wide::read_mmap(path, threads, false);
         apply_wide_spqr_profile(graph, "raw", threads);
         auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
-        // return false before any output if ids or sizes do not fit 32 bits
+        // Give up before any output. Graphs too big for 32 bit ids use the 64 bit edge builder below
         if (graph.node_count() >= UINT32_MAX)
             return false;
         for (const auto &component : partition.components)
-            if (component.node_count >= UINT32_MAX || component.edge_count >= UINT32_MAX)
+            if (component.node_count >= UINT32_MAX)
                 return false;
         struct Discard final : algorithm::RawTopologySink
         {
@@ -8198,7 +9139,7 @@ namespace spqr_index
             const auto &component = partition.components[c];
             if (!component.uses_u32_local_ids)
             {
-                auto owner = build_wide_query_component(graph, partition, c, threads, c);
+                auto owner = build_wide_query_component(graph, partition, c, threads, c, true);
                 compute_wide_ultrabubble_component(*owner, sink);
                 continue;
             }
@@ -9104,7 +10045,7 @@ namespace spqr_index
             async_dir_hook_ = state;
         }
 
-        void release_callback_facade_after_join()
+        void release_callback_facade_after_join(bool finalize_async = true)
         {
             if (callback_facade_released_ || !callback_facade_.active() ||
                 block_callbacks_.load(std::memory_order_relaxed) != expected_blocks_ ||
@@ -9121,7 +10062,11 @@ namespace spqr_index
                           << " online directed join prepared in "
                           << elapsed_seconds_since(join_begin) << " s\n";
             }
-            start_finalize_async_if_ready();
+            // all callbacks are done. Free the workspaces before the final sort buffers
+            if (!finalize_async)
+                raw_workspaces_.clear();
+            if (finalize_async)
+                start_finalize_async_if_ready();
         }
 
         void push(std::uint64_t shard_index,
@@ -9322,6 +10267,10 @@ namespace spqr_index
                     raw_workspaces_.size() > 1u && tree->tree_node_count() >= 100000u,
                     command_macro_snarl.load(std::memory_order_relaxed));
             }();
+            if (tree && bf_private_minimality::query_enabled())
+                bf_private_minimality::consume_completed_block(
+                    *tree, topology, topology.blocks().at(block), names_.graph_nodes(),
+                    global_block, certificate.two_sep, tree->compact_backed());
             if (known_p)
                 sink.finish_known_p(*known_p);
             if (certificate.global_block != global_block ||
@@ -9357,18 +10306,114 @@ namespace spqr_index
         bool finalized_ = false;
     };
 
-    spqr_partition_index::top_view::TopViewData
-    compute_wide_top_view_component(PreparedWideQueryComponent &component,
-                                    const topvw::ValidatedCanonicalNameNamespaceView &names,
-                                    std::uint64_t shard_index, std::uint32_t workers)
+    static spqr_partition_index::top_view::TopViewData
+    compute_wide_top_view_component_impl(PreparedWideQueryComponent &component,
+                                         const topvw::ValidatedCanonicalNameNamespaceView &names,
+                                         std::uint64_t shard_index, std::uint32_t workers,
+                                         std::unique_ptr<PreparedWideQueryComponent> *owner)
     {
+        if (component.edge64)
+        {
+            namespace aq = haplobubble::spqr_topology::query64;
+            const auto &wide = *component.edge64;
+            if (!workers || shard_index > UINT32_MAX || !wide.topology ||
+                wide.topology->blocks().size != wide.block_count() ||
+                wide.topology->header().shard_index != shard_index)
+                throw std::invalid_argument("64-bit-edge top-view component binding");
+            if (topview_uses_dirspqr_superbubble_hook())
+                throw std::invalid_argument(
+                    "64-bit-edge query requires shared raw directed predictor");
+            const auto &topology = *wide.topology;
+            const auto lanes = std::max(1u, (workers - 1u) / 2u);
+            topvw::ShardWorkerBuffers facts(names, 1u, 1u + 2u * lanes);
+            aq::QueryOwnedRawWorkspace workspace;
+            if (topology.counts().edges >= (1u << 20u))
+                bfcore::profile_query_memory("topview_callbacks_begin", topology.counts().nodes,
+                                             topology.counts().edges);
+            for (std::uint64_t c = 0; c < topology.components().size; ++c)
+                aq::emit_owned_query64_cut_snarl_component(topology, topology.components().at(c),
+                                                           shard_index + c, workspace,
+                                                           facts.at(0u));
+            for (std::uint32_t b = 0; b < wide.block_count(); ++b)
+            {
+                const auto record = topology.blocks().at(b);
+                const auto *owner = wide.tree(b);
+                const auto tree_nodes = owner ? owner->tree_node_count() : 0u;
+                const bool intra = owner && tree_nodes >= 100000u &&
+                                   (workers >= 5u || workers == 1u) &&
+                                   std::getenv("BF_DISABLE_GFA_INTRA_SPQR") == nullptr;
+                haplobubble::spqr_topology::IntraRawOutputs outputs;
+                if (intra)
+                    for (std::uint32_t lane = 0; lane < lanes; ++lane)
+                    {
+                        outputs.snarls.push_back(&facts.at_lane(0u, 1u + lane));
+                        auto &ub = facts.at_lane(0u, 1u + lanes + lane);
+                        outputs.ultrabubbles.push_back(&ub);
+                        outputs.signed_ultrabubbles.push_back(&ub);
+                    }
+                auto &snarl = facts.at_lane(0u, 1u);
+                auto &ultra = facts.at_lane(0u, 1u + lanes);
+                const auto global_block = (shard_index << 32u) | b;
+                const auto *developed = owner ? owner->developed() : nullptr;
+                std::optional<spqr_partition_index::query64::KernelTreeReader> compact;
+                if (owner && !developed)
+                    compact.emplace(owner->reader());
+                const auto certificate = aq::run_owned_query64_raw_block(
+                    developed, topology, record, names.graph_nodes(), global_block, workspace,
+                    facts.at(0u), owner ? snarl : facts.at(0u), owner ? ultra : facts.at(0u),
+                    owner ? &ultra : &facts.at(0u), intra ? &outputs : nullptr,
+                    owner && workers > 1u && tree_nodes >= 100000u, nullptr,
+                    compact ? &*compact : nullptr);
+                if (owner && bf_private_minimality::query_enabled())
+                {
+                    const auto reader =
+                        compact ? compact->private_reader()
+                                : spqr_partition_index::query64::KernelTreeReader::bind_owned(
+                                      *developed);
+                    bf_private_minimality::append_completed_pairs(
+                        global_block, bf_private_minimality::collect_minimum_pairs64(
+                                          reader, topology, record, names.graph_nodes(),
+                                          global_block, certificate.two_sep));
+                }
+                if (certificate.global_block != global_block ||
+                    bool(certificate.tree_backed) != bool(owner))
+                    throw std::logic_error("64-bit-edge top-view traversal certificate binding");
+            }
+            facts.prepare_directed_join();
+            topvw::ShardBinding binding;
+            binding.shard_index = shard_index;
+            binding.shard_node_count = component.mapping.size();
+            if (topology.counts().edges >= (1u << 20u))
+                bfcore::profile_query_memory("topview_callbacks_joined", topology.counts().nodes,
+                                             topology.counts().edges);
+            // all results are in the joined buffers, so free trees and topology before the sort
+            const auto counts = topology.counts();
+            if (owner)
+                owner->reset();
+            if (owner && counts.edges >= (1u << 20u))
+                bfcore::profile_query_memory("topview_source_owner_released", counts.nodes,
+                                             counts.edges);
+            return topvw::finalize_shard(names, binding, std::move(facts).release());
+        }
         if (!component.topology || component.topology->blocks().size != component.trees.size())
             throw std::invalid_argument("wide top-view component binding");
+        // no one uses this component after the query, so drop the build lookup early,
+        // but a custom callback may still need all the data, so it keeps it
+        const bool kernel_owner_unused =
+            !command_macro_snarl.load(std::memory_order_relaxed) ||
+            !command_macro_snarl_requires_core_owner_index.load(std::memory_order_relaxed);
+        if (owner && kernel_owner_unused)
+            for (std::size_t b = 0; b < component.compact_trees.size(); ++b)
+                if (auto *compact = component.compact_trees.get(b))
+                    compact->release_core_owner_index_for_consuming_query();
         TopViewShardState state(names, shard_index, component.mapping.size(), workers);
         if (state.dir_hook() != nullptr)
             throw std::invalid_argument(
                 "wide live component requires the shared raw directed predictor");
         const auto &topology = *component.topology;
+        if (topology.counts().edges >= (1u << 20u))
+            bfcore::profile_query_memory("topview_callbacks_begin", topology.counts().nodes,
+                                         topology.counts().edges);
         (*state.prepared_observer())(topology);
         for (std::uint32_t b = 0; b < component.trees.size(); ++b)
         {
@@ -9380,7 +10425,13 @@ namespace spqr_index
             const bool nontrivial = record.node_end - record.node_begin >= 3u &&
                                     record.input_edge_end - record.input_edge_begin >= 2u;
             std::optional<spqrv::BorrowedSpqrTree> tree;
-            if (nontrivial && !data.node_types.empty())
+            if (nontrivial && !component.compact_trees.empty() &&
+                component.compact_trees.at(b).valid())
+            {
+                component.compact_trees[b].prepare_readers();
+                tree.emplace(spqrv::BorrowedSpqrTree::bind_compact(component.compact_trees[b]));
+            }
+            else if (nontrivial && !data.node_types.empty())
                 tree.emplace(spqrv::BorrowedSpqrTree::bind_owned(data));
             try
             {
@@ -9395,8 +10446,38 @@ namespace spqr_index
                     std::to_string(record.input_edge_end - record.input_edge_begin) + "]");
             }
         }
-        state.release_callback_facade_after_join();
+        // free topology and caches before the big final sort/join
+        state.release_callback_facade_after_join(owner == nullptr);
+        const auto counts = topology.counts();
+        if (counts.edges >= (1u << 20u))
+            bfcore::profile_query_memory("topview_callbacks_joined", counts.nodes, counts.edges);
+        if (owner)
+            owner->reset();
+        if (counts.edges >= (1u << 20u))
+            bfcore::profile_query_memory("topview_source_owner_released", counts.nodes,
+                                         counts.edges);
         return state.finalize();
+    }
+
+    spqr_partition_index::top_view::TopViewData
+    compute_wide_top_view_component(PreparedWideQueryComponent &component,
+                                    const topvw::ValidatedCanonicalNameNamespaceView &names,
+                                    std::uint64_t shard_index, std::uint32_t workers)
+    {
+        return compute_wide_top_view_component_impl(component, names, shard_index, workers,
+                                                    nullptr);
+    }
+
+    spqr_partition_index::top_view::TopViewData
+    compute_wide_top_view_component(std::unique_ptr<PreparedWideQueryComponent> component,
+                                    const topvw::ValidatedCanonicalNameNamespaceView &names,
+                                    std::uint64_t shard_index, std::uint32_t workers)
+    {
+        if (!component)
+            throw std::invalid_argument("empty transient wide query owner");
+        auto &source = *component;
+        return compute_wide_top_view_component_impl(source, names, shard_index, workers,
+                                                    &component);
     }
 
     class TopViewCatalogue
@@ -9424,10 +10505,11 @@ namespace spqr_index
             shards_.push_back(std::move(shard));
         }
 
-        void append_wide(PreparedWideQueryComponent &component, std::uint64_t shard_index,
-                         std::uint32_t workers)
+        void append_wide(std::unique_ptr<PreparedWideQueryComponent> component,
+                         std::uint64_t shard_index, std::uint32_t workers)
         {
-            append(compute_wide_top_view_component(component, names_, shard_index, workers));
+            append(compute_wide_top_view_component(std::move(component), names_, shard_index,
+                                                   workers));
         }
 
         std::vector<spqr_partition_index::top_view::TopViewData>
@@ -9556,11 +10638,25 @@ namespace spqr_index
                 {
                     const auto shard_index = writer.shards().size();
                     auto query = build_wide_query_component(graph, partition, component, threads,
-                                                            shard_index);
-                    const auto counts = query->topology->counts();
+                                                            shard_index, true);
+                    const auto counts = query->counts();
                     writer.add_shard({counts.nodes, counts.edges, counts.components, counts.blocks},
                                      query->mapping, [](std::ostream &) {});
-                    top_view_catalogue->append_wide(*query, shard_index, threads);
+                    // After the last 64 bit component, keep only the 32 bit id mappings that later builders need
+                    if (component == last_wide_component)
+                    {
+                        const auto before = partition.local_to_global_nodes.size();
+                        keep_pending_component_nodes(partition);
+                        if (std::getenv("BF_PROFILE_QUERY_MEMORY"))
+                            std::fprintf(
+                                stderr,
+                                "[query-memory-column] name=wide_partition_mapping before_nodes=%zu after_nodes=%zu released_bytes=%llu\n",
+                                before, partition.local_to_global_nodes.size(),
+                                static_cast<unsigned long long>(
+                                    (before - partition.local_to_global_nodes.size()) *
+                                    sizeof(std::uint64_t)));
+                    }
+                    top_view_catalogue->append_wide(std::move(query), shard_index, threads);
                     add_count(global.blocks, counts.blocks, "wide live block coverage");
                     shard_nodes.push_back(counts.nodes);
                     oriented_shards.push_back(0u);
@@ -9569,7 +10665,7 @@ namespace spqr_index
                 }
                 append_wide_component(graph, partition, component, component == last_wide_component,
                                       threads, writer, global, manifest, manifest_degrees,
-                                      shard_nodes, oriented_shards, view);
+                                      shard_nodes, oriented_shards, view, progress);
                 ++component;
                 continue;
             }
@@ -10087,14 +11183,9 @@ namespace spqr_index
         const bool has_haplotypes = has_complete_gfa_haplotype_evidence(graph);
         // store the empty profile table too, so queries without paths give Unknown
 
-        spqr_partition_index::GlobalHaplotypes persisted;
-        persisted.source_version = 2;
-        persisted.graph_nodes = graph.node_count();
-        // grouping only needs path info, and the steps stay in the graph to avoid a full copy
-        if (has_haplotypes)
-            persisted.paths = graph.haplotype_paths;
-        const auto logical =
-            spqr_partition_index::logical_haplotypes::group_logical_haplotypes(persisted);
+        // grouping needs only sample and haplotype, not the full walk text
+        const auto logical = spqr_partition_index::logical_haplotypes::private_detail::
+            group_explicit_source_profiles(graph);
         log_metadata_phase("logical haplotypes grouped", metadata_started);
 
         OutputSiblingScratch scratch(output_path);
@@ -10225,25 +11316,34 @@ namespace spqr_index
         std::unique_ptr<happosts::Prepared> retained_postings;
     };
 
-    static PreparedGfaTopViewMetadata
-    prepare_gfa_top_view_metadata_in_memory(const gfa_wide::Graph &graph,
-                                            const std::string &scratch_anchor_path,
-                                            bool retain_serialization_state = false)
+    static PreparedGfaTopViewMetadata prepare_gfa_top_view_metadata_in_memory(
+        const gfa_wide::Graph &graph, const std::string &scratch_anchor_path,
+        bool retain_serialization_state = false,
+        const TransientLogicalHaplotypeConsumer *logical_haplotype_consumer = nullptr,
+        happosts::private_detail::StreamingDensePresence *streamed_presence = nullptr)
     {
-        const bool has_haplotypes = has_complete_gfa_haplotype_evidence(graph);
-        spqr_partition_index::GlobalHaplotypes persisted;
-        persisted.source_version = 2;
-        persisted.graph_nodes = graph.node_count();
-        if (has_haplotypes)
-            persisted.paths = graph.haplotype_paths;
-        const auto logical =
-            spqr_partition_index::logical_haplotypes::group_logical_haplotypes(persisted);
+        std::optional<spqr_partition_index::logical_haplotypes::LogicalHaplotypePartition> logical;
+        if (streamed_presence)
+        {
+            if (!streamed_presence->completed() ||
+                (logical_haplotype_consumer && *logical_haplotype_consumer))
+                throw std::logic_error("invalid streamed presence metadata consumer");
+        }
+        else
+        {
+            (void)has_complete_gfa_haplotype_evidence(graph);
+            logical.emplace(spqr_partition_index::logical_haplotypes::private_detail::
+                                group_explicit_source_profiles(graph));
+            if (logical_haplotype_consumer && *logical_haplotype_consumer)
+                (*logical_haplotype_consumer)(graph, *logical);
+        }
 
         OutputSiblingScratch scratch(scratch_anchor_path);
         happosts::BuildOptions options;
         options.scratch_directory = scratch.path();
         options.capture_canonical_name_namespace = true;
-        auto postings = happosts::prepare(graph, logical, options);
+        auto postings = streamed_presence ? streamed_presence->finish(graph)
+                                          : happosts::prepare(graph, *logical, options);
 
         std::optional<happosts::CanonicalNameNamespaceAuthority> standalone_authority;
         if (postings.encoding() == happosts::Encoding::empty_implicit_zero)
@@ -10371,6 +11471,8 @@ namespace spqr_index
                                                             std::uint32_t block) const
     {
         const auto &owner = *require_impl().shards.at(shard);
+        if (owner.wide_query && owner.wide_query->trees.find(block) == nullptr)
+            return {};
         const auto &tree =
             owner.wide_query ? owner.wide_query->trees.at(block) : owner.trees.at(block);
         if (tree.block != block)
@@ -10575,14 +11677,48 @@ namespace spqr_index
         certificate.include_haplotypes = request.include_haplotypes;
         certificate.include_directed = request.include_directed;
         {
+            std::unique_ptr<OutputSiblingScratch> streamed_scratch;
+            std::unique_ptr<happosts::private_detail::StreamingDensePresence> streamed_presence;
+            const bool private_stream_scope =
+                !parsed_graph && request.include_haplotypes &&
+                !request.retain_serialization_state && request.threads == 1u &&
+                !detail::ends_with_case_insensitive(request.input_path, ".gbz");
             // on the heap so its address does not change
-            owner.names = parsed_graph ? std::move(*parsed_graph)
-                          : detail::ends_with_case_insensitive(request.input_path, ".gbz")
-                              ? GBZParser::parse_owned_wide_file(request.input_path,
-                                                                 static_cast<int>(request.threads),
-                                                                 request.include_haplotypes)
-                              : gfa_wide::read_mmap(request.input_path, request.threads,
-                                                    request.include_haplotypes);
+            if (private_stream_scope)
+            {
+                streamed_scratch =
+                    std::make_unique<OutputSiblingScratch>(request.scratch_anchor_path);
+                happosts::BuildOptions options;
+                options.scratch_directory = streamed_scratch->path();
+                options.capture_canonical_name_namespace = true;
+                streamed_presence =
+                    std::make_unique<happosts::private_detail::StreamingDensePresence>(options);
+                auto parsed = gfa_wide::private_detail::read_mmap_presence_only_deferred_names(
+                    request.input_path, request.threads, *streamed_presence);
+                owner.names = std::move(parsed.topology);
+                if (!parsed.streamed)
+                {
+                    streamed_presence.reset();
+                    streamed_scratch.reset();
+                }
+                else
+                    std::cerr << "[spqri-meta] streaming dense presence; source_steps="
+                              << streamed_presence->source_steps()
+                              << " physical_step_arrays=not_materialized\n";
+            }
+            else
+            {
+                owner.names = parsed_graph ? std::move(*parsed_graph)
+                              : detail::ends_with_case_insensitive(request.input_path, ".gbz")
+                                  ? GBZParser::parse_owned_wide_file(
+                                        request.input_path, static_cast<int>(request.threads),
+                                        request.include_haplotypes)
+                              : (request.include_haplotypes && !request.retain_serialization_state)
+                                  ? gfa_wide::read_mmap_for_haplotype_presence(request.input_path,
+                                                                               request.threads)
+                                  : gfa_wide::read_mmap(request.input_path, request.threads,
+                                                        request.include_haplotypes);
+            }
             auto &graph = owner.names;
             if (graph.node_count() == 0u ||
                 graph.node_count() > std::numeric_limits<std::uint32_t>::max())
@@ -10600,7 +11736,8 @@ namespace spqr_index
             }
             // compute profile digests while paths and edges are both still here
             auto metadata = prepare_gfa_top_view_metadata_in_memory(
-                graph, request.scratch_anchor_path, request.retain_serialization_state);
+                graph, request.scratch_anchor_path, request.retain_serialization_state, nullptr,
+                streamed_presence.get());
             owner.retained_postings = std::move(metadata.retained_postings);
             owner.profiles = std::move(metadata.profiles);
             owner.canonical_names = std::move(metadata.names);
@@ -10614,12 +11751,24 @@ namespace spqr_index
             certificate.profile_count = owner.profiles.counts().profile_count;
             certificate.eligible_groups = owner.profiles.counts().eligible_groups;
 
+            // free the source paths before partitioning. Only the haplotype section needs them
+            if (!request.retain_serialization_state)
+            {
+                std::vector<gfa_wide::HaplotypePath>().swap(graph.haplotype_paths);
+                graph.haplotype_steps.nodes.clear();
+                std::vector<std::uint8_t>().swap(graph.haplotype_steps.reverse);
+            }
+
             auto partition =
                 prepared_partition
                     ? std::move(*prepared_partition)
                     : gfa_wide::partition_connected_releasing_edges(graph, request.threads);
             for (const auto &component : partition.components)
             {
+                if (!component.uses_u32_local_ids && !request.retain_serialization_state &&
+                    component.edge_count >= UINT32_MAX)
+                    throw std::overflow_error(
+                        "native retained structural facade requires u32 edge IDs; use the ordinary 64-bit-edge source query");
                 if (!component.uses_u32_local_ids && request.allow_wide_components &&
                     (request.retain_serialization_state || !request.include_directed))
                     continue;
@@ -10833,6 +11982,19 @@ namespace spqr_index
                                  bool macro_tree_cache, bool build_dir_spqr,
                                  const DirSpqrSuperbubbleHook *dir_sb_hook, bool build_top_view)
     {
+        build_partitioned_spqri(graph, partition, output_path, threads, max_component_workers,
+                                profile, macro_tree_cache, build_dir_spqr, dir_sb_hook,
+                                build_top_view, nullptr);
+    }
+
+    void build_partitioned_spqri(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
+                                 const std::string &output_path, std::uint32_t threads,
+                                 std::uint32_t max_component_workers, std::string_view profile,
+                                 bool macro_tree_cache, bool build_dir_spqr,
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook, bool build_top_view,
+                                 bfcore::spqr_live::Writer *progress)
+    {
+        CreationReductionTimeline reduction_timeline(progress);
         const std::string view = canonical_graph_profile(profile);
         if (!graph_profile_is_supported_spqr_tree_profile(view))
         {
@@ -10886,7 +12048,9 @@ namespace spqr_index
                               largest_component_edges, last_wide_component, threads,
                               max_component_workers, view, macro_tree_cache, build_dir_spqr,
                               dir_sb_hook, top_view_catalogue.get(), metadata_emission,
-                              PublicationMode::FullIndex);
+                              PublicationMode::FullIndex, progress);
+        if (progress)
+            progress->set_phase_deferred("write_spqri_payload");
         if (top_view_catalogue)
             top_view_catalogue->write(writer);
         writer.finish();
@@ -10898,7 +12062,9 @@ namespace spqr_index
         bool build_dir_spqr, const DirSpqrSuperbubbleHook *dir_sb_hook, bool build_top_view,
         PublicationMode publication_mode, const TransientTopViewConsumer *in_memory_consumer,
         const spqr_partition_index::SourceCarrierMetadata *source_carriers = nullptr,
-        bfcore::spqr_live::Writer *progress = nullptr)
+        bfcore::spqr_live::Writer *progress = nullptr,
+        const TransientLogicalHaplotypeConsumer *logical_haplotype_consumer = nullptr,
+        happosts::private_detail::StreamingDensePresence *streamed_presence = nullptr)
     {
         const std::string view = canonical_graph_profile(profile);
         if (!graph_profile_is_supported_spqr_tree_profile(view))
@@ -10910,6 +12076,10 @@ namespace spqr_index
                                            in_memory_consumer != nullptr || view != "raw"))
             throw std::invalid_argument("CARRMETA requires a full raw structural index");
         const bool direct_in_memory = in_memory_consumer != nullptr;
+        if (streamed_presence && (!streamed_presence->completed() || !direct_in_memory ||
+                                  view != "raw" || threads != 1u || source_carriers ||
+                                  (logical_haplotype_consumer && *logical_haplotype_consumer)))
+            throw std::logic_error("streamed presence escaped its private query-only scope");
         if (direct_in_memory && (publication_mode != PublicationMode::TransientTopView ||
                                  !build_top_view || !*in_memory_consumer))
         {
@@ -10920,7 +12090,8 @@ namespace spqr_index
         auto seconds_since = [](Clock::time_point point)
         { return std::chrono::duration<double>(Clock::now() - point).count(); };
 
-        const bool has_haplotypes = has_complete_gfa_haplotype_evidence(graph);
+        const bool has_haplotypes =
+            streamed_presence != nullptr || has_complete_gfa_haplotype_evidence(graph);
         if (has_haplotypes && graph_profile_is_parallel_subdivided(view))
         {
             throw std::runtime_error(
@@ -10935,7 +12106,8 @@ namespace spqr_index
         std::unique_ptr<topvw::CanonicalNameNamespaceStorage> namespace_storage;
         if (direct_in_memory)
         {
-            direct_metadata.emplace(prepare_gfa_top_view_metadata_in_memory(graph, output_path));
+            direct_metadata.emplace(prepare_gfa_top_view_metadata_in_memory(
+                graph, output_path, false, logical_haplotype_consumer, streamed_presence));
             namespace_storage = std::move(direct_metadata->names);
         }
         else
@@ -10953,7 +12125,8 @@ namespace spqr_index
             top_view_catalogue = std::make_unique<TopViewCatalogue>(*namespace_storage);
         }
         std::cerr << "[spqri] metadata sections sealed in " << seconds_since(phase0) << " s\n";
-        if (!direct_in_memory && has_haplotypes)
+        // metadata is done, and the query only needs names and profiles, so free the paths
+        if (has_haplotypes)
         {
             std::vector<gfa_wide::HaplotypePath>().swap(graph.haplotype_paths);
             graph.haplotype_steps.nodes.clear();
@@ -10964,6 +12137,35 @@ namespace spqr_index
             progress->set_phase_deferred("build_analysis_graph");
         auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
         std::cerr << "[spqri] graph partitioned in " << seconds_since(partition_started) << " s\n";
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        if (std::getenv("BF_DIAGNOSTIC_FORCE_WIDE") != nullptr)
+        {
+            if (partition.components.empty() || partition.components.size() > 3u ||
+                graph.node_count() > 5000000u || partition.local_sources.size() > 5000000u)
+                throw std::logic_error("forced diagnostic outside bounded component domain");
+            const auto *requested = std::getenv("BF_DIAGNOSTIC_FORCE_COMPONENT_INDEX");
+            const auto index = requested ? std::stoull(requested) : 0u;
+            auto &c = partition.components.at(index);
+            if (!c.uses_u32_local_ids)
+                throw std::logic_error("fixture already wide");
+            partition.wide_edge_indices.resize(partition.local_sources.size());
+            for (std::size_t e = 0; e < partition.local_sources.size(); ++e)
+            {
+                partition.wide_edge_indices.source[e] = partition.local_sources[e];
+                partition.wide_edge_indices.target[e] = partition.local_targets[e];
+                partition.wide_edge_indices.orientation[e] = partition.local_orientations[e];
+            }
+            c.uses_u32_local_ids = false;
+            if (partition.components.size() == 1u)
+            {
+                std::vector<std::uint32_t>().swap(partition.local_sources);
+                std::vector<std::uint32_t>().swap(partition.local_targets);
+                std::vector<std::uint8_t>().swap(partition.local_orientations);
+            }
+            std::cerr << "[diagnostic-memory] forced_wide_single_bounded_component=1 index="
+                      << index << "\n";
+        }
+#endif
 
         std::uint64_t graph_edges = 0;
         std::uint64_t largest_component_edges = 0;
@@ -11006,6 +12208,8 @@ namespace spqr_index
             const auto finish_begin = Clock::now();
             writer.finish();
             std::cerr << "[spqri] writer.finish in " << seconds_since(finish_begin) << " s\n";
+            bf_private_minimality::ScopedCanonicalAuthority minimum_authority(
+                namespace_storage->view());
             (*in_memory_consumer)(graph, direct_metadata->profiles, top_views);
         }
         else
@@ -11044,7 +12248,8 @@ namespace spqr_index
         bool build_top_view, PublicationMode publication_mode,
         const TransientTopViewConsumer *in_memory_consumer, bool require_source_carriers = false,
         bfcore::spqr_live::Writer *progress = nullptr,
-        const std::function<void()> *empty_haplotype_consumer = nullptr)
+        const std::function<void()> *empty_haplotype_consumer = nullptr,
+        const TransientLogicalHaplotypeConsumer *logical_haplotype_consumer = nullptr)
     {
         validate_top_view_configuration(canonical_graph_profile(profile), build_dir_spqr,
                                         dir_sb_hook, build_top_view);
@@ -11067,25 +12272,76 @@ namespace spqr_index
         CreationReductionTimeline reduction_timeline(progress);
         if (progress)
             progress->set_phase_deferred("read_input");
-        auto graph =
+        const gfa_wide::ReadProgress read_progress =
             progress && progress->records_work_intervals()
-                ? gfa_wide::read_mmap_with_progress(
-                      gfa_path, threads, retain_source_metadata,
-                      {progress,
-                       [](void *context, const char *scope, std::uint64_t bytes)
-                       {
-                           static_cast<bfcore::spqr_live::Writer *>(context)->set_work_deferred(
-                               "read_input", scope, "bytes", 0, bytes);
-                       },
-                       [](void *context, std::uint64_t bytes) {
-                           static_cast<bfcore::spqr_live::Writer *>(context)->advance_work_deferred(
-                               bytes);
-                       },
-                       [](void *context) {
-                           static_cast<bfcore::spqr_live::Writer *>(context)->set_phase_deferred(
-                               "read_input");
-                       }})
-                : gfa_wide::read_mmap(gfa_path, threads, retain_source_metadata);
+                ? gfa_wide::ReadProgress{
+                      progress,
+                      [](void *context, const char *scope, std::uint64_t bytes)
+                      {
+                          static_cast<bfcore::spqr_live::Writer *>(context)->set_work_deferred(
+                              "read_input", scope, "bytes", 0, bytes);
+                      },
+                      [](void *context, std::uint64_t bytes) {
+                          static_cast<bfcore::spqr_live::Writer *>(context)->advance_work_deferred(
+                              bytes);
+                      },
+                      [](void *context) {
+                          static_cast<bfcore::spqr_live::Writer *>(context)->set_phase_deferred(
+                              "read_input");
+                      }}
+                : gfa_wide::ReadProgress{};
+        const bool presence_only = retain_source_metadata &&
+                                   publication_mode == PublicationMode::TransientTopView &&
+                                   in_memory_consumer != nullptr &&
+                                   (!logical_haplotype_consumer || !*logical_haplotype_consumer) &&
+                                   !require_source_carriers;
+        // the index saves walk ids and steps, not the walk text
+        const bool index_metadata_only =
+            retain_source_metadata && publication_mode == PublicationMode::FullIndex &&
+            canonical_graph_profile(profile) == "raw" && !require_source_carriers &&
+            (!logical_haplotype_consumer || !*logical_haplotype_consumer);
+        std::unique_ptr<OutputSiblingScratch> streamed_scratch;
+        std::unique_ptr<happosts::private_detail::StreamingDensePresence> streamed_presence;
+        gfa_wide::Graph graph;
+        if (presence_only && threads == 1u && canonical_graph_profile(profile) == "raw" &&
+            build_top_view)
+        {
+            streamed_scratch = std::make_unique<OutputSiblingScratch>(output_path);
+            happosts::BuildOptions options;
+            options.scratch_directory = streamed_scratch->path();
+            options.capture_canonical_name_namespace = true;
+            streamed_presence =
+                std::make_unique<happosts::private_detail::StreamingDensePresence>(options);
+            auto parsed = gfa_wide::private_detail::read_mmap_presence_only_deferred_names(
+                gfa_path, threads, *streamed_presence, read_progress);
+            graph = std::move(parsed.topology);
+            if (!parsed.streamed)
+            {
+                streamed_presence.reset();
+                streamed_scratch.reset();
+            }
+            else
+            {
+                std::cerr << "[spqri-meta] streaming dense presence; source_steps="
+                          << streamed_presence->source_steps()
+                          << " physical_step_arrays=not_materialized\n";
+            }
+        }
+        else
+        {
+            graph =
+                (presence_only || index_metadata_only)
+                    ? gfa_wide::read_mmap_for_haplotype_presence(gfa_path, threads, read_progress)
+                : read_progress.begin
+                    ? gfa_wide::read_mmap_with_progress(gfa_path, threads, retain_source_metadata,
+                                                        read_progress)
+                    : gfa_wide::read_mmap(gfa_path, threads, retain_source_metadata);
+        }
+        if (index_metadata_only)
+        {
+            std::cerr
+                << "[spqri-meta] persistent raw GFA: redundant W walk text not retained; decoded steps preserved\n";
+        }
         std::optional<spqr_partition_index::SourceCarrierMetadata> source_carriers;
         if (require_source_carriers)
         {
@@ -11116,7 +12372,7 @@ namespace spqr_index
         // call only after the full read, because topology alone can't tell if haplotypes exist
         if (empty_haplotype_consumer && *empty_haplotype_consumer && retain_source_metadata &&
             graph.node_count() != 0u && publication_mode == PublicationMode::TransientTopView &&
-            in_memory_consumer && !require_source_carriers && !progress &&
+            in_memory_consumer && !require_source_carriers && !progress && !streamed_presence &&
             !has_complete_gfa_haplotype_evidence(graph))
         {
             (*empty_haplotype_consumer)();
@@ -11130,7 +12386,8 @@ namespace spqr_index
         build_partitioned_spqri_from_live_gfa(
             graph, output_path, threads, max_component_workers, profile, macro_tree_cache,
             build_dir_spqr, dir_sb_hook, build_top_view, publication_mode, in_memory_consumer,
-            source_carriers ? &*source_carriers : nullptr, progress);
+            source_carriers ? &*source_carriers : nullptr, progress, logical_haplotype_consumer,
+            streamed_presence.get());
         std::cerr << "[spqri] metadata and shards written in " << seconds_since(phase)
                   << " s; total " << seconds_since(started) << " s\n";
     }
@@ -11176,14 +12433,26 @@ namespace spqr_index
         bool retain_source_metadata, const TransientTopViewConsumer &consumer,
         const std::function<void()> &empty_haplotype_consumer)
     {
+        build_transient_top_view_in_memory(
+            gfa_path, descriptor_path, threads, max_component_workers, profile, macro_tree_cache,
+            retain_source_metadata, consumer, empty_haplotype_consumer, {});
+    }
+
+    void build_transient_top_view_in_memory(
+        const std::string &gfa_path, const std::string &descriptor_path, std::uint32_t threads,
+        std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
+        bool retain_source_metadata, const TransientTopViewConsumer &consumer,
+        const std::function<void()> &empty_haplotype_consumer,
+        const TransientLogicalHaplotypeConsumer &logical_haplotype_consumer)
+    {
         if (!consumer)
         {
             throw std::invalid_argument("direct in-memory TOPVIEW consumer is empty");
         }
-        build_partitioned_spqri_gfa_path(gfa_path, descriptor_path, threads, max_component_workers,
-                                         profile, macro_tree_cache, retain_source_metadata, true,
-                                         nullptr, true, PublicationMode::TransientTopView,
-                                         &consumer, false, nullptr, &empty_haplotype_consumer);
+        build_partitioned_spqri_gfa_path(
+            gfa_path, descriptor_path, threads, max_component_workers, profile, macro_tree_cache,
+            retain_source_metadata, true, nullptr, true, PublicationMode::TransientTopView,
+            &consumer, false, nullptr, &empty_haplotype_consumer, &logical_haplotype_consumer);
     }
 
     void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,

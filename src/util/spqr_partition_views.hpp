@@ -30,8 +30,8 @@
 
 #include "io/partitioned_input.hpp"
 #include "util/spqr_partition_index.hpp"
-#include "util/spqr_topology_types.hpp"
 #include "sp_compress.h"
+#include "util/spqr_topology_types.hpp"
 
 // Node names of the whole graph, and graph components too big for 32 bit ids, as stored in a split index.
 namespace spqr_partition_index
@@ -2927,6 +2927,12 @@ namespace spqr_partition_index
             MappedColumn<std::uint64_t> local_to_global{};
         };
 
+        namespace binding_detail
+        {
+            // Gives each topology view a unique id, for both 32 and 64 bit readers. Never stored in a file
+            std::uint64_t next_id();
+        }
+
         class MappedTopologyView
         {
           public:
@@ -2948,6 +2954,8 @@ namespace spqr_partition_index
                                                               std::uint64_t shard_index);
 
             bool valid() const noexcept { return header_ != nullptr || use_header_storage_; }
+            // Copies share this id. Each new bind gets a new id, even at the same address
+            std::uint64_t binding_id() const noexcept { return binding_id_; }
             bool physical_binding() const noexcept { return !live_logical_binding_; }
             std::uint64_t logical_global_node_count() const;
             std::uint64_t logical_global_node_begin() const;
@@ -3016,6 +3024,7 @@ namespace spqr_partition_index
             bool identity_mapping_ = false;
             bool live_logical_binding_ = false;
             MappedExactBlockDegrees exact_degrees_{};
+            std::uint64_t binding_id_ = 0u;
         };
 
         // Identity of the open topology data. Block callbacks check they all see the same one
@@ -3125,42 +3134,71 @@ namespace spqr_partition_index::spqr_view
                          const PackedSpqrSkeletonEdgeRecord *packed = nullptr,
                          const std::uint32_t *triangle = nullptr, std::uint32_t triangle_begin = 0u,
                          std::uint32_t parallel_node = invalid_id) noexcept
-            : column_{data, size, packed}, triangle_(triangle), triangle_begin_(triangle_begin),
-              parallel_node_(parallel_node)
+            : column_{data, size, packed}, recipe_(reinterpret_cast<std::uintptr_t>(triangle)),
+              triangle_begin_(triangle_begin), parallel_node_(parallel_node)
         {
         }
         const SpqrSkeletonEdgeRecord *data() const noexcept { return column_.data; }
         const PackedSpqrSkeletonEdgeRecord *packed_data() const noexcept { return column_.packed; }
+        bool native_rigid_backed() const noexcept { return native_reader() != nullptr; }
         std::uint64_t size() const noexcept { return column_.size; }
         bool empty() const noexcept { return column_.empty(); }
         SpqrSkeletonEdgeRecord at(std::uint64_t index) const
         {
-            if (!triangle_)
+            if (const auto *reader = native_reader())
+            {
+                if (index >= size())
+                    throw std::out_of_range("native rigid edge index");
+                SpCompressNativeRigidEdge edge{};
+                if (!sp_compress_native_rigid_reader_edge_ffi(
+                        reader, static_cast<std::uint32_t>(triangle_begin_ + index), &edge))
+                    throw std::runtime_error("invalid native rigid edge recipe");
+                return {edge.source,     edge.target,         edge.real_edge,
+                        edge.virtual_id, edge.twin_tree_node, edge.twin_edge_index};
+            }
+            const std::uint32_t *const recipe = triangle();
+            if (!recipe)
                 return column_.at(index);
             if (index >= size())
                 throw std::out_of_range("macro triangle edge");
             if (triangle_begin_ & parallel_recipe_flag)
-                return parallel_edge(triangle_, parallel_node_, (triangle_begin_ >> 29u) & 3u,
+                return parallel_edge(recipe, parallel_node_, (triangle_begin_ >> 29u) & 3u,
                                      (triangle_begin_ & ((1u << 29u) - 1u)) + index);
             const auto edge = triangle_begin_ + index;
             if (edge < 2u)
                 return {static_cast<std::uint32_t>(edge),
                         static_cast<std::uint32_t>(edge + 1u),
-                        triangle_[3u + edge],
+                        recipe[3u + edge],
                         invalid_id,
                         invalid_id,
                         invalid_id};
-            return {0u, 2u, invalid_id, triangle_[7], triangle_[5], triangle_[6]};
+            return {0u, 2u, invalid_id, recipe[7], recipe[5], recipe[6]};
         }
         BorrowedSpqrSpan subspan(std::uint64_t begin, std::uint64_t end) const
         {
             if (begin > end || end > size())
                 throw std::out_of_range("indexed SPQR edge span");
+            if (const auto *reader = native_reader())
+            {
+                auto result = native_rigid(reader, static_cast<std::uint32_t>(end - begin));
+                result.triangle_begin_ = static_cast<std::uint32_t>(triangle_begin_ + begin);
+                return result;
+            }
             return {column_.data ? column_.data + begin : nullptr,       end - begin,
-                    column_.packed ? column_.packed + begin : nullptr,   triangle_,
+                    column_.packed ? column_.packed + begin : nullptr,   triangle(),
                     static_cast<std::uint32_t>(triangle_begin_ + begin), parallel_node_};
         }
         static constexpr std::uint32_t parallel_recipe_flag = 1u << 31u;
+        static BorrowedSpqrSpan native_rigid(const SpCompressNativeRigidReader *reader,
+                                             std::uint32_t count)
+        {
+            const auto word = reinterpret_cast<std::uintptr_t>(reader);
+            if (word & native_recipe_tag)
+                throw std::invalid_argument("native rigid reader is not pointer-aligned");
+            BorrowedSpqrSpan result(nullptr, count);
+            result.recipe_ = reader ? (word | native_recipe_tag) : 0u;
+            return result;
+        }
         static SpqrSkeletonEdgeRecord parallel_edge(const std::uint32_t *recipe, std::uint32_t node,
                                                     std::uint32_t parent_edge, std::uint64_t edge)
         {
@@ -3188,7 +3226,22 @@ namespace spqr_partition_index::spqr_view
 
       private:
         IndexedSpqrEdgeColumn column_{};
-        const std::uint32_t *triangle_ = nullptr;
+        // A triangle recipe and an R node reader are never both set, so they share one pointer
+        // Bit 0 set means the R node reader (both are 4 byte aligned). Keeps the struct at 40 bytes
+        static constexpr std::uintptr_t native_recipe_tag = 1u;
+        const std::uint32_t *triangle() const noexcept
+        {
+            return (recipe_ & native_recipe_tag) ? nullptr
+                                                 : reinterpret_cast<const std::uint32_t *>(recipe_);
+        }
+        const SpCompressNativeRigidReader *native_reader() const noexcept
+        {
+            return (recipe_ & native_recipe_tag)
+                       ? reinterpret_cast<const SpCompressNativeRigidReader *>(recipe_ &
+                                                                               ~native_recipe_tag)
+                       : nullptr;
+        }
+        std::uintptr_t recipe_ = 0u;
         std::uint32_t triangle_begin_ = 0u;
         // fits in tail padding, so the struct does not grow
         std::uint32_t parallel_node_ = invalid_id;
@@ -3248,6 +3301,32 @@ namespace spqr_partition_index::spqr_view
         std::uint64_t size_ = 0u;
         std::uint32_t first_ = 0u, second_ = 0u;
         std::uint8_t mode_ = 0u;
+    };
+
+    // Most R node code scans edges, not vertex neighbors, so this adjacency list is built on demand
+    // The scratch frame that holds this object also keeps its Rust reader alive
+    class NativeRigidCsr
+    {
+      public:
+        NativeRigidCsr(const SpCompressNativeRigidReader *reader, std::uint32_t nodes,
+                       std::uint32_t edges)
+            : reader_(reader), nodes_(nodes), edges_(edges)
+        {
+        }
+        SpqrIncidenceView incidences(std::uint32_t local_node) const;
+        // Call only after all reader threads joined, because until then the CSR may still be built on demand
+        bool materialized_after_join() const noexcept
+        {
+            return offsets_.size() == std::size_t(nodes_) + 1u &&
+                   incidences_.size() == 2ull * edges_;
+        }
+
+      private:
+        void build() const;
+        const SpCompressNativeRigidReader *reader_;
+        std::uint32_t nodes_, edges_;
+        mutable std::once_flag once_;
+        mutable std::vector<std::uint32_t> offsets_, incidences_;
     };
 
     // Reads one non empty SpqrBlockView in place. Setting it up and walking it never allocate
@@ -3538,6 +3617,7 @@ namespace spqr_partition_index::spqr_view
         union LocalStorage
         {
             CsrColumns csr;
+            const NativeRigidCsr *native_csr;
             std::uint32_t triangle[8];
             LocalStorage() : csr{} {}
             LocalStorage(BorrowedSpqrSpan<std::uint32_t> offsets,
@@ -3551,8 +3631,8 @@ namespace spqr_partition_index::spqr_view
         BorrowedSpqrSpan<SpqrSkeletonEdgeRecord> all_skeleton_edges_{};
         std::uint32_t tree_node_count_ = 0;
         bool twin_reciprocity_prevalidated_ = false;
-        // 0 explicit, 1 implicit S, 2 implicit P, 3 direct S3,
-        // 4 in the low bits is direct P3, with the parent local edge in bits 3..4 (3 = no parent)
+        // 0 explicit, 1 implicit S, 2 implicit P, 3 direct S3, 5 R node read on demand.
+        // 4 in the low bits means direct P3, with the parent local edge in bits 3 and 4 (3 means none)
         std::uint8_t implicit_kind_ = 0u;
         // Compressed trees keep their current scratch alive here. Trees read from a mapped file leave it empty
         std::shared_ptr<const void> scratch_owner_;
@@ -4288,12 +4368,24 @@ namespace spqr_partition_index::spqr_view
         // Call before sharing the tree between threads. Readers only hold scratch,
         // and the shared SP compression data outlives them all
         void prepare_readers() const;
+        // Only a query that holds this tree alone and frees its input may drop this lookup
+        std::uint64_t release_core_owner_index_for_consuming_query();
+        // Heap bytes held by this object, including the reduction plan and core cache
+        std::uint64_t retained_heap_bytes() const;
+        // Shares the compressed tree with the minimum reader, without rebuilding or copying it
+        std::shared_ptr<SpCompressLogicalPlan> private_minimum_plan_lease() const noexcept
+        {
+            return plan_;
+        }
         CompactSpqrTree make_reader() const;
         BorrowedSpqrSpan<std::uint32_t> parent_edges() const;
         BorrowedSpqrSpan<std::uint32_t> parent_twin_edges() const;
         BorrowedSpqrSpan<std::uint8_t> real_edge_s_memberships() const;
         // Builds one skeleton in reusable scratch, without expanding the whole tree
         BorrowedSpqrSkeleton borrowed_skeleton(std::uint32_t tree_node) const;
+        // After reader threads join, return the CSR of an R node only if it is cached. Never build one
+        std::optional<BorrowedSpqrSkeleton>
+        borrow_prepared_rigid_csr_after_join(std::uint32_t tree_node) const;
         // Lazy O(E) table, built on first call. Hot paths avoid it
         std::uint32_t edge_owner(std::uint32_t input_edge) const;
         void validate_virtual_twins() const;
@@ -4327,10 +4419,19 @@ namespace spqr_partition_index::spqr_view
 
         struct BorrowedStorage
         {
+            struct NativeRigidDeleter
+            {
+                void operator()(SpCompressNativeRigidReader *reader) const noexcept;
+            };
             std::uint32_t node = invalid_id;
             std::uint8_t implicit_kind = 0u;
             std::vector<std::uint32_t> mapping, offsets, incidences, cursor;
             std::vector<SpqrSkeletonEdgeRecord> edges;
+            // Member order matters, because the reader is freed before its plan
+            PlanPtr native_plan;
+            std::unique_ptr<SpCompressNativeRigidReader, NativeRigidDeleter> native_reader;
+            SpCompressNativeRigidView native_view{};
+            std::unique_ptr<NativeRigidCsr> native_csr;
         };
         struct SharedCoreCache
         {
@@ -4340,7 +4441,8 @@ namespace spqr_partition_index::spqr_view
             std::array<std::shared_ptr<BorrowedStorage>, 2> large_series;
             std::array<std::atomic<std::uint32_t>, 2> large_series_nodes{{invalid_id, invalid_id}};
         };
-        std::shared_ptr<SharedCoreCache> core_cache_ = std::make_shared<SharedCoreCache>();
+        // Made only by the bind functions, and empty slots (like one per bridge) have no cache
+        std::shared_ptr<SharedCoreCache> core_cache_{};
         mutable std::array<std::shared_ptr<BorrowedStorage>, 2> borrowed_slots_;
         void fill_borrowed_storage(std::uint32_t node, BorrowedStorage &storage) const;
         void retain_large_series(const std::shared_ptr<BorrowedStorage> &storage) const;

@@ -306,6 +306,10 @@ namespace gfa_wide
         void (*advance)(void *, std::uint64_t) = nullptr;
         void (*pause)(void *) = nullptr;
     };
+    // Reads only what haplotype presence needs (which haplotypes visit each node).
+    // Keeps each oriented path step and its source but not the W line text, so it can't write full path metadata
+    Graph read_mmap_for_haplotype_presence(const std::string &path, std::uint32_t threads = 1,
+                                           ReadProgress progress = {});
     Graph read_mmap_with_progress(const std::string &path, std::uint32_t threads,
                                   bool retain_source_metadata, ReadProgress progress);
     // Reads records in file order on one thread, and fills legacy_to_wide with node ids in the order they first appear
