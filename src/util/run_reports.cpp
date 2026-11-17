@@ -485,14 +485,7 @@ namespace bfcore::spqr_live
             int renamed = 0;
             if (first_publication)
             {
-#ifdef __linux__
-                renamed = static_cast<int>(::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(),
-                                                     AT_FDCWD, path.c_str(), RENAME_NOREPLACE));
-#else
-                renamed = ::link(temporary.c_str(), path.c_str());
-                if (renamed == 0)
-                    (void)::unlink(temporary.c_str());
-#endif
+                renamed = bfcore::publish_regular_file_noreplace(temporary.c_str(), path.c_str());
             }
             else
             {

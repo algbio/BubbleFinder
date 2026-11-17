@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -22,11 +23,35 @@
 
 #include "util/spqr_partition_views.hpp"
 #include "util/safe_files.hpp"
+#include "util/query_memory_profile.hpp"
 
 // Writes and reads the block and cut node data of one part of the index, packing
 // the arrays to save space.
 namespace spqr_partition_index::topology_view
 {
+    namespace binding_detail
+    {
+
+        std::uint64_t next_id()
+        {
+            static std::atomic<std::uint64_t> next{1u};
+            auto value = next.load(std::memory_order_relaxed);
+            for (;;)
+            {
+                // Never wrap around. A reused id could match a view that no longer exists
+                if (value == std::numeric_limits<std::uint64_t>::max())
+                {
+                    throw std::overflow_error("TOPOLOGY binding identity exhausted");
+                }
+                if (next.compare_exchange_weak(value, value + 1u, std::memory_order_relaxed,
+                                               std::memory_order_relaxed))
+                {
+                    return value;
+                }
+            }
+        }
+
+    }
     namespace
     {
 
@@ -1851,6 +1876,7 @@ namespace spqr_partition_index::topology_view
             view.exact_degrees_ = {header_bytes + offset + sizeof(degree_header),
                                    degree_header.nodes, degree_header.word_bytes};
         }
+        view.binding_id_ = binding_detail::next_id();
         return view;
     }
 
@@ -1946,6 +1972,7 @@ namespace spqr_partition_index::topology_view
         view.use_header_storage_ = true;
         view.use_owned_columns_ = true;
         view.live_logical_binding_ = true;
+        view.binding_id_ = binding_detail::next_id();
         return view;
     }
 
@@ -6659,6 +6686,8 @@ namespace spqr_partition_index::spqr_view
     {
         if (!valid() || local_node >= node_count_)
             borrowed_fail("skeleton node index");
+        if (implicit_kind_ == 5u)
+            return local_.native_csr->incidences(local_node);
         if (implicit_kind_ == 2u || small_parallel())
             return SpqrIncidenceView::parallel(edge_count());
         if (has_cyclic_order())
@@ -6670,6 +6699,46 @@ namespace spqr_partition_index::spqr_view
         return checked_slice(local_.csr.incidences, local_.csr.offsets.at(local_node),
                              local_.csr.offsets.at(static_cast<std::uint64_t>(local_node) + 1u),
                              "skeleton CSR incidence range");
+    }
+
+    void NativeRigidCsr::build() const
+    {
+        if (!reader_ || !nodes_ || std::uint64_t(edges_) * 2u > UINT32_MAX)
+            borrowed_fail("native rigid CSR exceeds u32");
+        const auto edges = BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>::native_rigid(reader_, edges_);
+        std::vector<std::uint32_t> offsets(std::size_t(nodes_) + 1u, 0u);
+        for (std::uint32_t i = 0; i < edges_; ++i)
+        {
+            const auto edge = edges.at(i);
+            if (edge.source >= nodes_ || edge.target >= nodes_)
+                borrowed_fail("native rigid endpoint outside mapping");
+            ++offsets[std::size_t(edge.source) + 1u];
+            ++offsets[std::size_t(edge.target) + 1u];
+        }
+        for (std::size_t i = 1; i < offsets.size(); ++i)
+            offsets[i] += offsets[i - 1u];
+        std::vector<std::uint32_t> incidences(offsets.back());
+        std::vector<std::uint32_t> cursor(offsets.begin(), offsets.end() - 1u);
+        for (std::uint32_t i = 0; i < edges_; ++i)
+        {
+            const auto edge = edges.at(i);
+            incidences[cursor[edge.source]++] = i;
+            incidences[cursor[edge.target]++] = i;
+        }
+        offsets_.swap(offsets);
+        incidences_.swap(incidences);
+        if (edges_ >= (1u << 20u))
+            bfcore::profile_query_memory("native_rigid_csr_materialized_on_demand", nodes_, edges_);
+    }
+
+    SpqrIncidenceView NativeRigidCsr::incidences(std::uint32_t local_node) const
+    {
+        if (local_node >= nodes_)
+            borrowed_fail("native rigid CSR vertex index");
+        std::call_once(once_, [this] { build(); });
+        return BorrowedSpqrSpan<std::uint32_t>(incidences_.data() + offsets_[local_node],
+                                               offsets_[std::size_t(local_node) + 1u] -
+                                                   offsets_[local_node]);
     }
 
     // Reads an SPQR tree stored in a small form, with series parallel parts packed,
@@ -6734,6 +6803,13 @@ namespace spqr_partition_index::spqr_view
             sp_compress_logical_reader_free_ffi(reader);
     }
 
+    void CompactSpqrTree::BorrowedStorage::NativeRigidDeleter::operator()(
+        SpCompressNativeRigidReader *reader) const noexcept
+    {
+        if (reader)
+            sp_compress_native_rigid_reader_free_ffi(reader);
+    }
+
     std::vector<std::uint32_t> CompactSpqrTree::native_macro_p_owners() const
     {
         const auto n = native_macro_view_.tree.macros_len;
@@ -6750,6 +6826,7 @@ namespace spqr_partition_index::spqr_view
                                                    const SpCompressSnapshotView &snapshot)
     {
         CompactSpqrTree result;
+        result.core_cache_ = std::make_shared<SharedCoreCache>();
         result.block_id_ = block_id;
         result.input_edge_count_ = input_edge_count;
         result.plan_ =
@@ -6768,9 +6845,11 @@ namespace spqr_partition_index::spqr_view
                                                  SpCompressHandle *handle)
     {
         CompactSpqrTree result;
+        result.core_cache_ = std::make_shared<SharedCoreCache>();
         result.block_id_ = block_id;
         result.input_edge_count_ = input_edge_count;
-        result.plan_ = PlanPtr(sp_compress_handle_into_logical_plan_ffi(handle), PlanDeleter{});
+        result.plan_ =
+            PlanPtr(sp_compress_handle_into_packed_wide_logical_plan_ffi(handle), PlanDeleter{});
         if (!result.plan_)
         {
             compact_fail("cannot construct compact SPQR plan from reduction handle");
@@ -6779,6 +6858,24 @@ namespace spqr_partition_index::spqr_view
         if (!sp_compress_logical_plan_native_macro_view_ffi(result.plan_.get(),
                                                             &result.native_macro_view_))
             compact_fail("cannot bind native macro columns");
+        if (result.native_macro_view_.packed == 2 && input_edge_count >= 10000u &&
+            std::getenv("BF_PROFILE_QUERY_MEMORY"))
+        {
+            const auto &tree = result.native_macro_view_.tree;
+            const auto before =
+                32u * tree.macros_len + 8u * tree.children_len + 16u * tree.core_edges_len;
+            const auto tags =
+                4u * ((tree.children_len + 31u) / 32u + (tree.core_edges_len + 31u) / 32u);
+            const auto after =
+                20u * tree.macros_len + 4u * tree.children_len + 12u * tree.core_edges_len + tags;
+            std::fprintf(
+                stderr,
+                "[query-memory-column] name=wide_macro_storage encoding=2 macros=%llu children=%llu core_edges=%llu before_bytes=%llu after_bytes=%llu\n",
+                static_cast<unsigned long long>(tree.macros_len),
+                static_cast<unsigned long long>(tree.children_len),
+                static_cast<unsigned long long>(tree.core_edges_len),
+                static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
+        }
         result.validate_binding();
         return result;
     }
@@ -6788,6 +6885,7 @@ namespace spqr_partition_index::spqr_view
                                                SpCompressLogicalPlan *plan)
     {
         CompactSpqrTree result;
+        result.core_cache_ = std::make_shared<SharedCoreCache>();
         result.block_id_ = block_id;
         result.input_edge_count_ = input_edge_count;
         result.plan_ = PlanPtr(plan, PlanDeleter{});
@@ -7013,6 +7111,36 @@ namespace spqr_partition_index::spqr_view
         cached_skeleton_ = {};
     }
 
+    std::uint64_t CompactSpqrTree::release_core_owner_index_for_consuming_query()
+    {
+        if (!valid() || reader_ || plan_.use_count() != 1 || cached_skeleton_node_ != invalid_id ||
+            native_macro_view_.packed == 1 || !native_macro_view_.core_spqr)
+            return 0;
+        const auto nodes = native_macro_view_.tree.core_nodes_len;
+        const auto edges = native_macro_view_.tree.core_edges_len;
+        if (edges >= (1u << 20u))
+            bfcore::profile_query_memory("native_core_owner_index_before_release", nodes, edges);
+        const auto bytes = sp_compress_logical_plan_release_core_owner_index_ffi(plan_.get());
+        // Rust rebuilt the compressed tree, so refresh every pointer taken from it
+        view_ = sp_compress_logical_plan_get_view(plan_.get());
+        if (!sp_compress_logical_plan_native_macro_view_ffi(plan_.get(), &native_macro_view_))
+            compact_fail("cannot refresh consuming-query native macro columns");
+        if (bytes && edges >= (1u << 20u))
+            bfcore::profile_query_memory("native_core_owner_index_released", nodes,
+                                         bytes / sizeof(std::uint32_t));
+        return bytes;
+    }
+
+    std::uint64_t CompactSpqrTree::retained_heap_bytes() const
+    {
+        std::uint64_t bytes = sizeof(CompactSpqrTree);
+        if (plan_)
+            bytes += sp_compress_logical_plan_heap_bytes(plan_.get());
+        if (core_cache_)
+            bytes += sizeof(SharedCoreCache);
+        return bytes;
+    }
+
     CompactSpqrTree CompactSpqrTree::make_reader() const
     {
         if (!valid() || !reader_)
@@ -7104,6 +7232,8 @@ namespace spqr_partition_index::spqr_view
                 return result;
             }
         }
+        if (!core_cache_)
+            compact_fail("compact SPQR core cache is not bound");
         if (core_cache_->large_series_nodes[0].load(std::memory_order_relaxed) == tree_node ||
             core_cache_->large_series_nodes[1].load(std::memory_order_relaxed) == tree_node)
         {
@@ -7147,10 +7277,38 @@ namespace spqr_partition_index::spqr_view
         return storage_view(borrowed_slots_[0]);
     }
 
+    std::optional<BorrowedSpqrSkeleton>
+    CompactSpqrTree::borrow_prepared_rigid_csr_after_join(std::uint32_t tree_node) const
+    {
+        if (tree_node >= view_.node_count)
+            throw std::out_of_range("prepared rigid CSR tree-node index");
+        if (!core_cache_ || node_type(tree_node) != 2u)
+            return std::nullopt;
+        std::lock_guard<std::mutex> lock(core_cache_->mutex);
+        const auto found = core_cache_->cores.find(tree_node);
+        if (found == core_cache_->cores.end() || !found->second || found->second->node != tree_node)
+            return std::nullopt;
+        const auto &storage = found->second;
+        if (storage->native_reader)
+        {
+            if (!storage->native_csr || !storage->native_csr->materialized_after_join())
+                return std::nullopt;
+        }
+        else if (storage->offsets.size() != storage->mapping.size() + 1u ||
+                 storage->incidences.size() != 2ull * storage->edges.size())
+        {
+            return std::nullopt;
+        }
+        // The returned view keeps scratch_owner_ alive. The caller must keep the parent tree alive
+        return storage_view(storage);
+    }
+
     void CompactSpqrTree::retain_large_series(const std::shared_ptr<BorrowedStorage> &storage) const
     {
         if (storage->mapping.size() < 4096u || node_type(storage->node) != 0u)
             return;
+        if (!core_cache_)
+            compact_fail("compact SPQR core cache is not bound");
         std::lock_guard<std::mutex> lock(core_cache_->mutex);
         for (const auto &slot : core_cache_->large_series)
             if (slot && slot->node == storage->node)
@@ -7209,6 +7367,27 @@ namespace spqr_partition_index::spqr_view
         auto &borrowed_degree_ = storage.cursor;
         auto &borrowed_csr_offsets_ = storage.offsets;
         auto &borrowed_csr_incidences_ = storage.incidences;
+        if (reader_ && node_type(tree_node) == 2u)
+        {
+            decltype(storage.native_reader) native(
+                sp_compress_native_rigid_reader_create_ffi(plan_.get(), tree_node));
+            if (native)
+            {
+                const auto view = sp_compress_native_rigid_reader_view_ffi(native.get());
+                if (!view.node_count || !view.mapping_ptr || !view.edge_count)
+                    compact_fail("invalid native rigid view");
+                storage.native_plan = plan_;
+                storage.native_reader = std::move(native);
+                storage.native_view = view;
+                storage.native_csr = std::make_unique<NativeRigidCsr>(
+                    storage.native_reader.get(), view.node_count, view.edge_count);
+                storage.node = tree_node;
+                if (view.edge_count >= (1u << 20u))
+                    bfcore::profile_query_memory("native_rigid_view_ready_without_csr",
+                                                 view.node_count, view.edge_count);
+                return;
+            }
+        }
         {
             const CompactSpqrSkeleton source = [&]
             {
@@ -7225,6 +7404,10 @@ namespace spqr_partition_index::spqr_view
                 return skeleton(tree_node);
             }();
             const auto mapping = source.mapping();
+            const bool large = node_type(tree_node) == 2u && source.edge_count() >= (1u << 20u);
+            if (large)
+                bfcore::profile_query_memory("skeleton_copy_begin", source.node_count(),
+                                             source.edge_count());
             borrowed_mapping_.assign(mapping.begin(), mapping.end());
             borrowed_edges_.clear();
             borrowed_edges_.reserve(source.edge_count());
@@ -7272,6 +7455,22 @@ namespace spqr_partition_index::spqr_view
                 borrowed_edges_.push_back({edge.source, edge.target, edge.real_edge, virtual_id,
                                            edge.neighbor_tree_node, edge.neighbor_edge_index});
             }
+
+            // The cache now holds all rows. Free the big reader scratch to avoid two copies
+            if (reader_ && large)
+            {
+                bfcore::profile_query_memory("skeleton_copy_complete", source.node_count(),
+                                             source.edge_count());
+                ReaderPtr empty(sp_compress_logical_reader_create_ffi());
+                if (!empty)
+                    compact_fail("cannot replace compact SPQR reader scratch");
+                reader_.swap(empty);
+                cached_skeleton_node_ = invalid_id;
+                cached_skeleton_ = {};
+            }
+            if (large)
+                bfcore::profile_query_memory("reader_scratch_released", source.node_count(),
+                                             source.edge_count());
 
             // Triangles renumber vertices only, and edge ids and twins stay the same
             if (node_type(tree_node) == 0u && borrowed_mapping_.size() == 3u &&
@@ -7355,6 +7554,12 @@ namespace spqr_partition_index::spqr_view
                 borrowed_csr_incidences_[borrowed_degree_[edge.source]++] = local_edge;
                 borrowed_csr_incidences_[borrowed_degree_[edge.target]++] = local_edge;
             }
+            // R skeletons are cached once, so free the buffer used to build them
+            if (node_type(tree_node) == 2u)
+                std::vector<std::uint32_t>().swap(borrowed_degree_);
+            if (large)
+                bfcore::profile_query_memory("skeleton_csr_complete_cursor_released",
+                                             source.node_count(), source.edge_count());
             storage.node = tree_node;
         }
     }
@@ -7362,6 +7567,21 @@ namespace spqr_partition_index::spqr_view
     BorrowedSpqrSkeleton
     CompactSpqrTree::storage_view(const std::shared_ptr<BorrowedStorage> &storage) const
     {
+        if (storage->native_reader)
+        {
+            const auto &view = storage->native_view;
+            BorrowedSpqrSkeleton result(storage->node, view.node_count,
+                                        BorrowedSpqrSpan<SpqrSkeletonEdgeRecord>::native_rigid(
+                                            storage->native_reader.get(), view.edge_count),
+                                        {view.mapping_ptr, view.node_count},
+                                        {storage->offsets.data(), storage->offsets.size()},
+                                        {storage->incidences.data(), storage->incidences.size()},
+                                        {}, {}, view_.node_count, true);
+            result.local_.native_csr = storage->native_csr.get();
+            result.implicit_kind_ = 5u;
+            result.scratch_owner_ = storage;
+            return result;
+        }
         const auto &borrowed_mapping_ = storage->mapping;
         const auto &borrowed_edges_ = storage->edges;
         const auto &borrowed_csr_offsets_ = storage->offsets;

@@ -15,7 +15,6 @@
 
 #include "util/spqr64_index_reader.hpp"
 #include "spqr_tree.h"
-#include "util/wide_query_topology_storage.hpp"
 
 // Reads and checks the stored SPQR data of big blocks, where some arrays are packed into 40 bit values.
 namespace spqr_partition_index

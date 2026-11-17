@@ -19,7 +19,7 @@
 #include <unistd.h>
 #include <utility>
 
-#include "partitioned_input.hpp"
+#include "io/partitioned_input.hpp"
 #include "util/safe_files.hpp"
 
 namespace gfa_wide
@@ -996,237 +996,6 @@ namespace gfa_wide
             return NodeNameMode::dense_numeric;
         }
 
-        bool ascii_equal_ci(const char *begin, const char *end, const char *literal)
-        {
-            for (const char *p = begin; p != end; ++p, ++literal)
-            {
-                if (*literal == '\0')
-                    return false;
-                if (std::tolower(static_cast<unsigned char>(*p)) !=
-                    std::tolower(static_cast<unsigned char>(*literal)))
-                {
-                    return false;
-                }
-            }
-            return *literal == '\0';
-        }
-
-        bool haplotype_tags_eligible(const char *p, const char *end)
-        {
-            while (p < end && (*p == '\t' || *p == '\r' || *p == '\n'))
-            {
-                if (*p == '\r' || *p == '\n')
-                    return true;
-                ++p;
-            }
-            while (p < end && *p != '\r' && *p != '\n')
-            {
-                const char *field = p;
-                while (p < end && *p != '\t' && *p != '\r' && *p != '\n')
-                    ++p;
-                const char *field_end = p;
-                if (field_end - field >= 5 && field[0] == 'H' && field[2] == ':' && field[4] == ':')
-                {
-                    const char *value = field + 5;
-                    if (field[1] == 'Q')
-                    {
-                        if (value != field_end && !ascii_equal_ci(value, field_end, "pass"))
-                        {
-                            return false;
-                        }
-                    }
-                    else if (field[1] == 'C')
-                    {
-                        if (ascii_equal_ci(value, field_end, "incomplete") ||
-                            ascii_equal_ci(value, field_end, "partial") ||
-                            ascii_equal_ci(value, field_end, "failed") ||
-                            ascii_equal_ci(value, field_end, "fail"))
-                        {
-                            return false;
-                        }
-                    }
-                }
-                if (p < end && *p == '\t')
-                    ++p;
-            }
-            return true;
-        }
-
-        std::uint64_t path_optional_u64(Token token, const char *what)
-        {
-            if (token.size() == 1 && token.begin[0] == '*')
-            {
-                return std::numeric_limits<std::uint64_t>::max();
-            }
-            std::uint64_t value = 0;
-            if (!parse_u64(token.view(), value))
-            {
-                throw std::runtime_error(std::string("invalid GFA ") + what);
-            }
-            return value;
-        }
-
-        struct ParsedWidePath
-        {
-            char kind = 'G';
-            Token name;
-            Token sample;
-            Token locus;
-            Token metadata;
-            std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
-            std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
-            std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
-            std::uint64_t steps = 0;
-            bool eligible = true;
-        };
-
-        struct PathChunkCounts
-        {
-            std::uint64_t paths = 0;
-            std::uint64_t steps = 0;
-            std::uint64_t max_node = 0;
-            bool has_steps = false;
-        };
-
-        template <class StepSink>
-        ParsedWidePath parse_wide_path(const char *line, const char *end, StepSink &&step_sink)
-        {
-            if (end - line < 3 || line[1] != '\t' || (line[0] != 'P' && line[0] != 'W'))
-            {
-                throw std::runtime_error("invalid GFA path record");
-            }
-
-            const char *current = line + 2;
-            ParsedWidePath parsed;
-            parsed.kind = line[0];
-            const auto emit_step = [&](Token name, bool reverse)
-            {
-                if (!valid_segment_name(name))
-                {
-                    throw std::runtime_error("invalid GFA path segment name");
-                }
-                const std::uint64_t next = checked_add(parsed.steps, 1, "too many GFA path steps");
-                step_sink(name, static_cast<std::uint8_t>(reverse));
-                parsed.steps = next;
-            };
-            const auto parse_oriented_list = [&](Token list)
-            {
-                const char *item = list.begin;
-                while (item < list.end)
-                {
-                    const char *item_end = item;
-                    while (item_end < list.end && *item_end != ',')
-                        ++item_end;
-                    if (item_end - item < 2 || (item_end[-1] != '+' && item_end[-1] != '-'))
-                    {
-                        throw std::runtime_error("invalid GFA P oriented step");
-                    }
-                    emit_step({item, item_end - 1}, item_end[-1] == '-');
-                    item = item_end == list.end ? item_end : item_end + 1;
-                }
-            };
-
-            if (line[0] == 'P')
-            {
-                parsed.name = next_field(current, end);
-                const Token steps = next_field(current, end);
-                parsed.metadata = next_field(current, end);
-                if (!valid_segment_name(parsed.name) || steps.size() == 0)
-                {
-                    throw std::runtime_error("invalid GFA P path record");
-                }
-                parse_oriented_list(steps);
-            }
-            else
-            {
-                parsed.sample = next_field(current, end);
-                const Token haplotype = next_field(current, end);
-                parsed.locus = next_field(current, end);
-                const Token begin = next_field(current, end);
-                const Token finish = next_field(current, end);
-                parsed.metadata = next_field(current, end);
-                if (!valid_segment_name(parsed.sample) || !valid_segment_name(parsed.locus) ||
-                    parsed.metadata.size() == 0)
-                {
-                    throw std::runtime_error("invalid GFA W path record");
-                }
-                parsed.haplotype = path_optional_u64(haplotype, "W haplotype");
-                parsed.range_begin = path_optional_u64(begin, "W start");
-                parsed.range_end = path_optional_u64(finish, "W end");
-                if (parsed.metadata.begin[0] == '>' || parsed.metadata.begin[0] == '<')
-                {
-                    const char *item = parsed.metadata.begin;
-                    while (item < parsed.metadata.end)
-                    {
-                        const bool reverse = *item++ == '<';
-                        const char *item_end = item;
-                        while (item_end < parsed.metadata.end && *item_end != '>' &&
-                               *item_end != '<')
-                        {
-                            ++item_end;
-                        }
-                        if (item == item_end)
-                        {
-                            throw std::runtime_error("invalid GFA W walk step");
-                        }
-                        emit_step({item, item_end}, reverse);
-                        item = item_end;
-                    }
-                }
-                else
-                {
-                    parse_oriented_list(parsed.metadata);
-                }
-            }
-            parsed.eligible = haplotype_tags_eligible(current, end);
-            if (parsed.steps == 0)
-                throw std::runtime_error("GFA path has no steps");
-            return parsed;
-        }
-
-        HaplotypePath materialize_wide_path(const ParsedWidePath &parsed, std::uint64_t ordinal,
-                                            std::uint64_t step_begin)
-        {
-            HaplotypePath path;
-            path.kind = parsed.kind;
-            path.input_ordinal = ordinal;
-            if (parsed.kind == 'P')
-            {
-                path.name.assign(parsed.name.begin, parsed.name.end);
-            }
-            else
-            {
-                path.sample.assign(parsed.sample.begin, parsed.sample.end);
-                path.locus.assign(parsed.locus.begin, parsed.locus.end);
-                path.name = path.sample + ":" + path.locus;
-                path.haplotype = parsed.haplotype;
-                path.range_begin = parsed.range_begin;
-                path.range_end = parsed.range_end;
-            }
-            path.metadata.assign(parsed.metadata.begin, parsed.metadata.end);
-            path.step_begin = step_begin;
-            path.step_end = checked_add(step_begin, parsed.steps, "too many GFA path steps");
-            path.eligible = parsed.eligible;
-            return path;
-        }
-
-        void append_wide_path(Graph &graph, const NameResolver &resolver, const char *line,
-                              const char *end, std::uint64_t ordinal)
-        {
-            if (end - line < 3 || line[1] != '\t' || (line[0] != 'P' && line[0] != 'W'))
-                return;
-            const std::uint64_t step_begin = graph.haplotype_steps.size();
-            const ParsedWidePath parsed = parse_wide_path(
-                line, end, [&](Token name, std::uint8_t reverse)
-                { graph.haplotype_steps.push_back(resolver.resolve(name), reverse); });
-            HaplotypePath path = materialize_wide_path(parsed, ordinal, step_begin);
-            if (path.step_end != graph.haplotype_steps.size())
-            {
-                throw std::runtime_error("inconsistent GFA path step scan");
-            }
-            graph.haplotype_paths.push_back(std::move(path));
-        }
-
         Graph read_gzip_from_scan(const std::string &path, std::uint32_t threads,
                                   const ChunkCounts &counts, bool read_node_lengths)
         {
@@ -1838,7 +1607,7 @@ namespace gfa_wide
     Graph parse_buffer_impl(const char *data, std::size_t size, std::uint32_t threads,
                             bool release_mapped_pages, BufferScan *previous_scan = nullptr,
                             std::vector<std::uint64_t> *legacy_order_out = nullptr,
-                            ReadProgress progress = {})
+                            ReadProgress progress = {}, bool read_node_lengths = false)
     {
         require_positive_threads(threads);
         if (legacy_order_out != nullptr && threads != 1)
@@ -2003,6 +1772,16 @@ namespace gfa_wide
         }
         std::vector<PathChunkCounts> path_counts;
         std::vector<RangeFailure> path_scan_failures;
+        // Only for the single thread query. No steps or walk text are kept
+        const bool collect_presence_layout =
+            presence_receiver && threads == 1 && graph.named_node_count() == graph.node_count();
+        const bool defer_names =
+            defer_presence_names && retain_source_metadata && collect_presence_layout &&
+            private_detail::can_defer_presence_names(graph.node_count(), threads);
+        bool presence_layout_is_W_only = collect_presence_layout;
+        std::vector<std::vector<HaplotypePath>> presence_chunk_paths;
+        if (collect_presence_layout)
+            presence_chunk_paths.resize(ranges.size());
         if (retain_source_metadata)
         {
             path_counts.resize(ranges.size());
@@ -2063,18 +1842,40 @@ namespace gfa_wide
                                 {
                                     auto &path_count = path_counts[range];
                                     const ParsedWidePath parsed =
-                                        parse_wide_path(line, line_end,
-                                                        [&](Token name, std::uint8_t)
-                                                        {
-                                                            const std::uint64_t resolved =
-                                                                resolver.resolve(name);
-                                                            if (!path_count.has_steps ||
-                                                                resolved > path_count.max_node)
-                                                            {
-                                                                path_count.max_node = resolved;
-                                                            }
-                                                            path_count.has_steps = true;
-                                                        });
+                                        defer_names ? parse_wide_path(line, line_end,
+                                                                      [](Token, std::uint8_t) {})
+                                                    : parse_wide_path(
+                                                          line, line_end,
+                                                          [&](Token name, std::uint8_t)
+                                                          {
+                                                              const std::uint64_t resolved =
+                                                                  resolver.resolve(name);
+                                                              if (!path_count.has_steps ||
+                                                                  resolved > path_count.max_node)
+                                                              {
+                                                                  path_count.max_node = resolved;
+                                                              }
+                                                              path_count.has_steps = true;
+                                                          });
+                                    if (defer_names && parsed.steps != 0)
+                                    {
+                                        // Only used to pick a column width. It is not a real node limit
+                                        path_count.max_node = graph.node_count() - 1;
+                                        path_count.has_steps = true;
+                                    }
+                                    if (collect_presence_layout)
+                                    {
+                                        if (parsed.kind != 'W')
+                                        {
+                                            presence_layout_is_W_only = false;
+                                        }
+                                        else
+                                        {
+                                            presence_chunk_paths[range].push_back(
+                                                materialize_wide_path(parsed, path_count.paths,
+                                                                      path_count.steps, false));
+                                        }
+                                    }
                                     path_count.paths =
                                         checked_add(path_count.paths, 1, "too many GFA paths");
                                     path_count.steps = checked_add(path_count.steps, parsed.steps,
@@ -2100,7 +1901,8 @@ namespace gfa_wide
                     {
                         throw std::runtime_error("inconsistent GFA segment scan");
                     }
-                    if (release_mapped_pages && !retain_source_metadata)
+                    // The counts do not point into the file, so drop its mapped pages to save memory
+                    if (release_mapped_pages)
                     {
                         discard_mapped_range(data, ranges[range]);
                     }
@@ -2113,6 +1915,33 @@ namespace gfa_wide
 
         if (retain_source_metadata)
         {
+            if (defer_names &&
+                std::any_of(path_scan_failures.begin(), path_scan_failures.end(),
+                            [](const RangeFailure &failure) { return bool(failure.error); }))
+            {
+                // Only on bad input. Scan again so an unknown name is reported before later path errors
+                for (const auto &range : ranges)
+                {
+                    PathChunkCounts strict_count;
+                    for_each_line(data, range,
+                                  [&](const char *line, const char *line_end)
+                                  {
+                                      if (line_end - line < 2 || line[1] != '\t' ||
+                                          (line[0] != 'P' && line[0] != 'W'))
+                                          return;
+                                      const auto parsed = parse_wide_path(
+                                          line, line_end, [&](Token name, std::uint8_t)
+                                          { (void)resolver.resolve(name); });
+                                      strict_count.paths =
+                                          checked_add(strict_count.paths, 1, "too many GFA paths");
+                                      strict_count.steps =
+                                          checked_add(strict_count.steps, parsed.steps,
+                                                      "too many GFA path steps");
+                                  });
+                    if (release_mapped_pages)
+                        discard_mapped_range(data, range);
+                }
+            }
             rethrow_earliest(path_scan_failures);
 
             std::vector<std::uint64_t> path_starts(ranges.size());
@@ -2137,10 +1966,38 @@ namespace gfa_wide
                 has_path_step = has_path_step || path_counts[range].has_steps;
             }
 
-            graph.haplotype_paths.resize(as_size(path_count, "too many GFA paths"));
-            graph.haplotype_steps.nodes.resize(as_size(step_count, "too many GFA path steps"),
-                                               has_path_step ? max_path_node : 0);
-            graph.haplotype_steps.reverse.resize(as_size(step_count, "too many GFA path steps"));
+            bool stream_presence = false;
+            std::vector<HaplotypePath> presence_layout;
+            if (presence_layout_is_W_only)
+            {
+                presence_layout.reserve(as_size(path_count, "too many GFA paths"));
+                for (std::size_t range = 0; range < ranges.size(); ++range)
+                {
+                    for (auto &path : presence_chunk_paths[range])
+                    {
+                        path.input_ordinal = checked_add(path.input_ordinal, path_starts[range],
+                                                         "path ordinal overflow");
+                        path.step_begin =
+                            checked_add(path.step_begin, step_starts[range], "path step overflow");
+                        path.step_end =
+                            checked_add(path.step_end, step_starts[range], "path step overflow");
+                        presence_layout.push_back(std::move(path));
+                    }
+                }
+                if (presence_layout.size() != path_count)
+                    throw std::runtime_error("inconsistent presence metadata path count");
+                stream_presence = presence_receiver->begin(graph, presence_layout, step_count);
+            }
+            std::vector<std::vector<HaplotypePath>>().swap(presence_chunk_paths);
+            if (!stream_presence)
+            {
+                std::vector<HaplotypePath>().swap(presence_layout);
+                graph.haplotype_paths.resize(as_size(path_count, "too many GFA paths"));
+                graph.haplotype_steps.nodes.resize(as_size(step_count, "too many GFA path steps"),
+                                                   has_path_step ? max_path_node : 0);
+                graph.haplotype_steps.reverse.resize(
+                    as_size(step_count, "too many GFA path steps"));
+            }
 
             std::vector<RangeFailure> path_fill_failures(ranges.size());
             if (progress.begin)
@@ -2185,19 +2042,46 @@ namespace gfa_wide
                                             const std::size_t index =
                                                 as_size(step, "too many GFA path steps");
                                             // each worker writes only its own slice, and the layout is fixed before this loop
-                                            graph.haplotype_steps.nodes[index] =
-                                                resolver.resolve(name);
-                                            graph.haplotype_steps.reverse[index] = reverse;
+                                            const auto node = resolver.resolve(name);
+                                            if (stream_presence)
+                                            {
+                                                presence_receiver->step(path, node, reverse);
+                                            }
+                                            else
+                                            {
+                                                graph.haplotype_steps.nodes[index] = node;
+                                                graph.haplotype_steps.reverse[index] = reverse;
+                                            }
                                             step = checked_add(step, 1, "too many GFA path steps");
                                         });
-                                    HaplotypePath materialized =
-                                        materialize_wide_path(parsed, path, path_step_begin);
+                                    HaplotypePath materialized = materialize_wide_path(
+                                        parsed, path, path_step_begin, retain_w_walk_text);
                                     if (materialized.step_end != step)
                                     {
                                         throw std::runtime_error("inconsistent GFA path step scan");
                                     }
-                                    graph.haplotype_paths[as_size(path, "too many GFA paths")] =
-                                        std::move(materialized);
+                                    if (stream_presence)
+                                    {
+                                        const auto &expected =
+                                            presence_layout.at(as_size(path, "path ordinal"));
+                                        if (materialized.kind != expected.kind ||
+                                            materialized.name != expected.name ||
+                                            materialized.sample != expected.sample ||
+                                            materialized.locus != expected.locus ||
+                                            materialized.haplotype != expected.haplotype ||
+                                            materialized.eligible != expected.eligible ||
+                                            materialized.range_begin != expected.range_begin ||
+                                            materialized.range_end != expected.range_end ||
+                                            materialized.step_begin != expected.step_begin ||
+                                            materialized.step_end != expected.step_end)
+                                            throw std::runtime_error(
+                                                "GFA presence metadata changed between parser passes");
+                                    }
+                                    else
+                                    {
+                                        graph.haplotype_paths[as_size(path, "too many GFA paths")] =
+                                            std::move(materialized);
+                                    }
                                     path = checked_add(path, 1, "too many GFA paths");
                                 }
                                 catch (...)
@@ -2230,6 +2114,12 @@ namespace gfa_wide
             if (progress.pause)
                 progress.pause(progress.context);
             rethrow_earliest(path_fill_failures);
+            if (stream_presence)
+            {
+                presence_receiver->complete(path_count, step_count);
+                if (presence_streamed_out)
+                    *presence_streamed_out = true;
+            }
         }
 
         if (legacy_order)
@@ -2321,12 +2211,11 @@ namespace gfa_wide
             graph, threads, [&](auto &&observe) { for_each_gzip_line(path, threads, observe); });
     }
 
-    Graph read_mmap(const std::string &path, std::uint32_t threads, bool retain_source_metadata)
+    Graph read_mmap(const std::string &path, std::uint32_t threads)
     {
         require_positive_threads(threads);
         MappedFile file(path);
-        return parse_buffer_impl(file.data(), file.size(), threads, true, nullptr,
-                                 retain_source_metadata);
+        return parse_buffer_impl(file.data(), file.size(), threads, true);
     }
 
     Graph read_mmap_with_progress(const std::string &path, std::uint32_t threads,

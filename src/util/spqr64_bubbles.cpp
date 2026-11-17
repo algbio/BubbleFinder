@@ -3538,6 +3538,9 @@ namespace spqr_partition_index
 
             bool danglingOutside(std::uint64_t node) const
             {
+                // Like buildSnarlGraph, a repeated mixed self loop adds a bad outside block here
+                if (hasFlag(node, wide_snarl_repeated_mixed_loop))
+                    return true;
                 if (!hasFlag(node, wide_snarl_cut))
                     return false;
                 const std::uint8_t bad = context_.bad_cut_counts[static_cast<std::size_t>(node)];
@@ -3742,12 +3745,17 @@ namespace spqr_partition_index
             {
                 return first.node == second.node && first.sign <= 1 && second.sign <= 1 &&
                        first.sign != second.sign &&
-                       mixed_self_loops_.find(first.node) != mixed_self_loops_.end();
+                       (mixed_self_loops_.find(first.node) != mixed_self_loops_.end() ||
+                        hasFlag(first.node, wide_snarl_mixed_self_loop));
             }
 
             bool verifySmallSnarlComponentDirect(const WideSnarlEndpoint &left,
                                                  const WideSnarlEndpoint &right)
             {
+                // A mixed loop at a boundary reaches its other side. Interior loops add nothing
+                if (hasFlag(left.node, wide_snarl_mixed_self_loop) ||
+                    hasFlag(right.node, wide_snarl_mixed_self_loop))
+                    return false;
                 return local_reachability_.verify(left.node, left.sign, right.node, right.sign);
             }
 
@@ -3874,8 +3882,9 @@ namespace spqr_partition_index
                         skeletonEdgeSign(tree, previous, local, up, has_up);
                     const std::uint8_t next_sign = skeletonEdgeSign(tree, next, local, up, has_up);
                     const bool cut_node =
-                        !hasFlag(node, wide_snarl_cut) ||
-                        context_.bad_cut_counts[static_cast<std::size_t>(node)] == 1;
+                        !hasFlag(node, wide_snarl_repeated_mixed_loop) &&
+                        (!hasFlag(node, wide_snarl_cut) ||
+                         context_.bad_cut_counts[static_cast<std::size_t>(node)] == 1);
                     if (!cut_node || previous_sign > 1 || next_sign > 1 ||
                         previous_sign == next_sign)
                     {
@@ -12906,6 +12915,28 @@ namespace wide_bubbles
             if (snarl.endpoints.size() >= 2)
             {
                 snarl.trivial = traversed == 2;
+                // Count distinct neighbours, not repeated GFA links. A loop makes it non trivial
+                if (!snarl.trivial && snarl.endpoints.size() == 2)
+                {
+                    const auto only_other_boundary = [&](std::size_t side)
+                    {
+                        const auto endpoint = snarl.endpoints[side];
+                        const Vertex other = snarl.endpoints[1u - side].node;
+                        const std::uint8_t sign = endpoint.plus ? 0u : 1u;
+                        bool seen_neighbor = false;
+                        for (Vertex at = graph.begin(endpoint.node); at < graph.end(endpoint.node);
+                             ++at)
+                        {
+                            if ((graph.signs[as_size(at, "edge is out of range")] & 1u) != sign)
+                                continue;
+                            if (graph.neighbors[at] != other)
+                                return false;
+                            seen_neighbor = true;
+                        }
+                        return seen_neighbor;
+                    };
+                    snarl.trivial = only_other_boundary(0) && only_other_boundary(1);
+                }
                 snarls.push_back(std::move(snarl));
             }
         }

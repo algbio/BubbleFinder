@@ -25,6 +25,9 @@
 // Finds snarls on the SPQR tree and emits the factors for each cut.
 namespace haplobubble::spqr_topology
 {
+#if defined(BF_SNARL_LOOP_CACHE_TESTING)
+    void observe_snarl_loop_cache_scan_for_test(bool complete);
+#endif
     namespace
     {
 
@@ -249,6 +252,9 @@ namespace haplobubble::spqr_topology
             topov::MappedColumn<std::uint8_t> degree_codes{};
             topov::MappedColumn<std::uint8_t> input_orientations{};
             topov::MappedColumn<topov::TopologyEndpointRecord> input_endpoints{};
+            // Shared and read only after setup. The id catches use of old data after the topology changes
+            std::unordered_map<std::uint32_t, topov::TopologyNodeRecord> loop_records;
+            std::uint64_t loop_records_binding_id = 0u;
 
             std::vector<SnarlNodeState> states;
             // Index into states. A small S leaf under a P node keeps its two signs and cut bit here
@@ -515,7 +521,94 @@ namespace haplobubble::spqr_topology
 
         const topov::TopologyNodeRecord &node_record(std::uint32_t node) const
         {
+            const auto &loop_records = shared->loop_records;
+            if (!loop_records.empty())
+            {
+                const auto found = loop_records.find(node);
+                if (found != loop_records.end())
+                    return found->second;
+            }
             return nodes.at(node);
+        }
+
+        // Snarls ignore same side self loops, and a loop between the two sides makes u a bad cut
+        // The topology data still has the loops, so give loop nodes a fake record here
+
+        template <class View> void bind_loop_records(const View &view)
+        {
+            auto &loop_records = shared->loop_records;
+            auto &loop_records_binding_id = shared->loop_records_binding_id;
+            const std::uint64_t key = view.binding_id();
+            if (key == 0u)
+                throw std::runtime_error("unbound snarl topology view");
+            if (key == loop_records_binding_id)
+                return;
+            loop_records.clear();
+            // Set the key only after the full scan, so a failed run leaves no half built cache
+            loop_records_binding_id = 0u;
+            if ((view.header().flags & topov::has_self_loop_incidences_flag) == 0u)
+            {
+                loop_records_binding_id = key;
+                return;
+            }
+            std::unordered_map<std::uint32_t, std::uint8_t> kinds;
+#if defined(BF_SNARL_LOOP_CACHE_TESTING)
+            observe_snarl_loop_cache_scan_for_test(false);
+#endif
+            for (std::uint64_t i = 0u; i < edges.size; ++i)
+            {
+                const auto &edge = edges.at(i);
+                if (edge.source != edge.target)
+                    continue;
+                if (edge.source >= nodes.size)
+                    throw std::runtime_error("TOPOLOGY self-loop node is out of range");
+                kinds[static_cast<std::uint32_t>(edge.source)] |=
+                    source_sign(edge.orientation) == target_sign(edge.orientation) ? 1u : 2u;
+            }
+            for (const auto &entry : kinds)
+            {
+                const std::uint32_t node = entry.first;
+                const bool proper = (entry.second & 2u) != 0u;
+                topov::TopologyNodeRecord record = nodes.at(node);
+                bool plus = false, minus = false;
+                const auto range = csr_range(node);
+                for (std::uint64_t at = range.first; at < range.second; ++at)
+                {
+                    const auto &arc = csr_arcs.at(at);
+                    if (arc.neighbor == node)
+                        continue;
+                    const auto signs = arc_signs(node, arc);
+                    if (signs.first == Sign::plus)
+                        plus = true;
+                    else if (signs.first == Sign::minus)
+                        minus = true;
+                }
+                const bool both = plus && minus;
+                if ((record.flags & topov::node_trash_flag) == 0u)
+                {
+                    if (proper || both)
+                        record.flags &= ~topov::node_tip_flag;
+                    else
+                        record.flags |= topov::node_tip_flag;
+                }
+                if (proper)
+                {
+                    const std::uint32_t bad = (record.flags & topov::node_cut_flag) != 0u
+                                                  ? bad_class(record)
+                                                  : (both ? 1u : 0u);
+                    const std::uint32_t next = std::min<std::uint32_t>(2u, bad + 1u);
+                    record.flags |= topov::node_cut_flag;
+                    // class 1, where the only bad block is the loop's own fake block
+                    record.reserved = topov::node_snarl_ready_valid_mask |
+                                      (next << topov::node_snarl_ready_bad_class_shift) |
+                                      (next == 1u ? topov::node_snarl_ready_last_bad_mask : 0u);
+                }
+                loop_records.emplace(node, record);
+            }
+#if defined(BF_SNARL_LOOP_CACHE_TESTING)
+            observe_snarl_loop_cache_scan_for_test(true);
+#endif
+            loop_records_binding_id = key;
         }
 
         bool trash(std::uint32_t node) const
@@ -805,36 +898,79 @@ namespace haplobubble::spqr_topology
                 // Only edges at the two poles count, so avoid scanning a big S/R skeleton
                 const std::array<std::uint32_t, 2> local_poles{
                     {boundary_edge.target, boundary_edge.source}};
-                for (unsigned p = 0; p < 2u; ++p)
+                if (skeleton.edges().native_rigid_backed())
                 {
-                    const auto incident = skeleton.incidences(local_poles[p]);
-                    unsigned parent_occurrences = 0u;
-                    for (const auto edge : incident)
+                    // One pass over the edges is enough for two degrees, so no full CSR is needed
+                    std::array<unsigned, 2> parent_occurrences{};
+                    for (std::uint32_t edge_id = 0; edge_id < skeleton.edge_count(); ++edge_id)
                     {
-                        if (edge == parent_edge)
+                        const auto edge = skeleton.edge(edge_id);
+                        for (unsigned p = 0; p < 2u; ++p)
                         {
-                            ++parent_occurrences;
-                            continue;
-                        }
-                        if (!skeleton.is_virtual(edge))
-                        {
-                            add(state.counts[p],
-                                input_counts_at(skeleton.real_edge(edge), state.pole[p]));
-                        }
-                        else
-                        {
-                            const auto neighbor = skeleton.virtual_twin(edge).tree_node;
-                            if (neighbor == parent || plan->parent(neighbor) != node)
-                                throw std::runtime_error("snarl boundary child binding");
-                            const auto down = down_state(neighbor);
-                            const auto *count = counts_at(down, state.pole[p]);
-                            if (!down.valid() || count == nullptr)
-                                throw std::runtime_error("snarl boundary child pole");
-                            add(state.counts[p], *count);
+                            const unsigned occurrences = unsigned(edge.source == local_poles[p]) +
+                                                         unsigned(edge.target == local_poles[p]);
+                            for (unsigned occurrence = 0; occurrence < occurrences; ++occurrence)
+                            {
+                                if (edge_id == parent_edge)
+                                {
+                                    ++parent_occurrences[p];
+                                    continue;
+                                }
+                                if (edge.real_edge != invalid32)
+                                {
+                                    add(state.counts[p],
+                                        input_counts_at(edge.real_edge, state.pole[p]));
+                                }
+                                else
+                                {
+                                    const auto neighbor = edge.twin_tree_node;
+                                    if (neighbor == parent || plan->parent(neighbor) != node)
+                                        throw std::runtime_error("snarl boundary child binding");
+                                    const auto down = down_state(neighbor);
+                                    const auto *count = counts_at(down, state.pole[p]);
+                                    if (!down.valid() || count == nullptr)
+                                        throw std::runtime_error("snarl boundary child pole");
+                                    add(state.counts[p], *count);
+                                }
+                            }
                         }
                     }
-                    if (parent_occurrences != 1u)
+                    if (parent_occurrences[0] != 1u || parent_occurrences[1] != 1u)
                         throw std::runtime_error("snarl boundary parent incidence");
+                }
+                else
+                {
+                    for (unsigned p = 0; p < 2u; ++p)
+                    {
+                        const auto incident = skeleton.incidences(local_poles[p]);
+                        unsigned parent_occurrences = 0u;
+                        for (const auto edge : incident)
+                        {
+                            if (edge == parent_edge)
+                            {
+                                ++parent_occurrences;
+                                continue;
+                            }
+                            if (!skeleton.is_virtual(edge))
+                            {
+                                add(state.counts[p],
+                                    input_counts_at(skeleton.real_edge(edge), state.pole[p]));
+                            }
+                            else
+                            {
+                                const auto neighbor = skeleton.virtual_twin(edge).tree_node;
+                                if (neighbor == parent || plan->parent(neighbor) != node)
+                                    throw std::runtime_error("snarl boundary child binding");
+                                const auto down = down_state(neighbor);
+                                const auto *count = counts_at(down, state.pole[p]);
+                                if (!down.valid() || count == nullptr)
+                                    throw std::runtime_error("snarl boundary child pole");
+                                add(state.counts[p], *count);
+                            }
+                        }
+                        if (parent_occurrences != 1u)
+                            throw std::runtime_error("snarl boundary parent incidence");
+                    }
                 }
                 store_down(node, state);
                 return;
@@ -1092,6 +1228,8 @@ namespace haplobubble::spqr_topology
             for (std::uint64_t i = range.first; i < range.second && !ambiguous; ++i)
             {
                 const auto &arc = csr_arcs.at(i);
+                if (arc.neighbor == node)
+                    continue;
                 if (legacy_signed_loop_triviality && arc.neighbor == node)
                 {
                     // Split self loops only lead back here. Count them only when a loop is seen
@@ -1304,6 +1442,9 @@ namespace haplobubble::spqr_topology
 
         bool mixed_self_loop(std::uint32_t node)
         {
+            // A proper loop makes its node a bad cut, so no S merge across it is needed
+            (void)node;
+            return false;
             const auto range = csr_range(node);
             for (std::uint64_t i = range.first; i < range.second; ++i)
             {
@@ -2127,6 +2268,7 @@ namespace haplobubble::spqr_topology
             edges = topology->edges();
             csr_offsets = topology->csr_offsets();
             csr_arcs = topology->csr_arcs();
+            bind_loop_records(*topology);
             block_nodes = topology->block_nodes();
             degree_codes = topology->block_node_degree_codes();
             input_orientations = topology->block_input_orientations();
@@ -2537,9 +2679,28 @@ namespace haplobubble::spqr_topology
         s.edges = topology.edges();
         s.csr_offsets = topology.csr_offsets();
         s.csr_arcs = topology.csr_arcs();
+        s.bind_loop_records(topology);
+        // No tree walk here. Drop the borrowed pointers before the worker is reused
+        s.shared->tree = nullptr;
+        s.tree = nullptr;
+        s.plan = nullptr;
+        s.is_prepared = false;
+        s.is_finished = false;
+        s.cached_p_projection_owner = invalid32;
+        s.cached_boundary_parent = invalid32;
         s.known_p_enabled = false;
         s.known_p_owner = invalid32;
+        s.known_p_lo = s.known_p_hi = 0u;
+        // P ids are per block, so clear signature bits when a worker is reused
+        s.known_p_signatures.clear();
+        s.cached_p_owner = invalid32;
+        s.cached_p_signatures = 0u;
         s.unique_neighbors.clear();
+        // clear marks left by an interrupted check
+        for (const auto node : s.touched_nodes)
+            s.side_masks[node] = 0u;
+        s.touched_nodes.clear();
+        s.side_stack.clear();
         if (dense_cache && block.node_end - block.node_begin >= 100000u &&
             s.nodes.size <= std::uint64_t{invalid32} - 1u &&
             s.nodes.size <= 2u * (block.node_end - block.node_begin))
@@ -2655,6 +2816,10 @@ namespace haplobubble::spqr_topology
     bool SnarlWorkspace::native_mixed_self_loop(std::uint32_t node)
     {
         return impl_->mixed_self_loop(node);
+    }
+    const topov::TopologyNodeRecord &SnarlWorkspace::native_node_record(std::uint32_t node) const
+    {
+        return impl_->node_record(node);
     }
     void SnarlWorkspace::bind_native_p_owner(std::uint32_t owner, std::uint32_t first,
                                              std::uint32_t second)
@@ -2826,6 +2991,7 @@ namespace haplobubble::spqr_topology
         impl.edges = topology.edges();
         impl.csr_offsets = topology.csr_offsets();
         impl.csr_arcs = topology.csr_arcs();
+        impl.bind_loop_records(topology);
         impl.unique_neighbors.clear();
         std::vector<std::uint32_t>().swap(impl.dense_unique_neighbors);
 
@@ -8192,8 +8358,11 @@ namespace haplobubble::spqr_topology
                    cache_degree_codes_size == degrees.size;
         }
 
-        std::array<std::uint64_t, 2> exact_global_side_degree(const topov::MappedTopologyView &view,
-                                                              std::uint32_t node) const
+        // Whole graph side degree, and it counts every link end, same as block degrees.
+        // With unique_destinations, each distinct target counts once (small directed check only)
+        std::array<std::uint64_t, 2>
+        exact_global_side_degree(const topov::MappedTopologyView &view, std::uint32_t node,
+                                 bool unique_destinations = false) const
         {
             const auto offsets = view.csr_offsets();
             const auto arcs = view.csr_arcs();
@@ -8228,7 +8397,10 @@ namespace haplobubble::spqr_topology
                     auto first = destinations[side].begin();
                     auto last = first + sizes[side];
                     std::sort(first, last);
-                    result[side] = std::unique(first, last) - first;
+                    result[side] =
+                        unique_destinations
+                            ? static_cast<std::uint64_t>(std::unique(first, last) - first)
+                            : static_cast<std::uint64_t>(sizes[side]);
                 }
                 return result;
             }
@@ -8239,7 +8411,10 @@ namespace haplobubble::spqr_topology
             {
                 auto &values = destinations[side];
                 std::sort(values.begin(), values.end());
-                result[side] = std::unique(values.begin(), values.end()) - values.begin();
+                result[side] = unique_destinations
+                                   ? static_cast<std::uint64_t>(
+                                         std::unique(values.begin(), values.end()) - values.begin())
+                                   : static_cast<std::uint64_t>(values.size());
             }
             return result;
         }
@@ -10194,10 +10369,12 @@ namespace haplobubble::spqr_topology
                             global_side_degree_overrides.find(topology_nodes.at(other));
                         const bool source_unique =
                             source_override == global_side_degree_overrides.end() ||
-                            source_override->second[sign] == 1u;
+                            exact_global_side_degree(*topology, topology_nodes.at(local),
+                                                     true)[sign] == 1u;
                         const bool target_unique =
                             target_override == global_side_degree_overrides.end() ||
-                            target_override->second[other_sign] == 1u;
+                            exact_global_side_degree(*topology, topology_nodes.at(other),
+                                                     true)[other_sign] == 1u;
                         if (source_unique && target_unique &&
                             topology_nodes.at(local) != topology_nodes.at(other) &&
                             raw_nodes.at(local) != raw_nodes.at(other) &&
@@ -10247,25 +10424,9 @@ namespace haplobubble::spqr_topology
                     std::uint8_t detail2 = 0u;
                     if (four_port_predict)
                     {
+                        // Trivial superbubble s->t means s has only t as out neighbor, t only s as in neighbor,
+                        // and no arc t->s (Onodera et al. 2013). The first two are checked above
                         std::uint32_t rejection = 0u;
-                        const auto &source_degree = reference_side_degree_at(local);
-                        const auto &target_degree = reference_side_degree_at(other);
-                        if (source_degree[sign] != 1u)
-                        {
-                            rejection |= probe_reject_source_global_degree;
-                        }
-                        if (target_degree[other_sign] != 1u)
-                        {
-                            rejection |= probe_reject_target_global_degree;
-                        }
-                        if (source_degree[sign ^ 1u] != 0u)
-                        {
-                            rejection |= probe_reject_source_in_nonzero;
-                        }
-                        if (target_degree[other_sign ^ 1u] != 0u)
-                        {
-                            rejection |= probe_reject_target_out_nonzero;
-                        }
                         const std::uint8_t target_split_side =
                             static_cast<std::uint8_t>(other_sign ^ 1u);
                         if (global_directed_arc(other, target_split_side, local, sign))

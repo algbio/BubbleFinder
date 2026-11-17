@@ -401,6 +401,10 @@ namespace spqr_partition_index
     constexpr std::uint8_t wide_snarl_cut = 2u;
     constexpr std::uint8_t wide_snarl_bad_here = 4u;
     constexpr std::uint8_t wide_snarl_trash = 8u;
+    // Query only flags about the block cut tree. Not saved in the index
+    constexpr std::uint8_t wide_snarl_mixed_self_loop = 16u;
+    constexpr std::uint8_t wide_snarl_only_loop_outside = 32u;
+    constexpr std::uint8_t wide_snarl_repeated_mixed_loop = 64u;
 
     struct WideSnarlContext
     {
