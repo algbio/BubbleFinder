@@ -436,14 +436,20 @@ namespace spqr_stats_io
             throw std::runtime_error("cannot write SPQR stats string");
     }
 
-    inline std::string read_string(std::istream &in)
+    inline std::streamsize read_string_size(std::istream &in)
     {
         const std::uint64_t size = read_u64(in);
         if (size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
             size > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
             throw std::overflow_error("SPQR stats string is too large");
+        return static_cast<std::streamsize>(size);
+    }
+
+    inline std::string read_string(std::istream &in)
+    {
+        const auto size = read_string_size(in);
         std::string value(static_cast<std::size_t>(size), '\0');
-        in.read(value.data(), static_cast<std::streamsize>(size));
+        in.read(value.data(), size);
         if (!in)
             throw std::runtime_error("truncated SPQR stats string");
         return value;
@@ -549,14 +555,34 @@ namespace spqr_stats_io
         return value;
     }
 
-    inline bfcore::spqr::Block read_structural_block(std::istream &in)
+    inline void read_structural_status(std::istream &in)
     {
         const std::uint32_t status = read_u32(in);
         if (status == 2)
             throw std::runtime_error("semantic_divergence: " + read_string(in));
         if (status != 1)
             throw std::runtime_error("semantic_divergence: invalid structural status");
+    }
 
+    inline bfcore::spqr::NodeKind read_node_kind(std::istream &in)
+    {
+        const auto kind = read_u32(in);
+        if (kind > static_cast<std::uint32_t>(bfcore::spqr::NodeKind::R))
+            throw std::runtime_error("semantic_divergence: invalid SPQR node kind");
+        return static_cast<bfcore::spqr::NodeKind>(kind);
+    }
+
+    inline bool read_virtual_edge_flag(std::istream &in)
+    {
+        const auto kind = read_u32(in);
+        if (kind > 1)
+            throw std::runtime_error("semantic_divergence: invalid skeleton edge kind");
+        return kind == 1;
+    }
+
+    inline bfcore::spqr::Block read_structural_block(std::istream &in)
+    {
+        read_structural_status(in);
         bfcore::spqr::Block block;
         block.block_id = read_string(in);
         const auto original_edges = read_count(in, "SPQR original edges");
@@ -571,10 +597,7 @@ namespace spqr_stats_io
         {
             bfcore::spqr::TreeNode node;
             node.backend_id = read_u64(in);
-            const auto kind = read_u32(in);
-            if (kind > static_cast<std::uint32_t>(bfcore::spqr::NodeKind::R))
-                throw std::runtime_error("semantic_divergence: invalid SPQR node kind");
-            node.kind = static_cast<bfcore::spqr::NodeKind>(kind);
+            node.kind = read_node_kind(in);
             const auto vertices = read_count(in, "SPQR skeleton vertices");
             node.original_vertices.reserve(static_cast<std::size_t>(vertices));
             for (std::uint64_t vertex = 0; vertex < vertices; ++vertex)
@@ -586,19 +609,14 @@ namespace spqr_stats_io
                 bfcore::spqr::SkeletonEdge item;
                 item.first = read_string(in);
                 item.second = read_string(in);
-                const auto edge_kind = read_u32(in);
-                if (edge_kind == 0)
-                {
-                    item.original_edge_id = read_u64(in);
-                }
-                else if (edge_kind == 1)
+                if (read_virtual_edge_flag(in))
                 {
                     item.twin_node_id = read_u64(in);
                     item.twin_edge_index = read_u64(in);
                 }
                 else
                 {
-                    throw std::runtime_error("semantic_divergence: invalid skeleton edge kind");
+                    item.original_edge_id = read_u64(in);
                 }
                 node.skeleton_edges.push_back(std::move(item));
             }
@@ -609,7 +627,49 @@ namespace spqr_stats_io
 
     inline void skip_structural_block(std::istream &in)
     {
-        (void)read_structural_block(in);
+        // Already checked, so just skip to the next record, but still catch truncated data
+        char buffer[4096];
+        const auto skip_string = [&]
+        {
+            auto remaining = read_string_size(in);
+            while (remaining > 0)
+            {
+                const auto count =
+                    std::min(remaining, static_cast<std::streamsize>(sizeof(buffer)));
+                in.read(buffer, count);
+                if (!in)
+                    throw std::runtime_error("truncated SPQR stats string");
+                remaining -= count;
+            }
+        };
+        read_structural_status(in);
+        skip_string();
+        const auto original_edges = read_count(in, "SPQR original edges");
+        for (std::uint64_t edge = 0; edge < original_edges; ++edge)
+        {
+            (void)read_u64(in);
+            skip_string();
+            skip_string();
+        }
+        const auto tree_nodes = read_count(in, "SPQR tree nodes");
+        for (std::uint64_t node = 0; node < tree_nodes; ++node)
+        {
+            (void)read_u64(in);
+            (void)read_node_kind(in);
+            const auto vertices = read_count(in, "SPQR skeleton vertices");
+            for (std::uint64_t vertex = 0; vertex < vertices; ++vertex)
+                skip_string();
+            const auto edges = read_count(in, "SPQR skeleton edges");
+            for (std::uint64_t edge = 0; edge < edges; ++edge)
+            {
+                skip_string();
+                skip_string();
+                const bool virtual_edge = read_virtual_edge_flag(in);
+                (void)read_u64(in);
+                if (virtual_edge)
+                    (void)read_u64(in);
+            }
+        }
     }
 
     inline void add(std::uint64_t &target, std::uint64_t value, const char *what)

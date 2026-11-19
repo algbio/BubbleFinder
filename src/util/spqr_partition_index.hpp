@@ -115,6 +115,8 @@ namespace spqr_partition_index
         std::vector<std::uint8_t> payload;
     };
 
+    class Reader;
+
     class Writer
     {
       public:
@@ -136,6 +138,9 @@ namespace spqr_partition_index
                        const std::function<void(std::ostream &)> &write_payload);
         void add_identity_shard(const ShardCounts &counts,
                                 const std::function<void(std::ostream &)> &write_payload);
+
+        // Copy one part of the index without building its mapping, checking bounds and repeats
+        void copy_empty_shard(const Reader &source, std::uint64_t shard_index);
 
         void add_section(const SectionType &type, const std::vector<std::uint8_t> &payload);
         void add_section(const SectionType &type, std::istream &payload,
@@ -183,6 +188,7 @@ namespace spqr_partition_index
         void validate() const;
 
       private:
+        friend class Writer;
         const ShardDescriptor &shard_descriptor(std::uint64_t shard_index) const;
         const SectionDescriptor &section_descriptor(std::uint64_t section_index) const;
 

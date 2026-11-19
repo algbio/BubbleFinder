@@ -2096,217 +2096,185 @@ static std::optional<bfcore::spqr_live::Snapshot> runSpqrStatsBackend(
     return std::nullopt;
 }
 
+class RustSpqrCertificateDivergence : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
 static bfcore::spqr::NodeKind rustSpqrNodeKind(std::uint8_t kind)
 {
     if (kind == SPQR_NODE_TYPE_S) return bfcore::spqr::NodeKind::S;
     if (kind == SPQR_NODE_TYPE_P) return bfcore::spqr::NodeKind::P;
     if (kind == SPQR_NODE_TYPE_R) return bfcore::spqr::NodeKind::R;
-    throw std::runtime_error(
+    throw RustSpqrCertificateDivergence(
         "SPQR-Rust returned an unknown SPQR node type");
 }
 
-static bfcore::spqr::Block rustSpqrStructuralBlock(
-    std::uint64_t blockId,
-    const SpqrGraphFFI64 *graph,
-    const SpqrTree64 *tree,
-    bool reuseLabels = false)
+// Writes the block fields in batches, without copying the block
+class RustSpqrCertificateWriter
 {
-    bfcore::spqr::Block block;
-    block.block_id = std::to_string(blockId);
-    const std::uint64_t edgeCount = spqr_graph_num_edges_u64(graph);
-    block.original_edges.reserve(static_cast<std::size_t>(edgeCount));
-    for (std::uint64_t edge = 0; edge < edgeCount; ++edge) {
-        block.original_edges.push_back(
-            {edge,
-             std::to_string(spqr_graph_edge_src_u64(graph, edge)),
-             std::to_string(spqr_graph_edge_dst_u64(graph, edge))});
+public:
+    explicit RustSpqrCertificateWriter(std::ostream& out) : out_(out) {}
+
+    template<typename UInt>
+    void integer(UInt value)
+    {
+        if (bytes_.size() - used_ < sizeof(value)) flush();
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            bytes_[used_ + i] = static_cast<char>(value >> (8 * i));
+        used_ += sizeof(value);
     }
 
-    const std::uint64_t treeNodes = spqr_tree_len_u64(tree);
-    std::uint64_t rawEdgeCount = 0;
-    const auto *rawEdges = spqr_tree_skeleton_edges_raw_u64(tree, &rawEdgeCount);
-    const auto *rawOffsets = spqr_tree_skeleton_offsets_raw_u64(tree);
-    if (!rawOffsets || (rawEdgeCount != 0 && !rawEdges))
-        throw std::runtime_error("SPQR-Rust omitted raw skeleton identity");
-    block.tree_nodes.reserve(static_cast<std::size_t>(treeNodes));
-    for (std::uint64_t node = 0; node < treeNodes; ++node) {
-        bfcore::spqr::TreeNode item;
-        item.backend_id = node;
-        item.kind = rustSpqrNodeKind(spqr_tree_node_type_u64(tree, node));
-        const std::uint64_t skeletonNodes =
-            spqr_tree_skeleton_num_nodes_u64(tree, node);
-        item.original_vertices.reserve(
-            static_cast<std::size_t>(skeletonNodes));
-        for (std::uint64_t local = 0; local < skeletonNodes; ++local) {
-            const std::uint64_t original =
-                spqr_tree_skeleton_original_node_u64(tree, node, local);
-            if (original == std::numeric_limits<std::uint64_t>::max())
-                throw std::runtime_error(
-                    "SPQR-Rust skeleton vertex has no exact original");
-            item.original_vertices.push_back(std::to_string(original));
-        }
+    void label(std::uint64_t value)
+    {
+        char label[std::numeric_limits<std::uint64_t>::digits10 + 1];
+        const auto end = std::to_chars(label, label + sizeof(label), value).ptr;
+        const auto size = static_cast<std::size_t>(end - label);
+        integer<std::uint64_t>(size);
+        if (bytes_.size() - used_ < size) flush();
+        std::memcpy(bytes_.data() + used_, label, size);
+        used_ += size;
+    }
 
-        const std::uint64_t skeletonEdges =
-            spqr_tree_skeleton_num_edges_u64(tree, node);
-        item.skeleton_edges.reserve(
-            static_cast<std::size_t>(skeletonEdges));
-        for (std::uint64_t edge = 0; edge < skeletonEdges; ++edge) {
-            SkeletonEdgeInfo64 info{};
-            spqr_tree_skeleton_edge_u64(tree, node, edge, &info);
+    void flush()
+    {
+        out_.write(bytes_.data(), static_cast<std::streamsize>(used_));
+        if (!out_) throw std::runtime_error("cannot write SPQR stats stream");
+        used_ = 0;
+    }
+
+private:
+    std::ostream& out_;
+    std::array<char, 128u * 1024u> bytes_;
+    std::size_t used_ = 0;
+};
+
+template <typename Graph> struct RustSpqrCertificateApi;
+
+template <> struct RustSpqrCertificateApi<SpqrGraphFFI>
+{
+    using Id = std::uint32_t;
+    using EdgeInfo = SkeletonEdgeInfo;
+    static constexpr Id invalid = SPQR_INVALID;
+    static constexpr auto graph_edges = spqr_graph_num_edges;
+    static constexpr auto graph_source = spqr_graph_edge_src;
+    static constexpr auto graph_target = spqr_graph_edge_dst;
+    static constexpr auto tree_len = spqr_tree_len;
+    static constexpr auto node_type = spqr_tree_node_type;
+    static constexpr auto skeleton_nodes = spqr_tree_skeleton_num_nodes;
+    static constexpr auto skeleton_edges = spqr_tree_skeleton_num_edges;
+    static constexpr auto read_edge = spqr_tree_skeleton_edge;
+    static constexpr auto original_node = spqr_tree_skeleton_original_node;
+    static constexpr auto raw_edges = spqr_tree_skeleton_edges_raw;
+    static constexpr auto raw_offsets = spqr_tree_skeleton_offsets_raw;
+};
+
+template <> struct RustSpqrCertificateApi<SpqrGraphFFI64>
+{
+    using Id = std::uint64_t;
+    using EdgeInfo = SkeletonEdgeInfo64;
+    static constexpr Id invalid = SPQR_INVALID_U64;
+    static constexpr auto graph_edges = spqr_graph_num_edges_u64;
+    static constexpr auto graph_source = spqr_graph_edge_src_u64;
+    static constexpr auto graph_target = spqr_graph_edge_dst_u64;
+    static constexpr auto tree_len = spqr_tree_len_u64;
+    static constexpr auto node_type = spqr_tree_node_type_u64;
+    static constexpr auto skeleton_nodes = spqr_tree_skeleton_num_nodes_u64;
+    static constexpr auto skeleton_edges = spqr_tree_skeleton_num_edges_u64;
+    static constexpr auto read_edge = spqr_tree_skeleton_edge_u64;
+    static constexpr auto original_node = spqr_tree_skeleton_original_node_u64;
+    static constexpr auto raw_edges = spqr_tree_skeleton_edges_raw_u64;
+    static constexpr auto raw_offsets = spqr_tree_skeleton_offsets_raw_u64;
+};
+
+template <typename Graph, typename Tree>
+static void streamRustSpqrStructuralBlock(
+    RustSpqrCertificateWriter& writer, std::uint64_t blockId,
+    const Graph* graph, const Tree* tree)
+{
+    using Api = RustSpqrCertificateApi<Graph>;
+    using Id = typename Api::Id;
+    const Id edgeCount = Api::graph_edges(graph);
+    writer.integer<std::uint32_t>(1);
+    writer.label(blockId);
+    writer.integer<std::uint64_t>(edgeCount);
+    for (Id edge = 0; edge < edgeCount; ++edge) {
+        writer.integer<std::uint64_t>(edge);
+        writer.label(Api::graph_source(graph, edge));
+        writer.label(Api::graph_target(graph, edge));
+    }
+    const Id treeNodes = Api::tree_len(tree);
+    Id rawEdgeCount = 0;
+    const auto *rawEdges = Api::raw_edges(tree, &rawEdgeCount);
+    const auto *rawOffsets = Api::raw_offsets(tree);
+    if (!rawOffsets || (rawEdgeCount != 0 && !rawEdges))
+        throw RustSpqrCertificateDivergence("SPQR-Rust omitted raw skeleton identity");
+    writer.integer<std::uint64_t>(treeNodes);
+    for (Id node = 0; node < treeNodes; ++node) {
+        writer.integer<std::uint64_t>(node);
+        const auto kind = rustSpqrNodeKind(Api::node_type(tree, node));
+        writer.integer(static_cast<std::uint32_t>(kind));
+        const Id skeletonNodes = Api::skeleton_nodes(tree, node);
+        writer.integer<std::uint64_t>(skeletonNodes);
+        for (Id local = 0; local < skeletonNodes; ++local) {
+            const auto original = Api::original_node(tree, node, local);
+            if (original == Api::invalid)
+                throw RustSpqrCertificateDivergence("SPQR-Rust skeleton vertex has no exact original");
+            writer.label(original);
+        }
+        const Id skeletonEdges = Api::skeleton_edges(tree, node);
+        writer.integer<std::uint64_t>(skeletonEdges);
+        for (Id edge = 0; edge < skeletonEdges; ++edge) {
+            typename Api::EdgeInfo info{};
+            Api::read_edge(tree, node, edge, &info);
             if (rawOffsets[node] >= rawEdgeCount || edge >= rawEdgeCount - rawOffsets[node])
-                throw std::runtime_error("SPQR-Rust raw skeleton offset is out of range");
+                throw RustSpqrCertificateDivergence("SPQR-Rust raw skeleton offset is out of range");
             const auto &raw = rawEdges[rawOffsets[node] + edge];
             if (raw.src != info.src || raw.dst != info.dst ||
                 raw.real_edge != info.real_edge ||
                 raw.twin_tree_node != info.twin_tree_node)
-                throw std::runtime_error("SPQR-Rust raw skeleton identity disagrees with accessor");
-            const std::uint64_t first =
-                spqr_tree_skeleton_original_node_u64(
-                    tree, node, info.src);
-            const std::uint64_t second =
-                spqr_tree_skeleton_original_node_u64(
-                    tree, node, info.dst);
-            if (first == std::numeric_limits<std::uint64_t>::max() ||
-                second == std::numeric_limits<std::uint64_t>::max())
-                throw std::runtime_error(
-                    "SPQR-Rust skeleton edge has no exact original poles");
-            bfcore::spqr::SkeletonEdge output;
-            if (reuseLabels) {
-                if (info.src >= item.original_vertices.size() || info.dst >= item.original_vertices.size())
-                    throw std::runtime_error("SPQR-Rust skeleton label index is out of range");
-                output.first = item.original_vertices[info.src];
-                output.second = item.original_vertices[info.dst];
-            } else {
-                output.first = std::to_string(first);
-                output.second = std::to_string(second);
-            }
+                throw RustSpqrCertificateDivergence("SPQR-Rust raw skeleton identity disagrees with accessor");
+            const auto first = Api::original_node(tree, node, info.src);
+            const auto second = Api::original_node(tree, node, info.dst);
+            if (first == Api::invalid || second == Api::invalid)
+                throw RustSpqrCertificateDivergence("SPQR-Rust skeleton edge has no exact original poles");
+            if (info.src >= skeletonNodes || info.dst >= skeletonNodes)
+                throw RustSpqrCertificateDivergence(
+                    "SPQR-Rust skeleton label index is out of range");
+            writer.label(first);
+            writer.label(second);
             if (info.is_virtual) {
                 if (info.twin_tree_node >= treeNodes)
-                    throw std::runtime_error(
-                        "SPQR-Rust virtual edge has no exact twin node");
-                output.twin_node_id = info.twin_tree_node;
+                    throw RustSpqrCertificateDivergence("SPQR-Rust virtual edge has no exact twin node");
                 const auto twinNode = info.twin_tree_node;
-                const auto twinCount = spqr_tree_skeleton_num_edges_u64(tree, twinNode);
+                const auto twinCount = Api::skeleton_edges(tree, twinNode);
                 if (raw.twin_edge_idx >= twinCount ||
                     rawOffsets[twinNode] >= rawEdgeCount ||
                     raw.twin_edge_idx >= rawEdgeCount - rawOffsets[twinNode])
-                    throw std::runtime_error("SPQR-Rust virtual edge has no exact twin edge");
+                    throw RustSpqrCertificateDivergence("SPQR-Rust virtual edge has no exact twin edge");
                 const auto &twin = rawEdges[rawOffsets[twinNode] + raw.twin_edge_idx];
-                if (twin.real_edge != SPQR_INVALID_U64 ||
-                    twin.twin_tree_node != node || twin.twin_edge_idx != edge)
-                    throw std::runtime_error("SPQR-Rust virtual twin is not reciprocal");
-                const auto twinFirst = spqr_tree_skeleton_original_node_u64(
-                    tree, twinNode, twin.src);
-                const auto twinSecond = spqr_tree_skeleton_original_node_u64(
-                    tree, twinNode, twin.dst);
-                if (!((first == twinFirst && second == twinSecond) ||
-                      (first == twinSecond && second == twinFirst)))
-                    throw std::runtime_error("SPQR-Rust virtual twin poles disagree");
-                output.twin_edge_index = raw.twin_edge_idx;
-            } else {
-                if (info.real_edge >= edgeCount)
-                    throw std::runtime_error(
-                        "SPQR-Rust real skeleton edge has no exact input edge");
-                output.original_edge_id = info.real_edge;
-            }
-            item.skeleton_edges.push_back(std::move(output));
-        }
-        block.tree_nodes.push_back(std::move(item));
-    }
-
-    return block;
-}
-
-static bfcore::spqr::Block rustSpqrStructuralBlock32(
-    std::uint64_t blockId, const SpqrGraphFFI *graph, const SpqrTree *tree,
-    bool reuseLabels = false)
-{
-    bfcore::spqr::Block block;
-    block.block_id = std::to_string(blockId);
-    const std::uint32_t edgeCount = spqr_graph_num_edges(graph);
-    block.original_edges.reserve(edgeCount);
-    for (std::uint32_t edge = 0; edge < edgeCount; ++edge) {
-        block.original_edges.push_back(
-            {edge, std::to_string(spqr_graph_edge_src(graph, edge)),
-             std::to_string(spqr_graph_edge_dst(graph, edge))});
-    }
-    const std::uint32_t treeNodes = spqr_tree_len(tree);
-    std::uint32_t rawEdgeCount = 0;
-    const auto *rawEdges = spqr_tree_skeleton_edges_raw(tree, &rawEdgeCount);
-    const auto *rawOffsets = spqr_tree_skeleton_offsets_raw(tree);
-    if (!rawOffsets || (rawEdgeCount != 0 && !rawEdges))
-        throw std::runtime_error("SPQR-Rust omitted raw skeleton identity");
-    block.tree_nodes.reserve(treeNodes);
-    for (std::uint32_t node = 0; node < treeNodes; ++node) {
-        bfcore::spqr::TreeNode item;
-        item.backend_id = node;
-        item.kind = rustSpqrNodeKind(spqr_tree_node_type(tree, node));
-        const std::uint32_t skeletonNodes = spqr_tree_skeleton_num_nodes(tree, node);
-        item.original_vertices.reserve(skeletonNodes);
-        for (std::uint32_t local = 0; local < skeletonNodes; ++local) {
-            const auto original = spqr_tree_skeleton_original_node(tree, node, local);
-            if (original == SPQR_INVALID)
-                throw std::runtime_error("SPQR-Rust skeleton vertex has no exact original");
-            item.original_vertices.push_back(std::to_string(original));
-        }
-        const std::uint32_t skeletonEdges = spqr_tree_skeleton_num_edges(tree, node);
-        item.skeleton_edges.reserve(skeletonEdges);
-        for (std::uint32_t edge = 0; edge < skeletonEdges; ++edge) {
-            SkeletonEdgeInfo info{};
-            spqr_tree_skeleton_edge(tree, node, edge, &info);
-            if (rawOffsets[node] >= rawEdgeCount || edge >= rawEdgeCount - rawOffsets[node])
-                throw std::runtime_error("SPQR-Rust raw skeleton offset is out of range");
-            const auto &raw = rawEdges[rawOffsets[node] + edge];
-            if (raw.src != info.src || raw.dst != info.dst ||
-                raw.real_edge != info.real_edge ||
-                raw.twin_tree_node != info.twin_tree_node)
-                throw std::runtime_error("SPQR-Rust raw skeleton identity disagrees with accessor");
-            const auto first = spqr_tree_skeleton_original_node(tree, node, info.src);
-            const auto second = spqr_tree_skeleton_original_node(tree, node, info.dst);
-            if (first == SPQR_INVALID || second == SPQR_INVALID)
-                throw std::runtime_error("SPQR-Rust skeleton edge has no exact original poles");
-            bfcore::spqr::SkeletonEdge output;
-            if (reuseLabels) {
-                if (info.src >= item.original_vertices.size() || info.dst >= item.original_vertices.size())
-                    throw std::runtime_error("SPQR-Rust skeleton label index is out of range");
-                output.first = item.original_vertices[info.src];
-                output.second = item.original_vertices[info.dst];
-            } else {
-                output.first = std::to_string(first);
-                output.second = std::to_string(second);
-            }
-            if (info.is_virtual) {
-                if (info.twin_tree_node >= treeNodes)
-                    throw std::runtime_error("SPQR-Rust virtual edge has no exact twin node");
-                const auto twinNode = info.twin_tree_node;
-                const auto twinCount = spqr_tree_skeleton_num_edges(tree, twinNode);
-                if (raw.twin_edge_idx >= twinCount ||
-                    rawOffsets[twinNode] >= rawEdgeCount ||
-                    raw.twin_edge_idx >= rawEdgeCount - rawOffsets[twinNode])
-                    throw std::runtime_error("SPQR-Rust virtual edge has no exact twin edge");
-                const auto &twin = rawEdges[rawOffsets[twinNode] + raw.twin_edge_idx];
-                if (twin.real_edge != SPQR_INVALID || twin.twin_tree_node != node ||
+                if (twin.real_edge != Api::invalid || twin.twin_tree_node != node ||
                     twin.twin_edge_idx != edge)
-                    throw std::runtime_error("SPQR-Rust virtual twin is not reciprocal");
-                const auto twinFirst = spqr_tree_skeleton_original_node(
+                    throw RustSpqrCertificateDivergence("SPQR-Rust virtual twin is not reciprocal");
+                const auto twinFirst = Api::original_node(
                     tree, twinNode, twin.src);
-                const auto twinSecond = spqr_tree_skeleton_original_node(
+                const auto twinSecond = Api::original_node(
                     tree, twinNode, twin.dst);
                 if (!((first == twinFirst && second == twinSecond) ||
                       (first == twinSecond && second == twinFirst)))
-                    throw std::runtime_error("SPQR-Rust virtual twin poles disagree");
-                output.twin_node_id = twinNode;
-                output.twin_edge_index = raw.twin_edge_idx;
+                    throw RustSpqrCertificateDivergence("SPQR-Rust virtual twin poles disagree");
+                writer.integer<std::uint32_t>(1);
+                writer.integer<std::uint64_t>(twinNode);
+                writer.integer<std::uint64_t>(raw.twin_edge_idx);
             } else {
                 if (info.real_edge >= edgeCount)
-                    throw std::runtime_error("SPQR-Rust real skeleton edge has no exact input edge");
-                output.original_edge_id = info.real_edge;
+                    throw RustSpqrCertificateDivergence("SPQR-Rust real skeleton edge has no exact input edge");
+                writer.integer<std::uint32_t>(0);
+                writer.integer<std::uint64_t>(info.real_edge);
             }
-            item.skeleton_edges.push_back(std::move(output));
         }
-        block.tree_nodes.push_back(std::move(item));
     }
-    return block;
 }
 
 static int runRustSpqrStatsRunner(const std::string &blocksPath,
@@ -2334,6 +2302,7 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
 
     std::uint64_t resultCount = 0;
     std::uint64_t conversionNs = 0;
+    bool rewroteCertificate = false;
     spqr_stats_io::DecompositionMeter meter(bulkStatsIo);
     std::uint64_t pendingBlocks = 0, pendingNodes = 0, pendingEdges = 0;
     auto lastPublication = std::chrono::steady_clock::now();
@@ -2349,6 +2318,21 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
         spqr_stats_io::add(pendingNodes, nodes, "pending stats nodes");
         spqr_stats_io::add(pendingEdges, edges, "pending stats edges");
         publishProgress(false);
+    };
+    const auto emitCertificate = [&](std::uint64_t block, const auto* graph, const auto* tree) {
+        const auto certificateOffset = out.tellp();
+        if (certificateOffset == std::streampos(-1))
+            throw std::runtime_error("cannot locate SPQR stats certificate");
+        try {
+            RustSpqrCertificateWriter writer(out);
+            streamRustSpqrStructuralBlock(writer, block, graph, tree);
+            writer.flush();
+        } catch (const RustSpqrCertificateDivergence& error) {
+            // If results differ, write status 2 over the result file, even a half written one
+            out.seekp(certificateOffset);
+            spqr_stats_io::write_semantic_divergence(out, error.what());
+            rewroteCertificate = true;
+        }
     };
     for (std::uint64_t block = 0; block < blockCount; ++block) {
         live.set_phase_deferred("read_block_stream");
@@ -2401,7 +2385,7 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             live.set_phase_deferred("decomposition_build");
             meter.begin();
             const auto buildStarted = std::chrono::steady_clock::now();
-            Result32 decomposition(spqr_build(graph.get()), spqr_result_free);
+            Result32 decomposition(spqr_build_releasing(graph.get()), spqr_result_free);
             const auto buildElapsed = std::chrono::steady_clock::now() - buildStarted;
             live.add_phase_time("decomposition_build", static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(buildElapsed).count()));
@@ -2431,20 +2415,7 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             const auto certificateStarted = std::chrono::steady_clock::now();
             spqr_stats_io::write_block_result(
                 out, {block, nodeCount, edgeCount, s, p, r, treeEdges});
-            bfcore::spqr::Block structural_block;
-            std::string structural_divergence;
-            auto materialize_structural_block = [&] {
-                return rustSpqrStructuralBlock32(block, graph.get(), tree, bulkStatsIo);
-            };
-            if (spqr_stats_io::try_materialize_structural_block(
-                    materialize_structural_block, structural_block,
-                    structural_divergence)) {
-                spqr_stats_io::write_structural_block(
-                    out, structural_block);
-            } else {
-                spqr_stats_io::write_semantic_divergence(
-                    out, structural_divergence);
-            }
+            emitCertificate(block, graph.get(), tree);
             live.add_phase_time("certificate_materialization",
                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - certificateStarted).count()));
@@ -2499,20 +2470,7 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             const auto certificateStarted = std::chrono::steady_clock::now();
             spqr_stats_io::write_block_result(
                 out, {block, nodeCount, edgeCount, s, p, r, treeEdges});
-            bfcore::spqr::Block structural_block;
-            std::string structural_divergence;
-            auto materialize_structural_block = [&] {
-                return rustSpqrStructuralBlock(block, graph.get(), tree, bulkStatsIo);
-            };
-            if (spqr_stats_io::try_materialize_structural_block(
-                    materialize_structural_block, structural_block,
-                    structural_divergence)) {
-                spqr_stats_io::write_structural_block(
-                    out, structural_block);
-            } else {
-                spqr_stats_io::write_semantic_divergence(
-                    out, structural_divergence);
-            }
+            emitCertificate(block, graph.get(), tree);
             live.add_phase_time("certificate_materialization",
                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - certificateStarted).count()));
@@ -2526,12 +2484,18 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
     in.finish();
     publishProgress(true);
 
+    const auto resultEnd = rewroteCertificate ? out.tellp() : std::streampos(0);
+    if (resultEnd == std::streampos(-1))
+        throw std::runtime_error("cannot locate SPQR stats result end");
     out.seekp(0);
     spqr_stats_io::write_result_header(
         out, {meter.elapsed_ns(), meter.peak_rss_bytes(),
               meter.peak_rss_delta_bytes(), resultCount, conversionNs, measureConversion});
     out.close();
     if (!out) throw std::runtime_error("cannot finish SPQR-Rust stats result");
+    if (rewroteCertificate)
+        std::filesystem::resize_file(resultPath, static_cast<std::uintmax_t>(
+            static_cast<std::streamoff>(resultEnd)));
     live.finish();
     return 0;
 }
@@ -2674,7 +2638,7 @@ static SpqrBackendResult readSpqrBackendResult(
                     throw std::runtime_error(
                         "block identity or original-edge count changed");
                 if (streamStructures) {
-                // free each big structure before loading the next (stats only)
+                    // Free each structure before loading the next block
                     preparedCertificates.push_back(bfcore::spqr::canonicalize_block(structure));
                 } else structuralBlocks.push_back(std::move(structure));
             }
@@ -2797,6 +2761,19 @@ static void writeSpqrBackendJson(std::ostream &out,
         << "    }";
 }
 
+static const bfcore::spqr::BlockCertificate &findSpqrBlockCertificate(
+    const SpqrBackendResult &backend, std::uint64_t id)
+{
+    // The backend lists blocks sorted by block id as text, not as a number
+    const std::string key = std::to_string(id);
+    const auto &blocks = backend.certificate.blocks;
+    const auto found = std::lower_bound(blocks.begin(), blocks.end(), key,
+        [](const auto &block, const auto &value) { return block.block_id < value; });
+    if (found == blocks.end() || found->block_id != key)
+        throw std::runtime_error("canonical SPQR certificate omitted a block");
+    return *found;
+}
+
 static std::vector<std::uint64_t> writeSpqrDifferencesJson(
     std::ostream &out,
     const std::vector<SpqrBackendResult> &backends)
@@ -2814,6 +2791,7 @@ static std::vector<std::uint64_t> writeSpqrDifferencesJson(
         streams.emplace_back(backend.path, std::ios::binary);
         if (!streams.back())
             throw std::runtime_error("cannot reopen SPQR stats backend result");
+        spqr_stats_io::enable_bulk_io(streams.back());
         const auto header = spqr_stats_io::read_result_header(streams.back());
         if (header.blocks != backends.front().header.blocks)
             throw std::runtime_error("SPQR backends returned different block sets");
@@ -2821,21 +2799,9 @@ static std::vector<std::uint64_t> writeSpqrDifferencesJson(
 
     bool firstDifference = true;
     static constexpr const char *types[] = {"S", "P", "R"};
-    const auto blockHash = [](const SpqrBackendResult &backend,
-                              std::uint64_t id) -> const std::string& {
-        const std::string key = std::to_string(id);
-        const auto found = std::find_if(
-            backend.certificate.blocks.begin(),
-            backend.certificate.blocks.end(),
-            [&](const auto &block) { return block.block_id == key; });
-        if (found == backend.certificate.blocks.end())
-            throw std::runtime_error(
-                "canonical SPQR certificate omitted a block");
-        return found->semantic_sha256;
-    };
+    std::vector<spqr_stats_io::BlockResult> records(backends.size());
+    std::vector<std::array<std::uint64_t, 3>> counts(backends.size());
     for (std::uint64_t index = 0; index < backends.front().header.blocks; ++index) {
-        std::vector<spqr_stats_io::BlockResult> records(backends.size());
-        std::vector<std::array<std::uint64_t, 3>> counts(backends.size());
         for (std::size_t backend = 0; backend < backends.size(); ++backend) {
             records[backend] = spqr_stats_io::read_block_result(streams[backend]);
             spqr_stats_io::skip_structural_block(streams[backend]);
@@ -2854,10 +2820,10 @@ static std::vector<std::uint64_t> writeSpqrDifferencesJson(
                     counts[backend][type] != counts[0][type];
         bool hashDifferent = false;
         const auto &referenceHash =
-            blockHash(backends.front(), records.front().id);
+            findSpqrBlockCertificate(backends.front(), records.front().id).semantic_sha256;
         for (std::size_t backend = 1; backend < backends.size(); ++backend)
             hashDifferent = hashDifferent ||
-                blockHash(backends[backend], records[backend].id) !=
+                findSpqrBlockCertificate(backends[backend], records[backend].id).semantic_sha256 !=
                     referenceHash;
         if (!different[0] && !different[1] && !different[2] &&
             !hashDifferent) continue;
@@ -2881,7 +2847,7 @@ static std::vector<std::uint64_t> writeSpqrDifferencesJson(
             for (std::size_t backend = 0; backend < backends.size(); ++backend) {
                 out << "\"" << spqrStatsBackendName(backends[backend].backend)
                     << "\": \""
-                    << blockHash(backends[backend], records[backend].id)
+                    << findSpqrBlockCertificate(backends[backend], records[backend].id).semantic_sha256
                     << "\""
                     << (backend + 1u == backends.size() ? "" : ", ");
             }
@@ -3083,7 +3049,6 @@ static void dumpSpqrDifferenceBlocks(
                 for (std::size_t backend = 0;
                      backend < backends.size(); ++backend) {
                     const auto &backendResult = backends[backend];
-                    const std::string key = std::to_string(block);
                     analysis << "    ";
                     writeSpqrJsonString(
                         analysis,
@@ -3138,61 +3103,17 @@ static void dumpSpqrDifferenceBlocks(
                         continue;
                     }
 
-                    const auto found = std::find_if(
-                        backendResult.certificate.blocks.begin(),
-                        backendResult.certificate.blocks.end(),
-                        [&](const auto &candidate) {
-                            return candidate.block_id == key;
-                        });
-                    if (found ==
-                        backendResult.certificate.blocks.end())
-                        throw std::runtime_error(
-                            "canonical SPQR certificate omitted a "
-                            "difference block");
-                    analysis
-                             << ", \"canonical_certificate\": {"
+                    const auto &certificate =
+                        findSpqrBlockCertificate(backendResult, block);
+                    analysis << ", \"canonical_certificate\": {"
                              << "\"semantic_sha256\": "
-                             << std::quoted(found->semantic_sha256)
+                             << std::quoted(certificate.semantic_sha256)
                              << ", \"node_distribution\": {\"S\": "
-                             << found->s_count << ", \"P\": "
-                             << found->p_count << ", \"R\": "
-                             << found->r_count
-                             << "}, \"virtual_incidences\": [";
-                    for (std::size_t incidence = 0;
-                         incidence <
-                             found->virtual_incidences.size();
-                         ++incidence) {
-                        if (incidence != 0) analysis << ',';
-                        const auto &item =
-                            found->virtual_incidences[incidence];
-                        analysis << "{\"separator\":["
-                                 << std::quoted(item.first) << ','
-                                 << std::quoted(item.second)
-                                 << "],\"incident_node_sha256\":["
-                                 << std::quoted(
-                                        item.first_node_sha256)
-                                 << ','
-                                 << std::quoted(
-                                        item.second_node_sha256)
-                                 << "]}";
-                    }
-                    analysis << "], \"separation_pairs\": [";
-                    for (std::size_t separator = 0;
-                         separator <
-                             found->separation_pairs.size();
-                         ++separator) {
-                        if (separator != 0) analysis << ',';
-                        analysis << '['
-                                 << std::quoted(
-                                        found->separation_pairs[
-                                            separator].first)
-                                 << ','
-                                 << std::quoted(
-                                        found->separation_pairs[
-                                            separator].second)
-                                 << ']';
-                    }
-                    analysis << "]}}"
+                             << certificate.s_count << ", \"P\": "
+                             << certificate.p_count << ", \"R\": "
+                             << certificate.r_count << "}, ";
+                    bfcore::spqr::write_certificate_json_incidence_fields(analysis, certificate);
+                    analysis << "}}"
                              << (backend + 1u == backends.size()
                                      ? "\n"
                                      : ",\n");
@@ -3284,7 +3205,8 @@ static void finishSpqrStats()
                 g_spqr_command_live_progress->set_phase(
                     "validate_and_canonicalize_certificate");
             auto result = readSpqrBackendResult(
-                input, backend, blocksPath, resultPath);
+                input, backend, blocksPath, resultPath,
+                backend == SpqrStatsBackend::Rust);
             result.live_progress = progress;
             validateSpqrStatsLiveResult(input, result);
             backends.push_back(std::move(result));
@@ -38088,7 +38010,6 @@ int main(int argc, char **argv)
         status >= 0) {
         return status;
     }
-
     rlimit rl;
     rl.rlim_cur = RLIM_INFINITY;
     rl.rlim_max = RLIM_INFINITY;

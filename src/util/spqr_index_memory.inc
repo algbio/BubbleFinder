@@ -1029,6 +1029,10 @@ void build_indices()
     std::vector<std::uint32_t> component_counts(components.size(), 0u);
     std::vector<std::uint32_t> block_counts(blocks.size(), 0u);
     std::vector<std::uint32_t> tree_counts(tree_nodes.size(), 0u);
+    // If edges are already sorted by the part that holds them, skip building a second edge table
+    bool real_edges_in_owner_order = true;
+    ContainerKind previous_kind = ContainerKind::Unknown;
+    std::uint32_t previous_index = 0u;
     for (const auto &re : real_edges)
     {
         std::vector<std::uint32_t> *counts = nullptr;
@@ -1052,6 +1056,13 @@ void build_indices()
             throw std::runtime_error("SPQR real-edge canonical owner is out of range");
         }
         ++(*counts)[re.container_index];
+        if (re.container_kind < previous_kind ||
+            (re.container_kind == previous_kind && re.container_index < previous_index))
+        {
+            real_edges_in_owner_order = false;
+        }
+        previous_kind = re.container_kind;
+        previous_index = re.container_index;
     }
     auto owner_offsets =
         [](const std::vector<std::uint32_t> &counts, std::uint32_t base, const char *what)
@@ -1075,44 +1086,51 @@ void build_indices()
     {
         throw std::runtime_error("SPQR canonical real-edge ownership is incomplete");
     }
-    auto component_cursor = component_offsets;
-    auto block_cursor = block_offsets;
-    auto tree_cursor = tree_offsets;
-    std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
     std::vector<std::uint8_t> canonical_real_edge_type_pairs;
-    if (!precomputed_real_edge_type_pairs.empty())
+    if (real_edges_in_owner_order)
     {
-        canonical_real_edge_type_pairs.assign(real_edges.size(), 0);
+        canonical_real_edge_type_pairs = std::move(precomputed_real_edge_type_pairs);
     }
-    for (std::uint32_t i = 0; i < real_edges.size(); ++i)
+    else
     {
-        auto &re = real_edges[i];
-        std::uint32_t position = invalid_id;
-        switch (re.container_kind)
-        {
-        case ContainerKind::Component:
-            position = component_cursor[re.container_index]++;
-            break;
-        case ContainerKind::Block:
-            position = block_cursor[re.container_index]++;
-            break;
-        case ContainerKind::SpqrNode:
-            position = tree_cursor[re.container_index]++;
-            break;
-        default:
-            throw std::runtime_error("SPQR real edge lost its canonical owner during ordering");
-        }
-        if (position >= canonical_real_edges.size())
-        {
-            throw std::runtime_error("SPQR canonical real-edge position is out of range");
-        }
-        canonical_real_edges[position] = std::move(re);
+        auto component_cursor = component_offsets;
+        auto block_cursor = block_offsets;
+        auto tree_cursor = tree_offsets;
+        std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
         if (!precomputed_real_edge_type_pairs.empty())
         {
-            canonical_real_edge_type_pairs[position] = precomputed_real_edge_type_pairs[i];
+            canonical_real_edge_type_pairs.assign(real_edges.size(), 0);
         }
+        for (std::uint32_t i = 0; i < real_edges.size(); ++i)
+        {
+            auto &re = real_edges[i];
+            std::uint32_t position = invalid_id;
+            switch (re.container_kind)
+            {
+            case ContainerKind::Component:
+                position = component_cursor[re.container_index]++;
+                break;
+            case ContainerKind::Block:
+                position = block_cursor[re.container_index]++;
+                break;
+            case ContainerKind::SpqrNode:
+                position = tree_cursor[re.container_index]++;
+                break;
+            default:
+                throw std::runtime_error("SPQR real edge lost its canonical owner during ordering");
+            }
+            if (position >= canonical_real_edges.size())
+            {
+                throw std::runtime_error("SPQR canonical real-edge position is out of range");
+            }
+            canonical_real_edges[position] = std::move(re);
+            if (!precomputed_real_edge_type_pairs.empty())
+            {
+                canonical_real_edge_type_pairs[position] = precomputed_real_edge_type_pairs[i];
+            }
+        }
+        real_edges = std::move(canonical_real_edges);
     }
-    real_edges = std::move(canonical_real_edges);
     if (!canonical_real_edge_type_pairs.empty())
     {
         bubble_edge_type_count_hint = static_cast<std::uint64_t>(std::count_if(
@@ -1157,7 +1175,7 @@ void build_indices()
 
     build_virtual_index();
     populate_block_tree_edge_counts();
-    if (precomputed_real_edge_type_pairs.empty())
+    if (real_edge_type_pairs.empty())
     {
         build_bubble_edge_type_index();
     }
@@ -1262,6 +1280,10 @@ void finalize_direct_preindexed()
     std::vector<std::uint32_t> component_counts(components.size(), 0u);
     std::vector<std::uint32_t> block_counts(blocks.size(), 0u);
     std::vector<std::uint32_t> tree_counts(tree_nodes.size(), 0u);
+    // If edges are already sorted by the part that holds them, skip building a second edge table
+    bool real_edges_in_owner_order = true;
+    ContainerKind previous_kind = ContainerKind::Unknown;
+    std::uint32_t previous_index = 0u;
     for (const auto &re : real_edges)
     {
         std::vector<std::uint32_t> *counts = nullptr;
@@ -1285,6 +1307,13 @@ void finalize_direct_preindexed()
             throw std::runtime_error("preindexed direct SPQR real-edge owner is out of range");
         }
         ++(*counts)[re.container_index];
+        if (re.container_kind < previous_kind ||
+            (re.container_kind == previous_kind && re.container_index < previous_index))
+        {
+            real_edges_in_owner_order = false;
+        }
+        previous_kind = re.container_kind;
+        previous_index = re.container_index;
     }
 
     auto owner_offsets =
@@ -1310,45 +1339,52 @@ void finalize_direct_preindexed()
         throw std::runtime_error("preindexed direct SPQR real-edge ownership is incomplete");
     }
 
-    auto component_cursor = component_offsets;
-    auto block_cursor = block_offsets;
-    auto tree_cursor = tree_offsets;
-    std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
     std::vector<std::uint8_t> canonical_real_edge_type_pairs;
-    if (!precomputed_real_edge_type_pairs.empty())
+    if (real_edges_in_owner_order)
     {
-        canonical_real_edge_type_pairs.assign(real_edges.size(), 0u);
+        canonical_real_edge_type_pairs = std::move(precomputed_real_edge_type_pairs);
     }
-    for (std::uint32_t i = 0; i < real_edges.size(); ++i)
+    else
     {
-        auto &re = real_edges[i];
-        std::uint32_t position = invalid_id;
-        switch (re.container_kind)
-        {
-        case ContainerKind::Component:
-            position = component_cursor[re.container_index]++;
-            break;
-        case ContainerKind::Block:
-            position = block_cursor[re.container_index]++;
-            break;
-        case ContainerKind::SpqrNode:
-            position = tree_cursor[re.container_index]++;
-            break;
-        default:
-            throw std::runtime_error("preindexed direct SPQR real edge lost its owner");
-        }
-        if (position >= canonical_real_edges.size())
-        {
-            throw std::runtime_error(
-                "preindexed direct SPQR canonical real-edge position is out of range");
-        }
-        canonical_real_edges[position] = std::move(re);
+        auto component_cursor = component_offsets;
+        auto block_cursor = block_offsets;
+        auto tree_cursor = tree_offsets;
+        std::vector<RealEdgeRecord> canonical_real_edges(real_edges.size());
         if (!precomputed_real_edge_type_pairs.empty())
         {
-            canonical_real_edge_type_pairs[position] = precomputed_real_edge_type_pairs[i];
+            canonical_real_edge_type_pairs.assign(real_edges.size(), 0u);
         }
+        for (std::uint32_t i = 0; i < real_edges.size(); ++i)
+        {
+            auto &re = real_edges[i];
+            std::uint32_t position = invalid_id;
+            switch (re.container_kind)
+            {
+            case ContainerKind::Component:
+                position = component_cursor[re.container_index]++;
+                break;
+            case ContainerKind::Block:
+                position = block_cursor[re.container_index]++;
+                break;
+            case ContainerKind::SpqrNode:
+                position = tree_cursor[re.container_index]++;
+                break;
+            default:
+                throw std::runtime_error("preindexed direct SPQR real edge lost its owner");
+            }
+            if (position >= canonical_real_edges.size())
+            {
+                throw std::runtime_error(
+                    "preindexed direct SPQR canonical real-edge position is out of range");
+            }
+            canonical_real_edges[position] = std::move(re);
+            if (!precomputed_real_edge_type_pairs.empty())
+            {
+                canonical_real_edge_type_pairs[position] = precomputed_real_edge_type_pairs[i];
+            }
+        }
+        real_edges = std::move(canonical_real_edges);
     }
-    real_edges = std::move(canonical_real_edges);
     if (!canonical_real_edge_type_pairs.empty())
     {
         bubble_edge_type_count_hint = static_cast<std::uint64_t>(std::count_if(
