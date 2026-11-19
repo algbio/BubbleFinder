@@ -37,6 +37,7 @@
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -255,12 +256,15 @@ namespace bfcore::spqr
         {
             std::vector<std::string> local_labels;
             std::vector<std::vector<TreeArc>> adjacency;
-            std::set<std::string> original_vertices;
+            std::size_t original_vertex_count = 0u;
         };
 
         std::string local_node_label(const TreeNode &node, std::uint32_t threads)
         {
-            std::vector<std::string> vertices = node.original_vertices;
+            std::vector<std::string_view> vertices;
+            vertices.reserve(node.original_vertices.size());
+            for (const auto &vertex : node.original_vertices)
+                vertices.emplace_back(vertex);
             deterministic_parallel::sort(vertices.begin(), vertices.end(), threads, std::less<>{},
                                          kParallelChunkItems);
             if (std::adjacent_find(vertices.begin(), vertices.end()) != vertices.end())
@@ -268,8 +272,10 @@ namespace bfcore::spqr
                 throw std::invalid_argument("duplicate original vertex in an SPQR tree node");
             }
 
-            std::vector<std::string> real_edges;
-            std::vector<std::string> virtual_edges;
+            // Sort row indices, not copies of name pairs. The low bit stores the pole order
+            // Row indices are small enough to leave that bit free
+            std::vector<std::size_t> real_edges;
+            std::vector<std::size_t> virtual_edges;
             const std::size_t chunks = deterministic_parallel::task_count(
                 node.skeleton_edges.size(), threads, kParallelChunkItems);
             std::vector<std::size_t> real_offsets(chunks, 0u);
@@ -325,44 +331,83 @@ namespace bfcore::spqr
                             throw std::invalid_argument(
                                 "SPQR skeleton edge poles must be distinct names");
                         }
-                        const std::string *first = &edge.first;
-                        const std::string *second = &edge.second;
-                        if (*second < *first)
-                            std::swap(first, second);
-                        std::string encoded;
-                        append_framed(encoded, *first);
-                        append_framed(encoded, *second);
+                        const std::size_t oriented =
+                            edge_index * 2u + static_cast<std::size_t>(edge.second < edge.first);
                         if (edge.original_edge_id.has_value())
                         {
-                            real_edges[real++] = std::move(encoded);
+                            real_edges[real++] = oriented;
                         }
                         else
                         {
-                            virtual_edges[virtual_edge++] = std::move(encoded);
+                            virtual_edges[virtual_edge++] = oriented;
                         }
                     }
                 });
-            deterministic_parallel::sort(real_edges.begin(), real_edges.end(), threads,
-                                         std::less<>{}, kParallelChunkItems);
+            const auto poles = [&](std::size_t index)
+            {
+                const auto &edge = node.skeleton_edges[index / 2u];
+                std::string_view first = edge.first, second = edge.second;
+                if ((index & 1u) != 0u)
+                    std::swap(first, second);
+                return std::make_pair(first, second);
+            };
+            const auto framed_less = [&](std::size_t a, std::size_t b)
+            {
+                const auto first = poles(a), second = poles(b);
+                if (first.first.size() != second.first.size())
+                    return first.first.size() < second.first.size();
+                const int first_order = first.first.compare(second.first);
+                if (first_order != 0)
+                    return first_order < 0;
+                if (first.second.size() != second.second.size())
+                    return first.second.size() < second.second.size();
+                return first.second < second.second;
+            };
+            deterministic_parallel::sort(real_edges.begin(), real_edges.end(), threads, framed_less,
+                                         kParallelChunkItems);
             deterministic_parallel::sort(virtual_edges.begin(), virtual_edges.end(), threads,
-                                         std::less<>{}, kParallelChunkItems);
+                                         framed_less, kParallelChunkItems);
 
             std::string label;
+            std::size_t bytes = 11u; // Size of the kind field and the two separators
+            const auto add_bytes = [&](std::size_t extra)
+            {
+                if (extra > label.max_size() - bytes)
+                    throw std::length_error("SPQR local label is too large");
+                bytes += extra;
+            };
+            for (const auto vertex : vertices)
+            {
+                add_bytes(8u);
+                add_bytes(vertex.size());
+            }
+            for (const auto &edge : node.skeleton_edges)
+            {
+                add_bytes(24u);
+                add_bytes(edge.first.size());
+                add_bytes(edge.second.size());
+            }
+            label.reserve(bytes);
             append_framed(label, kind_name(node.kind));
             for (const auto &vertex : vertices)
             {
                 append_framed(label, vertex);
             }
             label.push_back('\0');
-            for (const auto &edge : real_edges)
+            const auto append_edge = [&](std::size_t index)
             {
-                append_framed(label, edge);
-            }
+                const auto names = poles(index);
+                const std::uint64_t size = 16u + names.first.size() + names.second.size();
+                for (unsigned shift = 64u; shift != 0u; shift -= 8u)
+                    label.push_back(static_cast<char>(size >> (shift - 8u)));
+                append_framed(label, names.first);
+                append_framed(label, names.second);
+            };
+            for (const auto edge : real_edges)
+                append_edge(edge);
             label.push_back('\1');
-            for (const auto &edge : virtual_edges)
-            {
-                append_framed(label, edge);
-            }
+            for (const auto edge : virtual_edges)
+                append_edge(edge);
             return label;
         }
 
@@ -377,105 +422,162 @@ namespace bfcore::spqr
                 throw std::invalid_argument("SPQR block must contain a tree node");
             }
 
-            std::unordered_map<std::uint64_t, std::size_t> node_by_id;
-            for (std::size_t index = 0; index < block.tree_nodes.size(); ++index)
+            const bool dense_node_ids = [&]
             {
-                if (!node_by_id.emplace(block.tree_nodes[index].backend_id, index).second)
-                {
-                    throw std::invalid_argument("duplicate backend SPQR node id");
-                }
-            }
-
-            std::unordered_map<std::uint64_t, Pole> originals;
-            for (const auto &edge : block.original_edges)
+                for (std::size_t index = 0; index < block.tree_nodes.size(); ++index)
+                    if (block.tree_nodes[index].backend_id != index)
+                        return false;
+                return true;
+            }();
+            const bool dense_edge_ids = [&]
             {
-                if (edge.first.empty() || edge.second.empty() || edge.first == edge.second)
-                {
-                    throw std::invalid_argument(
-                        "original block edges must have distinct named endpoints");
-                }
-                if (!originals.emplace(edge.id, pole(edge.first, edge.second)).second)
-                {
-                    throw std::invalid_argument("duplicate original block edge id");
-                }
-            }
-
+                for (std::size_t index = 0; index < block.original_edges.size(); ++index)
+                    if (block.original_edges[index].id != index)
+                        return false;
+                return true;
+            }();
             PreparedBlock result;
             result.local_labels.resize(block.tree_nodes.size());
             result.adjacency.resize(block.tree_nodes.size());
-            std::set<std::uint64_t> seen_real_edges;
-            for (std::size_t node_index = 0; node_index < block.tree_nodes.size(); ++node_index)
+            // Dense ids. Skip the hash tables and endpoint copies on the main path
             {
-                const auto &node = block.tree_nodes[node_index];
-                for (const auto &vertex : node.original_vertices)
+                std::unordered_map<std::uint64_t, std::size_t> node_by_id;
+                for (std::size_t index = 0; index < block.tree_nodes.size(); ++index)
                 {
-                    result.original_vertices.insert(vertex);
+                    if (!dense_node_ids &&
+                        !node_by_id.emplace(block.tree_nodes[index].backend_id, index).second)
+                    {
+                        throw std::invalid_argument("duplicate backend SPQR node id");
+                    }
                 }
-                for (std::size_t edge_index = 0; edge_index < node.skeleton_edges.size();
-                     ++edge_index)
+
+                std::unordered_map<std::uint64_t, std::size_t> original_by_id;
+                for (std::size_t index = 0; index < block.original_edges.size(); ++index)
                 {
-                    const auto &edge = node.skeleton_edges[edge_index];
-                    const bool real = edge.original_edge_id.has_value();
-                    const bool has_twin =
-                        edge.twin_node_id.has_value() && edge.twin_edge_index.has_value();
-                    if (real == has_twin)
+                    const auto &edge = block.original_edges[index];
+                    if (edge.first.empty() || edge.second.empty() || edge.first == edge.second)
                     {
                         throw std::invalid_argument(
-                            "each skeleton edge must be exactly real or virtual");
+                            "original block edges must have distinct named endpoints");
                     }
-                    const auto edge_pole = pole(edge.first, edge.second);
-                    if (real)
+                    if (!dense_edge_ids && !original_by_id.emplace(edge.id, index).second)
                     {
-                        const auto original = originals.find(*edge.original_edge_id);
-                        if (original == originals.end() || original->second != edge_pole)
-                        {
-                            throw std::invalid_argument(
-                                "real skeleton edge does not match original edge");
-                        }
-                        if (!seen_real_edges.insert(*edge.original_edge_id).second)
-                        {
-                            throw std::invalid_argument(
-                                "original edge occurs in more than one skeleton");
-                        }
-                        continue;
-                    }
-
-                    const auto twin_node = node_by_id.find(*edge.twin_node_id);
-                    if (twin_node == node_by_id.end())
-                    {
-                        throw std::invalid_argument("virtual edge references an unknown SPQR node");
-                    }
-                    const auto &twin_edges = block.tree_nodes[twin_node->second].skeleton_edges;
-                    if (*edge.twin_edge_index >= twin_edges.size())
-                    {
-                        throw std::invalid_argument("virtual edge twin index is out of range");
-                    }
-                    const auto &twin = twin_edges[*edge.twin_edge_index];
-                    if (twin.original_edge_id.has_value() || !twin.twin_node_id.has_value() ||
-                        !twin.twin_edge_index.has_value() ||
-                        *twin.twin_node_id != node.backend_id ||
-                        *twin.twin_edge_index != edge_index ||
-                        pole(twin.first, twin.second) != edge_pole)
-                    {
-                        throw std::invalid_argument("virtual edge twin relation is not reciprocal");
-                    }
-                    if (twin_node->second == node_index)
-                    {
-                        throw std::invalid_argument("SPQR virtual edge cannot be a self-loop");
-                    }
-                    if (node.backend_id < *edge.twin_node_id)
-                    {
-                        result.adjacency[node_index].push_back({twin_node->second, edge_pole});
-                        result.adjacency[twin_node->second].push_back({node_index, edge_pole});
+                        throw std::invalid_argument("duplicate original block edge id");
                     }
                 }
-            }
 
-            if (seen_real_edges.size() != originals.size())
-            {
-                throw std::invalid_argument(
-                    "real skeleton edges do not partition original block edges");
-            }
+                std::vector<std::uint8_t> seen_real_edges(
+                    block.original_edges.size() / 8u + (block.original_edges.size() % 8u != 0u),
+                    0u);
+                std::size_t seen_real_count = 0u;
+                std::unordered_set<std::string_view> original_vertices;
+                const auto same_poles = [](const auto &first, const auto &second)
+                {
+                    return (first.first == second.first && first.second == second.second) ||
+                           (first.first == second.second && first.second == second.first);
+                };
+                for (std::size_t node_index = 0; node_index < block.tree_nodes.size(); ++node_index)
+                {
+                    const auto &node = block.tree_nodes[node_index];
+                    for (const auto &vertex : node.original_vertices)
+                    {
+                        original_vertices.insert(vertex);
+                    }
+                    for (std::size_t edge_index = 0; edge_index < node.skeleton_edges.size();
+                         ++edge_index)
+                    {
+                        const auto &edge = node.skeleton_edges[edge_index];
+                        const bool real = edge.original_edge_id.has_value();
+                        const bool has_twin =
+                            edge.twin_node_id.has_value() && edge.twin_edge_index.has_value();
+                        if (real == has_twin)
+                        {
+                            throw std::invalid_argument(
+                                "each skeleton edge must be exactly real or virtual");
+                        }
+                        if (real)
+                        {
+                            std::size_t original_index = block.original_edges.size();
+                            if (dense_edge_ids)
+                            {
+                                if (*edge.original_edge_id < block.original_edges.size())
+                                    original_index =
+                                        static_cast<std::size_t>(*edge.original_edge_id);
+                            }
+                            else
+                            {
+                                const auto found = original_by_id.find(*edge.original_edge_id);
+                                if (found != original_by_id.end())
+                                    original_index = found->second;
+                            }
+                            if (original_index == block.original_edges.size() ||
+                                !same_poles(block.original_edges[original_index], edge))
+                            {
+                                throw std::invalid_argument(
+                                    "real skeleton edge does not match original edge");
+                            }
+                            const auto bit = static_cast<std::uint8_t>(1u << (original_index % 8u));
+                            if ((seen_real_edges[original_index / 8u] & bit) != 0u)
+                            {
+                                throw std::invalid_argument(
+                                    "original edge occurs in more than one skeleton");
+                            }
+                            seen_real_edges[original_index / 8u] |= bit;
+                            ++seen_real_count;
+                            continue;
+                        }
+
+                        std::size_t twin_node_index = block.tree_nodes.size();
+                        if (dense_node_ids)
+                        {
+                            if (*edge.twin_node_id < block.tree_nodes.size())
+                                twin_node_index = static_cast<std::size_t>(*edge.twin_node_id);
+                        }
+                        else
+                        {
+                            const auto found = node_by_id.find(*edge.twin_node_id);
+                            if (found != node_by_id.end())
+                                twin_node_index = found->second;
+                        }
+                        if (twin_node_index == block.tree_nodes.size())
+                        {
+                            throw std::invalid_argument(
+                                "virtual edge references an unknown SPQR node");
+                        }
+                        const auto &twin_edges = block.tree_nodes[twin_node_index].skeleton_edges;
+                        if (*edge.twin_edge_index >= twin_edges.size())
+                        {
+                            throw std::invalid_argument("virtual edge twin index is out of range");
+                        }
+                        const auto &twin = twin_edges[*edge.twin_edge_index];
+                        if (twin.original_edge_id.has_value() || !twin.twin_node_id.has_value() ||
+                            !twin.twin_edge_index.has_value() ||
+                            *twin.twin_node_id != node.backend_id ||
+                            *twin.twin_edge_index != edge_index || !same_poles(twin, edge))
+                        {
+                            throw std::invalid_argument(
+                                "virtual edge twin relation is not reciprocal");
+                        }
+                        if (twin_node_index == node_index)
+                        {
+                            throw std::invalid_argument("SPQR virtual edge cannot be a self-loop");
+                        }
+                        if (node.backend_id < *edge.twin_node_id)
+                        {
+                            const auto edge_pole = pole(edge.first, edge.second);
+                            result.adjacency[node_index].push_back({twin_node_index, edge_pole});
+                            result.adjacency[twin_node_index].push_back({node_index, edge_pole});
+                        }
+                    }
+                }
+
+                if (seen_real_count != block.original_edges.size())
+                {
+                    throw std::invalid_argument(
+                        "real skeleton edges do not partition original block edges");
+                }
+                result.original_vertex_count = original_vertices.size();
+            } // free lookup memory before making local labels
             std::uint64_t adjacency_sum = 0;
             for (const auto &adjacent : result.adjacency)
             {
@@ -645,32 +747,44 @@ namespace bfcore::spqr
             return sha256_hex(canonical_block_encoding(block));
         }
 
+        BlockCertificate summarize_block(const Block &block, const PreparedBlock &prepared)
+        {
+            BlockCertificate item;
+            item.block_id = block.block_id;
+            item.original_vertex_count = prepared.original_vertex_count;
+            item.original_edge_count = block.original_edges.size();
+            for (const auto &node : block.tree_nodes)
+            {
+                switch (node.kind)
+                {
+                case NodeKind::S:
+                    ++item.s_count;
+                    break;
+                case NodeKind::P:
+                    ++item.p_count;
+                    break;
+                case NodeKind::R:
+                    ++item.r_count;
+                    break;
+                }
+            }
+            item.tree_edge_count = block.tree_nodes.size() - 1U;
+            item.semantic_sha256 = canonical_block_sha256(prepared);
+            return item;
+        }
+
+    }
+
+    BlockCertificate canonicalize_block_summary(const Block &block, std::uint32_t threads)
+    {
+        const auto prepared = prepare(block, threads);
+        return summarize_block(block, prepared);
     }
 
     BlockCertificate canonicalize_block(const Block &block, std::uint32_t threads)
     {
         auto prepared = prepare(block, threads);
-        BlockCertificate item;
-        item.block_id = block.block_id;
-        item.original_vertex_count = prepared.original_vertices.size();
-        item.original_edge_count = block.original_edges.size();
-        for (const auto &node : block.tree_nodes)
-        {
-            switch (node.kind)
-            {
-            case NodeKind::S:
-                ++item.s_count;
-                break;
-            case NodeKind::P:
-                ++item.p_count;
-                break;
-            case NodeKind::R:
-                ++item.r_count;
-                break;
-            }
-        }
-        item.tree_edge_count = block.tree_nodes.size() - 1U;
-        item.semantic_sha256 = canonical_block_sha256(prepared);
+        auto item = summarize_block(block, prepared);
         // Hash each label once in place, because rehashing per edge is quadratic on big P/R nodes
         for (std::size_t node = 0; node < prepared.adjacency.size(); ++node)
         {
@@ -794,12 +908,63 @@ namespace bfcore::spqr
         return canonicalize_block_certificates(std::move(prepared));
     }
 
-    void write_certificate_json_value(std::ostream &stream, const Certificate &certificate,
-                                      bool fastStrings)
+    namespace
     {
-        // Ids and hashes are quoted as is. Strings that need escaping use json_string
-        const auto quote = [fastStrings](std::string_view value)
+
+        void append_quoted_number(std::string &record, std::uint64_t value)
         {
+            char text[20];
+            const auto end = std::to_chars(text, text + sizeof(text), value).ptr;
+            record.push_back('"');
+            record.append(text, static_cast<std::size_t>(end - text));
+            record.push_back('"');
+        }
+
+        void append_quoted_digest(std::string &record, const Sha256Digest &digest)
+        {
+            const auto text = sha256_hex_chars(digest);
+            record.push_back('"');
+            record.append(text.data(), text.size());
+            record.push_back('"');
+        }
+
+        void write_numeric_certificate_incidences(
+            std::ostream &stream, const std::vector<BlockCertificate::NumericIncidence> &rows)
+        {
+            std::string record;
+            record.reserve(256);
+            for (const auto &item : rows)
+            {
+                record = &item == rows.data() ? "{\"separator\":[" : ",{\"separator\":[";
+                append_quoted_number(record, item.first);
+                record.push_back(',');
+                append_quoted_number(record, item.second);
+                record += "],\"incident_node_sha256\":[";
+                append_quoted_digest(record, item.first_node_sha256);
+                record.push_back(',');
+                append_quoted_digest(record, item.second_node_sha256);
+                record += "]}";
+                stream.write(record.data(), static_cast<std::streamsize>(record.size()));
+            }
+            stream << "],\"separation_pairs\":[";
+            const BlockCertificate::NumericIncidence *previous = nullptr;
+            for (const auto &item : rows)
+            {
+                if (previous && previous->first == item.first && previous->second == item.second)
+                    continue;
+                record = previous ? ",[" : "[";
+                append_quoted_number(record, item.first);
+                record.push_back(',');
+                append_quoted_number(record, item.second);
+                record.push_back(']');
+                stream.write(record.data(), static_cast<std::streamsize>(record.size()));
+                previous = &item;
+            }
+        }
+
+        std::string quote_certificate_string(std::string_view value, bool fastStrings)
+        {
+            // Ids and hashes are quoted as is. Strings that need escaping use json_string
             if (!fastStrings || std::any_of(value.begin(), value.end(), [](unsigned char c)
                                             { return c < 0x20U || c == '"' || c == '\\'; }))
                 return json_string(value);
@@ -809,7 +974,51 @@ namespace bfcore::spqr
             result.append(value);
             result.push_back('"');
             return result;
-        };
+        }
+
+    }
+
+    void write_certificate_json_incidence_fields(std::ostream &stream,
+                                                 const BlockCertificate &block, bool fastStrings)
+    {
+        const auto quote = [fastStrings](std::string_view value)
+        { return quote_certificate_string(value, fastStrings); };
+        stream << "\"virtual_incidences\":[";
+        if (!block.numeric_incidences.empty())
+        {
+            write_numeric_certificate_incidences(stream, block.numeric_incidences);
+            stream << ']';
+            return;
+        }
+        for (std::size_t incidence = 0; incidence < block.virtual_incidences.size(); ++incidence)
+        {
+            if (incidence != 0)
+            {
+                stream << ',';
+            }
+            const auto &item = block.virtual_incidences[incidence];
+            stream << "{\"separator\":[" << quote(item.first) << ',' << quote(item.second)
+                   << "],\"incident_node_sha256\":[" << quote(item.first_node_sha256) << ','
+                   << quote(item.second_node_sha256) << "]}";
+        }
+        stream << "],\"separation_pairs\":[";
+        for (std::size_t separator = 0; separator < block.separation_pairs.size(); ++separator)
+        {
+            if (separator != 0)
+            {
+                stream << ',';
+            }
+            stream << '[' << quote(block.separation_pairs[separator].first) << ','
+                   << quote(block.separation_pairs[separator].second) << ']';
+        }
+        stream << ']';
+    }
+
+    void write_certificate_json_value(std::ostream &stream, const Certificate &certificate,
+                                      bool fastStrings)
+    {
+        const auto quote = [fastStrings](std::string_view value)
+        { return quote_certificate_string(value, fastStrings); };
         stream << "{\"schema\":" << quote(kSchema)
                << ",\"semantic_sha256\":" << quote(certificate.semantic_sha256) << ",\"blocks\":[";
         for (std::size_t index = 0; index < certificate.blocks.size(); ++index)
@@ -825,31 +1034,9 @@ namespace bfcore::spqr
                    << ",\"s_count\":" << block.s_count << ",\"p_count\":" << block.p_count
                    << ",\"r_count\":" << block.r_count
                    << ",\"tree_edge_count\":" << block.tree_edge_count
-                   << ",\"semantic_sha256\":" << quote(block.semantic_sha256)
-                   << ",\"virtual_incidences\":[";
-            for (std::size_t incidence = 0; incidence < block.virtual_incidences.size();
-                 ++incidence)
-            {
-                if (incidence != 0)
-                {
-                    stream << ',';
-                }
-                const auto &item = block.virtual_incidences[incidence];
-                stream << "{\"separator\":[" << quote(item.first) << ',' << quote(item.second)
-                       << "],\"incident_node_sha256\":[" << quote(item.first_node_sha256) << ','
-                       << quote(item.second_node_sha256) << "]}";
-            }
-            stream << "],\"separation_pairs\":[";
-            for (std::size_t separator = 0; separator < block.separation_pairs.size(); ++separator)
-            {
-                if (separator != 0)
-                {
-                    stream << ',';
-                }
-                stream << '[' << quote(block.separation_pairs[separator].first) << ','
-                       << quote(block.separation_pairs[separator].second) << ']';
-            }
-            stream << "]}";
+                   << ",\"semantic_sha256\":" << quote(block.semantic_sha256) << ',';
+            write_certificate_json_incidence_fields(stream, block, fastStrings);
+            stream << '}';
         }
         stream << "]}";
         if (!stream)
@@ -994,8 +1181,29 @@ namespace spqr_stats_io
                     std::swap(first, second);
                 return {first, second};
             }
+            void restore_vertices(
+                std::vector<bfcore::spqr::BlockCertificate::NumericIncidence> &rows) const
+            {
+                if (small_.empty())
+                    restore(rows, large_);
+                else
+                    restore(rows, small_);
+            }
 
           private:
+            template <typename Id>
+            static void restore(std::vector<bfcore::spqr::BlockCertificate::NumericIncidence> &rows,
+                                const std::vector<Id> &ranks)
+            {
+                std::vector<Id> vertices(ranks.size());
+                for (std::size_t vertex = 0; vertex < ranks.size(); ++vertex)
+                    vertices[ranks[vertex]] = static_cast<Id>(vertex);
+                for (auto &row : rows)
+                {
+                    row.first = vertices[size(row.first)];
+                    row.second = vertices[size(row.second)];
+                }
+            }
             std::vector<std::uint32_t> small_;
             std::vector<U64> large_;
         };
@@ -1020,15 +1228,34 @@ namespace spqr_stats_io
             U64 first = 0, second = 0;
         };
 
+        struct Adjacency
+        {
+            struct Range
+            {
+                std::vector<Arc>::const_iterator first, last;
+                auto begin() const { return first; }
+                auto end() const { return last; }
+                std::size_t size() const { return static_cast<std::size_t>(last - first); }
+            };
+
+            std::vector<Arc> arcs;
+            std::vector<std::size_t> offsets;
+            std::size_t size() const { return offsets.size() - 1; }
+            Range operator[](std::size_t node) const
+            {
+                return {arcs.begin() + offsets[node], arcs.begin() + offsets[node + 1]};
+            }
+        };
+
         struct Prepared
         {
             std::vector<std::string> labels;
-            std::vector<std::vector<Arc>> adjacency;
+            Adjacency adjacency;
             std::array<U64, 3> kinds{};
             U64 vertex_count = 0;
         };
 
-        std::string label(Node &node, const NameOrder &order)
+        std::string label(Node &node, const NameOrder &order, std::vector<std::size_t> &indices)
         {
             std::sort(node.vertices.begin(), node.vertices.end(),
                       [&](U64 a, U64 b) { return order.rank(a) < order.rank(b); });
@@ -1049,7 +1276,7 @@ namespace spqr_stats_io
                 append_name(result, value);
             result.push_back('\0');
 
-            std::vector<std::size_t> indices(node.edges.size());
+            indices.resize(node.edges.size());
             std::iota(indices.begin(), indices.end(), std::size_t{0});
             std::sort(indices.begin(), indices.end(),
                       [&](auto a, auto b)
@@ -1078,125 +1305,175 @@ namespace spqr_stats_io
             return result;
         }
 
+        // Keep edge positions until all twins are checked. Any twin check is O(1)
+        template <typename Slot, typename Vertex>
+        void read_skeletons(std::istream &input, U64 vertices, U64 count,
+                            std::vector<std::pair<Vertex, Vertex>> &originals, U64 slots,
+                            U64 half_edges, const NameOrder &order, Prepared &prepared)
+        {
+            constexpr auto missing = std::numeric_limits<Slot>::max();
+            auto &adjacency = prepared.adjacency;
+            adjacency.offsets.reserve(size(count + 1));
+            adjacency.offsets.push_back(0);
+            adjacency.arcs.reserve(size(half_edges));
+            prepared.labels.reserve(size(count));
+
+            const auto original_edges = originals.size();
+            const bool track_twins = half_edges != 0;
+            std::vector<Slot> skeleton_offsets, slots_to_arcs, twin_edges;
+            if (track_twins)
+            {
+                skeleton_offsets.reserve(size(count + 1));
+                skeleton_offsets.push_back(0);
+                slots_to_arcs.reserve(size(slots));
+                twin_edges.reserve(size(half_edges));
+            }
+            Bits seen_edges(original_edges), seen_vertices(vertices);
+            U64 edge_occurrences = 0;
+            Node node;
+            std::vector<std::size_t> label_order;
+            for (U64 index = 0; index < count; ++index)
+            {
+                require(read_u64(input) == index, "Rust tree node IDs are not dense");
+                const auto kind = read_u32(input);
+                require(kind <= static_cast<std::uint32_t>(Kind::R), "invalid tree node kind");
+                node.kind = static_cast<Kind>(kind);
+                ++prepared.kinds[kind];
+
+                const auto vertex_count = read_count(input, "skeleton vertices");
+                require(vertex_count <= vertices, "skeleton vertex count exceeds block domain");
+                node.vertices.clear();
+                node.vertices.reserve(size(vertex_count));
+                for (U64 v = 0; v < vertex_count; ++v)
+                {
+                    const auto vertex = name(input, vertices);
+                    node.vertices.push_back(vertex);
+                    if (seen_vertices.insert(vertex))
+                        ++prepared.vertex_count;
+                }
+                const auto edge_count = read_count(input, "skeleton edges");
+                require(edge_count <= slots - slots_to_arcs.size(),
+                        "skeleton edge count exceeds block domain");
+                node.edges.clear();
+                node.edges.reserve(size(edge_count));
+                for (U64 e = 0; e < edge_count; ++e)
+                {
+                    Edge edge;
+                    const auto first = name(input, vertices), second = name(input, vertices);
+                    require(first != second, "skeleton edge has identical poles");
+                    std::tie(edge.first, edge.second) = order.poles(first, second);
+                    const auto edge_kind = read_u32(input);
+                    edge.relation = read_u64(input);
+                    if (edge_kind == 0)
+                    {
+                        require(edge.relation < original_edges,
+                                "real edge ID outside original domain");
+                        require(seen_edges.insert(edge.relation), "duplicate real skeleton edge");
+                        const auto &original = originals[size(edge.relation)];
+                        require(original.first == edge.first && original.second == edge.second,
+                                "real skeleton edge differs from original edge");
+                        ++edge_occurrences;
+                        if (track_twins)
+                            slots_to_arcs.push_back(missing);
+                    }
+                    else
+                    {
+                        require(edge_kind == 1, "invalid skeleton edge kind");
+                        edge.twin_edge = read_u64(input);
+                        require(edge.relation < count && edge.relation != index &&
+                                    edge.twin_edge < slots,
+                                "invalid virtual twin node/edge");
+                        require(adjacency.arcs.size() < half_edges,
+                                "too many virtual edges for SPQR tree");
+                        slots_to_arcs.push_back(static_cast<Slot>(adjacency.arcs.size()));
+                        twin_edges.push_back(static_cast<Slot>(edge.twin_edge));
+                        adjacency.arcs.push_back({size(edge.relation), edge.first, edge.second});
+                    }
+                    node.edges.push_back(edge);
+                }
+                if (track_twins)
+                    skeleton_offsets.push_back(static_cast<Slot>(slots_to_arcs.size()));
+                adjacency.offsets.push_back(adjacency.arcs.size());
+                if (edge_occurrences == original_edges && !originals.empty())
+                    std::vector<std::pair<Vertex, Vertex>>().swap(originals);
+                prepared.labels.push_back(label(node, order, label_order));
+            }
+            require(edge_occurrences == original_edges,
+                    "skeletons do not partition original edges");
+            require(adjacency.arcs.size() == half_edges, "virtual twins do not form a tree");
+            if (!track_twins)
+                return;
+
+            node = {};
+            std::vector<std::size_t>().swap(label_order);
+            for (std::size_t index = 0; index < size(count); ++index)
+            {
+                const auto start = skeleton_offsets[index];
+                for (auto position = start; position < skeleton_offsets[index + 1]; ++position)
+                {
+                    const auto row = slots_to_arcs[position];
+                    if (row == missing)
+                        continue;
+                    const auto &arc = adjacency.arcs[row];
+                    const auto twin_begin = skeleton_offsets[arc.neighbor];
+                    require(twin_edges[row] < skeleton_offsets[arc.neighbor + 1] - twin_begin,
+                            "twin edge index out of range");
+                    const auto mate = slots_to_arcs[twin_begin + twin_edges[row]];
+                    require(mate != missing, "virtual twin points to a real skeleton edge");
+                    const auto &twin = adjacency.arcs[mate];
+                    require(twin.neighbor == index && twin_edges[mate] == position - start &&
+                                twin.first == arc.first && twin.second == arc.second,
+                            "virtual twin relation is not reciprocal");
+                }
+            }
+        }
+
+        template <typename Vertex>
+        void read_block(std::istream &input, U64 vertices, U64 edges, const NameOrder &order,
+                        Prepared &prepared)
+        {
+            std::vector<std::pair<Vertex, Vertex>> originals;
+            originals.reserve(size(edges));
+            for (U64 index = 0; index < edges; ++index)
+            {
+                require(read_u64(input) == index, "Rust original edge IDs are not dense");
+                const auto first = name(input, vertices), second = name(input, vertices);
+                require(first != second, "original edge has identical poles");
+                const auto poles = order.poles(first, second);
+                originals.emplace_back(static_cast<Vertex>(poles.first),
+                                       static_cast<Vertex>(poles.second));
+            }
+            const auto count = read_count(input, "tree nodes");
+            require(count != 0, "empty SPQR tree");
+            const auto half_edges = sum(count - 1, count - 1);
+            const auto slots = sum(edges, half_edges);
+            if (slots <= std::numeric_limits<std::uint32_t>::max())
+                read_skeletons<std::uint32_t>(input, vertices, count, originals, slots, half_edges,
+                                              order, prepared);
+            else
+                read_skeletons<U64>(input, vertices, count, originals, slots, half_edges, order,
+                                    prepared);
+        }
+
         Prepared read_prepared(std::istream &input, U64 vertices, U64 edges, const NameOrder &order)
         {
-            std::vector<Node> nodes;
             Prepared prepared;
-            {
-                // about 16 bytes per edge. Freed before the labels are built
-                std::vector<std::pair<U64, U64>> originals;
-                originals.reserve(size(edges));
-                for (U64 index = 0; index < edges; ++index)
-                {
-                    require(read_u64(input) == index, "Rust original edge IDs are not dense");
-                    const auto first = name(input, vertices), second = name(input, vertices);
-                    require(first != second, "original edge has identical poles");
-                    originals.push_back(order.poles(first, second));
-                }
-                Bits seen_edges(edges), seen_vertices(vertices);
-                U64 edge_occurrences = 0;
-                const auto count = read_count(input, "tree nodes");
-                require(count != 0, "empty SPQR tree");
-                nodes.reserve(size(count));
-                prepared.labels.resize(size(count));
-                prepared.adjacency.resize(size(count));
-                for (U64 index = 0; index < count; ++index)
-                {
-                    require(read_u64(input) == index, "Rust tree node IDs are not dense");
-                    const auto kind = read_u32(input);
-                    require(kind <= static_cast<std::uint32_t>(Kind::R), "invalid tree node kind");
-                    Node node;
-                    node.kind = static_cast<Kind>(kind);
-                    ++prepared.kinds[kind];
-                    const auto vertex_count = read_count(input, "skeleton vertices");
-                    require(vertex_count <= vertices, "skeleton vertex count exceeds block domain");
-                    node.vertices.reserve(size(vertex_count));
-                    for (U64 v = 0; v < vertex_count; ++v)
-                    {
-                        const auto vertex = name(input, vertices);
-                        node.vertices.push_back(vertex);
-                        if (seen_vertices.insert(vertex))
-                            ++prepared.vertex_count;
-                    }
-                    const auto edge_count = read_count(input, "skeleton edges");
-                    node.edges.reserve(size(edge_count));
-                    U64 virtual_count = 0;
-                    for (U64 e = 0; e < edge_count; ++e)
-                    {
-                        Edge edge;
-                        const auto first = name(input, vertices), second = name(input, vertices);
-                        require(first != second, "skeleton edge has identical poles");
-                        std::tie(edge.first, edge.second) = order.poles(first, second);
-                        const auto edge_kind = read_u32(input);
-                        edge.relation = read_u64(input);
-                        if (edge_kind == 0)
-                        {
-                            require(edge.relation < edges, "real edge ID outside original domain");
-                            require(originals[size(edge.relation)] ==
-                                        std::make_pair(edge.first, edge.second),
-                                    "real skeleton edge differs from original edge");
-                            require(seen_edges.insert(edge.relation),
-                                    "duplicate real skeleton edge");
-                            ++edge_occurrences;
-                        }
-                        else
-                        {
-                            require(edge_kind == 1, "invalid skeleton edge kind");
-                            edge.twin_edge = read_u64(input);
-                            require(edge.relation < count && edge.relation != index &&
-                                        edge.twin_edge != absent,
-                                    "invalid virtual twin node/edge");
-                            ++virtual_count;
-                        }
-                        node.edges.push_back(edge);
-                    }
-                    prepared.adjacency[size(index)].reserve(size(virtual_count));
-                    nodes.push_back(std::move(node));
-                }
-                require(edge_occurrences == edges, "skeletons do not partition original edges");
-            }
+            if (vertices <= std::numeric_limits<std::uint32_t>::max())
+                read_block<std::uint32_t>(input, vertices, edges, order, prepared);
+            else
+                read_block<U64>(input, vertices, edges, order, prepared);
 
-            U64 tree_edges = 0;
-            for (std::size_t index = 0; index < nodes.size(); ++index)
-            {
-                const auto &node = nodes[index];
-                for (std::size_t e = 0; e < node.edges.size(); ++e)
-                {
-                    const auto &edge = node.edges[e];
-                    if (edge.real())
-                        continue;
-                    const auto neighbor = size(edge.relation);
-                    require(edge.twin_edge < nodes[neighbor].edges.size(),
-                            "twin edge index out of range");
-                    const auto &twin = nodes[neighbor].edges[size(edge.twin_edge)];
-                    require(!twin.real() && twin.relation == index && twin.twin_edge == e &&
-                                twin.first == edge.first && twin.second == edge.second,
-                            "virtual twin relation is not reciprocal");
-                    if (index < neighbor)
-                    {
-                        ++tree_edges;
-                        prepared.adjacency[index].push_back({neighbor, edge.first, edge.second});
-                        prepared.adjacency[neighbor].push_back({index, edge.first, edge.second});
-                    }
-                }
-            }
-            require(tree_edges == nodes.size() - 1, "virtual twins do not form a tree");
+            const auto nodes = prepared.labels.size();
             std::vector<std::size_t> queue;
-            queue.reserve(nodes.size());
+            queue.reserve(nodes);
             queue.push_back(0);
-            Bits visited(nodes.size());
+            Bits visited(nodes);
             visited.insert(0);
-            for (std::size_t i = 0; i < queue.size(); ++i)
-                for (const auto &arc : prepared.adjacency[queue[i]])
+            for (std::size_t index = 0; index < queue.size(); ++index)
+                for (const auto &arc : prepared.adjacency[queue[index]])
                     if (visited.insert(arc.neighbor))
                         queue.push_back(arc.neighbor);
-            require(queue.size() == nodes.size(), "SPQR tree is disconnected");
-            for (std::size_t index = 0; index < nodes.size(); ++index)
-            {
-                prepared.labels[index] = label(nodes[index], order);
-                std::vector<Edge>().swap(nodes[index].edges);
-                std::vector<U64>().swap(nodes[index].vertices);
-            }
+            require(queue.size() == nodes, "SPQR tree is disconnected");
             return prepared;
         }
 
@@ -1476,49 +1753,42 @@ namespace spqr_stats_io
         result.r_count = prepared.kinds[static_cast<std::size_t>(Kind::R)];
         result.tree_edge_count = prepared.labels.size() - 1;
         result.semantic_sha256 = tree_digest(prepared);
-        for (std::size_t node = 0; node < prepared.labels.size(); ++node)
+        if (result.tree_edge_count == 0)
+            return result;
+
+        auto &rows = result.numeric_incidences;
         {
-            if (prepared.adjacency[node].empty())
-                continue;
-            auto hash = bfcore::sha256_hex(prepared.labels[node]);
-            prepared.labels[node].swap(hash); // free the full label now
-        }
-        result.virtual_incidences.reserve(size(result.tree_edge_count));
-        std::vector<std::pair<U64, U64>> separators;
-        separators.reserve(size(result.tree_edge_count));
-        for (std::size_t node = 0; node < prepared.labels.size(); ++node)
-        {
-            for (const auto &arc : prepared.adjacency[node])
+            std::vector<bfcore::Sha256Digest> hashes(prepared.labels.size());
+            for (std::size_t node = 0; node < prepared.labels.size(); ++node)
             {
-                if (node >= arc.neighbor)
-                    continue;
-                auto first = prepared.labels[node], second = prepared.labels[arc.neighbor];
-                if (second < first)
-                    std::swap(first, second);
-                result.virtual_incidences.push_back({std::to_string(arc.first),
-                                                     std::to_string(arc.second), std::move(first),
-                                                     std::move(second)});
-                separators.emplace_back(arc.first, arc.second);
+                hashes[node] = bfcore::sha256_bytes(prepared.labels[node]);
+                std::string{}.swap(prepared.labels[node]);
+            }
+            std::vector<std::string>().swap(prepared.labels);
+            rows.reserve(size(result.tree_edge_count));
+            for (std::size_t node = 0; node < prepared.adjacency.size(); ++node)
+            {
+                for (const auto &arc : prepared.adjacency[node])
+                {
+                    if (node >= arc.neighbor)
+                        continue;
+                    const auto &first = hashes[node], &second = hashes[arc.neighbor];
+                    const bool reverse = second < first;
+                    rows.push_back({names.rank(arc.first), names.rank(arc.second),
+                                    reverse ? second : first, reverse ? first : second});
+                }
             }
         }
-        std::sort(result.virtual_incidences.begin(), result.virtual_incidences.end(),
+        prepared.adjacency = {};
+        // Same order as sorting the strings, without building them
+        std::sort(rows.begin(), rows.end(),
                   [](const auto &a, const auto &b)
                   {
                       return std::tie(a.first, a.second, a.first_node_sha256,
                                       a.second_node_sha256) <
                              std::tie(b.first, b.second, b.first_node_sha256, b.second_node_sha256);
                   });
-        std::sort(separators.begin(), separators.end(),
-                  [&](const auto &a, const auto &b)
-                  {
-                      return std::make_pair(names.rank(a.first), names.rank(a.second)) <
-                             std::make_pair(names.rank(b.first), names.rank(b.second));
-                  });
-        separators.erase(std::unique(separators.begin(), separators.end()), separators.end());
-        result.separation_pairs.reserve(separators.size());
-        for (const auto &poles : separators)
-            result.separation_pairs.push_back(
-                {std::to_string(poles.first), std::to_string(poles.second)});
+        names.restore_vertices(rows);
         return result;
     }
 
@@ -1911,6 +2181,10 @@ namespace bfcore::spqri_certificate
                 throw std::runtime_error(
                     "semantic_divergence: stored SPQRI skeleton/input edge multisets disagree");
             }
+            // Free these now so they don't sit next to the big skeleton strings built below
+            decltype(input_proof)().swap(input_proof);
+            decltype(reconstructed)().swap(reconstructed);
+            decltype(scientific_real_edges)().swap(scientific_real_edges);
 
             std::unordered_map<std::uint64_t, std::uint32_t> virtual_position;
             virtual_position.reserve(index.block_tree_edge_counts(block_index).second);
@@ -2081,18 +2355,35 @@ namespace bfcore::spqri_certificate
                     block.semantic_sha256};
         }
 
-        spqr::BlockCertificate expand(const FastBlockDigest &block)
+        std::string legacy_semantic_digest(const std::vector<FastBlockDigest> &blocks)
         {
-            spqr::BlockCertificate result;
-            result.block_id = block.block_id;
-            result.original_vertex_count = block.original_vertex_count;
-            result.original_edge_count = block.original_edge_count;
-            result.s_count = block.s_count;
-            result.p_count = block.p_count;
-            result.r_count = block.r_count;
-            result.tree_edge_count = block.tree_edge_count;
-            result.semantic_sha256 = block.semantic_sha256;
-            return result;
+            std::vector<std::size_t> order(blocks.size());
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            // Records start with a unique block id, so sorting by id sorts the whole record
+            std::sort(order.begin(), order.end(),
+                      [&](auto first, auto second)
+                      {
+                          const auto &a = blocks[first].block_id;
+                          const auto &b = blocks[second].block_id;
+                          return a.size() != b.size() ? a.size() < b.size() : a < b;
+                      });
+            Sha256 digest;
+            std::string record;
+            for (const auto index : order)
+            {
+                const auto &block = blocks[index];
+                record.clear();
+                append_framed(record, block.block_id);
+                append_framed(record, block.semantic_sha256);
+                append_framed(record, std::to_string(block.original_vertex_count));
+                append_framed(record, std::to_string(block.original_edge_count));
+                append_framed(record, std::to_string(block.s_count));
+                append_framed(record, std::to_string(block.p_count));
+                append_framed(record, std::to_string(block.r_count));
+                append_framed(record, std::to_string(block.tree_edge_count));
+                digest.update_framed(record);
+            }
+            return digest.finish_hex();
         }
 
         std::string merkle_root(const std::vector<FastBlockDigest> &blocks)
@@ -2158,7 +2449,7 @@ namespace bfcore::spqri_certificate
             if (block)
                 blocks.push_back(spqr::canonicalize_block(*block));
         }
-        return spqr::canonicalize_block_certificates(std::move(blocks));
+        return spqr::canonicalize_block_certificates(std::move(blocks), true);
     }
 
     FastCertificate fast_certificate_from_index(const spqr_index::IndexedSpqrTree &index,
@@ -2194,7 +2485,7 @@ namespace bfcore::spqri_certificate
             if (block)
             {
                 slots[*parallel_block] =
-                    compact(spqr::canonicalize_block(*block, requested_workers));
+                    compact(spqr::canonicalize_block_summary(*block, requested_workers));
             }
         }
 
@@ -2225,7 +2516,7 @@ namespace bfcore::spqri_certificate
                                 materialize_block(index, ownership, bi, &block_diagnostics[bi], 1u);
                             if (block)
                             {
-                                slots[bi] = compact(spqr::canonicalize_block(*block));
+                                slots[bi] = compact(spqr::canonicalize_block_summary(*block));
                             }
                         }
                     }
@@ -2269,12 +2560,7 @@ namespace bfcore::spqri_certificate
         std::sort(result.blocks.begin(), result.blocks.end(),
                   [](const auto &left, const auto &right)
                   { return left.block_id < right.block_id; });
-        std::vector<spqr::BlockCertificate> legacy;
-        legacy.reserve(result.blocks.size());
-        for (const auto &block : result.blocks)
-            legacy.push_back(expand(block));
-        result.legacy_semantic_sha256 =
-            spqr::canonicalize_block_certificates(std::move(legacy)).semantic_sha256;
+        result.legacy_semantic_sha256 = legacy_semantic_digest(result.blocks);
         result.ordered_merkle_sha256 = merkle_root(result.blocks);
         return result;
     }

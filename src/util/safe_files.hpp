@@ -3,6 +3,7 @@
 // program allocate too much.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -615,6 +616,9 @@ typedef struct evp_md_ctx_st EVP_MD_CTX;
 namespace bfcore
 {
 
+    using Sha256Digest = std::array<unsigned char, 32>;
+    std::array<char, 64> sha256_hex_chars(const Sha256Digest &digest);
+
     class Sha256
     {
       public:
@@ -628,6 +632,7 @@ namespace bfcore
         void update(std::string_view bytes);
         void update_u64_be(std::uint64_t value);
         void update_framed(std::string_view value);
+        Sha256Digest finish_bytes();
         std::string finish_hex();
 
       private:
@@ -635,6 +640,7 @@ namespace bfcore
         bool finished_ = false;
     };
 
+    Sha256Digest sha256_bytes(std::string_view bytes);
     std::string sha256_hex(std::string_view bytes);
     std::string sha256_file_hex(const std::filesystem::path &path);
     void append_framed(std::string &destination, std::string_view value);

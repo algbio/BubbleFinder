@@ -1531,6 +1531,80 @@ namespace spqr_index
             data.sp_reduction_core_tree_skeleton_node_counts.clear();
         }
 
+        // checks the temporary S/P reduction result in place, so it is not copied just to be thrown away
+        bool can_persist_compact_without_sp_reduction_snapshot(
+            const spqrv::SpqrTreeBlockData &data, std::uint32_t node_count,
+            const std::vector<std::uint32_t> &input_edge_ids,
+            const std::vector<GraphEdgeRecord> &input_local_endpoints,
+            const SpCompressHandle *handle)
+        {
+            const std::uint32_t edge_count =
+                checked_u32(input_edge_ids.size(), "too many SPQRVIEW compression input edges");
+            if (node_count < 3 || edge_count < 2)
+                return false;
+            if (input_local_endpoints.size() != input_edge_ids.size() ||
+                data.input_edge_count != edge_count)
+            {
+                throw std::runtime_error("SPQRVIEW compression input order is inconsistent");
+            }
+            if (handle == nullptr || sp_compress_success(handle) == 0)
+                return false;
+            const SpCompressTreeView view = sp_compress_get_tree(handle);
+            if (view.macros_len == 0)
+                return false;
+            if (view.macros_ptr == nullptr ||
+                (view.children_len != 0 && view.children_ptr == nullptr) ||
+                (view.core_edges_len != 0 && view.core_edges_ptr == nullptr) ||
+                (view.core_nodes_len != 0 && view.core_nodes_ptr == nullptr))
+            {
+                throw std::runtime_error("SPQRVIEW compression FFI view is incomplete");
+            }
+            checked_size(view.children_len, "SPQRVIEW compression child count");
+            checked_u32(view.macros_len, "SPQRVIEW compression persisted macro count");
+            checked_u32(view.core_nodes_len, "SPQRVIEW compression persisted core node count");
+            checked_u32(view.core_edges_len, "SPQRVIEW compression persisted core edge count");
+
+            const SpqrTree *core_tree = sp_compress_get_core_spqr(handle);
+            std::uint32_t core_tree_nodes = 0;
+            std::uint32_t core_tree_root = spqrv::invalid_id;
+            if (core_tree != nullptr)
+            {
+                spqr_tree_info(core_tree, &core_tree_nodes, &core_tree_root);
+            }
+            if (view.core_edges_len != 0 && view.stats.fully_sp_reducible == 0 &&
+                core_tree_nodes == 0)
+                return false;
+
+            if (core_tree_nodes != 0)
+            {
+                std::uint32_t children_len = 0;
+                const auto *children = spqr_tree_children_raw(core_tree, &children_len);
+                std::uint32_t skeleton_edges_len = 0;
+                const auto *skeleton_edges =
+                    spqr_tree_skeleton_edges_raw(core_tree, &skeleton_edges_len);
+                const std::uint32_t *mapping_offsets = nullptr;
+                const std::uint32_t *mappings = nullptr;
+                std::uint32_t mappings_len = 0;
+                spqr_tree_node_mapping_raw(core_tree, &mapping_offsets, &mappings, &mappings_len);
+                if (spqr_tree_node_types_raw(core_tree) == nullptr ||
+                    spqr_tree_node_parents_raw(core_tree) == nullptr ||
+                    spqr_tree_children_offsets_raw(core_tree) == nullptr ||
+                    spqr_tree_skeleton_offsets_raw(core_tree) == nullptr ||
+                    mapping_offsets == nullptr ||
+                    spqr_tree_skeleton_num_nodes_raw(core_tree) == nullptr ||
+                    (children_len != 0 && children == nullptr) ||
+                    (skeleton_edges_len != 0 && skeleton_edges == nullptr) ||
+                    (mappings_len != 0 && mappings == nullptr))
+                {
+                    throw std::runtime_error("SPQRVIEW compression core tree columns are missing");
+                }
+            }
+            // no need to check the inverse, because it is only copied when its size matches
+            return view.stats.fully_sp_reducible != 0 ||
+                   (core_tree_root != spqrv::invalid_id && core_tree_nodes != 0 &&
+                    view.core_edges_len != 0 && view.core_nodes_len != 0);
+        }
+
         bool add_sp_reduction_snapshot_to_spqr_view(
             spqrv::SpqrTreeBlockData &data, std::uint32_t node_count,
             const std::vector<std::uint32_t> &input_edge_ids,
@@ -2975,6 +3049,18 @@ namespace spqr_index
                 {
                     draft.spqr_view_block.input_edge_count =
                         checked_u32(draft.input_edges.size(), "too many SPQRVIEW input edges");
+                    if (capture_spqr_view && skip_legacy_tree_payload &&
+                        can_persist_compact_without_sp_reduction_snapshot(
+                            draft.spqr_view_block, node_count, draft.input_edges,
+                            draft.input_local_endpoints, compression_handle.get()))
+                    {
+                        auto compact = spqrv::CompactSpqrTree::bind_handle(
+                            block, edge_count, compression_handle.release());
+                        draft.spqr_view_block = make_spqr_view_block_from_compact_tree(
+                            block, edge_count, compact, {},
+                            graph_profile_is_raw_or_parallel_subdivided(canonical_profile));
+                        return draft;
+                    }
                     const auto snapshot_begin = std::chrono::steady_clock::now();
                     const bool snapshot_added = add_sp_reduction_snapshot_to_spqr_view(
                         draft.spqr_view_block, node_count, draft.input_edges,
@@ -3460,6 +3546,18 @@ namespace spqr_index
                 {
                     draft.spqr_view_block.input_edge_count =
                         checked_u32(draft.input_edges.size(), "too many SPQRVIEW input edges");
+                    if (observer == nullptr && materialize_spqr_view && skip_legacy_tree_payload &&
+                        can_persist_compact_without_sp_reduction_snapshot(
+                            draft.spqr_view_block, node_count, draft.input_edges,
+                            draft.input_local_endpoints, compression_handle.get()))
+                    {
+                        auto compact = spqrv::CompactSpqrTree::bind_handle(
+                            block, edge_count, compression_handle.release());
+                        draft.spqr_view_block = make_spqr_view_block_from_compact_tree(
+                            block, edge_count, compact, {},
+                            graph_profile_is_raw_or_parallel_subdivided(canonical_profile));
+                        return draft;
+                    }
                     const auto snapshot_begin = std::chrono::steady_clock::now();
                     const bool snapshot_added = add_sp_reduction_snapshot_to_spqr_view(
                         draft.spqr_view_block, node_count, draft.input_edges,

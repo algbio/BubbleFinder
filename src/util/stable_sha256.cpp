@@ -6,8 +6,6 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -25,24 +23,18 @@ namespace bfcore
             }
         }
 
-        std::string digest_hex(EVP_MD_CTX *context)
+    }
+
+    std::array<char, 64> sha256_hex_chars(const Sha256Digest &digest)
+    {
+        constexpr char hex[] = "0123456789abcdef";
+        std::array<char, 64> result;
+        for (std::size_t index = 0; index < digest.size(); ++index)
         {
-            std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-            unsigned int digest_size = 0;
-            if (EVP_DigestFinal_ex(context, digest.data(), &digest_size) != 1 || digest_size != 32U)
-            {
-                throw std::runtime_error("SHA-256 finalization failed");
-            }
-
-            std::ostringstream output;
-            output << std::hex << std::setfill('0');
-            for (unsigned int index = 0; index < digest_size; ++index)
-            {
-                output << std::setw(2) << static_cast<unsigned int>(digest[index]);
-            }
-            return output.str();
+            result[2 * index] = hex[digest[index] >> 4];
+            result[2 * index + 1] = hex[digest[index] & 0x0f];
         }
-
+        return result;
     }
 
     Sha256::Sha256() : context_(EVP_MD_CTX_new())
@@ -109,21 +101,40 @@ namespace bfcore
         update(value);
     }
 
-    std::string Sha256::finish_hex()
+    Sha256Digest Sha256::finish_bytes()
     {
         if (context_ == nullptr || finished_)
         {
             throw std::runtime_error("SHA-256 context was already finalized");
         }
         finished_ = true;
-        return digest_hex(context_);
+        Sha256Digest digest;
+        unsigned int digest_size = 0;
+        if (EVP_DigestFinal_ex(context_, digest.data(), &digest_size) != 1 ||
+            digest_size != digest.size())
+        {
+            throw std::runtime_error("SHA-256 finalization failed");
+        }
+        return digest;
+    }
+
+    std::string Sha256::finish_hex()
+    {
+        const auto hex = sha256_hex_chars(finish_bytes());
+        return {hex.data(), hex.size()};
+    }
+
+    Sha256Digest sha256_bytes(std::string_view bytes)
+    {
+        Sha256 digest;
+        digest.update(bytes);
+        return digest.finish_bytes();
     }
 
     std::string sha256_hex(std::string_view bytes)
     {
-        Sha256 digest;
-        digest.update(bytes);
-        return digest.finish_hex();
+        const auto hex = sha256_hex_chars(sha256_bytes(bytes));
+        return {hex.data(), hex.size()};
     }
 
     std::string sha256_file_hex(const std::filesystem::path &path)

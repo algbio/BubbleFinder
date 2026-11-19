@@ -1143,6 +1143,66 @@ namespace spqr_partition_index
         shards_.push_back(descriptor);
     }
 
+    void Writer::copy_empty_shard(const Reader &source, std::uint64_t shard_index)
+    {
+        if (finished_)
+            throw error(path_, "cannot add a shard after finishing partition index");
+        if (source.global_counts_.nodes != global_counts_.nodes)
+        {
+            throw error(path_, "copied shard global node count differs");
+        }
+        const auto &original = source.shard_descriptor(shard_index);
+        auto input = open_input(source.path_);
+        const auto mapping_count =
+            validate_shard_header(input, original, source.version_, source.path_);
+        if (payload_size(original, mapping_count, source.path_) != 0)
+        {
+            throw error(source.path_, "cannot copy a nonempty legacy shard payload");
+        }
+        if (mapping_count == 0 && original.counts.nodes > global_counts_.nodes)
+        {
+            throw error(source.path_, "identity shard is outside global node range");
+        }
+
+        ShardDescriptor copied = original;
+        copied.offset = tellp(output_, path_);
+        write_u64(output_, mapping_count, path_);
+        write_u64(output_, 0, path_);
+        detail::MappingUniquenessWorkspace unique;
+        unique.reset(mapping_count, global_counts_.nodes);
+        std::array<char, copy_buffer_size> buffer{};
+        std::uint64_t remaining = mapping_count;
+        while (remaining != 0)
+        {
+            const auto count =
+                std::min<std::uint64_t>(remaining, buffer.size() / sizeof(std::uint64_t));
+            const auto bytes = count * sizeof(std::uint64_t);
+            read_bytes(input, buffer.data(), bytes, source.path_, "cannot read shard mapping");
+            for (std::uint64_t i = 0; i != count; ++i)
+            {
+                std::uint64_t value = 0;
+                for (unsigned byte = 0; byte != 8; ++byte)
+                {
+                    value |= static_cast<std::uint64_t>(static_cast<unsigned char>(
+                                 buffer[static_cast<std::size_t>(i * 8 + byte)]))
+                             << (byte * 8);
+                }
+                if (value >= global_counts_.nodes)
+                {
+                    throw error(source.path_,
+                                "local-to-global mapping is outside global node range");
+                }
+                if (!unique.insert(value))
+                {
+                    throw error(source.path_, "duplicate local-to-global mapping");
+                }
+            }
+            write_bytes(output_, buffer.data(), bytes, path_, "cannot copy shard mapping");
+            remaining -= count;
+        }
+        shards_.push_back(copied);
+    }
+
     void Writer::add_section(const SectionType &type, const std::vector<std::uint8_t> &payload)
     {
         const std::uint64_t size = as_u64(payload.size(), path_, "section is too large");

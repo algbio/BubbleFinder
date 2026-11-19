@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "util/safe_files.hpp"
 #include "util/spqr_index.hpp"
 
 // Puts an SPQR block in one standard form and writes it as JSON, so two builds can be compared.
@@ -67,6 +68,14 @@ namespace bfcore::spqr
             std::string second_node_sha256;
         };
 
+        struct NumericIncidence
+        {
+            std::uint64_t first;
+            std::uint64_t second;
+            Sha256Digest first_node_sha256;
+            Sha256Digest second_node_sha256;
+        };
+
         struct SeparationPair
         {
             std::string first;
@@ -83,6 +92,8 @@ namespace bfcore::spqr
         std::string semantic_sha256;
         std::vector<VirtualIncidence> virtual_incidences;
         std::vector<SeparationPair> separation_pairs;
+        // Filled for Rust stats when node names are dense numbers
+        std::vector<NumericIncidence> numeric_incidences;
     };
 
     struct Certificate
@@ -94,9 +105,14 @@ namespace bfcore::spqr
     BlockCertificate canonicalize_block(const Block &block);
     // Same result as one thread, but may use several threads inside one block
     BlockCertificate canonicalize_block(const Block &block, std::uint32_t threads);
+    // Same checks and hash, but skips the arrays the fast check doesn't use
+    BlockCertificate canonicalize_block_summary(const Block &block, std::uint32_t threads = 1u);
     Certificate canonicalize_block_certificates(std::vector<BlockCertificate> blocks,
                                                 bool boundedMemory = false);
     Certificate canonicalize(const std::vector<Block> &blocks);
+    void write_certificate_json_incidence_fields(std::ostream &output,
+                                                 const BlockCertificate &block,
+                                                 bool fastStrings = false);
     void write_certificate_json_value(std::ostream &output, const Certificate &certificate,
                                       bool fastStrings = false);
     void write_certificate_json(const std::filesystem::path &output, const Certificate &certificate,
