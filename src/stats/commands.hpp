@@ -161,7 +161,6 @@ namespace bubblefinder::stats
                 throw std::runtime_error("cannot open stats block stream");
         }
         std::uint64_t position() const noexcept { return file_bytes_ - remaining_; }
-        // jump back to a block after the whole stream is checked, stats export only
         void seek_block(std::uint64_t offset)
         {
             if (offset > file_bytes_ ||
@@ -232,6 +231,25 @@ namespace bubblefinder::stats
                 remaining_ -= count * 16;
                 i += count;
             }
+        }
+        template <class Consume>
+        void replay_edges(std::uint64_t offset, std::uint64_t n, std::uint64_t e, Consume consume)
+        {
+            const auto resume = position();
+            if (offset > resume || e > (resume - offset) / 16 || resume - offset != e * 16)
+                throw std::runtime_error("invalid SPQR stats edge replay range");
+            const auto bytes = resume - offset;
+            if (bytes <= pos_)
+            {
+                // Small blocks are reread from the buffer, no seek
+                pos_ -= static_cast<std::size_t>(bytes);
+                remaining_ += bytes;
+            }
+            else
+            {
+                seek_block(offset);
+            }
+            edges(n, e, consume);
         }
         // Skips edges without checking them. The worker checks every endpoint later
         void skip_edges(std::uint64_t e)

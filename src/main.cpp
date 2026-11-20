@@ -2047,9 +2047,6 @@ template <> struct RustSpqrCertificateApi<SpqrGraphFFI64>
     using Id = std::uint64_t;
     using EdgeInfo = SkeletonEdgeInfo64;
     static constexpr Id invalid = SPQR_INVALID_U64;
-    static constexpr auto graph_edges = spqr_graph_num_edges_u64;
-    static constexpr auto graph_source = spqr_graph_edge_src_u64;
-    static constexpr auto graph_target = spqr_graph_edge_dst_u64;
     static constexpr auto tree_len = spqr_tree_len_u64;
     static constexpr auto node_type = spqr_tree_node_type_u64;
     static constexpr auto skeleton_nodes = spqr_tree_skeleton_num_nodes_u64;
@@ -2060,22 +2057,26 @@ template <> struct RustSpqrCertificateApi<SpqrGraphFFI64>
     static constexpr auto raw_offsets = spqr_tree_skeleton_offsets_raw_u64;
 };
 
-template <typename Graph, typename Tree>
-static void streamRustSpqrStructuralBlock(
+template <typename EdgeSource>
+static void streamRustSpqrInputEdges(
     RustSpqrCertificateWriter& writer, std::uint64_t blockId,
-    const Graph* graph, const Tree* tree)
+    std::uint64_t edgeCount, EdgeSource&& edges)
 {
-    using Api = RustSpqrCertificateApi<Graph>;
-    using Id = typename Api::Id;
-    const Id edgeCount = Api::graph_edges(graph);
     writer.integer<std::uint32_t>(1);
     writer.label(blockId);
     writer.integer<std::uint64_t>(edgeCount);
-    for (Id edge = 0; edge < edgeCount; ++edge) {
-        writer.integer<std::uint64_t>(edge);
-        writer.label(Api::graph_source(graph, edge));
-        writer.label(Api::graph_target(graph, edge));
-    }
+    edges([&](std::uint64_t id, std::uint64_t src, std::uint64_t dst) {
+        writer.integer<std::uint64_t>(id);
+        writer.label(src);
+        writer.label(dst);
+    });
+}
+
+template <typename Api, typename Tree>
+static void streamRustSpqrSkeletons(
+    RustSpqrCertificateWriter& writer, typename Api::Id edgeCount, const Tree* tree)
+{
+    using Id = typename Api::Id;
     const Id treeNodes = Api::tree_len(tree);
     Id rawEdgeCount = 0;
     const auto *rawEdges = Api::raw_edges(tree, &rawEdgeCount);
@@ -2191,13 +2192,13 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
         spqr_stats_io::add(pendingEdges, edges, "pending stats edges");
         publishProgress(false);
     };
-    const auto emitCertificate = [&](std::uint64_t block, const auto* graph, const auto* tree) {
+    const auto emitCertificate = [&](auto&& writeCertificate) {
         const auto certificateOffset = out.tellp();
         if (certificateOffset == std::streampos(-1))
             throw std::runtime_error("cannot locate SPQR stats certificate");
         try {
             RustSpqrCertificateWriter writer(out);
-            streamRustSpqrStructuralBlock(writer, block, graph, tree);
+            writeCertificate(writer);
             writer.flush();
         } catch (const RustSpqrCertificateDivergence& error) {
             // If results differ, write status 2 over the result file, even a half written one
@@ -2287,12 +2288,22 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             const auto certificateStarted = std::chrono::steady_clock::now();
             spqr_stats_io::write_block_result(
                 out, {block, nodeCount, edgeCount, s, p, r, treeEdges});
-            emitCertificate(block, graph.get(), tree);
+            emitCertificate([&](RustSpqrCertificateWriter& writer) {
+                using Api = RustSpqrCertificateApi<SpqrGraphFFI>;
+                const auto graphEdges = Api::graph_edges(graph.get());
+                streamRustSpqrInputEdges(writer, block, graphEdges, [&](auto emit) {
+                    for (Api::Id edge = 0; edge < graphEdges; ++edge)
+                        emit(edge, Api::graph_source(graph.get(), edge),
+                             Api::graph_target(graph.get(), edge));
+                });
+                streamRustSpqrSkeletons<Api>(writer, graphEdges, tree);
+            });
             live.add_phase_time("certificate_materialization",
                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - certificateStarted).count()));
             live.record_native_u32_block();
         } else {
+            const auto inputEdgesOffset = in.position();
             std::vector<std::uint64_t> sources, targets;
             in.arrays(nodeCount, edgeCount, sources, targets);
             live.set_phase_deferred("graph_materialization");
@@ -2313,7 +2324,9 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             live.set_phase_deferred("decomposition_build");
             meter.begin();
             const auto buildStarted = std::chrono::steady_clock::now();
-            Result64 decomposition(spqr_build_u64(graph.get()), spqr_result_free_u64);
+            // This build frees the graph, so the check output reads the endpoints again from the block file
+            Result64 decomposition(
+                spqr_build_u64_stats_consuming(graph.get()), spqr_result_free_u64);
             const auto buildElapsed = std::chrono::steady_clock::now() - buildStarted;
             live.add_phase_time("decomposition_build", static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(buildElapsed).count()));
@@ -2342,7 +2355,13 @@ static int runRustSpqrStatsRunner(const std::string &blocksPath,
             const auto certificateStarted = std::chrono::steady_clock::now();
             spqr_stats_io::write_block_result(
                 out, {block, nodeCount, edgeCount, s, p, r, treeEdges});
-            emitCertificate(block, graph.get(), tree);
+            emitCertificate([&](RustSpqrCertificateWriter& writer) {
+                streamRustSpqrInputEdges(writer, block, edgeCount, [&](auto emit) {
+                    in.replay_edges(inputEdgesOffset, nodeCount, edgeCount, emit);
+                });
+                streamRustSpqrSkeletons<RustSpqrCertificateApi<SpqrGraphFFI64>>(
+                    writer, edgeCount, tree);
+            });
             live.add_phase_time("certificate_materialization",
                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - certificateStarted).count()));
@@ -2384,6 +2403,13 @@ struct SpqrBackendResult
     std::optional<bfcore::spqr_live::Snapshot> live_progress;
 };
 
+// Only filled by the `stats spqr` command. Other stats commands leave it null
+struct SpqrBackendReadTimings
+{
+    spqr_stats_io::NumericCertificateTimings numeric_certificate;
+    std::uint64_t corpus_canonicalization_ns = 0;
+};
+
 static std::array<std::uint64_t, 3> spqrCounts(
     const spqr_stats_io::BlockResult &block)
 {
@@ -2419,7 +2445,8 @@ static SpqrBackendResult readSpqrBackendResult(
     SpqrStatsBackend backend,
     const std::string &blocksPath,
     const std::string &path,
-    bool streamStructures = false)
+    bool streamStructures = false,
+    SpqrBackendReadTimings *timings = nullptr)
 {
     SpqrBackendResult result;
     result.backend = backend;
@@ -2502,7 +2529,8 @@ static SpqrBackendResult readSpqrBackendResult(
             if (streamStructures && backend == SpqrStatsBackend::Rust) {
                 // Rust ids are small numbers, so keep them as numbers and not billions of strings
                 preparedCertificates.push_back(spqr_stats_io::read_rust_numeric_certificate(
-                    in, block.id, block.nodes, block.edges));
+                    in, block.id, block.nodes, block.edges,
+                    timings ? &timings->numeric_certificate : nullptr));
             } else {
                 auto structure = spqr_stats_io::read_structural_block(in);
                 if (structure.block_id != std::to_string(block.id) ||
@@ -2536,6 +2564,8 @@ static SpqrBackendResult readSpqrBackendResult(
         throw std::runtime_error("trailing data in SPQR stats block stream");
     if (in.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("trailing data in SPQR stats backend result");
+    std::chrono::steady_clock::time_point canonicalizationStarted;
+    if (timings) canonicalizationStarted = std::chrono::steady_clock::now();
     try {
         result.certificate = streamStructures
             ? bfcore::spqr::canonicalize_block_certificates(std::move(preparedCertificates), true)
@@ -2557,6 +2587,9 @@ static SpqrBackendResult readSpqrBackendResult(
             spqrStatsBackendName(backend) +
             " canonicalization]: " + error.what());
     }
+    if (timings) timings->corpus_canonicalization_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - canonicalizationStarted).count());
     return result;
 }
 
@@ -3138,6 +3171,12 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
                                     const std::string& backendName,
                                     bool measureConversion)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto parentStarted = Clock::now();
+    const auto elapsedNs = [](Clock::time_point begin, Clock::time_point end) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count());
+    };
     const auto selectedBackend = backendName == "rust" ? SpqrStatsBackend::Rust
         : backendName == "ogdf" ? SpqrStatsBackend::Ogdf : SpqrStatsBackend::Sage;
     if (backendName != "rust" && backendName != "ogdf" && backendName != "sagemath")
@@ -3158,6 +3197,7 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
     g_spqr_stats_output_path = outputPath;
     SpqrStatsInput input;
     std::uint64_t externalNodes = 0, externalEdges = 0;
+    const auto metadataStarted = Clock::now();
     {
         bubblefinder::stats::BlockReader in(blocksPath);
         input.blocks = in.header();
@@ -3173,6 +3213,7 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
         }
         in.finish();
     }
+    const auto metadataFinished = Clock::now();
     g_spqr_command_live_progress = std::make_unique<bfcore::spqr_live::Writer>(
         C.spqrProgressSidecarPath,
         bfcore::spqr_live::Metadata{"spqr-" + backendName + "-stats", g_process_argv, "pilot",
@@ -3183,8 +3224,15 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
         std::string path;
         ~RemoveResult() { std::remove(path.c_str()); }
     } removeResult{resultPath};
+    const auto workerStarted = Clock::now();
     auto progress = runSpqrStatsBackend(selectedBackend, blocksPath, resultPath, true, measureConversion);
-    auto backend = readSpqrBackendResult(input, selectedBackend, blocksPath, resultPath, true);
+    const auto workerFinished = Clock::now();
+    g_spqr_command_live_progress->set_phase_deferred("parent_result_reread_validate");
+    SpqrBackendReadTimings readTimings;
+    const auto readStarted = Clock::now();
+    auto backend = readSpqrBackendResult(
+        input, selectedBackend, blocksPath, resultPath, true, &readTimings);
+    const auto readFinished = Clock::now();
     if (backend.header.conversion_measured != measureConversion ||
         (backend.header.blocks == 0 && backend.header.backend_conversion_ns != 0))
         throw std::runtime_error("SPQR backend conversion receipt disagrees with requested mode");
@@ -3192,7 +3240,12 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
     validateSpqrStatsLiveResult(input, backend);
     if (selectedBackend != SpqrStatsBackend::Rust)
         g_spqr_command_live_progress->advance(input.blocks, externalNodes, externalEdges);
+    const auto receiptFinished = Clock::now();
+    g_spqr_command_live_progress->set_phase_deferred("parent_report_generation_write");
+    std::uint64_t reportGenerationNs = 0;
+    const auto reportStarted = Clock::now();
     atomic_output::write_stream(outputPath, "standalone SPQR stats", [&](std::ostream& out) {
+        const auto generationStarted = Clock::now();
         out << "{\n  \"schema\": \"bubblefinder-stats-spqr-v1\",\n"
             << "  \"status\": \"PASS\",\n  \"threads\": " << threads << ",\n"
             << "  \"measurement_scope\": \"precomputed-blocks-" << backendName
@@ -3202,7 +3255,30 @@ static void runStandaloneBlockStats(const std::string& blocksPath,
             << "  \"backends\": {\n";
         writeSpqrBackendJson(out, backend, true);
         out << "\n  }\n}\n";
+        reportGenerationNs = elapsedNs(generationStarted, Clock::now());
     });
+    const auto reportPublished = Clock::now();
+    const auto reportTotalNs = elapsedNs(reportStarted, reportPublished);
+    // Add parent timings only after the last worker snapshot is copied in
+    auto& live = *g_spqr_command_live_progress;
+    live.add_phase_time("parent_input_metadata", elapsedNs(metadataStarted, metadataFinished));
+    live.add_phase_time("parent_worker_dispatch_wait", elapsedNs(workerStarted, workerFinished));
+    if (progress)
+        live.add_phase_time("parent_worker_reported_elapsed", progress->elapsed_monotonic_ns);
+    live.add_phase_time("parent_result_reread_validate_total", elapsedNs(readStarted, readFinished));
+    if (selectedBackend == SpqrStatsBackend::Rust) {
+        live.add_phase_time("parent_certificate_read_validate_prepare",
+                            readTimings.numeric_certificate.read_validate_prepare_ns);
+        live.add_phase_time("parent_certificate_block_canonicalization",
+                            readTimings.numeric_certificate.canonicalization_ns);
+    }
+    live.add_phase_time("parent_certificate_corpus_canonicalization",
+                        readTimings.corpus_canonicalization_ns);
+    live.add_phase_time("parent_result_receipt_validation", elapsedNs(readFinished, receiptFinished));
+    live.add_phase_time("parent_report_generation_write", reportGenerationNs);
+    live.add_phase_time("parent_report_atomic_output_total", reportTotalNs);
+    live.add_phase_time("parent_report_atomic_output_setup_flush_publish", reportTotalNs - reportGenerationNs);
+    live.add_phase_time("parent_elapsed_through_report_publication", elapsedNs(parentStarted, reportPublished));
     g_spqr_command_live_progress->finish();
 }
 
