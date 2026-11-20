@@ -440,27 +440,43 @@ namespace spqr_partition_index
                                   });
         }
 
+        // Shared by both encoders. Little endian
+        void encode_packed_step(char *destination, std::uint64_t node, std::uint8_t reverse)
+        {
+            const std::uint32_t value =
+                static_cast<std::uint32_t>(node) | (static_cast<std::uint32_t>(reverse) << 31u);
+            for (std::size_t byte = 0; byte < sizeof(value); ++byte)
+                destination[byte] = static_cast<char>(value >> (byte * 8u));
+        }
+
+        void write_packed_haplotype_header(std::ostream &out, std::uint64_t nodes,
+                                           std::uint64_t records, std::uint64_t steps)
+        {
+            out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+            write_number<std::uint32_t>(out, packed_version);
+            out.put(4);
+            for (unsigned i = 0; i != 3; ++i)
+                out.put(0);
+            write_number<std::uint64_t>(out, nodes);
+            write_number<std::uint64_t>(out, records);
+            write_number<std::uint64_t>(out, steps);
+        }
+
         void write_parallel_packed_steps(std::ostream &out, const gfa_wide::HaplotypeSteps &steps,
                                          std::uint32_t workers)
         {
-            write_parallel_chunks(out, steps.size(), step_nodes_per_chunk, workers,
-                                  [&](std::size_t begin, std::size_t end)
-                                  {
-                                      std::string bytes((end - begin) * sizeof(std::uint32_t),
-                                                        char{0});
-                                      for (std::size_t i = begin; i < end; ++i)
-                                      {
-                                          const std::uint32_t value =
-                                              static_cast<std::uint32_t>(steps.nodes[i]) |
-                                              (static_cast<std::uint32_t>(steps.reverse[i]) << 31u);
-                                          for (std::size_t byte = 0; byte < sizeof(value); ++byte)
-                                          {
-                                              bytes[(i - begin) * sizeof(value) + byte] =
-                                                  static_cast<char>(value >> (byte * 8u));
-                                          }
-                                      }
-                                      return bytes;
-                                  });
+            write_parallel_chunks(
+                out, steps.size(), step_nodes_per_chunk, workers,
+                [&](std::size_t begin, std::size_t end)
+                {
+                    std::string bytes((end - begin) * sizeof(std::uint32_t), char{0});
+                    for (std::size_t i = begin; i < end; ++i)
+                    {
+                        encode_packed_step(bytes.data() + (i - begin) * sizeof(std::uint32_t),
+                                           steps.nodes[i], steps.reverse[i]);
+                    }
+                    return bytes;
+                });
         }
 
         template <class Paths, class Steps>
@@ -661,18 +677,137 @@ namespace spqr_partition_index
         }
         validate_haplotype_data(graph.nodes, graph.haplotype_paths, graph.haplotype_steps);
 
-        out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
-        write_number<std::uint32_t>(out, packed_version);
-        out.put(4);
-        for (unsigned i = 0; i != 3; ++i)
-            out.put(0);
-        write_number<std::uint64_t>(out, graph.nodes);
-        write_number<std::uint64_t>(out, graph.haplotype_paths.size());
-        write_number<std::uint64_t>(out, graph.haplotype_steps.size());
+        write_packed_haplotype_header(out, graph.nodes, graph.haplotype_paths.size(),
+                                      graph.haplotype_steps.size());
         write_parallel_paths(out, graph.haplotype_paths, workers);
         write_parallel_packed_steps(out, graph.haplotype_steps, workers);
         if (!out)
             throw std::runtime_error("cannot write global haplotypes");
+    }
+
+    struct GlobalHaplotypesV4StreamEncoder::Impl
+    {
+        std::ostream &out;
+        std::uint32_t workers;
+        // One end offset per record, and no traversal column is kept
+        std::vector<std::uint64_t> ends;
+        std::array<char, step_nodes_per_chunk * sizeof(std::uint32_t)> buffer{};
+        std::size_t used = 0;
+        std::uint64_t nodes = 0, total = 0, seen = 0, record = 0;
+        bool begun = false, done = false, failed = false;
+        Impl(std::ostream &destination, std::uint32_t count) : out(destination), workers(count) {}
+        void flush()
+        {
+            write_bytes(out, buffer.data(), used);
+            used = 0;
+        }
+        [[noreturn]] void reject(const char *message)
+        {
+            failed = true;
+            throw std::runtime_error(message);
+        }
+    };
+
+    GlobalHaplotypesV4StreamEncoder::GlobalHaplotypesV4StreamEncoder(std::ostream &out,
+                                                                     std::uint32_t workers)
+        : impl_(std::make_unique<Impl>(out, workers))
+    {
+        if (workers == 0u)
+            impl_->reject("global haplotype writer requires at least one worker");
+    }
+    GlobalHaplotypesV4StreamEncoder::~GlobalHaplotypesV4StreamEncoder() = default;
+
+    void GlobalHaplotypesV4StreamEncoder::begin(std::uint64_t graph_nodes,
+                                                const std::vector<gfa_wide::HaplotypePath> &paths,
+                                                std::uint64_t source_steps)
+    {
+        auto &s = *impl_;
+        if (s.begun || s.failed)
+            s.reject("global haplotype stream reused");
+        if (graph_nodes > (std::uint64_t{1} << 31u))
+            s.reject("global haplotype v4 requires at most 2^31 graph nodes");
+        // Check everything before writing the first byte
+        std::uint64_t end = 0;
+        for (const auto &path : paths)
+        {
+            if (path.sense > 2u || path.step_begin != end || path.step_end < end ||
+                path.step_end > source_steps)
+                s.reject("invalid global haplotype stream path partition");
+            end = path.step_end;
+        }
+        if (end != source_steps)
+            s.reject("invalid global haplotype stream coverage");
+        s.ends.reserve(paths.size());
+        for (const auto &path : paths)
+            s.ends.push_back(path.step_end);
+        s.nodes = graph_nodes;
+        s.total = source_steps;
+        s.begun = true;
+        try
+        {
+            write_packed_haplotype_header(s.out, graph_nodes, paths.size(), source_steps);
+            write_parallel_paths(s.out, paths, s.workers);
+            if (!s.out)
+                s.reject("cannot write global haplotypes");
+        }
+        catch (...)
+        {
+            s.failed = true;
+            throw;
+        }
+    }
+
+    void GlobalHaplotypesV4StreamEncoder::step(std::uint64_t record, std::uint64_t node,
+                                               std::uint8_t reverse)
+    {
+        auto &s = *impl_;
+        if (!s.begun || s.done || s.failed || s.seen >= s.total || node >= s.nodes || reverse > 1u)
+            s.reject("invalid global haplotype stream step");
+        // Skip empty paths, but nonempty records must come in order
+        while (s.record < s.ends.size() && s.ends[s.record] == s.seen)
+            ++s.record;
+        if (record != s.record)
+            s.reject("invalid global haplotype stream record order");
+        encode_packed_step(s.buffer.data() + s.used, node, reverse);
+        s.used += sizeof(std::uint32_t);
+        ++s.seen;
+        if (s.used == s.buffer.size())
+        {
+            try
+            {
+                s.flush();
+            }
+            catch (...)
+            {
+                s.failed = true;
+                throw;
+            }
+        }
+    }
+
+    void GlobalHaplotypesV4StreamEncoder::complete(std::uint64_t records,
+                                                   std::uint64_t source_steps)
+    {
+        auto &s = *impl_;
+        if (!s.begun || s.done || s.failed || records != s.ends.size() || source_steps != s.total ||
+            s.seen != s.total)
+            s.reject("incomplete global haplotype stream");
+        try
+        {
+            s.flush();
+            if (!s.out)
+                s.reject("cannot write global haplotypes");
+            s.done = true;
+        }
+        catch (...)
+        {
+            s.failed = true;
+            throw;
+        }
+    }
+    bool GlobalHaplotypesV4StreamEncoder::completed() const noexcept
+    {
+        return impl_->done && !impl_->failed;
     }
 
     namespace

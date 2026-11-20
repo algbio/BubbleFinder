@@ -81,11 +81,11 @@
 #include "stats/requests.hpp"
 #include "stats/haplotype_commands.hpp"
 #include "stats/provenance/provenance.hpp"
+#include "util/minimality.hpp"
 #include "util/run_reports.hpp"
 #include "util/haplobubble.hpp"
 #include "util/haplobubble_pairs.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
-#include "util/minimality.hpp"
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
 #include "util/spqr_stats_io.hpp"
 #endif
@@ -26428,10 +26428,29 @@ static void runWideGraphInMemory(
         const auto& range = partition.components[component];
         // An isolated node can't bound a snarl and has no block, so skip it
         if (range.edge_count == 0u) continue;
-        if (!strict && C.spCompressMode == Context::SpCompressMode::On &&
+        const bool shared_snarl_mode =
+            C.spCompressMode == Context::SpCompressMode::On ||
+            C.spCompressMode == Context::SpCompressMode::Off;
+        if (!strict && shared_snarl_mode &&
             graph.node_count() < UINT32_MAX && range.node_count < UINT32_MAX) {
+            // Both modes build the same query data. Turning SP compression off only changes how it is built
+            spqr_index::ScopedSpReductionPolicy reduction_policy(
+                C.spCompressMode == Context::SpCompressMode::On);
             auto owner = spqr_index::build_wide_query_component(
                 graph, partition, component, C.threads, component, true);
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+            if (std::getenv("BF_DIAGNOSTIC_WIDE_SNARLS") != nullptr &&
+                C.spCompressMode == Context::SpCompressMode::Off) {
+                for (std::uint64_t b = 0; b < owner->counts().blocks; ++b) {
+                    const bool compressed_owner = owner->edge64
+                        ? owner->edge64_block_stats(b) != nullptr
+                        : owner->compressed_block_stats(b) != nullptr;
+                    if (compressed_owner)
+                        throw std::logic_error("wide OFF retained a compression owner");
+                }
+                std::cerr << "[diagnostic] wide_snarl_off_no_compressed_owners=1\n";
+            }
+#endif
             struct Sink final : haplobubble::spqr_topology::RawTopologySink,
                                 haplobubble::spqr_topology::SignedRawSnarlSink {
                 const gfa_wide::Graph& graph;
@@ -27133,6 +27152,26 @@ int main(int argc, char **argv)
         if (ctx().strictBubbleMode != Context::StrictBubbleMode::None) {
             haplobubble::prepare_direct_path_evidence(ctx());
         }
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        if (std::getenv("BF_DIAGNOSTIC_WIDE_SNARLS") != nullptr) {
+            const auto& options = ctx();
+            if (options.bubbleType != Context::BubbleType::SNARL ||
+                options.strictBubbleMode != Context::StrictBubbleMode::None ||
+                options.inputFormat != Context::InputFormat::Gfa ||
+                options.compression != Context::Compression::None ||
+                options.forcePartitionedSpqri || !options.spqrIndexPath.empty()) {
+                throw std::logic_error("bounded wide snarl seam requires plain GFA snarls");
+            }
+            std::vector<std::uint64_t> legacy_order;
+            wide_graph = options.spCompressMode == Context::SpCompressMode::On && options.threads == 1u
+                ? gfa_wide::read_mmap_with_legacy_order(options.graphPath, legacy_order, 1, false)
+                : gfa_wide::read_mmap(options.graphPath, options.threads, false);
+            if (wide_graph->node_count() > 32u || wide_graph->edge_count() > 256u) {
+                throw std::logic_error("wide snarl diagnostic exceeds bounded fixture size");
+            }
+            std::cerr << "[diagnostic] bounded standalone wide snarls route\n";
+        } else
+#endif
         wide_graph = ::GraphIO::readGraphDynamic();
     }
     bubblefinder::stats::query_endpoint_read_ready(

@@ -970,6 +970,42 @@ namespace haplobubble
 
     struct PartitionTopViewStreamResult;
 
+    // One final pair as `stats query --expand-pairs` gives it, with masks, strength, counts
+    // first < second (by bytes). A segment is never paired with itself
+    struct PartitionPresencePair
+    {
+        std::string_view first;
+        std::string_view second;
+        std::uint8_t topology_mask = 0u;
+        std::uint8_t nontrivial_topology_mask = 0u;
+        StrengthClass strength = StrengthClass::Unknown;
+        std::uint64_t h_first = 0u;
+        std::uint64_t h_second = 0u;
+        std::uint64_t shared = 0u;
+    };
+
+    class PartitionPresencePairConsumer
+    {
+      public:
+        virtual ~PartitionPresencePairConsumer() = default;
+        // Called once per pair, in increasing (first, second) order
+        virtual void push(const PartitionPresencePair &pair) = 0;
+    };
+
+    // While alive, queries on this thread send their pairs here, not to a TSV
+    // Not reentrant
+    class ScopedPartitionPresencePairCapture
+    {
+      public:
+        explicit ScopedPartitionPresencePairCapture(PartitionPresencePairConsumer &consumer);
+        ~ScopedPartitionPresencePairCapture();
+        ScopedPartitionPresencePairCapture(const ScopedPartitionPresencePairCapture &) = delete;
+        ScopedPartitionPresencePairCapture &
+        operator=(const ScopedPartitionPresencePairCapture &) = delete;
+        std::uint64_t delivered() const noexcept;
+        bool completed() const noexcept;
+    };
+
     // Queries the saved trees. Bubble factors are kept only during this call
     PartitionTopViewStreamResult compute_partition_spqr_to_tsv(const std::string &,
                                                                const std::string &,
@@ -1006,6 +1042,8 @@ namespace haplobubble
         std::uint64_t profile_cache_misses = 0u;
         std::uint64_t union_profiles = 0u;
         std::uint64_t peak_factor_heap_entries = 0u;
+        bool minimum_projection = false;
+        std::uint64_t selected_physical_pairs = 0u;
     };
 
     struct PartitionTopViewStreamResult
@@ -1042,15 +1080,23 @@ namespace haplobubble
         const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
         const PreparedPairConsumer &consume);
 
-    // stats only, writes factors without listing each clique's pairs
+    // For stats only. Writes all query data in full, never as an index section
+    // Unlike the TSV, a pair can be checked without listing every pair of a clique
+    using PreparedQueryProfileConsumer =
+        std::function<void(std::uint32_t, const std::vector<std::uint64_t> &)>;
     void export_prepared_top_view_query_factors(
         const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
         const gfa_wide::Graph &names,
         const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
         std::FILE *output);
+    void export_prepared_top_view_query_factors(
+        const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
+        const gfa_wide::Graph &names,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        std::FILE *output, const PreparedQueryProfileConsumer &consume_profile);
 
-    // stats only, with one JSONL line per site, sorted by name pair
-    // topology bits are snarl=1, superbubble=2, ultrabubble=4, 2 separation=8
+    // Stats only, one JSON line per non trivial site, sorted by name pair.
+    // Topology bits are snarl=1, superbubble=2, ultrabubble=4, 2 separation=8
     void export_prepared_top_view_query_sites(
         const std::vector<spqr_partition_index::top_view::TopViewData> &top_views,
         const gfa_wide::Graph &names,

@@ -4,7 +4,6 @@
 #include "util/mem_time.hpp"
 #include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
-#include "util/regular_file_publication.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/index_haplotypes.hpp"
 #include <algorithm>
@@ -738,6 +737,8 @@ namespace bubblefinder::stats
              << quote(expanded_pairs_ ? "explicit-oriented-unique" : "factorized");
         if (!minimality_mode_.empty())
             json << ",\"minimality\":" << quote(minimality_mode_);
+        if (analysis_ == "all" && minimality_mode_ == "on")
+            json << ",\"selected_universe\":\"structural-minima-union-native-families-all/v2\"";
         json << ",\"metrics\":{\"query_time_s\":"
              << std::chrono::duration<double>(stop - start_).count()
              << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes;

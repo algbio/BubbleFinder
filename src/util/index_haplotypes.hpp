@@ -3,15 +3,29 @@
 // pairs into isobubbles and allobubbles without reading all the paths again.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iosfwd>
 #include <limits>
+#include <linux/magic.h>
 #include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/statvfs.h>
+#include <sys/vfs.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "io/partitioned_input.hpp"
@@ -715,6 +729,26 @@ namespace spqr_partition_index
     void write_global_haplotypes_v4(std::ostream &out, const gfa_wide::Graph &graph,
                                     std::uint32_t workers);
 
+    // Writes haplotype paths as a stream. step() does not allocate. Failed writes are dropped
+    class GlobalHaplotypesV4StreamEncoder
+    {
+      public:
+        explicit GlobalHaplotypesV4StreamEncoder(std::ostream &, std::uint32_t workers = 1u);
+        ~GlobalHaplotypesV4StreamEncoder();
+        GlobalHaplotypesV4StreamEncoder(const GlobalHaplotypesV4StreamEncoder &) = delete;
+        GlobalHaplotypesV4StreamEncoder &
+        operator=(const GlobalHaplotypesV4StreamEncoder &) = delete;
+        void begin(std::uint64_t graph_nodes, const std::vector<gfa_wide::HaplotypePath> &paths,
+                   std::uint64_t source_steps);
+        void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse);
+        void complete(std::uint64_t records, std::uint64_t source_steps);
+        bool completed() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
     // Optional section with sample and haplotype names for each path. It holds path data only
     inline constexpr SectionType source_carrier_metadata_section_type = {'C', 'A', 'R', 'R',
                                                                          'M', 'E', 'T', 'A'};
@@ -837,6 +871,11 @@ namespace spqr_partition_index
 
     namespace haplotype_postings
     {
+        namespace private_detail
+        {
+            class StreamingDensePresence;
+            class StreamingGlobalHaplotypesV4;
+        }
 
         inline constexpr std::array<char, 8> magic = {'B', 'F', 'H', 'P', 'O', 'S', 'T', '1'};
         inline constexpr std::uint32_t format_version = 1;
@@ -983,6 +1022,7 @@ namespace spqr_partition_index
             const gfa_wide::Graph *source_identity_ = nullptr;
 
             friend class Prepared;
+            friend class private_detail::StreamingGlobalHaplotypesV4;
             friend GlobalHaplotypesReceipt
             write_global_haplotypes_v2_with_receipt(std::ostream &, const gfa_wide::Graph &,
                                                     const Prepared &, std::uint32_t workers);
@@ -1025,6 +1065,7 @@ namespace spqr_partition_index
             bool validated_ = false;
 
             friend class Prepared;
+            friend class private_detail::StreamingDensePresence;
             friend Prepared prepare(const gfa_wide::Graph &,
                                     const logical_haplotypes::LogicalHaplotypePartition &,
                                     const BuildOptions &);
@@ -1057,6 +1098,13 @@ namespace spqr_partition_index
             std::uint64_t aliased_ordinals = 0;
         };
 
+        enum class PresenceBuildStrategy
+        {
+            Automatic,
+            Dense,
+            PackedEvents
+        };
+
         struct BuildOptions
         {
             // Folder for temporary haplotype set files. It must be private to this user,
@@ -1080,6 +1128,13 @@ namespace spqr_partition_index
 
             // Sorting profiles is slow and not needed, because ids are stored in node_ids
             bool canonicalize_profile_order = false;
+
+            // Only changes how it is built, not the file. Automatic uses a list of visits when its two buffers
+            // (16 bytes per counted step) are smaller than the N*W*8 byte matrix
+            PresenceBuildStrategy presence_strategy = PresenceBuildStrategy::Automatic;
+
+            // Grow the profile file in steps of this size instead of all at once
+            std::uint64_t profile_growth_bytes = std::uint64_t{1} << 30u;
         };
 
         enum class EvidenceKind : std::uint32_t
@@ -1330,6 +1385,8 @@ namespace spqr_partition_index
             void write_bound(std::ostream &, const GlobalNodeNamesReceipt &,
                              const SiblingBinding *) const;
 
+            friend class private_detail::StreamingDensePresence;
+            friend class private_detail::StreamingGlobalHaplotypesV4;
             friend Prepared prepare(const gfa_wide::Graph &,
                                     const logical_haplotypes::LogicalHaplotypePartition &,
                                     const BuildOptions &);
@@ -1516,5 +1573,594 @@ namespace spqr_partition_index
 
         View bind_unique(const MappedOuterV4Index &outer);
 
+        // Chooses and sorts the packed form of haplotype presence data.
+        namespace private_detail
+        {
+
+            inline bool prefer_packed_presence(std::uint64_t nodes, std::uint64_t eligible_steps,
+                                               std::uint64_t dense_bytes) noexcept
+            {
+                return nodes <= std::numeric_limits<std::uint32_t>::max() &&
+                       eligible_steps <= std::numeric_limits<std::uint64_t>::max() / 16u &&
+                       eligible_steps * 16u < dense_bytes;
+            }
+
+            // Sorts 64 bit keys that each pack a node id and one flag bit. Duplicates stay.
+            // Uses one extra buffer of the same size and nothing sized by the graph
+            inline std::vector<std::uint64_t>
+            sort_packed_presence(std::vector<std::uint64_t> values,
+                                 const std::function<void(std::uint64_t)> &scratch_allocated = {})
+            {
+                if (values.size() < 2u)
+                    return values;
+                std::uint64_t occupied_bits = 0;
+                for (const std::uint64_t value : values)
+                    occupied_bits |= value;
+                if (occupied_bits == 0u)
+                    return values;
+
+                std::vector<std::uint64_t> scratch(values.size());
+                if (scratch_allocated)
+                {
+                    scratch_allocated(static_cast<std::uint64_t>(scratch.capacity()) *
+                                      sizeof(std::uint64_t));
+                }
+                for (unsigned shift = 0; occupied_bits != 0u; shift += 8u)
+                {
+                    std::array<std::size_t, 256> offsets{};
+                    for (const std::uint64_t value : values)
+                    {
+                        ++offsets[static_cast<unsigned>((value >> shift) & 0xffu)];
+                    }
+                    std::size_t prefix = 0;
+                    for (std::size_t &count : offsets)
+                    {
+                        const std::size_t next = prefix + count;
+                        count = prefix;
+                        prefix = next;
+                    }
+                    // Stable pass, so values stay sorted by their lower bytes
+                    for (const std::uint64_t value : values)
+                    {
+                        scratch[offsets[static_cast<unsigned>((value >> shift) & 0xffu)]++] = value;
+                    }
+                    values.swap(scratch);
+                    occupied_bits >>= 8u;
+                }
+                return values;
+            }
+
+        }
     }
+}
+
+// Sorts packed haplotype presence data in an external file, for data too big for memory.
+namespace spqr_partition_index::haplotype_postings::private_detail
+{
+
+    // A RAM disk uses memory, so refuse it for the temporary files of the disk sort.
+    // Network storage is fine
+    inline void require_external_event_file_storage(int directory_fd)
+    {
+        struct statfs fs
+        {
+        };
+        if (::fstatfs(directory_fd, &fs) != 0)
+            throw std::system_error(errno, std::generic_category(),
+                                    "identify packed event scratch filesystem");
+        const auto type = static_cast<unsigned long>(fs.f_type);
+        constexpr unsigned long lustre_super_magic = 0x0BD00BD0;
+        if (type != EXT4_SUPER_MAGIC && type != XFS_SUPER_MAGIC && type != BTRFS_SUPER_MAGIC &&
+            type != NFS_SUPER_MAGIC && type != lustre_super_magic)
+            throw std::runtime_error(
+                "external packed events require non-memory-backed scratch; "
+                "the temp folder is on a RAM disk, so spilling there does not save memory; "
+                "select a disk-backed temporary/output directory");
+    }
+
+    inline void event_words_io(int fd, std::uint64_t offset, std::uint64_t *words,
+                               std::size_t count, bool write)
+    {
+        const auto maximum =
+            static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) / sizeof(std::uint64_t);
+        if (offset > maximum || count > maximum - offset)
+            throw std::overflow_error("packed event file offset overflow");
+        auto *bytes = reinterpret_cast<unsigned char *>(words);
+        std::size_t left = count * sizeof(std::uint64_t);
+        off_t position = static_cast<off_t>(offset * sizeof(std::uint64_t));
+        while (left)
+        {
+            const ssize_t done =
+                write ? ::pwrite(fd, bytes, left, position) : ::pread(fd, bytes, left, position);
+            if (done < 0 && errno == EINTR)
+                continue;
+            if (done < 0)
+                throw std::system_error(errno, std::generic_category(), "packed event scratch I/O");
+            if (done == 0)
+                throw std::runtime_error("truncated packed event scratch");
+            bytes += done;
+            left -= static_cast<std::size_t>(done);
+            position += done;
+        }
+    }
+
+    // Radix sorts on disk and keeps duplicates. Needs two private files of count*8 bytes.
+    // Returns true if the sorted data ends up in first_fd
+    inline bool sort_external_packed_presence(int first_fd, int second_fd, std::uint64_t count,
+                                              std::array<std::uint64_t, 256> histogram,
+                                              std::uint64_t occupied_bits,
+                                              std::size_t read_words = 131072,
+                                              std::size_t bucket_words = 4096,
+                                              unsigned first_shift = 0)
+    {
+        if (first_fd < 0 || second_fd < 0 || first_fd == second_fd || read_words == 0 ||
+            bucket_words == 0 || first_shift > 56 || first_shift % 8u != 0 ||
+            bucket_words > std::numeric_limits<std::size_t>::max() / 256)
+            throw std::invalid_argument("invalid packed event external sort buffers");
+        std::uint64_t total = 0;
+        for (auto n : histogram)
+        {
+            if (n > count - total)
+                throw std::runtime_error("packed event histogram differs");
+            total += n;
+        }
+        if (total != count)
+            throw std::runtime_error("packed event histogram differs");
+        if (count < 2 || (occupied_bits >> first_shift) == 0)
+            return true;
+        std::vector<std::uint64_t> input(read_words);
+        std::vector<std::uint64_t> output(256 * bucket_words);
+        bool source_is_first = true;
+        // Radix sort that skips bytes that are zero in every key. Each pass also counts the next byte
+        for (unsigned shift = first_shift;;)
+        {
+            unsigned next_shift = shift + 8;
+            while (next_shift < 64 && ((occupied_bits >> next_shift) & 255u) == 0)
+                next_shift += 8;
+            const int source = source_is_first ? first_fd : second_fd;
+            const int destination = source_is_first ? second_fd : first_fd;
+            std::array<std::uint64_t, 256> positions{}, ends{}, next_histogram{};
+            std::array<std::size_t, 256> used{};
+            std::uint64_t prefix = 0;
+            for (std::size_t b = 0; b < 256; ++b)
+            {
+                positions[b] = prefix;
+                prefix += histogram[b];
+                ends[b] = prefix;
+            }
+            const auto flush = [&](std::size_t b)
+            {
+                if (!used[b])
+                    return;
+                if (used[b] > ends[b] - positions[b])
+                    throw std::runtime_error("packed event bucket exceeds histogram");
+                event_words_io(destination, positions[b], output.data() + b * bucket_words, used[b],
+                               true);
+                positions[b] += used[b];
+                used[b] = 0;
+            };
+            for (std::uint64_t offset = 0; offset < count;)
+            {
+                const std::size_t n =
+                    static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), count - offset));
+                event_words_io(source, offset, input.data(), n, false);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const auto key = input[i];
+                    const std::size_t b = (key >> shift) & 255u;
+                    output[b * bucket_words + used[b]++] = key;
+                    if (used[b] == bucket_words)
+                        flush(b);
+                    if (next_shift < 64)
+                        ++next_histogram[(key >> next_shift) & 255u];
+                }
+#if defined(POSIX_FADV_DONTNEED)
+                (void)::posix_fadvise(source, static_cast<off_t>(offset * 8),
+                                      static_cast<off_t>(n * 8), POSIX_FADV_DONTNEED);
+#endif
+                offset += n;
+            }
+            for (std::size_t b = 0; b < 256; ++b)
+            {
+                flush(b);
+                if (positions[b] != ends[b])
+                    throw std::runtime_error("packed event bucket incomplete");
+            }
+            histogram = next_histogram;
+            source_is_first = !source_is_first;
+            if (next_shift == 64)
+                break;
+            shift = next_shift;
+        }
+        return source_is_first;
+    }
+
+    inline constexpr std::uint64_t ram_disk_fs_reserve_bytes = std::uint64_t{16} << 30u;
+    inline constexpr std::uint64_t ram_disk_reserve_bytes = std::uint64_t{32} << 30u;
+    inline constexpr const char *ram_disk_budget_environment = "BUBBLEFINDER_RAM_DISK_BUDGET_BYTES";
+
+    inline std::uint64_t ram_disk_strict_unsigned(const std::string &text, const char *what)
+    {
+        if (text.empty())
+            throw std::runtime_error(what);
+        std::uint64_t n = 0;
+        for (const unsigned char c : text)
+        {
+            if (c < '0' || c > '9' ||
+                n > (std::numeric_limits<std::uint64_t>::max() - (c - '0')) / 10u)
+                throw std::runtime_error(what);
+            n = n * 10u + (c - '0');
+        }
+        return n;
+    }
+
+    inline std::uint64_t ram_disk_budget_bytes()
+    {
+        static const auto budget = []
+        {
+            // Fail on unknown or misspelled env vars with this prefix
+            for (char **p = ::environ; p && *p; ++p)
+            {
+                const std::string_view entry(*p);
+                const auto end = entry.find('=');
+                const auto name = entry.substr(0, end);
+                if (name.rfind("BUBBLEFINDER_RAM_DISK_", 0) == 0 &&
+                    name != ram_disk_budget_environment)
+                    throw std::runtime_error("unknown RAM disk option");
+            }
+            const char *value = std::getenv(ram_disk_budget_environment);
+            return value ? ram_disk_strict_unsigned(value, "invalid RAM disk budget") : 0u;
+        }();
+        return budget;
+    }
+
+    inline unsigned long ram_disk_storage_magic(int fd)
+    {
+        struct statfs fs
+        {
+        };
+        if (::fstatfs(fd, &fs) != 0)
+            throw std::system_error(errno, std::generic_category(),
+                                    "identify RAM scratch filesystem");
+        return static_cast<unsigned long>(fs.f_type);
+    }
+
+    inline constexpr unsigned long ram_disk_magic = 0x01021994ul; // statfs type of a RAM disk
+    inline constexpr unsigned long ram_only_disk_magic =
+        0x858458f6ul; // RAM-only disk without size limit
+
+    inline bool scratch_storage_is_ram(int fd)
+    {
+        const auto type = ram_disk_storage_magic(fd);
+        return type == ram_disk_magic || type == ram_only_disk_magic;
+    }
+
+    inline void require_explicit_ram_disk(int fd)
+    {
+        if (ram_disk_storage_magic(fd) != ram_disk_magic)
+            throw std::runtime_error("a RAM disk budget needs the temp folder on a RAM disk");
+    }
+
+    inline void require_budgeted_external_event_storage(int directory_fd)
+    {
+        if (ram_disk_budget_bytes() == 0)
+        {
+            require_external_event_file_storage(directory_fd);
+        }
+        else
+        {
+            require_explicit_ram_disk(directory_fd);
+        }
+    }
+
+    struct RamDiskLimitSample
+    {
+        std::uint64_t limit, current;
+    };
+
+    // Every parent memory limit must fit too. A big child can't hide a small parent
+    inline void require_ram_disk_headroom(std::uint64_t additional, std::uint64_t host_available,
+                                          const std::vector<RamDiskLimitSample> &ancestors)
+    {
+        if (additional > std::numeric_limits<std::uint64_t>::max() - ram_disk_reserve_bytes)
+            throw std::runtime_error("RAM disk budget overflow");
+        const auto needed = additional + ram_disk_reserve_bytes;
+        if (ancestors.empty())
+            throw std::runtime_error("a RAM disk budget needs a memory limit on this process");
+        if (needed > host_available)
+            throw std::runtime_error("not enough free memory for the RAM disk files");
+        for (const auto &a : ancestors)
+            if (a.current > a.limit || needed > a.limit - a.current)
+                throw std::runtime_error("the RAM disk files would go over the memory limit");
+    }
+
+    inline std::string ram_disk_read_scalar(const std::string &path)
+    {
+        std::ifstream in(path);
+        std::string value, extra;
+        if (!(in >> value) || (in >> extra))
+            throw std::runtime_error("cannot read the memory limit file: " + path);
+        return value;
+    }
+
+    inline void require_actual_ram_disk_headroom(std::uint64_t additional)
+    {
+        std::ifstream cg("/proc/self/cgroup");
+        std::string line, relative;
+        while (std::getline(cg, line))
+            if (line.compare(0, 3, "0::") == 0)
+                relative = line.substr(3);
+        if (relative.empty() || relative[0] != '/' || relative.find("..") != std::string::npos)
+            throw std::runtime_error("cannot find the memory limit of this process");
+        const std::string root = "/sys/fs/cgroup";
+        std::string path = root + (relative == "/" ? "" : relative);
+        std::vector<RamDiskLimitSample> ancestors;
+        for (;;)
+        {
+            // Only the root may lack memory.max, and anywhere else that is an error
+            if (path == root && ::access((path + "/memory.max").c_str(), F_OK) != 0 &&
+                errno == ENOENT)
+                break;
+            const auto maximum = ram_disk_read_scalar(path + "/memory.max");
+            if (maximum != "max")
+                ancestors.push_back(
+                    {ram_disk_strict_unsigned(maximum, "invalid memory limit"),
+                     ram_disk_strict_unsigned(ram_disk_read_scalar(path + "/memory.current"),
+                                              "invalid memory use value")});
+            if (path == root)
+                break;
+            const auto slash = path.rfind('/');
+            if (slash < root.size())
+                throw std::runtime_error("invalid memory limit path");
+            path.resize(slash);
+        }
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key, unit;
+        std::uint64_t available = 0;
+        while (std::getline(meminfo, line))
+        {
+            std::istringstream row(line);
+            if ((row >> key) && key == "MemAvailable:")
+            {
+                if (!(row >> available >> unit) || unit != "kB" ||
+                    available > std::numeric_limits<std::uint64_t>::max() / 1024u)
+                    throw std::runtime_error("invalid host MemAvailable");
+                available *= 1024u;
+                break;
+            }
+        }
+        require_ram_disk_headroom(additional, available, ancestors);
+    }
+
+    inline void require_ram_disk_filesystem_headroom(int fd, std::uint64_t additional,
+                                                     std::uint64_t requested_reserve = 0)
+    {
+        require_explicit_ram_disk(fd);
+        struct statvfs fs
+        {
+        };
+        if (::fstatvfs(fd, &fs) != 0)
+            throw std::system_error(errno, std::generic_category(), "check RAM disk free space");
+        const auto block = std::uint64_t(fs.f_frsize ? fs.f_frsize : fs.f_bsize);
+        const auto count = std::uint64_t(fs.f_bavail);
+        const auto available = block && count > std::numeric_limits<std::uint64_t>::max() / block
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : block * count;
+        const auto reserve = std::max(requested_reserve, ram_disk_fs_reserve_bytes);
+        if (additional > available || reserve > available - additional)
+            throw std::runtime_error("not enough free space on the RAM disk");
+    }
+
+    struct RamDiskBudgetState
+    {
+        std::mutex mutex;
+        std::uint64_t used = 0, peak = 0;
+    };
+    inline RamDiskBudgetState &ram_disk_budget_state()
+    {
+        static RamDiskBudgetState state;
+        return state;
+    }
+
+    inline void preflight_ram_disk_budget(int filesystem_fd, std::uint64_t additional,
+                                          std::uint64_t fs_reserve = 0)
+    {
+        const auto budget = ram_disk_budget_bytes();
+        if (!budget)
+            return;
+        auto &state = ram_disk_budget_state();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.used > budget || additional > budget - state.used)
+            throw std::runtime_error(
+                "the haplotype postings need more memory than the RAM disk budget");
+        if (filesystem_fd >= 0)
+            require_ram_disk_filesystem_headroom(filesystem_fd, additional, fs_reserve);
+        // Count all planned RAM, because memfd pages may not show in the usage counter yet
+        require_actual_ram_disk_headroom(state.used + additional);
+    }
+
+    // Takes a share of the RAM budget for memfd files and sort buffers and gives it back
+    // when destroyed. Does nothing when no budget is set
+    class RamDiskLease
+    {
+      public:
+        RamDiskLease() = default;
+        ~RamDiskLease() { release_to(0); }
+        RamDiskLease(const RamDiskLease &) = delete;
+        RamDiskLease &operator=(const RamDiskLease &) = delete;
+        RamDiskLease(RamDiskLease &&other) noexcept : bytes_(std::exchange(other.bytes_, 0)) {}
+        RamDiskLease &operator=(RamDiskLease &&other) noexcept
+        {
+            if (this != &other)
+            {
+                release_to(0);
+                bytes_ = std::exchange(other.bytes_, 0);
+            }
+            return *this;
+        }
+        static RamDiskLease acquire(std::uint64_t bytes, int filesystem_fd = -1)
+        {
+            RamDiskLease lease;
+            const auto budget = ram_disk_budget_bytes();
+            if (!budget || !bytes)
+                return lease;
+            auto &state = ram_disk_budget_state();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (state.used > budget || bytes > budget - state.used)
+                throw std::runtime_error(
+                    "the haplotype postings need more memory than the RAM disk budget");
+            if (filesystem_fd >= 0)
+                require_ram_disk_filesystem_headroom(filesystem_fd, bytes);
+            require_actual_ram_disk_headroom(state.used + bytes);
+            state.used += bytes;
+            state.peak = std::max(state.peak, state.used);
+            lease.bytes_ = bytes;
+            return lease;
+        }
+        void absorb(RamDiskLease &&other) noexcept
+        {
+            bytes_ += other.bytes_;
+            other.bytes_ = 0;
+        }
+        void release_to(std::uint64_t bytes) noexcept
+        {
+            if (bytes >= bytes_)
+                return;
+            auto &state = ram_disk_budget_state();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.used -= bytes_ - bytes;
+            bytes_ = bytes;
+        }
+        std::uint64_t size() const noexcept { return bytes_; }
+
+      private:
+        std::uint64_t bytes_ = 0;
+    };
+
+}
+
+// Groups the paths of a GFA file into haplotypes by sample and haplotype number.
+namespace spqr_partition_index::logical_haplotypes::private_detail
+{
+
+    // Used only when building from GFA. Groups paths by three fields, the rest stays in Graph
+    inline LogicalHaplotypePartition group_explicit_source_profiles(const gfa_wide::Graph &graph)
+    {
+        GlobalHaplotypes profiles;
+        profiles.source_version = global_haplotypes_v2_version;
+        profiles.graph_nodes = graph.node_count();
+        profiles.paths.reserve(graph.haplotype_paths.size());
+        for (const auto &path : graph.haplotype_paths)
+        {
+            auto &profile = profiles.paths.emplace_back();
+            profile.sample = path.sample;
+            profile.haplotype = path.haplotype;
+            profile.eligible = path.eligible;
+        }
+        return group_logical_haplotypes(profiles);
+    }
+
+}
+
+// Reads a GFA file through mmap when only the nodes each haplotype visits are needed,
+// not the full path text.
+namespace gfa_wide::private_detail
+{
+
+    // begin() runs only after all path names are checked. Do not keep a reference to the Graph
+    class PresenceOnlyReceiver
+    {
+      public:
+        virtual ~PresenceOnlyReceiver() = default;
+        virtual bool begin(const Graph &, const std::vector<HaplotypePath> &,
+                           std::uint64_t source_steps) = 0;
+        virtual void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) = 0;
+        virtual void complete(std::uint64_t records, std::uint64_t source_steps) = 0;
+    };
+
+    struct GfaPresenceOnly
+    {
+        // If streamed is true, the path lists in topology stay empty. Otherwise they hold all paths
+        Graph topology;
+        bool streamed = false;
+    };
+
+    GfaPresenceOnly read_mmap_presence_only(const std::string &path, std::uint32_t threads,
+                                            PresenceOnlyReceiver &receiver,
+                                            ReadProgress progress = {});
+
+    // Names can be read later only with one thread and at most 2^32 nodes
+    // Then node ids fit in the 40 bit edge records
+    constexpr bool can_defer_presence_names(std::uint64_t nodes, std::uint32_t threads) noexcept
+    {
+        return threads == 1 && nodes != 0 && nodes <= (std::uint64_t{1} << 32);
+    }
+
+    // Like the call above, but begin() may run before path names are checked
+    // If it throws, complete() is never called, so drop the receiver and write nothing
+    GfaPresenceOnly read_mmap_presence_only_deferred_names(const std::string &path,
+                                                           std::uint32_t threads,
+                                                           PresenceOnlyReceiver &receiver,
+                                                           ReadProgress progress = {});
+
+}
+
+// Receives haplotype steps from a stream and records which nodes each haplotype visits.
+namespace spqr_partition_index::haplotype_postings::private_detail
+{
+
+    // single thread receiver, and records are fixed before any presence bit is written
+    // the graph is only tied in at the end, once it no longer moves
+    class StreamingDensePresence final : public gfa_wide::private_detail::PresenceOnlyReceiver
+    {
+      public:
+        explicit StreamingDensePresence(const BuildOptions &options);
+        ~StreamingDensePresence() override;
+        StreamingDensePresence(const StreamingDensePresence &) = delete;
+        StreamingDensePresence &operator=(const StreamingDensePresence &) = delete;
+        bool begin(const gfa_wide::Graph &, const std::vector<gfa_wide::HaplotypePath> &,
+                   std::uint64_t source_steps) override;
+        void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) override;
+        void complete(std::uint64_t records, std::uint64_t source_steps) override;
+        bool completed() const noexcept;
+        std::uint64_t source_steps() const noexcept;
+        Prepared finish(const gfa_wide::Graph &stable_graph);
+
+        static Prepared prepare_impl(const gfa_wide::Graph &,
+                                     const logical_haplotypes::LogicalHaplotypePartition &,
+                                     const BuildOptions &, StreamingDensePresence *streamed);
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    // Streams the haplotype steps of a GFA file into the index section that lists
+    // which haplotypes visit each node.
+
+    // Checks run before begin(). Once begin() has written bytes, a failure throws
+    // and the half written index must be thrown away.
+    class StreamingGlobalHaplotypesV4 final : public gfa_wide::private_detail::PresenceOnlyReceiver
+    {
+      public:
+        explicit StreamingGlobalHaplotypesV4(std::ostream &, std::uint32_t workers = 1u);
+        ~StreamingGlobalHaplotypesV4() override;
+        StreamingGlobalHaplotypesV4(const StreamingGlobalHaplotypesV4 &) = delete;
+        StreamingGlobalHaplotypesV4 &operator=(const StreamingGlobalHaplotypesV4 &) = delete;
+        static bool can_write(const gfa_wide::Graph &) noexcept;
+        bool begin(const gfa_wide::Graph &, const std::vector<gfa_wide::HaplotypePath> &,
+                   std::uint64_t source_steps) override;
+        void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) override;
+        void complete(std::uint64_t records, std::uint64_t source_steps) override;
+        bool completed() const noexcept;
+        std::uint64_t source_steps() const noexcept;
+        // Call only after parsing ends and the prepared data points to the final Graph
+        GlobalHaplotypesReceipt receipt(const gfa_wide::Graph &stable_graph,
+                                        const Prepared &prepared) const;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
 }

@@ -7,22 +7,183 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
-#include "util/all_topology.hpp"
+#include "util/spqr_partition_index.hpp"
 
+// Minimality check for one region, run serially for one query. Nothing is saved
+#include "util/all_topology.hpp"
+#include <vector>
+#include <utility>
+#include <optional>
+#include "util/top_view.hpp"
 namespace bf_private_minimality
 {
     bool query_enabled() noexcept;
     void configure_query(bool enabled);
+    // state shared by one query's workers only, and never kept between queries
+    class ScopedQuery
+    {
+      public:
+        ScopedQuery();
+        ~ScopedQuery();
+        ScopedQuery(const ScopedQuery &) = delete;
+        ScopedQuery &operator=(const ScopedQuery &) = delete;
+
+      private:
+        bool enabled_ = false;
+    };
+    // Uses the builder's name table during the TSV callback, instead of building it again
+    class ScopedCanonicalAuthority
+    {
+      public:
+        explicit ScopedCanonicalAuthority(
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView &);
+        ~ScopedCanonicalAuthority();
+        ScopedCanonicalAuthority(const ScopedCanonicalAuthority &) = delete;
+        ScopedCanonicalAuthority &operator=(const ScopedCanonicalAuthority &) = delete;
+
+      private:
+        bool enabled_ = false;
+    };
+    std::optional<spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView>
+    canonical_authority();
+    void append_completed_pairs(std::uint64_t global_block,
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs);
     void consume_completed_block(const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
                                  const spqr_partition_index::topology_view::MappedTopologyView &,
                                  const spqr_partition_index::topology_view::TopologyBlockRecord &,
                                  std::uint64_t, std::uint64_t,
-                                 const haplobubble::TwoSepBlockCertificate &);
+                                 const haplobubble::TwoSepBlockCertificate &,
+                                 bool prepared_plan_only = false);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> take_raw_pairs_after_join();
+    // the union must be done before the join, and it is put off only to save memory
+    struct RawPairHandoff
+    {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs;
+        bool deferred_union = false;
+    };
+    RawPairHandoff take_raw_candidates_after_join(bool has_rank_authority);
+}
+
+// Makes a smaller copy of a partitioned index that only `all --minimality on` can use.
+namespace bfcore::spqri_projection
+{
+
+    inline constexpr spqr_partition_index::SectionType provenance_section_type = {
+        'A', 'L', 'L', 'M', 'I', 'N', 'P', 'R'};
+    inline constexpr spqr_partition_index::SectionType padding_section_type = {'P', 'R', 'O', 'J',
+                                                                               'P', 'A', 'D', '\0'};
+
+    struct Report
+    {
+        std::uint64_t source_bytes = 0;
+        std::uint64_t output_bytes = 0;
+        std::uint64_t omitted_payload_bytes = 0;
+        std::string source_sha256;
+        std::string provenance_json;
+    };
+
+    // Makes a smaller copy of a .spqri index without two big sections, usable only by `all --minimality on`.
+    // Never overwrites the output, so keep the original for everything else
+    Report project_all_minimal(const std::string &input, const std::string &output,
+                               const std::string &expected_source_sha256 = {});
+
+    // Returns -1 for another command, else the exit code
+    int maybe_run_cli(int argc, char **argv);
+
+}
+
+// Private sort by (first, second) only. It doesn't drop or change pairs
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <vector>
+namespace bf_private_minimality
+{
+    enum class PairSortKind
+    {
+        Detect,
+        AlreadySorted,
+        Comparison,
+        Radix32
+    };
+    template <class T, class First, class Second>
+    PairSortKind u32_pair_sort_kind(const std::vector<T> &data, First first, Second second)
+    {
+        const auto less = [&](const T &a, const T &b)
+        {
+            const auto x = first(a), y = first(b);
+            return x < y || (x == y && second(a) < second(b));
+        };
+        if (std::is_sorted(data.begin(), data.end(), less))
+            return PairSortKind::AlreadySorted;
+        if (data.size() < 4096)
+            return PairSortKind::Comparison;
+        for (const auto &value : data)
+            if (first(value) > std::numeric_limits<std::uint32_t>::max() ||
+                second(value) > std::numeric_limits<std::uint32_t>::max())
+                return PairSortKind::Comparison;
+        return PairSortKind::Radix32;
+    }
+    template <class T, class First, class Second>
+    void sort_u32_pair_records(std::vector<T> &data, First first, Second second,
+                               PairSortKind kind = PairSortKind::Detect)
+    {
+        const auto less = [&](const T &a, const T &b)
+        {
+            const auto x = first(a), y = first(b);
+            return x < y || (x == y && second(a) < second(b));
+        };
+        if (kind == PairSortKind::Detect)
+            kind = u32_pair_sort_kind(data, first, second);
+        if (kind == PairSortKind::AlreadySorted)
+            return;
+        if (kind == PairSortKind::Comparison)
+        {
+            std::sort(data.begin(), data.end(), less);
+            return;
+        }
+        const auto key = [&](const T &value)
+        { return (std::uint64_t(first(value)) << 32) | std::uint64_t(second(value)); };
+        // Six stable 11 bit passes (the last uses 9 bits). Equal keys are kept
+        std::vector<T> scratch(data.size());
+        T *source = data.data();
+        T *target = scratch.data();
+        for (unsigned shift = 0; shift < 64; shift += 11)
+        {
+            std::array<std::size_t, 2048> counts{};
+            for (std::size_t i = 0; i < data.size(); ++i)
+                ++counts[(key(source[i]) >> shift) & 2047u];
+            std::size_t prefix = 0;
+            for (auto &count : counts)
+            {
+                const auto n = count;
+                count = prefix;
+                prefix += n;
+            }
+            for (std::size_t i = 0; i < data.size(); ++i)
+                target[counts[(key(source[i]) >> shift) & 2047u]++] = source[i];
+            std::swap(source, target);
+        }
+        if (source != data.data())
+            std::copy(source, source + data.size(), data.begin());
+    }
+    template <class T> PairSortKind u32_pair_sort_kind(const std::vector<T> &data)
+    {
+        return u32_pair_sort_kind(
+            data, [](const auto &x) { return x.first; }, [](const auto &x) { return x.second; });
+    }
+    template <class T>
+    void sort_u32_pairs(std::vector<T> &data, PairSortKind kind = PairSortKind::Detect)
+    {
+        sort_u32_pair_records(
+            data, [](const auto &x) { return x.first; }, [](const auto &x) { return x.second; },
+            kind);
+    }
 }
 
 // Temporary counters, not a bubble cache
@@ -1290,7 +1451,6 @@ namespace bf_private_minimality
 }
 
 // Sets up the S and P node minimality check for one tree. Bad trees fail before any output
-#include "u32_pair_radix.hpp"
 #include <memory>
 #include <string>
 
@@ -1783,7 +1943,6 @@ namespace bf_private_minimality
 // Visits the compressed SP tree one skeleton at a time and never builds the full SPQR tree
 // The input is one whole biconnected block
 #include "sp_compress.h"
-#include "u32_pair_radix.hpp"
 #include "util/spqr_partition_views.hpp"
 #include <memory>
 
@@ -2885,15 +3044,14 @@ namespace bf_private_minimality
 
 // Adds the topology factors of this query to the pairs kept by minimality.
 // The data behind each TopViewRef must stay alive while this is used
-#include "util/top_view.hpp"
 #include "util/all_output.hpp"
 #include <algorithm>
 #include <array>
 #include <future>
 #include <memory>
+#include <queue>
 #include <tuple>
 #include <vector>
-#include "u32_pair_radix.hpp"
 namespace bf_private_minimality
 {
     namespace native_tv = spqr_partition_index::top_view;
@@ -2975,8 +3133,136 @@ namespace bf_private_minimality
                                  Membership{name, std::numeric_limits<std::size_t>::max(),
                                             std::numeric_limits<std::uint32_t>::max()}));
         }
+        // Merges the sorted pairs of all index parts, so each pair is read once. One merge per worker
+        struct PairCursor
+        {
+            using Pair = std::pair<haplobubble::NameId, haplobubble::NameId>;
+            struct Entry
+            {
+                Pair key;
+                std::size_t shard;
+                std::uint64_t pos;
+            };
+            struct Later
+            {
+                bool operator()(const Entry &a, const Entry &b) const
+                {
+                    return std::tie(a.key, a.shard) > std::tie(b.key, b.shard);
+                }
+            };
+            const std::vector<native_tv::TopViewRef> &views;
+            std::priority_queue<Entry, std::vector<Entry>, Later> heap;
+            PairCursor(const std::vector<native_tv::TopViewRef> &source, Pair first) : views(source)
+            {
+                for (std::size_t shard = 0; shard < views.size(); ++shard)
+                {
+                    const auto &v = views[shard];
+                    const auto pairs = v.pair_factors();
+                    std::uint64_t lo = 0, hi = pairs.size;
+                    while (lo < hi)
+                    {
+                        const auto mid = lo + (hi - lo) / 2;
+                        const auto &p = pairs.at(mid);
+                        if (Pair{v.endpoint_rank(p.first_atom), v.endpoint_rank(p.second_atom)} <
+                            first)
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+                    if (lo < pairs.size)
+                    {
+                        const auto &p = pairs.at(lo);
+                        heap.push({{v.endpoint_rank(p.first_atom), v.endpoint_rank(p.second_atom)},
+                                   shard,
+                                   lo});
+                    }
+                }
+            }
+            std::pair<std::uint8_t, std::uint8_t> take(Pair wanted)
+            {
+                std::uint8_t topology = 0, nontrivial = 0;
+                while (!heap.empty() && heap.top().key <= wanted)
+                {
+                    const auto e = heap.top();
+                    heap.pop();
+                    const auto &v = views[e.shard];
+                    const auto pairs = v.pair_factors();
+                    const auto &p = pairs.at(e.pos);
+                    if (e.key == wanted)
+                        combine(topology, nontrivial, p.topology_mask, p.nontrivial_mask);
+                    auto next = e.pos + 1;
+                    // If a key repeats inside one part of the index, use only its first record
+                    while (next < pairs.size)
+                    {
+                        const auto &q = pairs.at(next);
+                        const Pair k{v.endpoint_rank(q.first_atom), v.endpoint_rank(q.second_atom)};
+                        if (k != e.key)
+                        {
+                            heap.push({k, e.shard, next});
+                            break;
+                        }
+                        ++next;
+                    }
+                }
+                return {topology, nontrivial};
+            }
+        };
 
       public:
+        // Walks the pairs kept by minimality for `all`. Directed events are handled elsewhere.
+        // A kept separation pair is not always nontrivial for every bubble type
+        class PhysicalCursor
+        {
+          public:
+            PhysicalCursor(
+                const SparseNativeMinimumJoin &owner,
+                const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected,
+                std::size_t begin = 0, std::size_t end = std::numeric_limits<std::size_t>::max())
+                : owner_(owner), selected_(selected), position_(begin),
+                  end_(end == std::numeric_limits<std::size_t>::max() ? selected.size() : end)
+            {
+                if (begin > end_ || end_ > selected.size())
+                    throw std::out_of_range("physical minimum cursor interval");
+                if (!empty())
+                {
+                    pairs_ = std::make_unique<PairCursor>(owner_.views_, selected_[begin]);
+                    seek();
+                }
+            }
+            bool empty() const noexcept { return position_ == end_; }
+            const haplobubble::PartitionAllRow &value() const
+            {
+                if (empty())
+                    throw std::out_of_range("physical minimum cursor at end");
+                return current_;
+            }
+            void advance()
+            {
+                if (empty())
+                    throw std::out_of_range("physical minimum cursor at end");
+                ++position_;
+                if (!empty())
+                    seek();
+            }
+
+          private:
+            void seek()
+            {
+                const auto pair = selected_[position_];
+                const auto masks = pairs_->take(pair);
+                current_ = owner_.resolve_base(
+                    pair.first, pair.second, [](haplobubble::NameId, haplobubble::NameId)
+                    { return haplobubble::StrengthClass::Unknown; }, nullptr, &masks);
+                current_.topology_mask &= native_tv::predicate_two_sep;
+                current_.nontrivial_topology_mask &= native_tv::predicate_two_sep;
+            }
+            const SparseNativeMinimumJoin &owner_;
+            const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected_;
+            std::unique_ptr<PairCursor> pairs_;
+            std::size_t position_ = 0;
+            std::size_t end_ = 0;
+            haplobubble::PartitionAllRow current_{};
+        };
         SparseNativeMinimumJoin(std::vector<native_tv::TopViewRef> &&) = delete;
         explicit SparseNativeMinimumJoin(
             const std::vector<native_tv::TopViewRef> &views, bool permit_dense_inverse = true,
@@ -3269,32 +3555,13 @@ namespace bf_private_minimality
                     throw std::invalid_argument(
                         "minimum streaming selection must be sorted unique");
             }
-            std::vector<std::uint64_t> positions(views_.size() + 1, 0);
-            const auto first = selected[begin];
-            for (std::size_t shard = 0; shard < views_.size(); ++shard)
-            {
-                const auto &view = views_[shard];
-                const auto pairs = view.pair_factors();
-                std::uint64_t lo = 0, hi = pairs.size;
-                while (lo < hi)
-                {
-                    const auto mid = lo + (hi - lo) / 2;
-                    const auto pair = pairs.at(mid);
-                    if (std::pair{view.endpoint_rank(pair.first_atom),
-                                  view.endpoint_rank(pair.second_atom)} < first)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                positions[shard] = lo;
-            }
-            positions[views_.size()] =
-                std::lower_bound(small_pairs_.begin(), small_pairs_.end(),
-                                 SmallPair{first.first, first.second, 0, 0}) -
-                small_pairs_.begin();
+            PairCursor cursor(views_, selected[begin]);
             for (auto i = begin; i < end; ++i)
-                consume(resolve_base(selected[i].first, selected[i].second, classify,
-                                     positions.data()));
+            {
+                const auto masks = cursor.take(selected[i]);
+                consume(
+                    resolve_base(selected[i].first, selected[i].second, classify, nullptr, &masks));
+            }
         }
         // A pair may have its directed keys swapped, so sort the selected rows by their real keys
         template <class NativeH>
@@ -3316,35 +3583,15 @@ namespace bf_private_minimality
             {
                 const auto begin = selected.size() * chunk / chunks,
                            end = selected.size() * (chunk + 1) / chunks;
-                std::vector<std::uint64_t> positions(views_.size() + 1, 0);
-                if (begin && begin < end)
-                {
-                    const auto first = selected[begin];
-                    for (std::size_t shard = 0; shard < views_.size(); ++shard)
-                    {
-                        const auto &v = views_[shard];
-                        const auto pairs = v.pair_factors();
-                        std::uint64_t lo = 0, hi = pairs.size;
-                        while (lo < hi)
-                        {
-                            const auto mid = lo + (hi - lo) / 2;
-                            const auto &p = pairs.at(mid);
-                            if (std::pair{v.endpoint_rank(p.first_atom),
-                                          v.endpoint_rank(p.second_atom)} < first)
-                                lo = mid + 1;
-                            else
-                                hi = mid;
-                        }
-                        positions[shard] = lo;
-                    }
-                    positions[views_.size()] =
-                        std::lower_bound(small_pairs_.begin(), small_pairs_.end(),
-                                         SmallPair{first.first, first.second, 0, 0}) -
-                        small_pairs_.begin();
-                }
+                if (begin == end)
+                    return;
+                PairCursor cursor(views_, selected[begin]);
                 for (auto i = begin; i < end; ++i)
-                    rows[i] = resolve_base(selected[i].first, selected[i].second, classify,
-                                           positions.data());
+                {
+                    const auto masks = cursor.take(selected[i]);
+                    rows[i] = resolve_base(selected[i].first, selected[i].second, classify, nullptr,
+                                           &masks);
+                }
             };
             std::vector<std::future<void>> tasks;
             tasks.reserve(chunks - 1);
@@ -3416,9 +3663,10 @@ namespace bf_private_minimality
 
       private:
         template <class NativeH>
-        haplobubble::PartitionAllRow resolve_base(haplobubble::NameId a, haplobubble::NameId b,
-                                                  NativeH &&classify,
-                                                  std::uint64_t *positions = nullptr) const
+        haplobubble::PartitionAllRow
+        resolve_base(haplobubble::NameId a, haplobubble::NameId b, NativeH &&classify,
+                     std::uint64_t *positions = nullptr,
+                     const std::pair<std::uint8_t, std::uint8_t> *pair_masks = nullptr) const
         {
             if (a >= b || b >= views_[0].header().canonical_name_count)
                 throw std::invalid_argument("minimum join physical canonical pair");
@@ -3440,44 +3688,48 @@ namespace bf_private_minimality
                                          SmallPair{a, b, 0, 0});
             if (small != small_pairs_.end() && small->first == a && small->second == b)
                 combine(topology, nontrivial, small->topology, small->nontrivial);
-            for (std::size_t shard = 0; shard < views_.size(); ++shard)
-            {
-                const auto &v = views_[shard];
-                const auto pairs = v.pair_factors();
-                std::uint64_t lo = 0, hi = pairs.size;
-                if (positions)
+            if (pair_masks)
+                combine(topology, nontrivial, pair_masks->first, pair_masks->second);
+            else
+                for (std::size_t shard = 0; shard < views_.size(); ++shard)
                 {
-                    lo = positions[shard];
-                    while (lo < hi)
+                    const auto &v = views_[shard];
+                    const auto pairs = v.pair_factors();
+                    std::uint64_t lo = 0, hi = pairs.size;
+                    if (positions)
+                    {
+                        lo = positions[shard];
+                        while (lo < hi)
+                        {
+                            const auto &p = pairs.at(lo);
+                            if (std::pair{v.endpoint_rank(p.first_atom),
+                                          v.endpoint_rank(p.second_atom)} >= std::pair{a, b})
+                                break;
+                            ++lo;
+                        }
+                        positions[shard] = lo;
+                    }
+                    else
+                    {
+                        while (lo < hi)
+                        {
+                            const auto mid = lo + (hi - lo) / 2;
+                            const auto &p = pairs.at(mid);
+                            if (std::pair{v.endpoint_rank(p.first_atom),
+                                          v.endpoint_rank(p.second_atom)} < std::pair{a, b})
+                                lo = mid + 1;
+                            else
+                                hi = mid;
+                        }
+                    }
+                    if (lo < pairs.size)
                     {
                         const auto &p = pairs.at(lo);
-                        if (std::pair{v.endpoint_rank(p.first_atom),
-                                      v.endpoint_rank(p.second_atom)} >= std::pair{a, b})
-                            break;
-                        ++lo;
-                    }
-                    positions[shard] = lo;
-                }
-                else
-                {
-                    while (lo < hi)
-                    {
-                        const auto mid = lo + (hi - lo) / 2;
-                        const auto &p = pairs.at(mid);
-                        if (std::pair{v.endpoint_rank(p.first_atom),
-                                      v.endpoint_rank(p.second_atom)} < std::pair{a, b})
-                            lo = mid + 1;
-                        else
-                            hi = mid;
+                        if (v.endpoint_rank(p.first_atom) == a &&
+                            v.endpoint_rank(p.second_atom) == b)
+                            combine(topology, nontrivial, p.topology_mask, p.nontrivial_mask);
                     }
                 }
-                if (lo < pairs.size)
-                {
-                    const auto &p = pairs.at(lo);
-                    if (v.endpoint_rank(p.first_atom) == a && v.endpoint_rank(p.second_atom) == b)
-                        combine(topology, nontrivial, p.topology_mask, p.nontrivial_mask);
-                }
-            }
             const auto left = members(a), right = members(b);
             const bool use_left = left.second - left.first <= right.second - right.first;
             const auto sparse = use_left ? left : right, other = use_left ? right : left;

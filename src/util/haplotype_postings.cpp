@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <ostream>
@@ -106,10 +107,12 @@ namespace spqr_partition_index
                 ScratchMapping() = default;
 
                 ScratchMapping(int fd, std::uint64_t bytes, int advice, bool anonymous_memory,
-                               bfcore::temporary_space::Owner temporary_owner)
+                               bfcore::temporary_space::Owner temporary_owner,
+                               std::shared_ptr<private_detail::RamDiskLease> ram_budget)
                     : bytes_(as_size(bytes, "scratch mapping is too large")),
                       anonymous_memory_(anonymous_memory),
-                      temporary_owner_(std::move(temporary_owner))
+                      temporary_owner_(std::move(temporary_owner)),
+                      ram_budget_(std::move(ram_budget))
                 {
                     if (bytes_ == 0)
                         return;
@@ -143,7 +146,8 @@ namespace spqr_partition_index
                       bytes_(std::exchange(other.bytes_, 0)),
                       anonymous_memory_(std::exchange(other.anonymous_memory_, false)),
                       cold_cursor_(std::exchange(other.cold_cursor_, 0)),
-                      temporary_owner_(std::move(other.temporary_owner_))
+                      temporary_owner_(std::move(other.temporary_owner_)),
+                      ram_budget_(std::move(other.ram_budget_))
                 {
                 }
 
@@ -155,6 +159,7 @@ namespace spqr_partition_index
                         ::munmap(data_, bytes_);
                     data_ = std::exchange(other.data_, nullptr);
                     temporary_owner_ = std::move(other.temporary_owner_);
+                    ram_budget_ = std::move(other.ram_budget_);
                     bytes_ = std::exchange(other.bytes_, 0);
                     anonymous_memory_ = std::exchange(other.anonymous_memory_, false);
                     cold_cursor_ = std::exchange(other.cold_cursor_, 0);
@@ -226,6 +231,7 @@ namespace spqr_partition_index
                 bool anonymous_memory_ = false;
                 mutable std::size_t cold_cursor_ = 0;
                 bfcore::temporary_space::Owner temporary_owner_;
+                std::shared_ptr<private_detail::RamDiskLease> ram_budget_;
             };
 
             class ScratchFile
@@ -251,9 +257,10 @@ namespace spqr_partition_index
                 }
 
                 ScratchFile(const secure_temp::PrivateDirectory &directory,
-                            const std::string &label, std::uint64_t bytes)
+                            const std::string &label, std::uint64_t bytes, bool force_disk = false)
                 {
-                    const std::uint64_t memfd_limit = anonymous_memory_threshold();
+                    const std::uint64_t memfd_limit =
+                        force_disk ? 0u : anonymous_memory_threshold();
 #if defined(SYS_memfd_create)
                     if (bytes != 0 && bytes <= memfd_limit)
                     {
@@ -286,8 +293,16 @@ namespace spqr_partition_index
                     }
                     try
                     {
+                        ram_backed_storage_ =
+                            anonymous_memory_ || private_detail::scratch_storage_is_ram(fd_);
+                        if (private_detail::ram_disk_budget_bytes())
+                        {
+                            private_detail::require_explicit_ram_disk(fd_);
+                            ram_budget_ = std::make_shared<private_detail::RamDiskLease>();
+                        }
                         resize(bytes);
-                        temporary_owner_ = bfcore::temporary_space::track(bytes, anonymous_memory_);
+                        temporary_owner_ =
+                            bfcore::temporary_space::track(bytes, ram_backed_storage_);
                     }
                     catch (...)
                     {
@@ -311,7 +326,9 @@ namespace spqr_partition_index
                 ScratchFile(ScratchFile &&other) noexcept
                     : fd_(std::exchange(other.fd_, -1)), bytes_(std::exchange(other.bytes_, 0)),
                       anonymous_memory_(std::exchange(other.anonymous_memory_, false)),
-                      temporary_owner_(std::move(other.temporary_owner_))
+                      temporary_owner_(std::move(other.temporary_owner_)),
+                      ram_backed_storage_(std::exchange(other.ram_backed_storage_, false)),
+                      ram_budget_(std::move(other.ram_budget_))
                 {
                 }
 
@@ -325,10 +342,13 @@ namespace spqr_partition_index
                     temporary_owner_ = std::move(other.temporary_owner_);
                     bytes_ = std::exchange(other.bytes_, 0);
                     anonymous_memory_ = std::exchange(other.anonymous_memory_, false);
+                    ram_backed_storage_ = std::exchange(other.ram_backed_storage_, false);
+                    ram_budget_ = std::move(other.ram_budget_);
                     return *this;
                 }
 
                 bool valid() const noexcept { return fd_ >= 0; }
+                int fd() const noexcept { return fd_; }
                 std::uint64_t size() const noexcept { return bytes_; }
 
                 void resize(std::uint64_t bytes)
@@ -339,12 +359,17 @@ namespace spqr_partition_index
                     {
                         fail("scratch file is too large");
                     }
+                    private_detail::RamDiskLease pending_ram;
+                    if (ram_budget_ && bytes > bytes_)
+                        pending_ram = private_detail::RamDiskLease::acquire(
+                            bytes - bytes_, anonymous_memory_ ? -1 : fd_);
                     if (!anonymous_memory_ && bytes > bytes_)
                     {
                         int error = 0;
                         do
                         {
-                            error = ::posix_fallocate(fd_, 0, static_cast<off_t>(bytes));
+                            error = ::posix_fallocate(fd_, static_cast<off_t>(bytes_),
+                                                      static_cast<off_t>(bytes - bytes_));
                         } while (error == EINTR);
                         if (error != 0)
                         {
@@ -357,6 +382,12 @@ namespace spqr_partition_index
                     {
                         system_fail("resize scratch");
                     }
+                    if (ram_budget_)
+                    {
+                        ram_budget_->absorb(std::move(pending_ram));
+                        if (bytes < bytes_)
+                            ram_budget_->release_to(bytes);
+                    }
                     bytes_ = bytes;
                     if (temporary_owner_)
                         temporary_owner_->resize(bytes);
@@ -366,7 +397,8 @@ namespace spqr_partition_index
                 {
                     if (fd_ < 0)
                         fail("map moved-from scratch");
-                    return ScratchMapping(fd_, bytes_, advice, anonymous_memory_, temporary_owner_);
+                    return ScratchMapping(fd_, bytes_, advice, anonymous_memory_, temporary_owner_,
+                                          ram_budget_);
                 }
 
                 void write_prefix(std::ostream &out, std::uint64_t bytes) const
@@ -406,6 +438,180 @@ namespace spqr_partition_index
                 std::uint64_t bytes_ = 0;
                 bool anonymous_memory_ = false;
                 bfcore::temporary_space::Owner temporary_owner_;
+                bool ram_backed_storage_ = false;
+                std::shared_ptr<private_detail::RamDiskLease> ram_budget_;
+            };
+
+            // small inputs stay in RAM, but big GFAs can have billions of visits, so cap the heap
+            std::uint64_t packed_event_ram_limit()
+            {
+                const char *value = std::getenv("BUBBLEFINDER_HAPPOSTS_PACKED_RAM_MAX_BYTES");
+                if (value == nullptr || *value == '\0')
+                    return std::uint64_t{512} << 20;
+                for (const char *p = value; *p; ++p)
+                    if (*p < '0' || *p > '9')
+                        fail("invalid packed event RAM budget");
+                errno = 0;
+                char *end = nullptr;
+                const auto result = std::strtoull(value, &end, 10);
+                if (errno || end == value || *end)
+                    fail("invalid packed event RAM budget");
+                return static_cast<std::uint64_t>(result);
+            }
+
+            class PackedPresenceEventStore
+            {
+              public:
+                PackedPresenceEventStore(const secure_temp::PrivateDirectory &directory,
+                                         std::size_t count, bool disk, unsigned group_bits)
+                    : count_(count), disk_(disk), first_shift_((group_bits / 8u) * 8u)
+                {
+                    if (disk_)
+                    {
+                        private_detail::require_budgeted_external_event_storage(directory.fd());
+                        if (private_detail::ram_disk_budget_bytes())
+                            private_detail::preflight_ram_disk_budget(
+                                directory.fd(),
+                                checked_add(checked_mul(count, 16u, "RAM disk event pair overflow"),
+                                            external_auxiliary_ram_bytes(),
+                                            "RAM disk external phase overflow"));
+                        if (private_detail::ram_disk_budget_bytes())
+                            std::cerr << "[haplotype postings] RAM disk budget="
+                                      << private_detail::ram_disk_budget_bytes()
+                                      << "; memory reserve=32GiB; disk reserve=16GiB\n";
+                        std::cerr << "[happosts] external packed presence: " << count
+                                  << " events; bounded radix buffers on private scratch\n";
+                        const auto bytes =
+                            checked_mul(count, sizeof(std::uint64_t), "packed event file overflow");
+                        file_ = ScratchFile(directory, "packed-events", bytes, true);
+                        auxiliary_ = ScratchFile(directory, "packed-radix", bytes, true);
+                        heap_ram_budget_ = private_detail::RamDiskLease::acquire(buffer_words * 8u);
+                        buffer_.resize(buffer_words);
+                        if (private_detail::ram_disk_budget_bytes() &&
+                            buffer_.capacity() != buffer_words)
+                            fail("unexpected packed buffer capacity");
+                        owner_ = bfcore::temporary_space::track(buffer_.capacity() * 8u, true);
+                    }
+                    else
+                    {
+                        heap_ram_budget_ = private_detail::RamDiskLease::acquire(
+                            checked_mul(count, 8u, "packed RAM capacity overflow"));
+                        values_.resize(count);
+                        if (private_detail::ram_disk_budget_bytes() && values_.capacity() != count)
+                            fail("unexpected packed values capacity");
+                        owner_ = bfcore::temporary_space::track(values_.capacity() * 8u, true);
+                    }
+                }
+                static constexpr std::uint64_t external_auxiliary_ram_bytes() noexcept
+                {
+                    return (buffer_words + 256u * bucket_words) * 8u;
+                }
+                std::size_t size() const noexcept { return count_; }
+                void append(std::uint64_t value)
+                {
+                    if (sorted_ || appended_ == count_)
+                        fail("packed presence append binding");
+                    if (disk_)
+                    {
+                        buffer_[buffer_used_++] = value;
+                        ++histogram_[(value >> first_shift_) & 255u];
+                        occupied_bits_ |= value;
+                        if (buffer_used_ == buffer_.size())
+                            flush();
+                    }
+                    else
+                        values_[appended_] = value;
+                    ++appended_;
+                }
+                void sort()
+                {
+                    if (sorted_ || appended_ != count_)
+                        fail("packed presence count binding");
+                    if (disk_)
+                    {
+                        flush();
+                        std::vector<std::uint64_t>().swap(buffer_);
+                        owner_.reset();
+                        heap_ram_budget_ = private_detail::RamDiskLease{};
+                        {
+                            auto sort_budget = private_detail::RamDiskLease::acquire(
+                                external_auxiliary_ram_bytes());
+                            auto sort_owner = bfcore::temporary_space::track(
+                                (buffer_words + 256u * bucket_words) * 8u, true);
+                            if (!private_detail::sort_external_packed_presence(
+                                    file_.fd(), auxiliary_.fd(), count_, histogram_, occupied_bits_,
+                                    buffer_words, bucket_words, first_shift_))
+                                std::swap(file_, auxiliary_);
+                        }
+                        auxiliary_ = ScratchFile{};
+                        heap_ram_budget_ = private_detail::RamDiskLease::acquire(buffer_words * 8u);
+                        buffer_.resize(buffer_words);
+                        if (private_detail::ram_disk_budget_bytes() &&
+                            buffer_.capacity() != buffer_words)
+                            fail("unexpected packed buffer capacity");
+                        owner_ = bfcore::temporary_space::track(buffer_.capacity() * 8u, true);
+                        buffer_used_ = 0;
+                    }
+                    else
+                    {
+                        bfcore::temporary_space::Owner radix_owner;
+                        auto radix_budget = private_detail::RamDiskLease::acquire(
+                            checked_mul(values_.size(), 8u, "packed radix RAM overflow"));
+                        values_ = private_detail::sort_packed_presence(
+                            std::move(values_), [&](std::uint64_t bytes)
+                            { radix_owner = bfcore::temporary_space::track(bytes, true); });
+                    }
+                    sorted_ = true;
+                }
+                std::uint64_t operator[](std::size_t position)
+                {
+                    if (!sorted_ || position >= count_)
+                        fail("packed presence read binding");
+                    if (!disk_)
+                        return values_[position];
+                    const auto begin = position / buffer_words * buffer_words;
+                    if (cached_begin_ != begin)
+                    {
+                        buffer_used_ = std::min<std::size_t>(buffer_words, count_ - begin);
+                        private_detail::event_words_io(file_.fd(), begin, buffer_.data(),
+                                                       buffer_used_, false);
+                        cached_begin_ = begin;
+                    }
+                    return buffer_[position - cached_begin_];
+                }
+                void release()
+                {
+                    std::vector<std::uint64_t>().swap(values_);
+                    std::vector<std::uint64_t>().swap(buffer_);
+                    file_ = ScratchFile{};
+                    auxiliary_ = ScratchFile{};
+                    owner_.reset();
+                    heap_ram_budget_ = private_detail::RamDiskLease{};
+                }
+
+              private:
+                void flush()
+                {
+                    if (!buffer_used_)
+                        return;
+                    private_detail::event_words_io(file_.fd(), written_, buffer_.data(),
+                                                   buffer_used_, true);
+                    written_ += buffer_used_;
+                    buffer_used_ = 0;
+                }
+                static constexpr std::size_t buffer_words = 131072;
+                static constexpr std::size_t bucket_words = 4096;
+                std::size_t count_, appended_ = 0, written_ = 0, buffer_used_ = 0;
+                std::size_t cached_begin_ = std::numeric_limits<std::size_t>::max();
+                bool disk_, sorted_ = false;
+                // Haplotype group bits are ORed together per node, so only the node part of each entry needs sorting
+                unsigned first_shift_ = 0;
+                std::uint64_t occupied_bits_ = 0;
+                std::array<std::uint64_t, 256> histogram_{};
+                private_detail::RamDiskLease heap_ram_budget_;
+                std::vector<std::uint64_t> values_, buffer_;
+                ScratchFile file_, auxiliary_;
+                bfcore::temporary_space::Owner owner_;
             };
 
             std::uint64_t checked_sum(std::initializer_list<std::uint64_t> values, const char *what)
@@ -438,6 +644,8 @@ namespace spqr_partition_index
                             blocks > std::numeric_limits<std::uint64_t>::max() / block_bytes
                         ? std::numeric_limits<std::uint64_t>::max()
                         : blocks * block_bytes;
+                private_detail::preflight_ram_disk_budget(directory.fd(), additional_bytes,
+                                                          reserve_bytes);
                 const std::uint64_t required = checked_add(additional_bytes, reserve_bytes,
                                                            "scratch capacity admission overflow");
                 if (required > available_bytes ||
@@ -1092,24 +1300,21 @@ namespace spqr_partition_index
                 std::vector<std::uint32_t> eligible_bit_by_logical;
             };
 
-            ValidatedLogicalLayout
-            validate_logical_layout(const gfa_wide::Graph &graph,
-                                    const logical_haplotypes::LogicalHaplotypePartition &logical)
+            ValidatedLogicalLayout validate_logical_layout_records(
+                const gfa_wide::Graph &graph,
+                const logical_haplotypes::LogicalHaplotypePartition &logical,
+                const std::vector<gfa_wide::HaplotypePath> &paths, std::uint64_t source_steps)
             {
                 logical.require_explicit_source();
-                if (graph.haplotype_steps.nodes.size() != graph.haplotype_steps.reverse.size())
-                {
-                    fail("haplotype step columns");
-                }
 
                 ValidatedLogicalLayout validated;
                 Counts &counts = validated.counts;
                 counts.graph_nodes = graph.node_count();
-                counts.physical_records = graph.haplotype_paths.size();
-                counts.source_steps = graph.haplotype_steps.size();
+                counts.physical_records = paths.size();
+                counts.source_steps = source_steps;
                 counts.logical_groups = logical.groups.size();
-                if (logical.record_to_logical.size() != graph.haplotype_paths.size() ||
-                    logical.fragment_record_indices.size() != graph.haplotype_paths.size())
+                if (logical.record_to_logical.size() != paths.size() ||
+                    logical.fragment_record_indices.size() != paths.size())
                 {
                     fail("logical record coverage");
                 }
@@ -1125,7 +1330,7 @@ namespace spqr_partition_index
                 if (counts.logical_groups == 0)
                     fail("missing logical groups");
 
-                std::vector<std::uint8_t> seen(graph.haplotype_paths.size(), 0);
+                std::vector<std::uint8_t> seen(paths.size(), 0);
                 std::size_t expected_fragment = 0;
                 std::size_t previous_first = 0;
                 validated.eligible_bit_by_logical.assign(logical.groups.size(), excluded_bit);
@@ -1150,7 +1355,7 @@ namespace spqr_partition_index
                          fragment != group.fragment_end; ++fragment)
                     {
                         const std::size_t record = logical.fragment_record_indices[fragment];
-                        if (record >= graph.haplotype_paths.size() || seen[record] != 0 ||
+                        if (record >= paths.size() || seen[record] != 0 ||
                             logical.record_to_logical[record] != group_id ||
                             (fragment != group.fragment_begin && record <= previous_record))
                         {
@@ -1158,7 +1363,7 @@ namespace spqr_partition_index
                         }
                         previous_record = record;
                         seen[record] = 1;
-                        eligibility_and = eligibility_and && graph.haplotype_paths[record].eligible;
+                        eligibility_and = eligibility_and && paths[record].eligible;
                     }
                     const bool strict_eligible = logical.strict_group_eligible(group_id);
                     if (eligibility_and != strict_eligible)
@@ -1184,7 +1389,7 @@ namespace spqr_partition_index
                 counts.excluded_groups = counts.logical_groups - counts.eligible_groups;
 
                 std::uint64_t expected_step = 0;
-                for (const auto &path : graph.haplotype_paths)
+                for (const auto &path : paths)
                 {
                     if (path.sense > 2u || path.step_begin != expected_step ||
                         path.step_begin >= path.step_end || path.step_end > counts.source_steps)
@@ -1198,6 +1403,16 @@ namespace spqr_partition_index
                     fail("physical path step coverage");
                 }
                 return validated;
+            }
+
+            ValidatedLogicalLayout
+            validate_logical_layout(const gfa_wide::Graph &graph,
+                                    const logical_haplotypes::LogicalHaplotypePartition &logical)
+            {
+                if (graph.haplotype_steps.nodes.size() != graph.haplotype_steps.reverse.size())
+                    fail("haplotype step columns");
+                return validate_logical_layout_records(graph, logical, graph.haplotype_paths,
+                                                       graph.haplotype_steps.size());
             }
 
             void validate_step(const gfa_wide::Graph &graph, std::uint64_t step)
@@ -1386,10 +1601,12 @@ namespace spqr_partition_index
             };
             static_assert(sizeof(ProfileSlot) == 16, "unexpected profile hash slot");
 
-            std::uint32_t intern_profile(const std::uint64_t *row, std::uint64_t words,
-                                         std::uint64_t &profile_count, std::uint64_t *profiles,
-                                         std::uint32_t *cardinalities, ProfileSlot *table,
-                                         std::uint64_t table_capacity)
+            std::uint32_t
+            intern_profile(const std::uint64_t *row, std::uint64_t words,
+                           std::uint64_t &profile_count, std::uint64_t *&profiles,
+                           std::uint32_t *cardinalities, ProfileSlot *table,
+                           std::uint64_t table_capacity,
+                           const std::function<void(std::uint64_t)> &ensure_capacity = {})
             {
                 bool nonzero = false;
                 std::uint64_t cardinality = 0;
@@ -1418,6 +1635,8 @@ namespace spqr_partition_index
                         {
                             fail("too many distinct profiles for u32 IDs");
                         }
+                        if (ensure_capacity)
+                            ensure_capacity(profile_count + 1u);
                         const std::uint32_t id = static_cast<std::uint32_t>(profile_count);
                         std::uint64_t *destination =
                             profiles +
@@ -2471,17 +2690,255 @@ namespace spqr_partition_index
             return CanonicalNameNamespaceAuthority(std::move(authority));
         }
 
+        struct private_detail::StreamingDensePresence::Impl
+        {
+            BuildOptions options;
+            std::vector<gfa_wide::HaplotypePath> paths;
+            logical_haplotypes::LogicalHaplotypePartition logical;
+            ValidatedLogicalLayout validated;
+            std::vector<std::uint32_t> bit_by_record;
+            std::unique_ptr<secure_temp::PrivateDirectory> directory;
+            ScratchFile matrix_file;
+            ScratchMapping matrix_mapping;
+            std::unique_ptr<PeriodicMappingCheckpoints> checkpoints;
+            std::uint64_t *matrix = nullptr;
+            std::uint64_t graph_edges = 0;
+            std::uint64_t numeric_base = 0;
+            gfa_wide::NodeNameMode source_name_mode = gfa_wide::NodeNameMode::stored;
+            const std::uint64_t *source_name_offsets = nullptr;
+            const char *source_name_bytes = nullptr;
+            std::size_t source_name_offset_count = 0;
+            std::size_t source_name_byte_count = 0;
+            std::unique_ptr<AliasLayout> stored_aliases;
+            const std::uint64_t *source_node_lengths = nullptr;
+            const std::uint8_t *source_node_length_known = nullptr;
+            std::uint64_t words_per_profile = 0;
+            std::uint64_t source_steps_seen = 0;
+            bool begun = false;
+            bool complete = false;
+            bool consumed = false;
+        };
+
+        private_detail::StreamingDensePresence::StreamingDensePresence(const BuildOptions &options)
+            : impl_(std::make_unique<Impl>())
+        {
+            impl_->options = options;
+        }
+        private_detail::StreamingDensePresence::~StreamingDensePresence() = default;
+
+        bool private_detail::StreamingDensePresence::begin(
+            const gfa_wide::Graph &graph, const std::vector<gfa_wide::HaplotypePath> &paths,
+            std::uint64_t source_steps)
+        {
+            if (impl_->begun)
+                fail("streamed dense receiver reused");
+            const auto &options = impl_->options;
+            if (options.validate_haplotype_topology ||
+                graph.named_node_count() != graph.node_count() ||
+                options.presence_strategy == PresenceBuildStrategy::PackedEvents ||
+                std::any_of(paths.begin(), paths.end(),
+                            [](const auto &p) { return p.kind != 'W'; }))
+                return false;
+            if (!graph.haplotype_paths.empty() || !graph.haplotype_steps.empty() ||
+                !graph.haplotype_steps.reverse.empty())
+                fail("stream parser topology contains physical paths");
+            GlobalHaplotypes fields;
+            fields.source_version = global_haplotypes_v2_version;
+            fields.graph_nodes = graph.node_count();
+            fields.paths.reserve(paths.size());
+            for (const auto &path : paths)
+            {
+                auto &p = fields.paths.emplace_back();
+                p.sample = path.sample;
+                p.haplotype = path.haplotype;
+                p.eligible = path.eligible;
+            }
+            auto logical = logical_haplotypes::group_logical_haplotypes(fields);
+            auto validated = validate_logical_layout_records(graph, logical, paths, source_steps);
+            if (validated.counts.eligible_groups == 0)
+                return false;
+            const auto words = validated.counts.eligible_groups / 64u +
+                               (validated.counts.eligible_groups % 64u != 0u);
+            const auto row_bytes =
+                checked_mul(words, sizeof(std::uint64_t), "profile row size overflow");
+            const auto matrix_bytes =
+                checked_mul(graph.node_count(), row_bytes, "profile matrix size overflow");
+            std::uint64_t eligible_steps = 0;
+            for (std::size_t record = 0; record < paths.size(); ++record)
+            {
+                if (validated.eligible_bit_by_logical[logical.record_to_logical[record]] !=
+                    excluded_bit)
+                    eligible_steps = checked_add(eligible_steps,
+                                                 paths[record].step_end - paths[record].step_begin,
+                                                 "packed presence count overflow");
+            }
+            const bool packed = graph.node_count() <= std::numeric_limits<std::uint32_t>::max() &&
+                                options.presence_strategy == PresenceBuildStrategy::Automatic &&
+                                private_detail::prefer_packed_presence(
+                                    graph.node_count(), eligible_steps, matrix_bytes);
+            if (packed)
+                return false;
+            if (!little_endian())
+                fail("little-endian host required");
+            if (options.sync_interval_steps == 0)
+                fail("zero scratch sync interval");
+            if (options.scratch_directory.empty())
+                fail("PROFILE_DICT64/topology needs a scratch directory");
+            auto directory = std::make_unique<secure_temp::PrivateDirectory>(
+                options.scratch_directory, "BUBBLEFINDER_HAPPOSTS_SCRATCH_DIR");
+            std::unique_ptr<AliasLayout> stored_aliases;
+            if (graph.has_stored_node_names())
+            {
+                // Group the node names once, before any path step arrives.
+                // Streaming only works when every name is its own group
+                const auto representative_bytes =
+                    checked_mul(graph.node_count(), sizeof(std::uint64_t),
+                                "alias representative size overflow");
+                const auto table_bytes = checked_mul(hash_capacity(graph.named_node_count()),
+                                                     sizeof(NameSlot), "name hash size overflow");
+                admit_scratch(*directory,
+                              checked_sum({representative_bytes, table_bytes},
+                                          "alias scratch admission overflow"),
+                              2u, options.scratch_reserve_bytes, "canonical-name grouping");
+                auto aliases = build_alias_layout(graph, directory.get(), false);
+                if (!aliases.identity())
+                    return false;
+                if (options.capture_canonical_name_namespace)
+                    aliases.set_namespace_columns(seal_canonical_namespace_columns(graph, aliases));
+                stored_aliases = std::make_unique<AliasLayout>(std::move(aliases));
+            }
+            const auto maximum_profiles =
+                checked_add(graph.node_count(), 1u, "maximum profile count overflow");
+            // Check the full memory needed before the first matrix, not just the matrix size
+            admit_scratch(
+                *directory,
+                checked_sum(
+                    {matrix_bytes,
+                     checked_mul(graph.node_count(), sizeof(std::uint32_t),
+                                 "node ID size overflow"),
+                     checked_mul(maximum_profiles, sizeof(std::uint32_t),
+                                 "cardinality scratch size overflow"),
+                     checked_mul(maximum_profiles, row_bytes, "profile scratch size overflow"),
+                     checked_mul(hash_capacity(graph.node_count()), sizeof(ProfileSlot),
+                                 "profile hash size overflow")},
+                    "profile interning scratch admission overflow"),
+                5u, options.scratch_reserve_bytes, "streamed dense profile interning");
+            impl_->paths = paths;
+            impl_->logical = std::move(logical);
+            impl_->validated = std::move(validated);
+            impl_->bit_by_record.reserve(paths.size());
+            for (auto group : impl_->logical.record_to_logical)
+                impl_->bit_by_record.push_back(impl_->validated.eligible_bit_by_logical[group]);
+            impl_->directory = std::move(directory);
+            impl_->matrix_file = ScratchFile(*impl_->directory, "matrix", matrix_bytes);
+            impl_->matrix_mapping = impl_->matrix_file.map(MADV_RANDOM);
+            impl_->matrix = static_cast<std::uint64_t *>(impl_->matrix_mapping.data());
+            impl_->checkpoints = std::make_unique<PeriodicMappingCheckpoints>(
+                impl_->matrix_mapping, options.sync_interval_steps);
+            impl_->graph_edges = graph.edge_count();
+            impl_->source_name_mode = graph.node_name_mode;
+            impl_->numeric_base = graph.has_numeric_node_names() ? graph.numeric_name_base() : 0u;
+            impl_->source_name_offsets = graph.node_name_offsets.data();
+            impl_->source_name_bytes = graph.node_name_bytes.data();
+            impl_->source_name_offset_count = graph.node_name_offsets.size();
+            impl_->source_name_byte_count = graph.node_name_bytes.size();
+            impl_->stored_aliases = std::move(stored_aliases);
+            if (graph.node_bp_lengths.size() != graph.node_count() ||
+                graph.node_bp_length_known.size() != graph.node_count() || graph.node_count() == 0)
+                fail("streamed source graph length-column binding");
+            // The source graph stays alive until it is handed over, and moving a vector keeps these pointers valid
+            impl_->source_node_lengths = graph.node_bp_lengths.data();
+            impl_->source_node_length_known = graph.node_bp_length_known.data();
+            impl_->words_per_profile = words;
+            impl_->begun = true;
+            return true;
+        }
+
+        void private_detail::StreamingDensePresence::step(std::uint64_t record, std::uint64_t node,
+                                                          std::uint8_t reverse)
+        {
+            if (!impl_->begun || impl_->complete || record >= impl_->paths.size() ||
+                node >= impl_->validated.counts.graph_nodes || reverse > 1u)
+                fail("streamed haplotype step");
+            const auto &path = impl_->paths[as_size(record, "stream record")];
+            if (impl_->source_steps_seen < path.step_begin ||
+                impl_->source_steps_seen >= path.step_end)
+                fail("streamed physical path step partition");
+            ++impl_->source_steps_seen;
+            impl_->checkpoints->advance(); // counts excluded steps too
+            const auto bit = impl_->bit_by_record[as_size(record, "stream record")];
+            if (bit == excluded_bit)
+                return;
+            const auto word = checked_add(
+                checked_mul(node, impl_->words_per_profile, "matrix row offset overflow"),
+                bit >> 6u, "matrix word offset overflow");
+            impl_->matrix[as_size(word, "matrix word offset")] |= std::uint64_t{1} << (bit & 63u);
+        }
+
+        void private_detail::StreamingDensePresence::complete(std::uint64_t records,
+                                                              std::uint64_t source_steps)
+        {
+            if (!impl_->begun || impl_->complete || records != impl_->paths.size() ||
+                source_steps != impl_->validated.counts.source_steps ||
+                source_steps != impl_->source_steps_seen)
+                fail("streamed source step coverage");
+            impl_->checkpoints->finish();
+            impl_->complete = true;
+        }
+
+        bool private_detail::StreamingDensePresence::completed() const noexcept
+        {
+            return impl_->complete;
+        }
+        std::uint64_t private_detail::StreamingDensePresence::source_steps() const noexcept
+        {
+            return impl_->complete ? impl_->validated.counts.source_steps : 0u;
+        }
+
+        Prepared private_detail::StreamingDensePresence::finish(const gfa_wide::Graph &graph)
+        {
+            if (!impl_->complete || impl_->consumed || !graph.haplotype_paths.empty() ||
+                !graph.haplotype_steps.empty() || !graph.haplotype_steps.reverse.empty() ||
+                graph.node_count() != impl_->validated.counts.graph_nodes ||
+                graph.edge_count() != impl_->graph_edges ||
+                graph.named_node_count() != graph.node_count() ||
+                graph.node_name_mode != impl_->source_name_mode ||
+                (graph.has_numeric_node_names() &&
+                 graph.numeric_name_base() != impl_->numeric_base) ||
+                graph.node_name_offsets.data() != impl_->source_name_offsets ||
+                graph.node_name_bytes.data() != impl_->source_name_bytes ||
+                graph.node_name_offsets.size() != impl_->source_name_offset_count ||
+                graph.node_name_bytes.size() != impl_->source_name_byte_count ||
+                graph.node_bp_lengths.size() != graph.node_count() ||
+                graph.node_bp_length_known.size() != graph.node_count() ||
+                graph.node_bp_lengths.data() != impl_->source_node_lengths ||
+                graph.node_bp_length_known.data() != impl_->source_node_length_known)
+                fail("streamed presence final owner binding");
+            impl_->consumed = true;
+            return prepare_impl(graph, impl_->logical, impl_->options, this);
+        }
+
         Prepared prepare(const gfa_wide::Graph &graph,
                          const logical_haplotypes::LogicalHaplotypePartition &logical,
                          const BuildOptions &options)
         {
+            return private_detail::StreamingDensePresence::prepare_impl(graph, logical, options,
+                                                                        nullptr);
+        }
+
+        Prepared private_detail::StreamingDensePresence::prepare_impl(
+            const gfa_wide::Graph &graph,
+            const logical_haplotypes::LogicalHaplotypePartition &logical,
+            const BuildOptions &options, StreamingDensePresence *streamed)
+        {
             if (!little_endian())
                 fail("little-endian host required");
-            ValidatedLogicalLayout validated = validate_logical_layout(graph, logical);
+            ValidatedLogicalLayout validated =
+                streamed ? streamed->impl_->validated : validate_logical_layout(graph, logical);
 
+            const auto &paths = streamed ? streamed->impl_->paths : graph.haplotype_paths;
             const bool has_transitions =
-                std::any_of(graph.haplotype_paths.begin(), graph.haplotype_paths.end(),
-                            [](const gfa_wide::HaplotypePath &path)
+                std::any_of(paths.begin(), paths.end(), [](const gfa_wide::HaplotypePath &path)
                             { return path.step_end - path.step_begin > 1u; });
             std::unique_ptr<secure_temp::PrivateDirectory> directory;
             if (validated.counts.eligible_groups != 0 || has_transitions)
@@ -2494,10 +2951,21 @@ namespace spqr_partition_index
                     options.scratch_directory, "BUBBLEFINDER_HAPPOSTS_SCRATCH_DIR");
             }
 
-            const TopologyValidationResult topology =
+            if (streamed && options.validate_haplotype_topology)
+                fail("streamed topology-validation fallback guard");
+            TopologyValidationResult topology =
                 options.validate_haplotype_topology
                     ? validate_haplotype_topology(graph, directory.get(), options)
                     : summarize_haplotype_topology(graph);
+            if (streamed)
+            {
+                topology.graph_edges = graph.edge_count();
+                for (const auto &path : paths)
+                    if (path.step_end - path.step_begin > 1u)
+                        topology.checked_transitions = checked_add(
+                            topology.checked_transitions, path.step_end - path.step_begin - 1u,
+                            "topology transition count overflow");
+            }
             auto impl = std::make_unique<Prepared::Impl>();
             impl->counts = validated.counts;
             impl->source_identity = &graph;
@@ -2526,6 +2994,39 @@ namespace spqr_partition_index
             const std::uint64_t matrix_bytes =
                 checked_mul(impl->counts.graph_nodes, row_bytes, "profile matrix size overflow");
 
+            std::uint64_t eligible_steps = 0;
+            for (std::size_t record = 0; record != paths.size(); ++record)
+            {
+                if (validated.eligible_bit_by_logical[logical.record_to_logical[record]] !=
+                    excluded_bit)
+                {
+                    const auto &path = paths[record];
+                    eligible_steps = checked_add(eligible_steps, path.step_end - path.step_begin,
+                                                 "packed presence count overflow");
+                }
+            }
+            const bool packed_width =
+                impl->counts.graph_nodes <= std::numeric_limits<std::uint32_t>::max();
+            unsigned packed_bit_shift = 0;
+            for (std::uint64_t value = impl->counts.eligible_groups - 1u; value != 0; value >>= 1u)
+                ++packed_bit_shift;
+            const std::uint64_t packed_bit_mask = (std::uint64_t{1} << packed_bit_shift) - 1u;
+            const bool packed_cheaper = private_detail::prefer_packed_presence(
+                impl->counts.graph_nodes, eligible_steps, matrix_bytes);
+            const bool packed =
+                packed_width &&
+                (options.presence_strategy == PresenceBuildStrategy::PackedEvents ||
+                 (options.presence_strategy == PresenceBuildStrategy::Automatic && packed_cheaper));
+            const bool external_packed = packed && eligible_steps > packed_event_ram_limit() / 16u;
+            const std::uint64_t external_event_bytes =
+                external_packed
+                    ? checked_mul(eligible_steps, 16u, "packed external scratch size overflow")
+                    : 0u;
+            if (packed && options.profile_growth_bytes == 0)
+            {
+                fail("zero packed profile growth interval");
+            }
+
             const std::uint64_t named_nodes = graph.named_node_count();
             const bool alias_identity_fast =
                 graph.node_count() == 0 ||
@@ -2539,13 +3040,22 @@ namespace spqr_partition_index
                     ? 0u
                     : checked_mul(hash_capacity(named_nodes), sizeof(NameSlot),
                                   "name hash size overflow");
-            admit_scratch(*directory,
-                          checked_sum({alias_representative_bytes, alias_table_bytes},
-                                      "alias scratch admission overflow"),
-                          alias_identity_fast ? 0u : (graph.has_numeric_node_names() ? 1u : 2u),
-                          options.scratch_reserve_bytes, "canonical-name grouping");
-            AliasLayout aliases = build_alias_layout(graph, directory.get(),
-                                                     options.capture_canonical_name_namespace);
+            AliasLayout aliases;
+            if (streamed && streamed->impl_->stored_aliases)
+            {
+                aliases = std::move(*streamed->impl_->stored_aliases);
+                streamed->impl_->stored_aliases.reset();
+            }
+            else
+            {
+                admit_scratch(*directory,
+                              checked_sum({alias_representative_bytes, alias_table_bytes},
+                                          "alias scratch admission overflow"),
+                              alias_identity_fast ? 0u : (graph.has_numeric_node_names() ? 1u : 2u),
+                              options.scratch_reserve_bytes, "canonical-name grouping");
+                aliases = build_alias_layout(graph, directory.get(),
+                                             options.capture_canonical_name_namespace);
+            }
             impl->counts.canonical_names = aliases.canonical_names();
             impl->counts.aliased_ordinals = aliases.aliased_ordinals();
             if (options.capture_canonical_name_namespace)
@@ -2568,49 +3078,109 @@ namespace spqr_partition_index
             const std::uint64_t intern_table_bytes =
                 checked_mul(hash_capacity(impl->counts.canonical_names), sizeof(ProfileSlot),
                             "profile hash size overflow");
+            if (external_packed && private_detail::ram_disk_budget_bytes())
+            {
+                private_detail::require_budgeted_external_event_storage(directory->fd());
+                const auto first_profile_allocation = std::min(
+                    intern_profile_bytes, std::max(row_bytes, options.profile_growth_bytes));
+                private_detail::preflight_ram_disk_budget(
+                    directory->fd(),
+                    checked_sum({intern_node_id_bytes, intern_cardinality_bytes, intern_table_bytes,
+                                 external_event_bytes, first_profile_allocation,
+                                 PackedPresenceEventStore::external_auxiliary_ram_bytes()},
+                                "RAM disk packed phase overflow"),
+                    options.scratch_reserve_bytes);
+            }
             admit_scratch(*directory,
-                          checked_sum({matrix_bytes, intern_node_id_bytes, intern_cardinality_bytes,
-                                       intern_profile_bytes, intern_table_bytes},
-                                      "profile interning scratch admission overflow"),
-                          5, options.scratch_reserve_bytes, "profile interning");
+                          packed ? checked_sum({intern_node_id_bytes, intern_cardinality_bytes,
+                                                intern_table_bytes, external_event_bytes},
+                                               "packed interning admission overflow")
+                                 : checked_sum({streamed ? 0u : matrix_bytes, intern_node_id_bytes,
+                                                intern_cardinality_bytes, intern_profile_bytes,
+                                                intern_table_bytes},
+                                               "profile interning scratch admission overflow"),
+                          packed ? (external_packed ? 6u : 4u) : 5u, options.scratch_reserve_bytes,
+                          packed ? "packed profile interning" : "profile interning");
 
-            ScratchFile matrix_file(*directory, "matrix", matrix_bytes);
-            ScratchMapping matrix_mapping = matrix_file.map(MADV_RANDOM);
-            auto *matrix = static_cast<std::uint64_t *>(matrix_mapping.data());
-
+            ScratchFile matrix_file;
+            ScratchMapping matrix_mapping;
+            std::uint64_t *matrix = nullptr;
+            std::unique_ptr<PackedPresenceEventStore> events;
+            if (streamed)
+            {
+                if (packed)
+                    fail("streamed dense strategy changed");
+                matrix_file = std::move(streamed->impl_->matrix_file);
+                matrix_mapping = std::move(streamed->impl_->matrix_mapping);
+                matrix = static_cast<std::uint64_t *>(matrix_mapping.data());
+            }
+            else if (packed)
+            {
+                events = std::make_unique<PackedPresenceEventStore>(
+                    *directory, as_size(eligible_steps, "packed presence count"), external_packed,
+                    packed_bit_shift);
+            }
+            else
+            {
+                matrix_file = ScratchFile(*directory, "matrix", matrix_bytes);
+                matrix_mapping = matrix_file.map(MADV_RANDOM);
+                matrix = static_cast<std::uint64_t *>(matrix_mapping.data());
+            }
             PeriodicMappingCheckpoints matrix_checkpoints(matrix_mapping,
                                                           options.sync_interval_steps);
-            for (std::size_t record = 0; record != graph.haplotype_paths.size(); ++record)
-            {
-                const std::size_t logical_id = logical.record_to_logical[record];
-                if (logical_id >= validated.eligible_bit_by_logical.size())
+            std::size_t event_position = 0;
+            if (!streamed)
+                for (std::size_t record = 0; record != paths.size(); ++record)
                 {
-                    fail("logical record ID");
-                }
-                const std::uint32_t bit = validated.eligible_bit_by_logical[logical_id];
-                const auto &path = graph.haplotype_paths[record];
-                for (std::uint64_t step = path.step_begin; step != path.step_end; ++step)
-                {
-                    validate_step(graph, step);
-                    matrix_checkpoints.advance();
-                    if (bit == excluded_bit)
-                        continue;
-                    const std::uint64_t node =
-                        graph.haplotype_steps.nodes[as_size(step, "step index")];
-                    if (node >= graph.named_node_count())
+                    const std::size_t logical_id = logical.record_to_logical[record];
+                    if (logical_id >= validated.eligible_bit_by_logical.size())
                     {
-                        fail("eligible evidence references generated GLOBNAME");
+                        fail("logical record ID");
                     }
-                    const std::uint64_t representative = aliases.representative(node);
-                    const std::uint64_t word_offset =
-                        checked_add(checked_mul(representative, impl->counts.words_per_profile,
-                                                "matrix row offset overflow"),
-                                    bit >> 6u, "matrix word offset overflow");
-                    matrix[as_size(word_offset, "matrix word offset")] |= std::uint64_t{1}
-                                                                          << (bit & 63u);
+                    const std::uint32_t bit = validated.eligible_bit_by_logical[logical_id];
+                    const auto &path = paths[record];
+                    for (std::uint64_t step = path.step_begin; step != path.step_end; ++step)
+                    {
+                        validate_step(graph, step);
+                        if (!packed)
+                            matrix_checkpoints.advance();
+                        if (bit == excluded_bit)
+                            continue;
+                        const std::uint64_t node =
+                            graph.haplotype_steps.nodes[as_size(step, "step index")];
+                        if (node >= graph.named_node_count())
+                        {
+                            fail("eligible evidence references generated GLOBNAME");
+                        }
+                        const std::uint64_t representative = aliases.representative(node);
+                        if (packed)
+                        {
+                            if (event_position == events->size())
+                                fail("packed presence count binding");
+                            events->append((representative << packed_bit_shift) | bit);
+                            ++event_position;
+                        }
+                        else
+                        {
+                            const std::uint64_t word_offset = checked_add(
+                                checked_mul(representative, impl->counts.words_per_profile,
+                                            "matrix row offset overflow"),
+                                bit >> 6u, "matrix word offset overflow");
+                            matrix[as_size(word_offset, "matrix word offset")] |= std::uint64_t{1}
+                                                                                  << (bit & 63u);
+                        }
+                    }
                 }
+            if (packed)
+            {
+                if (event_position != events->size())
+                    fail("packed presence count binding");
+                events->sort();
             }
-            matrix_checkpoints.finish();
+            else if (!streamed)
+            {
+                matrix_checkpoints.finish();
+            }
 
             const std::uint64_t node_id_bytes = checked_mul(
                 impl->counts.graph_nodes, sizeof(std::uint32_t), "node ID size overflow");
@@ -2629,7 +3199,9 @@ namespace spqr_partition_index
             impl->node_ids = ScratchFile(*directory, "node-ids", node_id_bytes);
             impl->cardinalities =
                 ScratchFile(*directory, "cardinalities", maximum_cardinality_bytes);
-            impl->profiles = ScratchFile(*directory, "profiles", maximum_profile_bytes);
+            // size 0 forces a disk file even with memfd on, so it never grows into RAM
+            impl->profiles =
+                ScratchFile(*directory, "profiles", packed ? 0u : maximum_profile_bytes);
             ScratchFile table_file(*directory, "profile-hash", table_bytes);
 
             ScratchMapping id_mapping = impl->node_ids.map(MADV_SEQUENTIAL);
@@ -2641,21 +3213,83 @@ namespace spqr_partition_index
             auto *profiles = static_cast<std::uint64_t *>(profile_mapping.data());
             auto *table = static_cast<ProfileSlot *>(table_mapping.data());
 
-            std::uint64_t profile_count = 1;
-            SequentialWindows windows(matrix_mapping.data(), matrix_mapping.size(),
-                                      options.window_bytes);
-            for (std::uint64_t node = 0; node != impl->counts.graph_nodes; ++node)
+            std::function<void(std::uint64_t)> ensure_profile_capacity;
+            if (packed)
             {
-                if (aliases.representative(node) != node)
-                    continue;
-                const std::uint64_t row_word =
-                    checked_mul(node, impl->counts.words_per_profile, "matrix row offset overflow");
-                windows.advance(
-                    checked_mul(row_word, sizeof(std::uint64_t), "matrix row byte overflow"));
-                const std::uint32_t id = intern_profile(
-                    matrix + as_size(row_word, "matrix row offset"), impl->counts.words_per_profile,
-                    profile_count, profiles, cardinalities, table, table_capacity);
-                node_ids[as_size(node, "node ID offset")] = id;
+                ensure_profile_capacity = [&](std::uint64_t required_profiles)
+                {
+                    const std::uint64_t required_bytes =
+                        checked_mul(required_profiles, row_bytes, "packed profile growth overflow");
+                    if (required_bytes <= impl->profiles.size())
+                        return;
+                    const std::uint64_t rows_per_chunk =
+                        std::max<std::uint64_t>(1u, options.profile_growth_bytes / row_bytes);
+                    const std::uint64_t chunks = required_profiles / rows_per_chunk +
+                                                 (required_profiles % rows_per_chunk != 0u);
+                    const std::uint64_t next_rows =
+                        std::min(maximum_profiles, checked_mul(chunks, rows_per_chunk,
+                                                               "packed profile rows overflow"));
+                    const std::uint64_t next_bytes =
+                        checked_mul(next_rows, row_bytes, "packed profile capacity overflow");
+                    if (next_bytes < required_bytes)
+                        fail("packed profile capacity exhausted");
+                    admit_scratch(*directory, next_bytes - impl->profiles.size(), 0,
+                                  options.scratch_reserve_bytes, "packed profile growth");
+                    // All maps use one file descriptor so they stay in sync. Refresh the pointer after a remap
+                    profile_mapping = ScratchMapping{};
+                    impl->profiles.resize(next_bytes);
+                    profile_mapping = impl->profiles.map(MADV_RANDOM);
+                    profiles = static_cast<std::uint64_t *>(profile_mapping.data());
+                };
+                ensure_profile_capacity(1u); // room for profile 0, the empty haplotype set
+            }
+
+            std::uint64_t profile_count = 1;
+            if (packed)
+            {
+                std::vector<std::uint64_t> row(
+                    as_size(impl->counts.words_per_profile, "packed row words"), 0u);
+                std::size_t cursor = 0;
+                for (std::uint64_t node = 0; node != impl->counts.graph_nodes; ++node)
+                {
+                    if (aliases.representative(node) != node)
+                        continue;
+                    std::fill(row.begin(), row.end(), 0u);
+                    while (cursor != events->size() &&
+                           ((*events)[cursor] >> packed_bit_shift) == node)
+                    {
+                        const std::uint32_t bit =
+                            static_cast<std::uint32_t>((*events)[cursor++] & packed_bit_mask);
+                        if (bit >= impl->counts.eligible_groups)
+                            fail("packed presence bit binding");
+                        row[bit >> 6u] |= std::uint64_t{1} << (bit & 63u);
+                    }
+                    node_ids[as_size(node, "node ID offset")] = intern_profile(
+                        row.data(), impl->counts.words_per_profile, profile_count, profiles,
+                        cardinalities, table, table_capacity, ensure_profile_capacity);
+                }
+                if (cursor != events->size())
+                    fail("packed representative order binding");
+                events->release();
+            }
+            else
+            {
+                SequentialWindows windows(matrix_mapping.data(), matrix_mapping.size(),
+                                          options.window_bytes);
+                for (std::uint64_t node = 0; node != impl->counts.graph_nodes; ++node)
+                {
+                    if (aliases.representative(node) != node)
+                        continue;
+                    const std::uint64_t row_word = checked_mul(node, impl->counts.words_per_profile,
+                                                               "matrix row offset overflow");
+                    windows.advance(
+                        checked_mul(row_word, sizeof(std::uint64_t), "matrix row byte overflow"));
+                    node_ids[as_size(node, "node ID offset")] =
+                        intern_profile(matrix + as_size(row_word, "matrix row offset"),
+                                       impl->counts.words_per_profile, profile_count, profiles,
+                                       cardinalities, table, table_capacity);
+                }
+                windows.finish();
             }
             for (std::uint64_t node = 0; node != impl->counts.graph_nodes; ++node)
             {
@@ -2666,8 +3300,6 @@ namespace spqr_partition_index
                         node_ids[as_size(representative, "representative ID offset")];
                 }
             }
-            windows.finish();
-
             impl->counts.profile_count = profile_count;
             id_mapping.sync();
             cardinality_mapping.sync();
@@ -3645,6 +4277,161 @@ namespace spqr_partition_index
                 digest, graph.node_count(), graph.haplotype_paths.size(),
                 graph.haplotype_steps.size(),
                 packed ? explicit_globhaps_v4_version : explicit_globhaps_v2_version, &graph);
+        }
+
+        struct private_detail::StreamingGlobalHaplotypesV4::Impl
+        {
+            std::ostream &destination;
+            bfcore::Sha256 hash;
+            HashingStreamBuffer hash_buffer;
+            std::ostream forwarding;
+            GlobalHaplotypesV4StreamEncoder encoder;
+            Sha256Digest digest{};
+            std::uint64_t nodes = 0, edges = 0, records = 0, steps = 0, numeric_base = 0;
+            gfa_wide::NodeNameMode name_mode = gfa_wide::NodeNameMode::stored;
+            const std::uint64_t *name_offsets = nullptr;
+            const char *name_bytes = nullptr;
+            std::size_t name_offset_count = 0, name_byte_count = 0;
+            const std::uint64_t *lengths = nullptr;
+            const std::uint8_t *length_known = nullptr;
+            bool begun = false, done = false, failed = false;
+            Impl(std::ostream &out, std::uint32_t workers)
+                : destination(out), hash_buffer(out, hash), forwarding(&hash_buffer),
+                  encoder(forwarding, workers)
+            {
+            }
+        };
+
+        private_detail::StreamingGlobalHaplotypesV4::StreamingGlobalHaplotypesV4(
+            std::ostream &out, std::uint32_t workers)
+            : impl_(std::make_unique<Impl>(out, workers))
+        {
+        }
+        private_detail::StreamingGlobalHaplotypesV4::~StreamingGlobalHaplotypesV4() = default;
+
+        bool private_detail::StreamingGlobalHaplotypesV4::can_write(
+            const gfa_wide::Graph &graph) noexcept
+        {
+            return can_write_global_haplotypes_v4(graph);
+        }
+
+        bool private_detail::StreamingGlobalHaplotypesV4::begin(
+            const gfa_wide::Graph &graph, const std::vector<gfa_wide::HaplotypePath> &paths,
+            std::uint64_t source_steps)
+        {
+            auto &s = *impl_;
+            if (s.begun || s.failed)
+            {
+                s.failed = true;
+                fail("GLOBHAPS stream reused");
+            }
+            if (!can_write(graph))
+                return false; // nothing written yet
+            if (graph.node_count() == 0 || graph.node_bp_lengths.size() != graph.node_count() ||
+                graph.node_bp_length_known.size() != graph.node_count())
+                fail("GLOBHAPS stream graph identity columns");
+            s.nodes = graph.node_count();
+            s.edges = graph.edge_count();
+            s.records = paths.size();
+            s.steps = source_steps;
+            s.name_mode = graph.node_name_mode;
+            s.numeric_base = graph.dense_name_base;
+            s.name_offsets = graph.node_name_offsets.data();
+            s.name_bytes = graph.node_name_bytes.data();
+            s.name_offset_count = graph.node_name_offsets.size();
+            s.name_byte_count = graph.node_name_bytes.size();
+            s.lengths = graph.node_bp_lengths.data();
+            s.length_known = graph.node_bp_length_known.data();
+            s.begun = true;
+            try
+            {
+                s.encoder.begin(s.nodes, paths, source_steps);
+            }
+            catch (...)
+            {
+                s.failed = true;
+                throw;
+            }
+            return true;
+        }
+
+        void private_detail::StreamingGlobalHaplotypesV4::step(std::uint64_t record,
+                                                               std::uint64_t node,
+                                                               std::uint8_t reverse)
+        {
+            auto &s = *impl_;
+            if (!s.begun || s.done || s.failed)
+            {
+                s.failed = true;
+                fail("GLOBHAPS stream step lifecycle");
+            }
+            try
+            {
+                s.encoder.step(record, node, reverse);
+            }
+            catch (...)
+            {
+                s.failed = true;
+                throw;
+            }
+        }
+
+        void private_detail::StreamingGlobalHaplotypesV4::complete(std::uint64_t records,
+                                                                   std::uint64_t source_steps)
+        {
+            auto &s = *impl_;
+            if (!s.begun || s.done || s.failed)
+            {
+                s.failed = true;
+                fail("GLOBHAPS stream completion lifecycle");
+            }
+            try
+            {
+                s.encoder.complete(records, source_steps);
+                s.forwarding.flush();
+                if (!s.forwarding || !s.destination)
+                    fail("GLOBHAPS stream output");
+                s.digest = decode_sha256(s.hash.finish_hex());
+                s.done = true;
+            }
+            catch (...)
+            {
+                s.failed = true;
+                throw;
+            }
+        }
+        bool private_detail::StreamingGlobalHaplotypesV4::completed() const noexcept
+        {
+            return impl_->done && !impl_->failed && impl_->encoder.completed();
+        }
+        std::uint64_t private_detail::StreamingGlobalHaplotypesV4::source_steps() const noexcept
+        {
+            return completed() ? impl_->steps : 0u;
+        }
+
+        GlobalHaplotypesReceipt
+        private_detail::StreamingGlobalHaplotypesV4::receipt(const gfa_wide::Graph &graph,
+                                                             const Prepared &prepared) const
+        {
+            const auto &s = *impl_;
+            if (!completed() || prepared.impl_ == nullptr ||
+                prepared.impl_->source_identity != &graph || prepared.impl_->topology == nullptr ||
+                prepared.impl_->counts.graph_nodes != s.nodes ||
+                prepared.impl_->counts.physical_records != s.records ||
+                prepared.impl_->counts.source_steps != s.steps || s.records == 0 ||
+                graph.node_count() != s.nodes || graph.edge_count() != s.edges ||
+                graph.node_name_mode != s.name_mode || graph.dense_name_base != s.numeric_base ||
+                graph.node_name_offsets.data() != s.name_offsets ||
+                graph.node_name_bytes.data() != s.name_bytes ||
+                graph.node_name_offsets.size() != s.name_offset_count ||
+                graph.node_name_bytes.size() != s.name_byte_count ||
+                graph.node_bp_lengths.size() != s.nodes ||
+                graph.node_bp_length_known.size() != s.nodes ||
+                graph.node_bp_lengths.data() != s.lengths ||
+                graph.node_bp_length_known.data() != s.length_known || is_zero_digest(s.digest))
+                fail("GLOBHAPS stream final source binding");
+            return GlobalHaplotypesReceipt(s.digest, s.nodes, s.records, s.steps,
+                                           explicit_globhaps_v4_version, &graph);
         }
 
         GlobalHaplotypesV3Receipt write_global_haplotypes_v3_with_receipt(

@@ -1216,7 +1216,8 @@ namespace haplobubble
         void append_endpoint_group_explicit(const std::vector<NameId> &ids, bool reverse)
         {
             constexpr std::size_t minimum_range = 4u;
-            if (ids.size() >= minimum_range && append_numeric_endpoint_group(ids, reverse))
+            if (!canonical_endpoint_ranges_only && ids.size() >= minimum_range &&
+                append_numeric_endpoint_group(ids, reverse))
             {
                 return;
             }
@@ -1609,6 +1610,7 @@ namespace haplobubble
         std::uint64_t canonical_names = 0u;
         const PartitionAllNameAppender &append_name;
         bool include_trivial = false;
+        bool canonical_endpoint_ranges_only = false;
         const std::vector<PartitionAllStreamSinkSpec> &sink_specs;
         const std::vector<std::FILE *> &outputs;
         std::vector<std::string> *batch_outputs = nullptr;
@@ -1646,6 +1648,14 @@ namespace haplobubble
             writer_fail("detached stream writer");
         }
         implementation_->push_factor(row);
+    }
+
+    void PartitionAllStreamWriter::use_canonical_endpoint_ranges_only()
+    {
+        if (!implementation_ || implementation_->finished ||
+            implementation_->certificate.input_pairs)
+            writer_fail("endpoint range policy after output started");
+        implementation_->canonical_endpoint_ranges_only = true;
     }
 
     void PartitionAllStreamWriter::factor_batches(
@@ -1716,6 +1726,7 @@ namespace haplobubble
                     Impl local(target.canonical_names, target.append_name, target.include_trivial,
                                target.sink_specs, target.outputs, &product.bytes);
                     local.allow_batch_pairs = ordered_pairs;
+                    local.canonical_endpoint_ranges_only = target.canonical_endpoint_ranges_only;
                     PartitionAllStreamWriter writer(&local);
                     producer(ordinal, writer);
                     local.finish();

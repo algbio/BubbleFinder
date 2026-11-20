@@ -144,7 +144,7 @@ namespace haplobubble
         std::uint32_t writer_version = 3;
         bool include_trivial = false;
         std::uint64_t canonical_names = 0;
-        // all 2 separation pairs before filtering, and a factor row adds all its pairs
+        // Counts all pairs before the all, isobubble, allobubble or -T filters. A clique adds all its pairs
         std::uint64_t input_pairs = 0;
         std::uint64_t iso_pairs = 0;
         std::uint64_t allo_pairs = 0;
@@ -214,6 +214,9 @@ namespace haplobubble
 
         void push(const PartitionAllRow &row);
         void push_factor(const PartitionAllFactorRow &row);
+
+        // Merges runs of consecutive ranks without sorting names. Call before the first row
+        void use_canonical_endpoint_ranges_only();
 
         // Builds clique rows in parallel and writes them in order. Pair rows are not allowed here.
         // The name appender must be thread safe. The calling thread also does work

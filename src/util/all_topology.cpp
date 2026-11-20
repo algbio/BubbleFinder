@@ -77,6 +77,15 @@ namespace haplobubble::spqr_topology
             return static_cast<std::uint64_t>(value);
         }
 
+        // Blocks with two nodes and two or more edges have no SPQR tree, so emit their snarls here
+        bool native_two_pole_block(const topov::TopologyBlockRecord &block) noexcept
+        {
+            return block.node_end >= block.node_begin &&
+                   block.input_edge_end >= block.input_edge_begin &&
+                   block.node_end - block.node_begin == 2u &&
+                   block.input_edge_end - block.input_edge_begin >= 2u;
+        }
+
         bool nontrivial_block(const topov::TopologyBlockRecord &block)
         {
             if (block.node_end < block.node_begin || block.input_edge_end < block.input_edge_begin)
@@ -1524,6 +1533,10 @@ namespace haplobubble::spqr_topology
             {
                 fail("nontrivial owned raw block lacks SPQR tree");
             }
+            if (native_two_pole_block(block))
+            {
+                workspace.impl_->snarl.emit_native_two_pole_block(topology, block, topology_output);
+            }
             result.non_tree = run_non_tree_ultrabubble_kernel(
                 topology, block, workspace.impl_->ultrabubble, topology_output, ultrabubble_output);
             if (ultrabubble_output != nullptr)
@@ -1643,6 +1656,10 @@ namespace haplobubble::spqr_topology
             {
                 fail("nontrivial parallel owned raw block lacks SPQR tree");
             }
+            if (native_two_pole_block(block))
+            {
+                workspace.impl_->snarl.emit_native_two_pole_block(topology, block, snarl_output);
+            }
             result.non_tree =
                 run_non_tree_ultrabubble_kernel(topology, block, workspace.impl_->ultrabubble,
                                                 ultrabubble_topology_output, ultrabubble_output);
@@ -1690,7 +1707,7 @@ namespace haplobubble::spqr_topology
                 CountingRawTopologySink counted(snarl_output);
                 const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
                 native_snarl_used = macro_snarl_runner(
-                    *tree, topology, block,
+                    *tree, topology, block, workspace.impl_->snarl,
                     intra ? static_cast<std::uint32_t>(intra->snarls.size()) : 1u, counted);
                 if (native_snarl_used)
                 {
@@ -1966,6 +1983,26 @@ namespace haplobubble::spqr_topology
     AllTopologyWorkspace::AllTopologyWorkspace(AllTopologyWorkspace &&) noexcept = default;
     AllTopologyWorkspace &
     AllTopologyWorkspace::operator=(AllTopologyWorkspace &&) noexcept = default;
+
+    void validate_mapped_shard_bindings(const spqr_partition_index::MappedPartitionViews &mapped,
+                                        bool require_dir_spqr)
+    {
+        const std::uint64_t raw_nodes = mapped.index().global_counts().nodes;
+        if (raw_nodes == 0u || mapped.shard_count() == 0u)
+        {
+            fail("empty raw graph or shard catalogue");
+        }
+        AllTopologyCertificate certificate;
+        const std::vector<BoundShard> shards =
+            bind_all_shards_once(mapped, raw_nodes, certificate, false);
+        if (!require_dir_spqr)
+            return;
+        for (std::uint64_t shard_index = 0u; shard_index != shards.size(); ++shard_index)
+        {
+            (void)splitv::bind_dir_spqr_tree_for_shard(
+                mapped.index(), shard_index, splitv::GraphProfile::oriented_bidirected, false);
+        }
+    }
 
 }
 

@@ -862,13 +862,15 @@ namespace haplobubble::spqr_topology
     };
 
     struct AllTopologyResult;
+    class SnarlWorkspace;
 
-    // returns false before writing anything if the block is not supported
+    // Faster snarl solver. Returns false before any output if it cannot handle the block.
+    // The caller keeps the workspace. Do not store it or share it between threads
     using MacroSnarlRunner =
         bool (*)(const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
                  const spqr_partition_index::topology_view::MappedTopologyView &,
-                 const spqr_partition_index::topology_view::TopologyBlockRecord &, std::uint32_t,
-                 RawTopologySink &);
+                 const spqr_partition_index::topology_view::TopologyBlockRecord &, SnarlWorkspace &,
+                 std::uint32_t, RawTopologySink &);
 
     // holds only scratch and no copied data, so use one per worker and never share it
     inline constexpr std::uint32_t owned_raw_topology_runner_version = 1u;
@@ -1018,6 +1020,10 @@ namespace haplobubble::spqr_topology
     collect_mapped_topologies(const spqr_partition_index::MappedPartitionViews &mapped,
                               const MappedTopologyRequest &request,
                               AllTopologyWorkspace &workspace);
+
+    // Checks the node mapping of each index part and, if asked, its directed SPQR data. Does nothing else
+    void validate_mapped_shard_bindings(const spqr_partition_index::MappedPartitionViews &mapped,
+                                        bool require_dir_spqr);
 
     AllTopologyResult
     collect_mapped_all_topologies(const spqr_partition_index::MappedPartitionViews &mapped,

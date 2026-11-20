@@ -28,6 +28,8 @@ FetchContent_Declare(spdlog
     GIT_REPOSITORY https://github.com/gabime/spdlog.git
     GIT_TAG        v1.15.3)
 FetchContent_MakeAvailable(spdlog)
+# Private headers of the minimality code, found through -I.
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src/util/minimality_private")
 
 
 # Auto-fetch external submodules if missing (GBZ + spqr-rust)
@@ -164,6 +166,8 @@ target_include_directories(sbutil
 target_link_libraries(sbutil PUBLIC spdlog::spdlog_header_only ${ZSTD_TARGET})
 target_compile_definitions(sbutil PUBLIC BF_HAVE_ZSTD=1)
 
+    src/util/index_haplotypes.cpp
+    src/util/haplotype_postings.cpp
 add_library(sbio OBJECT
     src/io/graph_io.cpp)
 target_include_directories(sbio
@@ -257,10 +261,18 @@ include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/external/clsd)
 
+# Standalone postprocessing of transient factors. No solver, graph loader or
+add_executable(bf_unique_factor_count
+    src/tools/unique_factor_count/unique_factor_count.cpp
+    src/tools/unique_factor_count/main.cpp)
+target_compile_features(bf_unique_factor_count PRIVATE cxx_std_17)
 add_executable(BubbleFinder
     src/main.cpp
+    src/stats/haplotype_commands.cpp
     src/fas.cpp
     src/util/clsd_interface.cpp
+    src/util/haplobubble_paths.cpp
+    src/util/haplobubble_pairs.cpp
     external/clsd/graph.cc
     external/clsd/dfs.cc
     external/clsd/detect.cc
@@ -269,6 +281,7 @@ add_executable(BubbleFinder
 
 target_include_directories(BubbleFinder PRIVATE src)
 
+    src/stats/provenance/provenance.cpp
 find_program(CARGO cargo REQUIRED)
 set(SPQR_RUST_DIR "${CMAKE_SOURCE_DIR}/external/spqr-rust")
 set(SPQR_RUST_LIB "${SPQR_RUST_DIR}/target/release/libspqr_rust.a")
@@ -381,3 +394,9 @@ message(STATUS "BubbleFinder instrumentation: ${BUBBLEFINDER_INSTRUMENT}")
 add_executable(snarls_bf src/snarls_bruteforce.cpp)
 add_executable(superbubbles_bf src/superbubbles_bruteforce.cpp)
 add_executable(ultrabubbles_bf src/ultrabubbles_bruteforce.cpp)
+
+    src/util/all_topology.cpp
+    src/util/all_output.cpp
+    src/util/two_separations.cpp)
+# Figure 2 haplobubble benchmark kernels.
+    src/util/minimality.cpp

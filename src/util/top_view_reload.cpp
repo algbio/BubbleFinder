@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
@@ -41,8 +42,6 @@
 #include "util/spqr_bubbles.hpp"
 #include "util/spqri_builder.hpp"
 #include "util/spqr64_index_reader.hpp"
-#include "util/wide_partition_query_source64.hpp"
-#include "util/wide_query_width_selector.hpp"
 #include "util/query64_owned_raw_orchestrator.hpp"
 #include "io/graph_io.hpp"
 #include "io/snarl_clique_cover.hpp"
@@ -50,6 +49,7 @@
 #include "util/spqr_partition_views.hpp"
 #include "util/all_output.hpp"
 #include "util/all_topology.hpp"
+#include "util/query_memory_profile.hpp"
 
 // Reloads the saved bubble tables of a partitioned index and builds the minimal pairs
 // (see --minimality) from them.
@@ -60,6 +60,23 @@ namespace haplobubble
 
         namespace tv = spqr_partition_index::top_view;
         namespace hp = spqr_partition_index::haplotype_postings;
+
+        // Global state, so only one pair capture can run at a time
+        struct PresenceCaptureState
+        {
+            PartitionPresencePairConsumer *consumer = nullptr;
+            std::uint64_t delivered = 0u;
+            bool completed = false;
+        };
+        PresenceCaptureState g_presence_capture;
+
+        // Some fast paths skip rows, so they are off when the final rows are needed
+        bool explicit_final_rows_requested() noexcept
+        {
+            return bubblefinder::stats::query_expanded_pairs ||
+                   bubblefinder::stats::query_count_unique_pairs ||
+                   g_presence_capture.consumer != nullptr;
+        }
 
         struct ReloadPhaseTimer
         {
@@ -471,8 +488,7 @@ namespace haplobubble
                 canonical_names_ = views_.front().header().canonical_name_count;
                 if (authority && authority->canonical_names() == names_.count() &&
                     authority->canonical_names() == canonical_names_ &&
-                    !bubblefinder::stats::query_expanded_pairs &&
-                    !bubblefinder::stats::query_count_unique_pairs &&
+                    !explicit_final_rows_requested() &&
                     bubblefinder::stats::query_factors_output.empty())
                 {
                     std::uint64_t occurrences = 0u;
@@ -532,6 +548,25 @@ namespace haplobubble
 
             bool empty_profile(NameId id) { return empty(profile(id)); }
 
+            void presence_counts(NameId first, NameId second, std::uint64_t &h_first,
+                                 std::uint64_t &h_second, std::uint64_t &shared)
+            {
+                const CachedProfile left = profile(first);
+                const CachedProfile right = profile(second);
+                const bool left_empty = empty(left);
+                const bool right_empty = empty(right);
+                h_first = h_second = shared = 0u;
+                const std::uint64_t words = postings_.counts().words_per_profile;
+                for (std::uint64_t index = 0u; index != words; ++index)
+                {
+                    const std::uint64_t a = left_empty ? 0u : word(left, index);
+                    const std::uint64_t b = right_empty ? 0u : word(right, index);
+                    h_first += static_cast<std::uint64_t>(__builtin_popcountll(a));
+                    h_second += static_cast<std::uint64_t>(__builtin_popcountll(b));
+                    shared += static_cast<std::uint64_t>(__builtin_popcountll(a & b));
+                }
+            }
+
             bool same_profile(NameId first, NameId second)
             {
                 return equal(profile(first), profile(second));
@@ -560,13 +595,16 @@ namespace haplobubble
 
             // Only used by the stats export, not by normal query output
             void visit_classified_vertices(
-                const std::function<void(NameId, std::string_view, std::uint32_t)> &consume)
+                const std::function<void(NameId, std::string_view, std::uint32_t)> &consume,
+                const PreparedQueryProfileConsumer &consume_profile = {})
             {
                 const auto width = postings_.counts().words_per_profile;
                 std::vector<std::vector<std::uint64_t>> groups(
                     1, std::vector<std::uint64_t>(width, 0u));
                 std::unordered_map<std::uint64_t, std::uint32_t> known;
                 std::unordered_multimap<std::uint64_t, std::uint32_t> hashes;
+                if (consume_profile)
+                    consume_profile(0u, groups.front());
                 const auto hash_words = [](const auto &words)
                 {
                     std::uint64_t h = 1469598103934665603ull;
@@ -609,6 +647,8 @@ namespace haplobubble
                             group = static_cast<std::uint32_t>(groups.size());
                             groups.push_back(scratch);
                             hashes.emplace(h, group);
+                            if (consume_profile)
+                                consume_profile(group, groups.back());
                         }
                         known.emplace(key, group);
                     }
@@ -1215,7 +1255,8 @@ namespace haplobubble
             enum class Kind : std::uint8_t
             {
                 pairs,
-                clique
+                clique,
+                small
             };
 
             static BaseFactorCursor pairs(const tv::TopViewRef &view, std::uint64_t begin = 0u,
@@ -1269,15 +1310,28 @@ namespace haplobubble
                     ++pair_index_;
                     seek_pair();
                 }
-                else
+                else if (kind_ == Kind::clique)
                 {
                     advance_combination();
                     seek_clique_pair();
+                }
+                else
+                {
+                    ++small_pair_;
+                    seek_small_pair();
                 }
                 if (!empty_ && !(previous < current_.key))
                 {
                     fail("TOPVIEW factor cursor is not strictly ordered");
                 }
+            }
+
+            static BaseFactorCursor small(const tv::TopViewRef &view, std::uint64_t index)
+            {
+                BaseFactorCursor result(view, Kind::small);
+                result.small_ = view.query_small_s3().at(index);
+                result.seek_small_pair();
+                return result;
             }
 
           private:
@@ -1299,7 +1353,7 @@ namespace haplobubble
                 const auto &pair = pairs.at(pair_index_);
                 if (pair.flags != 0u || pair.reserved != 0u ||
                     !tv::valid_topology_masks(pair.topology_mask, pair.nontrivial_mask) ||
-                    (pair.topology_mask & tv::predicate_two_sep) == 0u)
+                    (pair.topology_mask & (tv::predicate_two_sep | tv::predicate_snarl)) == 0u)
                 {
                     fail("TOPVIEW pair factor");
                 }
@@ -1310,6 +1364,33 @@ namespace haplobubble
                 current_ = {
                     {first, second, false, false}, pair.topology_mask, pair.nontrivial_mask};
                 empty_ = false;
+            }
+
+            void seek_small_pair()
+            {
+                if (!(small_.ranks[0] < small_.ranks[1] && small_.ranks[1] < small_.ranks[2]))
+                    fail("ALL minimum small factor endpoint order");
+                for (; small_pair_ < 3u; ++small_pair_)
+                {
+                    const auto packed = small_.mask(small_pair_ + 1u);
+                    const auto topology = static_cast<std::uint8_t>(packed & 15u);
+                    const auto nontrivial = static_cast<std::uint8_t>(packed >> 4u);
+                    if (!topology)
+                    {
+                        if (nontrivial)
+                            fail("ALL minimum small factor masks");
+                        continue;
+                    }
+                    if (!tv::valid_topology_masks(topology, nontrivial))
+                        fail("ALL minimum small factor masks");
+                    current_ = {{small_.ranks[small_pair_ == 2u ? 1u : 0u],
+                                 small_.ranks[small_pair_ == 0u ? 1u : 2u], false, false},
+                                topology,
+                                nontrivial};
+                    empty_ = false;
+                    return;
+                }
+                empty_ = true;
             }
 
             void prepare_clique()
@@ -1326,7 +1407,7 @@ namespace haplobubble
                     clique_.exceptions_begin > exceptions.size ||
                     clique_.exceptions_count > exceptions.size - clique_.exceptions_begin ||
                     !tv::valid_topology_masks(clique_.topology_mask, clique_.nontrivial_mask) ||
-                    (clique_.topology_mask & tv::predicate_two_sep) == 0u)
+                    (clique_.topology_mask & (tv::predicate_two_sep | tv::predicate_snarl)) == 0u)
                 {
                     fail("TOPVIEW clique factor");
                 }
@@ -1415,7 +1496,8 @@ namespace haplobubble
                     if (topology != 0u)
                     {
                         if (!tv::valid_topology_masks(topology, nontrivial) ||
-                            (topology & tv::predicate_two_sep) == 0u || first >= second)
+                            (topology & (tv::predicate_two_sep | tv::predicate_snarl)) == 0u ||
+                            first >= second)
                         {
                             fail("TOPVIEW clique pair");
                         }
@@ -1445,6 +1527,8 @@ namespace haplobubble
             std::uint32_t exception_index_ = 0u;
             StructuralRow current_{};
             bool empty_ = true;
+            tv::QuerySmallS3Factor small_{};
+            unsigned small_pair_ = 0u;
         };
 
         PartitionAllOrientedKey clique_lower_bound(const tv::TopViewRef &view,
@@ -1496,10 +1580,12 @@ namespace haplobubble
             BaseStream(const std::vector<tv::TopViewRef> &views,
                        PartitionTopViewMergeCertificate &certificate,
                        bool include_plain_cliques = true, bool include_exception_cliques = true,
-                       const std::vector<InputRange> *ranges = nullptr)
+                       const std::vector<InputRange> *ranges = nullptr,
+                       std::uint8_t topology_filter = tv::known_predicates)
                 : views_(views), next_clique_(views.size(), 0u), certificate_(certificate),
                   include_plain_cliques_(include_plain_cliques),
-                  include_exception_cliques_(include_exception_cliques)
+                  include_exception_cliques_(include_exception_cliques),
+                  topology_filter_(topology_filter)
             {
                 if (ranges && (ranges->size() != views_.size() || include_plain_cliques_ ||
                                include_exception_cliques_))
@@ -1508,8 +1594,10 @@ namespace haplobubble
                 {
                     const auto &view = views_[shard];
                     if (!ranges)
-                        count_base_catalogue(view, certificate_,
-                                             include_plain_cliques_ || include_exception_cliques_);
+                        count_base_catalogue(
+                            view, certificate_,
+                            (include_plain_cliques_ || include_exception_cliques_) &&
+                                topology_filter_ == tv::known_predicates);
                     else
                         next_clique_[shard] = view.cliques().size;
                     const auto range =
@@ -1520,6 +1608,18 @@ namespace haplobubble
                         heap_.push(std::move(cursor));
                     if (include_plain_cliques_ || include_exception_cliques_)
                         enqueue_next_clique(shard);
+                    if ((include_plain_cliques_ || include_exception_cliques_) &&
+                        topology_filter_ != tv::known_predicates)
+                    {
+                        for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
+                        {
+                            if (!(view.query_small_s3().at(i).mask(0) & topology_filter_))
+                                continue;
+                            auto small = BaseFactorCursor::small(view, i);
+                            if (!small.empty())
+                                heap_.push(std::move(small));
+                        }
+                    }
                 }
                 update_peak();
                 advance();
@@ -1535,38 +1635,47 @@ namespace haplobubble
 
             void advance()
             {
-                admit_cliques();
-                if (heap_.empty())
+                for (;;)
                 {
-                    empty_ = true;
+                    admit_cliques();
+                    if (heap_.empty())
+                    {
+                        empty_ = true;
+                        return;
+                    }
+                    const StructuralRow first = heap_.top().value();
+                    StructuralRow merged = first;
+                    do
+                    {
+                        BaseFactorCursor cursor = heap_.top();
+                        heap_.pop();
+                        const StructuralRow occurrence = cursor.value();
+                        merged.topology_mask = static_cast<std::uint8_t>(merged.topology_mask |
+                                                                         occurrence.topology_mask);
+                        merged.nontrivial_mask = static_cast<std::uint8_t>(
+                            merged.nontrivial_mask | occurrence.nontrivial_mask);
+                        add(certificate_.base_factor_occurrences, 1u,
+                            "TOPVIEW base occurrence count overflow");
+                        cursor.advance();
+                        if (!cursor.empty())
+                            heap_.push(std::move(cursor));
+                        admit_cliques();
+                    } while (!heap_.empty() && heap_.top().value().key == first.key);
+                    if (!tv::valid_topology_masks(merged.topology_mask, merged.nontrivial_mask) ||
+                        (merged.topology_mask & (tv::predicate_two_sep | tv::predicate_snarl)) ==
+                            0u)
+                    {
+                        fail("merged TOPVIEW base masks");
+                    }
+                    merged.topology_mask &= topology_filter_;
+                    merged.nontrivial_mask &= topology_filter_;
+                    if (!merged.topology_mask)
+                        continue;
+                    current_ = merged;
+                    empty_ = false;
+                    add(certificate_.base_unique_pairs, 1u, "TOPVIEW base unique count overflow");
                     return;
                 }
-                const StructuralRow first = heap_.top().value();
-                StructuralRow merged = first;
-                do
-                {
-                    BaseFactorCursor cursor = heap_.top();
-                    heap_.pop();
-                    const StructuralRow occurrence = cursor.value();
-                    merged.topology_mask =
-                        static_cast<std::uint8_t>(merged.topology_mask | occurrence.topology_mask);
-                    merged.nontrivial_mask = static_cast<std::uint8_t>(merged.nontrivial_mask |
-                                                                       occurrence.nontrivial_mask);
-                    add(certificate_.base_factor_occurrences, 1u,
-                        "TOPVIEW base occurrence count overflow");
-                    cursor.advance();
-                    if (!cursor.empty())
-                        heap_.push(std::move(cursor));
-                    admit_cliques();
-                } while (!heap_.empty() && heap_.top().value().key == first.key);
-                if (!tv::valid_topology_masks(merged.topology_mask, merged.nontrivial_mask) ||
-                    (merged.topology_mask & tv::predicate_two_sep) == 0u)
-                {
-                    fail("merged TOPVIEW base masks");
-                }
-                current_ = merged;
-                empty_ = false;
-                add(certificate_.base_unique_pairs, 1u, "TOPVIEW base unique count overflow");
             }
 
           private:
@@ -1591,6 +1700,9 @@ namespace haplobubble
                 if (clique_index >= cliques.size)
                     return false;
                 const auto &clique = cliques.at(clique_index);
+                // Exceptions can only remove classes, so a skipped factor needs no pair cursor
+                if (!(clique.topology_mask & topology_filter_))
+                    return false;
                 return clique.exceptions_count == 0u ? include_plain_cliques_
                                                      : include_exception_cliques_;
             }
@@ -1661,6 +1773,7 @@ namespace haplobubble
             PartitionTopViewMergeCertificate &certificate_;
             bool include_plain_cliques_ = true;
             bool include_exception_cliques_ = true;
+            std::uint8_t topology_filter_ = tv::known_predicates;
             std::priority_queue<CliqueFrontier, std::vector<CliqueFrontier>, FrontierCompare>
                 frontiers_;
             std::priority_queue<BaseFactorCursor, std::vector<BaseFactorCursor>, CursorCompare>
@@ -1674,9 +1787,10 @@ namespace haplobubble
           public:
             OrientedStream(const std::vector<tv::TopViewRef> &views,
                            PartitionTopViewMergeCertificate &certificate,
-                           const std::vector<InputRange> *ranges = nullptr)
+                           const std::vector<InputRange> *ranges = nullptr,
+                           std::uint8_t topology_filter = tv::known_predicates)
                 : views_(views), positions_(views.size(), 0u), ends_(views.size()),
-                  certificate_(certificate), heap_(Compare{this})
+                  certificate_(certificate), heap_(Compare{this}), topology_filter_(topology_filter)
             {
                 if (ranges && ranges->size() != views_.size())
                     fail("oriented stream range binding");
@@ -1792,6 +1906,8 @@ namespace haplobubble
                     {first, second, relation.first_reverse != 0u, relation.second_reverse != 0u},
                     relation.topology_mask,
                     relation.nontrivial_mask};
+                result.topology_mask &= topology_filter_;
+                result.nontrivial_mask &= topology_filter_;
                 if (first == second && result.key.first_reverse == result.key.second_reverse)
                 {
                     fail("TOPVIEW oriented self relation");
@@ -1817,6 +1933,7 @@ namespace haplobubble
             std::vector<std::uint64_t> ends_;
             PartitionTopViewMergeCertificate &certificate_;
             std::priority_queue<std::size_t, std::vector<std::size_t>, Compare> heap_;
+            std::uint8_t topology_filter_ = tv::known_predicates;
             StructuralRow current_{};
             bool empty_ = true;
         };
@@ -1884,7 +2001,7 @@ namespace haplobubble
                 clique.exceptions_begin > exceptions.size ||
                 clique.exceptions_count > exceptions.size - clique.exceptions_begin ||
                 !tv::valid_topology_masks(clique.topology_mask, clique.nontrivial_mask) ||
-                (clique.topology_mask & tv::predicate_two_sep) == 0u)
+                (clique.topology_mask & (tv::predicate_two_sep | tv::predicate_snarl)) == 0u)
             {
                 fail("TOPVIEW plain clique factor");
             }
@@ -2129,17 +2246,21 @@ namespace haplobubble
         void emit_plain_clique_factor(const tv::TopViewRef &view, std::uint64_t clique_index,
                                       TopViewNamespace &names, PartitionAllStreamWriter &writer,
                                       PartitionTopViewMergeCertificate &certificate,
-                                      CliqueFactorWorkspace &workspace, bool local_factors)
+                                      CliqueFactorWorkspace &workspace, bool local_factors,
+                                      std::uint8_t topology_filter = tv::known_predicates)
         {
             constexpr std::uint8_t oriented_only =
                 static_cast<std::uint8_t>(tv::predicate_superbubble | tv::predicate_ultrabubble);
             const auto cliques = view.cliques();
             const auto exceptions = view.clique_exceptions();
             const auto &clique = cliques.at(clique_index);
+            if (!(clique.topology_mask & topology_filter & ~oriented_only))
+                return;
             std::uint8_t topology = static_cast<std::uint8_t>(
-                clique.topology_mask & static_cast<std::uint8_t>(~oriented_only));
-            std::uint8_t nontrivial = static_cast<std::uint8_t>(
-                clique.nontrivial_mask & static_cast<std::uint8_t>(~oriented_only));
+                clique.topology_mask & topology_filter & static_cast<std::uint8_t>(~oriented_only));
+            std::uint8_t nontrivial =
+                static_cast<std::uint8_t>(clique.nontrivial_mask & topology_filter &
+                                          static_cast<std::uint8_t>(~oriented_only));
             if (topology == 0u || (nontrivial & static_cast<std::uint8_t>(~topology)) != 0u)
             {
                 fail("TOPVIEW plain clique topology after orientation split");
@@ -2152,7 +2273,8 @@ namespace haplobubble
                 "TOPVIEW base occurrence count overflow");
             add(certificate.base_unique_pairs, all_pairs, "TOPVIEW base unique count overflow");
 
-            if (local_factors && clique_names.size() <= 3u)
+            if (local_factors && clique_names.size() <= 3u &&
+                topology_filter == tv::known_predicates)
             {
                 emit_small_clique_factor(view.clique_exceptions(), clique, topology, nontrivial,
                                          names, writer, certificate, workspace);
@@ -2182,9 +2304,10 @@ namespace haplobubble
                         ? clique.topology_mask
                         : exception.topology_override;
                 std::uint8_t effective = static_cast<std::uint8_t>(
-                    inherited & static_cast<std::uint8_t>(~oriented_only));
-                std::uint8_t effective_nontrivial = static_cast<std::uint8_t>(
-                    exception.nontrivial_mask & static_cast<std::uint8_t>(~oriented_only));
+                    inherited & topology_filter & static_cast<std::uint8_t>(~oriented_only));
+                std::uint8_t effective_nontrivial =
+                    static_cast<std::uint8_t>(exception.nontrivial_mask & topology_filter &
+                                              static_cast<std::uint8_t>(~oriented_only));
                 if (exception.first_index >= exception.second_index ||
                     exception.second_index >= clique.endpoints_count || exception.flags != 0u ||
                     (inherited & static_cast<std::uint8_t>(~clique.topology_mask)) != 0u ||
@@ -2462,18 +2585,46 @@ namespace haplobubble
                                std::uint64_t general_end, std::uint64_t small_begin,
                                std::uint64_t small_end, TopViewNamespace &names,
                                PartitionAllStreamWriter &writer,
-                               PartitionTopViewMergeCertificate &certificate)
+                               PartitionTopViewMergeCertificate &certificate,
+                               std::uint8_t topology_filter = tv::known_predicates)
         {
             // Keep reused scratch small. Bigger cliques use a temporary buffer
             constexpr std::uint32_t reusable_endpoint_limit = 64u;
-            const bool local_factors = std::getenv("BF_DISABLE_LOCAL_CLIQUE_EMISSION") == nullptr;
+            const bool local_factors = topology_filter == tv::known_predicates &&
+                                       std::getenv("BF_DISABLE_LOCAL_CLIQUE_EMISSION") == nullptr;
             CliqueFactorWorkspace workspace;
             const auto cliques = view.cliques();
             const auto smalls = view.query_small_s3();
             std::uint64_t small_index = small_begin;
             const auto emit_query_s3 = [&]
             {
-                const auto small = smalls.at(small_index++);
+                auto small = smalls.at(small_index++);
+                if (!(small.mask(0) & topology_filter))
+                    return;
+                const auto packed_filter = std::uint32_t(topology_filter | (topology_filter << 4u));
+                small.masks &= packed_filter * 0x01010101u;
+                if (topology_filter != tv::known_predicates)
+                {
+                    for (unsigned q = 0; q < 3u; ++q)
+                    {
+                        const auto packed = small.mask(q + 1u);
+                        if (!(packed & 15u))
+                            continue;
+                        const auto a = small.ranks[q == 2u ? 1u : 0u],
+                                   b = small.ranks[q == 0u ? 1u : 2u];
+                        const auto strength = names.classify(a, b);
+                        writer.push({a, b, strength, static_cast<std::uint8_t>(packed & 15u),
+                                     static_cast<std::uint8_t>(packed >> 4u),
+                                     invalid_partition_profile_id, invalid_partition_profile_id,
+                                     false, false});
+                        add(certificate.base_factor_occurrences, 1u,
+                            "ALL minimum small occurrences");
+                        add(certificate.base_unique_pairs, 1u, "ALL minimum small pairs");
+                        add(certificate.final_rows, 1u, "ALL minimum small rows");
+                        add_strength(certificate, strength);
+                    }
+                    return;
+                }
                 add(certificate.base_factor_occurrences, 3u, "query S3 base occurrences");
                 add(certificate.base_unique_pairs, 3u, "query S3 base pairs");
                 if (local_factors &&
@@ -2525,13 +2676,13 @@ namespace haplobubble
                 if (cliques.at(index).endpoints_count <= reusable_endpoint_limit)
                 {
                     emit_plain_clique_factor(view, index, names, writer, certificate, workspace,
-                                             local_factors);
+                                             local_factors, topology_filter);
                 }
                 else
                 {
                     CliqueFactorWorkspace large_workspace;
                     emit_plain_clique_factor(view, index, names, writer, certificate,
-                                             large_workspace, local_factors);
+                                             large_workspace, local_factors, topology_filter);
                 }
             }
             while (small_index < small_end)
@@ -2541,7 +2692,8 @@ namespace haplobubble
         void emit_plain_clique_factors(const std::vector<tv::TopViewRef> &views,
                                        TopViewNamespace &names, PartitionAllStreamWriter &writer,
                                        PartitionTopViewMergeCertificate &certificate,
-                                       std::uint32_t workers)
+                                       std::uint32_t workers,
+                                       std::uint8_t topology_filter = tv::known_predicates)
         {
             const std::uint64_t batch_size =
                 std::getenv("BF_TEST_PARALLEL_FACTOR_OUTPUT") ? 4u : 4096u;
@@ -2556,7 +2708,7 @@ namespace haplobubble
             {
                 for (const auto &view : views)
                     emit_clique_range(view, 0u, view.cliques().size, 0u, view.query_small_s3().size,
-                                      names, writer, certificate);
+                                      names, writer, certificate, topology_filter);
                 return;
             }
             struct Batch
@@ -2621,7 +2773,8 @@ namespace haplobubble
                                   {
                                       const auto &b = batches[index];
                                       emit_clique_range(views[b.shard], b.g0, b.g1, b.s0, b.s1,
-                                                        names, output, partial[index]);
+                                                        names, output, partial[index],
+                                                        topology_filter);
                                   });
             for (const auto &c : partial)
             {
@@ -2709,8 +2862,72 @@ namespace haplobubble
             std::vector<NameId> seconds_;
         };
 
-        template <bool Expanded = false, class Sink = PartitionAllStreamWriter>
-        void stream_final_rows(BaseStream &base, OrientedStream &oriented, TopViewNamespace &names,
+        // Merges the minimal pairs (see --minimality) with the snarl list. Cliques are written elsewhere
+        class AllMinimumBaseStream
+        {
+          public:
+            AllMinimumBaseStream(const std::vector<tv::TopViewRef> &views,
+                                 const bf_private_minimality::SparseNativeMinimumJoin &join,
+                                 const std::vector<std::pair<NameId, NameId>> &selected,
+                                 PartitionTopViewMergeCertificate &certificate, bool expanded,
+                                 const std::vector<InputRange> *native_ranges = nullptr,
+                                 std::size_t begin = 0,
+                                 std::size_t end = std::numeric_limits<std::size_t>::max())
+                : native_(views, certificate, expanded, expanded, native_ranges,
+                          tv::predicate_snarl),
+                  physical_(join, selected, begin, end), certificate_(certificate)
+            {
+                advance();
+            }
+            bool empty() const noexcept { return empty_; }
+            const StructuralRow &value() const
+            {
+                if (empty_)
+                    fail("ALL minimum base cursor at end");
+                return current_;
+            }
+            void advance()
+            {
+                if (native_.empty() && physical_.empty())
+                {
+                    empty_ = true;
+                    return;
+                }
+                const auto key = physical_.empty() ? PartitionAllOrientedKey{}
+                                                   : partition_all_oriented_key(physical_.value());
+                const bool use_native =
+                    !native_.empty() && (physical_.empty() || !(key < native_.value().key));
+                if (use_native)
+                {
+                    current_ = native_.value();
+                    native_.advance();
+                }
+                else
+                    current_ = {key, 0u, 0u};
+                if (!physical_.empty() && key == current_.key)
+                {
+                    current_.topology_mask |= physical_.value().topology_mask;
+                    current_.nontrivial_mask |= physical_.value().nontrivial_topology_mask;
+                    physical_.advance();
+                    add(certificate_.base_factor_occurrences, 1u,
+                        "ALL minimum physical occurrences");
+                    if (!use_native)
+                        add(certificate_.base_unique_pairs, 1u, "ALL minimum physical pairs");
+                }
+                empty_ = false;
+            }
+
+          private:
+            BaseStream native_;
+            bf_private_minimality::SparseNativeMinimumJoin::PhysicalCursor physical_;
+            PartitionTopViewMergeCertificate &certificate_;
+            StructuralRow current_{};
+            bool empty_ = true;
+        };
+
+        template <bool Expanded = false, class Sink = PartitionAllStreamWriter,
+                  class Base = BaseStream>
+        void stream_final_rows(Base &base, OrientedStream &oriented, TopViewNamespace &names,
                                Sink &writer, PartitionTopViewMergeCertificate &certificate,
                                std::uint64_t first_begin = 0u,
                                std::uint64_t first_end = std::uint64_t{1} << 32u)
@@ -2891,6 +3108,120 @@ namespace haplobubble
             }
         }
 
+        // Split at first endpoint boundaries, so no sort or full output buffer is needed
+        void emit_all_minimum_pair_rows(const std::vector<tv::TopViewRef> &views,
+                                        const bf_private_minimality::SparseNativeMinimumJoin &join,
+                                        const std::vector<std::pair<NameId, NameId>> &selected,
+                                        TopViewNamespace &names, PartitionAllStreamWriter &writer,
+                                        PartitionTopViewMergeCertificate &certificate,
+                                        std::uint32_t workers)
+        {
+            std::uint64_t rows = selected.size();
+            for (const auto &view : views)
+            {
+                add(rows, view.pair_factors().size, "ALL minimum pair partition count");
+                add(rows, view.oriented_relations().size, "ALL minimum relation partition count");
+            }
+            constexpr std::uint64_t range_budget = 8u << 20u;
+            const auto batch_bytes =
+                2u * sizeof(InputRange) * views.size() + 4u * sizeof(std::uint64_t);
+            const auto max_batches = range_budget / batch_bytes;
+            const bool testing_batches = std::getenv("BF_TEST_PARALLEL_FACTOR_OUTPUT") != nullptr;
+            const auto width = testing_batches ? 4u : 4096u;
+            const bool parallel = workers > 1u && rows >= (testing_batches ? 1u : 32768u) &&
+                                  max_batches >= 2u &&
+                                  !std::getenv("BF_DISABLE_PARALLEL_PAIR_OUTPUT");
+            if (!parallel)
+            {
+                AllMinimumBaseStream base(views, join, selected, certificate, false);
+                OrientedStream oriented(views, certificate, nullptr,
+                                        tv::known_predicates & ~tv::predicate_two_sep);
+                stream_final_rows(base, oriented, names, writer, certificate);
+                return;
+            }
+            const auto count = std::max<std::uint64_t>(
+                1u, std::min<std::uint64_t>(
+                        max_batches, std::min<std::uint64_t>((names.size() + width - 1u) / width,
+                                                             std::uint64_t(workers) * 512u)));
+            std::cerr << "[minimality] output=all-native-union-batches batches=" << count
+                      << " workers=" << workers << '\n';
+            struct Batch
+            {
+                std::uint64_t begin, end;
+                std::size_t selected_begin, selected_end;
+                std::vector<InputRange> pairs, oriented;
+            };
+            std::vector<Batch> batches;
+            batches.reserve(count);
+            for (const auto &view : views)
+            {
+                count_base_catalogue(view, certificate, false);
+                add(certificate.oriented_relations, view.oriented_relations().size,
+                    "ALL minimum relation catalogue");
+            }
+            for (std::uint64_t i = 0; i < count; ++i)
+            {
+                Batch batch{
+                    names.size() * i / count, names.size() * (i + 1u) / count, 0u, 0u, {}, {}};
+                batch.selected_begin = i ? batches.back().selected_end : 0u;
+                batch.selected_end = static_cast<std::size_t>(
+                    std::lower_bound(selected.begin(), selected.end(), batch.end,
+                                     [](const auto &pair, std::uint64_t rank)
+                                     { return pair.first < rank; }) -
+                    selected.begin());
+                for (std::size_t shard = 0; shard < views.size(); ++shard)
+                {
+                    const auto &view = views[shard];
+                    const auto split = [&](const auto &values)
+                    {
+                        std::uint64_t lo = 0, hi = values.size;
+                        while (lo < hi)
+                        {
+                            const auto mid = lo + (hi - lo) / 2u;
+                            if (view.endpoint_rank(values.at(mid).first_atom) < batch.end)
+                                lo = mid + 1u;
+                            else
+                                hi = mid;
+                        }
+                        return lo;
+                    };
+                    batch.pairs.emplace_back(i ? batches.back().pairs[shard].second : 0u,
+                                             split(view.pair_factors()));
+                    batch.oriented.emplace_back(i ? batches.back().oriented[shard].second : 0u,
+                                                split(view.oriented_relations()));
+                }
+                batches.push_back(std::move(batch));
+            }
+            names.prepare_parallel_profiles();
+            std::vector<PartitionTopViewMergeCertificate> partial(count);
+            writer.ordered_row_batches(
+                count, workers,
+                [&](std::uint64_t index, PartitionAllStreamWriter &output)
+                {
+                    const auto &batch = batches[index];
+                    auto &c = partial[index];
+                    AllMinimumBaseStream base(views, join, selected, c, false, &batch.pairs,
+                                              batch.selected_begin, batch.selected_end);
+                    OrientedStream oriented(views, c, &batch.oriented,
+                                            tv::known_predicates & ~tv::predicate_two_sep);
+                    stream_final_rows(base, oriented, names, output, c, batch.begin, batch.end);
+                });
+            for (const auto &c : partial)
+            {
+                for (auto field : {&PartitionTopViewMergeCertificate::base_factor_occurrences,
+                                   &PartitionTopViewMergeCertificate::base_unique_pairs,
+                                   &PartitionTopViewMergeCertificate::oriented_unique_rows,
+                                   &PartitionTopViewMergeCertificate::exact_key_merges,
+                                   &PartitionTopViewMergeCertificate::final_rows,
+                                   &PartitionTopViewMergeCertificate::iso_rows,
+                                   &PartitionTopViewMergeCertificate::allo_rows,
+                                   &PartitionTopViewMergeCertificate::unknown_rows})
+                    add(certificate.*field, c.*field, "ALL minimum batch merge counter");
+                certificate.peak_factor_heap_entries =
+                    std::max(certificate.peak_factor_heap_entries, c.peak_factor_heap_entries);
+            }
+        }
+
         void stream_factorized_rows(const std::vector<tv::TopViewRef> &views,
                                     TopViewNamespace &names, PartitionAllStreamWriter &writer,
                                     PartitionTopViewMergeCertificate &certificate,
@@ -2928,6 +3259,12 @@ namespace haplobubble
                     return;
                 add(count, 1, "unique pair count overflow");
             }
+        };
+
+        struct NativeMinimumSelection
+        {
+            std::vector<std::pair<NameId, NameId>> pairs;
+            bool deferred_union = false;
         };
 
         void export_count_factors(const std::vector<tv::TopViewRef> &views, TopViewNamespace *names)
@@ -3041,12 +3378,124 @@ namespace haplobubble
             query_factors_completed = true;
         }
 
+        PartitionTopViewStreamResult capture_presence_pairs(
+            const std::vector<tv::TopViewRef> &views, GlobalNamesRef names, ProfileRef postings,
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                *authority);
+
+        // The pairs kept by the minimality check, shared by the TSV writer and the exports.
+        // They can be taken only once
+        NativeMinimumSelection take_native_minimum_selection(
+            const std::vector<tv::TopViewRef> &views, GlobalNamesRef names,
+            std::uint64_t canonical_names,
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                *authority = nullptr,
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                *minimum_authority = nullptr)
+        {
+            using bf_private_minimality::Pair;
+            // Reuse the table from global node id to name rank. A second copy can take several GiB
+            std::vector<NameId> fallback_ranks;
+            const auto source_authority = bf_private_minimality::canonical_authority();
+            const auto *ranks = minimum_authority  ? minimum_authority
+                                : authority        ? authority
+                                : source_authority ? &*source_authority
+                                                   : nullptr;
+            auto handoff = bf_private_minimality::take_raw_candidates_after_join(ranks != nullptr);
+            auto raw = std::move(handoff.pairs);
+            std::vector<std::pair<NameId, NameId>> selected;
+            selected.reserve(raw.size());
+            if (ranks && (ranks->graph_nodes() != names.count() ||
+                          ranks->canonical_names() != canonical_names))
+                fail("minimum canonical authority binding");
+            if (!ranks)
+                fallback_ranks.assign(names.count(), tv::invalid_id);
+            for (const auto &view : views)
+            {
+                const auto atoms = view.atoms();
+                for (std::uint64_t i = 0; i < atoms.size; ++i)
+                {
+                    const auto atom = atoms.at(i);
+                    const auto rank = atom.canonical_name_rank;
+                    const auto bind = [&](std::uint64_t value)
+                    {
+                        if (value >= names.count() || rank >= canonical_names)
+                            fail("minimum raw/native namespace bounds");
+                        if (ranks)
+                        {
+                            if (ranks->rank(value) != rank)
+                                fail("minimum raw/native canonical authority mismatch");
+                        }
+                        else
+                        {
+                            if (fallback_ranks[value] != tv::invalid_id &&
+                                fallback_ranks[value] != rank)
+                                fail("minimum raw/native namespace alias mismatch");
+                            fallback_ranks[value] = rank;
+                        }
+                    };
+                    if (view.header().capabilities & tv::implicit_singleton_aliases_capability)
+                        bind(atom.representative_global_raw);
+                    else
+                        for (auto j = view.alias_offsets().at(i);
+                             j < view.alias_offsets().at(i + 1); ++j)
+                            bind(view.alias_raws().at(j));
+                }
+            }
+            const auto rank_of = [&](std::uint64_t value) -> NameId
+            {
+                if (value >= names.count())
+                    fail("minimum raw endpoint bounds");
+                const auto rank = ranks ? ranks->rank(value) : fallback_ranks[value];
+                if (rank == tv::invalid_id || rank >= canonical_names)
+                    fail("minimum raw endpoint absent from native namespace");
+                return rank;
+            };
+            for (const auto &pair : raw)
+            {
+                const auto a = rank_of(pair.first), b = rank_of(pair.second);
+                if (a != b)
+                    selected.emplace_back(std::min(a, b), std::max(a, b));
+            }
+            std::vector<Pair>().swap(raw);
+            std::vector<NameId>().swap(fallback_ranks);
+            bf_private_minimality::sort_u32_pairs(selected);
+            selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+            // shrink to fit (at most 16N bytes) so no spare memory is held during the join
+            if (handoff.deferred_union && selected.capacity() != selected.size())
+                std::vector<std::pair<NameId, NameId>>(selected).swap(selected);
+            return {std::move(selected), handoff.deferred_union};
+        }
+
+        // expands factors into pairs, unlike the TSV and factor files
+        template <class Consumer>
+        void visit_all_minimum_rows(const std::vector<tv::TopViewRef> &views,
+                                    GlobalNamesRef graph_names, TopViewNamespace &names,
+                                    Consumer &&consume)
+        {
+            auto minimum = take_native_minimum_selection(views, graph_names, names.size());
+            const auto &selected = minimum.pairs;
+            bf_private_minimality::SparseNativeMinimumJoin join(views, true, true, &selected);
+            PartitionTopViewMergeCertificate certificate;
+            AllMinimumBaseStream base(views, join, selected, certificate, true);
+            OrientedStream oriented(views, certificate, nullptr,
+                                    tv::known_predicates & ~tv::predicate_two_sep);
+            struct Sink
+            {
+                Consumer &consume;
+                void push(const PartitionAllRow &row) { consume(row); }
+            } sink{consume};
+            stream_final_rows<true>(base, oriented, names, sink, certificate);
+        }
+
         PartitionTopViewStreamResult stream_bound_top_views_to_tsv(
             const std::vector<tv::TopViewRef> &views, GlobalNamesRef names, ProfileRef postings,
             const std::string &output_path, CompactSelection selection, bool include_trivial,
             std::uint32_t workers = 1u,
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
-                *authority = nullptr)
+                *authority = nullptr,
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                *minimum_authority = nullptr)
         {
             validate_selection(selection);
             if (output_path.empty())
@@ -3055,6 +3504,9 @@ namespace haplobubble
             {
                 fail("in-memory TOPVIEW owner binding");
             }
+
+            if (g_presence_capture.consumer != nullptr)
+                return capture_presence_pairs(views, names, postings, authority);
 
             PartitionTopViewStreamResult result;
             if (views.empty())
@@ -3089,76 +3541,128 @@ namespace haplobubble
             const PartitionAllNameAppender append_name = [&](NameId id, std::string &row)
             { namespace_view.append_name(id, row); };
             bool producer_called = false;
-            const auto native_producer = [&](PartitionAllStreamWriter &writer)
-            {
-                if (producer_called)
-                    fail("TOPVIEW stream producer replay");
-                producer_called = true;
-                timer.mark("stream_prepare");
-                stream_factorized_rows(views, namespace_view, writer, result.merge, workers);
-                timer.mark("stream_rows_total");
-            };
             if (bf_private_minimality::query_enabled())
             {
-                auto raw = bf_private_minimality::take_raw_pairs_after_join();
-                // the name ranks come from the stored node data, not from sorting the names again
-                std::vector<std::uint32_t> ranks(names.count(), tv::invalid_id);
-                for (const auto &view : views)
-                    for (std::uint64_t i = 0; i < view.atoms().size; ++i)
-                    {
-                        const auto &atom = view.atoms().at(i);
-                        const auto rank = atom.canonical_name_rank;
-                        const auto bind = [&](std::uint64_t value)
-                        {
-                            if (value >= ranks.size() ||
-                                (ranks[value] != tv::invalid_id && ranks[value] != rank))
-                                fail("minimum raw/native namespace binding");
-                            ranks[value] = rank;
-                        };
-                        if (view.header().capabilities & tv::implicit_singleton_aliases_capability)
-                            bind(atom.representative_global_raw);
-                        else
-                            for (auto j = view.alias_offsets().at(i);
-                                 j < view.alias_offsets().at(i + 1); ++j)
-                                bind(view.alias_raws().at(j));
-                    }
-                std::vector<std::pair<NameId, NameId>> selected;
-                selected.reserve(raw.size());
-                for (const auto &pair : raw)
+                auto minimum = take_native_minimum_selection(views, names, namespace_view.size(),
+                                                             authority, minimum_authority);
+                const auto &selected = minimum.pairs;
+                bf_private_minimality::SparseNativeMinimumJoin join(views, true, true, &selected);
+                if (selection == CompactSelection::All)
                 {
-                    if (pair.second >= ranks.size() || ranks[pair.first] == tv::invalid_id ||
-                        ranks[pair.second] == tv::invalid_id)
-                        fail("minimum raw endpoint absent from native namespace");
-                    const auto a = ranks[pair.first], b = ranks[pair.second];
-                    if (a != b)
-                        selected.emplace_back(std::min(a, b), std::max(a, b));
+                    result.writer = write_partition_all_streams_atomic_mapped(
+                        sinks, namespace_view.size(), append_name, include_trivial,
+                        [&](PartitionAllStreamWriter &writer)
+                        {
+                            if (producer_called)
+                                fail("ALL minimum stream producer replay");
+                            producer_called = true;
+                            writer.use_canonical_endpoint_ranges_only();
+                            const bool expanded = bubblefinder::stats::query_expanded_pairs;
+                            if (expanded)
+                            {
+                                AllMinimumBaseStream base(views, join, selected, result.merge,
+                                                          true);
+                                OrientedStream oriented(views, result.merge, nullptr,
+                                                        tv::known_predicates &
+                                                            ~tv::predicate_two_sep);
+                                stream_final_rows<true>(base, oriented, namespace_view, writer,
+                                                        result.merge);
+                            }
+                            else
+                            {
+                                emit_all_minimum_pair_rows(views, join, selected, namespace_view,
+                                                           writer, result.merge, workers);
+                                emit_plain_clique_factors(views, namespace_view, writer,
+                                                          result.merge, workers,
+                                                          tv::predicate_snarl);
+                            }
+                        });
                 }
-                std::sort(selected.begin(), selected.end());
-                selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
-                bf_private_minimality::SparseNativeMinimumJoin join(views);
-                const auto rows = join.resolve_ordered(selected, [&](NameId a, NameId b)
-                                                       { return namespace_view.classify(a, b); });
-                const auto minimum = write_partition_all_minimum_streams_atomic_mapped(
-                    sinks, namespace_view.size(), append_name, include_trivial,
-                    "serial-region-F-initial-catalogue-exists-private-full-v1", native_producer,
-                    [&](PartitionAllStreamWriter &writer)
-                    {
-                        for (const auto &row : rows)
-                            writer.push(row);
-                    });
-                result.writer = minimum.native;
-                // for isobubbles/allobubbles, report the counts of the rows actually selected
+                else if (!join.has_oriented_relations())
+                {
+                    constexpr std::size_t batch_width = 4096u;
+                    const auto batches =
+                        selected.size() / batch_width + (selected.size() % batch_width != 0u);
+                    // small selections use one worker, so profiles are only built when needed
+                    const auto stream_workers = selected.size() < 32768u ? 1u : workers;
+                    if (stream_workers > 1u && batches > 1u)
+                        namespace_view.prepare_parallel_profiles();
+                    std::cerr << "[minimality] output=bounded-base-batches selected_pairs="
+                              << selected.size() << " raw_union="
+                              << (minimum.deferred_union ? "deferred" : "canonical") << '\n';
+                    result.writer = write_partition_all_streams_atomic_mapped(
+                        sinks, namespace_view.size(), append_name, include_trivial,
+                        [&](PartitionAllStreamWriter &writer)
+                        {
+                            if (producer_called)
+                                fail("minimum stream producer replay");
+                            producer_called = true;
+                            writer.ordered_row_batches(
+                                batches, stream_workers,
+                                [&](std::uint64_t ordinal, PartitionAllStreamWriter &output)
+                                {
+                                    const auto begin =
+                                        static_cast<std::size_t>(ordinal) * batch_width;
+                                    const auto end =
+                                        begin + std::min(batch_width, selected.size() - begin);
+                                    join.visit_unoriented_rows(
+                                        selected, begin, end, [&](NameId a, NameId b)
+                                        { return namespace_view.classify(a, b); },
+                                        [&](const PartitionAllRow &row) { output.push(row); });
+                                });
+                        });
+                }
+                else
+                {
+                    if (workers > 1u && selected.size() >= 32768u)
+                        namespace_view.prepare_parallel_profiles();
+                    const auto rows = join.resolve_ordered(
+                        selected, [&](NameId a, NameId b) { return namespace_view.classify(a, b); },
+                        workers);
+                    std::cerr << "[minimality] output=oriented-fallback selected_pairs="
+                              << selected.size() << " raw_union="
+                              << (minimum.deferred_union ? "deferred" : "canonical") << '\n';
+                    result.writer = write_partition_all_streams_atomic_mapped(
+                        sinks, namespace_view.size(), append_name, include_trivial,
+                        [&](PartitionAllStreamWriter &writer)
+                        {
+                            if (producer_called)
+                                fail("minimum stream producer replay");
+                            producer_called = true;
+                            for (const auto &row : rows)
+                                writer.push(row);
+                        });
+                }
+                result.merge.minimum_projection = true;
+                result.merge.selected_physical_pairs = selected.size();
                 if (selection != CompactSelection::All)
-                    result.writer.sinks = minimum.minimum.sinks;
-                std::cerr << "[minimum-private] physical_named_pairs=" << selected.size()
-                          << " oriented_rows=" << rows.size()
-                          << " isobubble=" << minimum.minimum.iso_pairs
-                          << " allobubble=" << minimum.minimum.allo_pairs << '\n';
+                    for (const auto &view : views)
+                    {
+                        count_base_catalogue(view, result.merge, false);
+                        add(result.merge.oriented_relations, view.oriented_relations().size,
+                            "minimum native oriented catalogue count");
+                    }
+                result.merge.final_rows = result.writer.input_pairs;
+                result.merge.iso_rows = result.writer.iso_pairs;
+                result.merge.allo_rows = result.writer.allo_pairs;
+                result.merge.unknown_rows = result.writer.unknown_pairs;
+                if (bubblefinder::stats::query_expanded_pairs)
+                    bubblefinder::stats::query_expanded_pair_output_completed = true;
             }
             else
             {
                 result.writer = write_partition_all_streams_atomic_mapped(
-                    sinks, namespace_view.size(), append_name, include_trivial, native_producer);
+                    sinks, namespace_view.size(), append_name, include_trivial,
+                    [&](PartitionAllStreamWriter &writer)
+                    {
+                        if (producer_called)
+                            fail("TOPVIEW stream producer replay");
+                        producer_called = true;
+                        timer.mark("stream_prepare");
+                        stream_factorized_rows(views, namespace_view, writer, result.merge,
+                                               workers);
+                        timer.mark("stream_rows_total");
+                    });
             }
             timer.mark("writer_finish");
             if (!producer_called)
@@ -3213,9 +3717,7 @@ namespace haplobubble
                 certificate.final_rows - certificate.iso_rows - certificate.allo_rows ||
             certificate.profile_cache_misses > certificate.canonical_names ||
             certificate.union_profiles > certificate.profile_cache_misses ||
-            (writer.writer_version != 3u &&
-             !(bf_private_minimality::query_enabled() && writer.writer_version == 4u)) ||
-            writer.canonical_names != certificate.canonical_names ||
+            writer.writer_version != 3u || writer.canonical_names != certificate.canonical_names ||
             writer.input_pairs != certificate.final_rows ||
             writer.iso_pairs != certificate.iso_rows ||
             writer.allo_pairs != certificate.allo_rows ||
@@ -3273,8 +3775,16 @@ namespace haplobubble
         {
             namespace spi = spqr_partition_index;
             // The headers tell if 64 bit edge ids are needed. If not, keep all the 32 bit size checks
-            if (spi::wide_width::probe_complete_component_headers(mapped.index()) ==
-                spi::wide_width::Probe::edge64_required)
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+            // Test hook that forces a small index through the 64 bit edge code. Not in normal builds
+            const bool force_query64 = std::getenv("BF_DIAGNOSTIC_FORCE_RELOAD_QUERY64") != nullptr;
+            if (force_query64)
+                std::cerr << "[diagnostic-memory] forced_reload_query64=1\n";
+#else
+            constexpr bool force_query64 = false;
+#endif
+            if (force_query64 || spi::wide_width::probe_complete_component_headers(
+                                     mapped.index()) == spi::wide_width::Probe::edge64_required)
             {
                 const spi::WidePartitionQuerySource64 source(mapped, trash_begin);
                 return callback(source);
@@ -3581,6 +4091,8 @@ namespace haplobubble
             namespace spi = spqr_partition_index;
             namespace tw = spi::top_view::writer;
             namespace sv = spi::spqr_view;
+            bf_private_minimality::ScopedQuery minimum_query;
+            const bool minimum_enabled = bf_private_minimality::query_enabled();
             const auto node_count = names.count();
             std::vector<tv::TopViewData> products;
             std::vector<spi::ShardDescriptor> descriptors;
@@ -3594,8 +4106,7 @@ namespace haplobubble
             const bool overlap_shards = requested_workers >= 8u && mapped.shard_count() >= 2u &&
                                         !query_logical_source(mapped) &&
                                         namespace_view.canonical_names() == node_count &&
-                                        !bubblefinder::stats::query_expanded_pairs &&
-                                        !bubblefinder::stats::query_count_unique_pairs;
+                                        !explicit_final_rows_requested();
             std::future<tv::TopViewData> pending;
             const auto finish_pending = [&]
             {
@@ -3605,11 +4116,20 @@ namespace haplobubble
             for (std::uint64_t shard = 0u; shard != mapped.shard_count(); ++shard)
             {
                 const auto bind_begin = std::chrono::steady_clock::now();
-                const auto bound = mapped.bind_shard(shard);
+                // Optional, so a big shard can be freed before finalize_shard
+                std::optional<std::decay_t<decltype(mapped.bind_shard(shard))>> bound_owner;
+                bound_owner.emplace(mapped.bind_shard(shard));
+                const auto &bound = *bound_owner;
                 bind_seconds +=
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - bind_begin)
                         .count();
                 const auto &topology = bound.topology;
+                const auto shard_counts = topology.counts();
+                const bool profile_shard =
+                    query_materializes_wide(mapped) && shard_counts.edges >= (1u << 20u);
+                if (profile_shard)
+                    bfcore::profile_query_memory("reload_shard_bound", shard_counts.nodes,
+                                                 shard_counts.edges);
                 // Don't start reading the next index part early if it is giant (rough rule, not a memory limit)
                 if (pending.valid() &&
                     (topology.counts().nodes < 100000u || topology.counts().nodes > 16000000u ||
@@ -3777,9 +4297,6 @@ namespace haplobubble
                             const auto global_block = (shard << 32u) | block.block;
                             if constexpr (query_edge64_source<Source>)
                             {
-                                if (bf_private_minimality::query_enabled())
-                                    fail(
-                                        "private full minimum 64-bit query integration not qualified");
                                 const auto *owner = bound.owned_tree(block.block);
                                 const auto *narrow = query_narrow_tree(raw_tree);
                                 if (raw_tree && !owner && !narrow)
@@ -3797,15 +4314,28 @@ namespace haplobubble
                                         (sequential_phased ||
                                          query_tree_node_count(raw_tree) >= 100000u ||
                                          std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
-                                    spqr_topology::query64::run_owned_query64_raw_block(
-                                        owner, topology, block, node_count, global_block,
-                                        wide_workspaces[worker], use_intra ? sink : factor_sink,
-                                        has_tree ? snarl : sink, has_tree ? ultra : sink,
-                                        has_tree ? &ultra : &sink, use_intra ? &outputs : nullptr,
-                                        has_tree &&
-                                            (query_tree_node_count(raw_tree) >= 100000u ||
-                                             std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr),
-                                        narrow);
+                                    const auto block_certificate =
+                                        spqr_topology::query64::run_owned_query64_raw_block(
+                                            owner, topology, block, node_count, global_block,
+                                            wide_workspaces[worker], use_intra ? sink : factor_sink,
+                                            has_tree ? snarl : sink, has_tree ? ultra : sink,
+                                            has_tree ? &ultra : &sink,
+                                            use_intra ? &outputs : nullptr,
+                                            has_tree &&
+                                                (query_tree_node_count(raw_tree) >= 100000u ||
+                                                 std::getenv("BF_TEST_INTRA_SPQR_SMALL") !=
+                                                     nullptr),
+                                            narrow);
+                                    if (minimum_enabled && has_tree)
+                                    {
+                                        const auto reader =
+                                            query_wide_kernel_tree(bound, raw_tree, block.block);
+                                        bf_private_minimality::append_completed_pairs(
+                                            global_block,
+                                            bf_private_minimality::collect_minimum_pairs64(
+                                                reader, topology, block, node_count, global_block,
+                                                block_certificate.two_sep));
+                                    }
                                     // This path skips the known P pair shortcut on purpose,
                                     // so the plain factor fallback stays on
                                     continue;
@@ -3842,24 +4372,23 @@ namespace haplobubble
                                             *tree, topology, block, namespace_view, global_block,
                                             names.trash_begin(), 1u, false,
                                             !std::getenv("BF_DISABLE_QUERY_S3") &&
-                                                !bubblefinder::stats::query_expanded_pairs &&
-                                                !bubblefinder::stats::query_count_unique_pairs,
+                                                !explicit_final_rows_requested(),
                                             reusable_known_p);
                                         known_p = &reusable_known_p;
                                     }
                                     else
                                     {
-                                        owned_known_p = std::make_unique<
-                                            tw::QueryKnownPPairs>(tw::prepare_known_p_pairs(
-                                            *tree, topology, block, namespace_view, global_block,
-                                            names.trash_begin(),
-                                            parallel_policies && tree->tree_node_count() >= 100000u
-                                                ? workers
-                                                : 1u,
-                                            parallel_policies,
-                                            !std::getenv("BF_DISABLE_QUERY_S3") &&
-                                                !bubblefinder::stats::query_expanded_pairs &&
-                                                !bubblefinder::stats::query_count_unique_pairs));
+                                        owned_known_p = std::make_unique<tw::QueryKnownPPairs>(
+                                            tw::prepare_known_p_pairs(
+                                                *tree, topology, block, namespace_view,
+                                                global_block, names.trash_begin(),
+                                                parallel_policies &&
+                                                        tree->tree_node_count() >= 100000u
+                                                    ? workers
+                                                    : 1u,
+                                                parallel_policies,
+                                                !std::getenv("BF_DISABLE_QUERY_S3") &&
+                                                    !explicit_final_rows_requested()));
                                         known_p = owned_known_p.get();
                                     }
                                     if (small_phase)
@@ -3868,6 +4397,7 @@ namespace haplobubble
                                         for (unsigned lane = 0; lane < lane_count; ++lane)
                                             facts.at_lane(worker, lane).bind_known_p(known_p);
                                 }
+                                spqr_topology::OwnedRawBlockCertificate block_certificate;
                                 if ((parallel_policies || sequential_phased) && tree)
                                 {
                                     // Run the snarl and ultrabubble passes later on this worker, so they share one collector
@@ -3881,7 +4411,7 @@ namespace haplobubble
                                         !small_phase && intra_enabled &&
                                         (sequential_phased || tree->tree_node_count() >= 100000u ||
                                          std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
-                                    spqr_topology::run_owned_parallel_raw_block(
+                                    block_certificate = spqr_topology::run_owned_parallel_raw_block(
                                         &*tree, topology, block, node_count, global_block,
                                         workspaces[worker], use_intra ? sink : factor_sink, snarl,
                                         ultra, &ultra, use_intra ? &outputs : nullptr,
@@ -3891,10 +4421,14 @@ namespace haplobubble
                                 }
                                 else
                                 {
-                                    spqr_topology::run_owned_combined_raw_block(
+                                    block_certificate = spqr_topology::run_owned_combined_raw_block(
                                         tree ? &*tree : nullptr, topology, block, node_count,
                                         global_block, workspaces[worker], factor_sink, sink, &sink);
                                 }
+                                if (tree && minimum_enabled)
+                                    bf_private_minimality::consume_completed_block(
+                                        *tree, topology, block, node_count, global_block,
+                                        block_certificate.two_sep, tree->compact_backed());
                                 if (known_p)
                                 {
                                     sink.finish_known_p(*known_p);
@@ -3961,18 +4495,25 @@ namespace haplobubble
                 // All producers are joined and the next index part makes new workspaces, so free these now
                 workspaces.clear();
                 wide_workspaces.clear();
+                if (profile_shard)
+                    bfcore::profile_query_memory("reload_callbacks_joined", shard_counts.nodes,
+                                                 shard_counts.edges);
+                // The joined buffers now hold every result, so free this part of the index before the final step
+                bound_owner.reset();
+                if (profile_shard)
+                    bfcore::profile_query_memory("reload_shard_owner_released", shard_counts.nodes,
+                                                 shard_counts.edges);
                 // Wait for the previous finish step first. This keeps the part order, and only one runs at a time
                 finish_pending();
                 tw::ShardBinding binding;
                 binding.query_rank_endpoints = !query_logical_source(mapped) &&
                                                namespace_view.canonical_names() == node_count &&
-                                               !bubblefinder::stats::query_expanded_pairs &&
-                                               !bubblefinder::stats::query_count_unique_pairs &&
+                                               !explicit_final_rows_requested() &&
                                                bubblefinder::stats::query_factors_output.empty();
                 binding.shard_index = shard;
-                binding.shard_node_count = topology.counts().nodes;
+                binding.shard_node_count = shard_counts.nodes;
                 if (overlap_shards && shard + 1u < mapped.shard_count() &&
-                    topology.counts().nodes >= 100000u && topology.counts().nodes <= 16000000u &&
+                    shard_counts.nodes >= 100000u && shard_counts.nodes <= 16000000u &&
                     facts.fits_overlap_payload(std::uint64_t{1} << 30u))
                 {
                     pending =
@@ -4016,9 +4557,10 @@ namespace haplobubble
             for (const auto &data : finalized)
                 views.push_back(logical_unbound ? tv::TopViewRef::borrow_logical(data)
                                                 : tv::TopViewRef::borrow(data));
-            return stream_bound_top_views_to_tsv(views, names, postings, output_path, selection,
-                                                 include_trivial, workers,
-                                                 logical_unbound ? nullptr : &namespace_view);
+            return stream_bound_top_views_to_tsv(
+                views, names, postings, output_path, selection, include_trivial, workers,
+                logical_unbound ? nullptr : &namespace_view,
+                bf_private_minimality::query_enabled() ? &namespace_view : nullptr);
         }
 #ifdef BF_PRIVATE_QUERY64_INSTANTIATION
         template PartitionTopViewStreamResult
@@ -4163,6 +4705,14 @@ namespace haplobubble
         const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
         std::FILE *output)
     {
+        export_prepared_top_view_query_factors(top_views, graph, postings, output, {});
+    }
+
+    void export_prepared_top_view_query_factors(
+        const std::vector<tv::TopViewData> &top_views, const gfa_wide::Graph &graph,
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &postings,
+        std::FILE *output, const PreparedQueryProfileConsumer &consume_profile)
+    {
         if (!output)
             fail("stats factor output absent");
         const auto views = borrow_prepared_top_views(top_views, graph, postings);
@@ -4222,104 +4772,150 @@ namespace haplobubble
                     number(group);
                     put("]\n");
                     ++vertices;
-                });
-            constexpr unsigned base_mask = tv::predicate_two_sep | tv::predicate_snarl;
-            std::vector<NameId> ids;
-            for (const auto &view : views)
+                },
+                consume_profile);
+            if (bf_private_minimality::query_enabled())
             {
-                for (std::uint64_t i = 0; i < view.cliques().size; ++i)
+                auto minimum = take_native_minimum_selection(views, GlobalNamesRef::borrow(graph),
+                                                             names.size());
+                bf_private_minimality::SparseNativeMinimumJoin join(views, true, true,
+                                                                    &minimum.pairs);
+                bf_private_minimality::SparseNativeMinimumJoin::PhysicalCursor physical(
+                    join, minimum.pairs);
+                while (!physical.empty())
                 {
-                    const auto c = view.cliques().at(i);
-                    validated_plain_clique_names(view, i, ids);
-                    // Building a cursor checks all exceptions (even zero ones) but doesn't list pairs
-                    (void)BaseFactorCursor::clique(view, i);
-                    put("[\"clique\",");
-                    number(c.nontrivial_mask & base_mask);
-                    put(",[");
-                    for (std::size_t j = 0; j < ids.size(); ++j)
+                    const auto row = physical.value();
+                    if (row.nontrivial_topology_mask)
                     {
-                        if (j)
-                            put(",");
-                        number(ids[j]);
-                    }
-                    put("],[");
-                    for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
-                    {
-                        const auto e = view.clique_exceptions().at(c.exceptions_begin + j);
-                        if (j)
-                            put(",");
-                        put("[");
-                        number(e.first_index);
+                        put("[\"pair\",");
+                        number(row.first);
                         put(",");
-                        number(e.second_index);
+                        number(row.second);
                         put(",");
-                        number(e.nontrivial_mask & base_mask);
-                        put("]");
+                        number(row.nontrivial_topology_mask);
+                        put("]\n");
+                        ++pairs;
                     }
-                    put("]]\n");
-                    ++cliques;
+                    physical.advance();
                 }
-                for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
+            }
+            {
+                const unsigned base_mask = bf_private_minimality::query_enabled()
+                                               ? tv::predicate_snarl
+                                               : (tv::predicate_two_sep | tv::predicate_snarl);
+                std::vector<NameId> ids;
+                for (const auto &view : views)
                 {
-                    const auto s = view.query_small_s3().at(i);
-                    put("[\"clique\",");
-                    number((s.mask(0) >> 4) & base_mask);
-                    put(",[");
-                    for (unsigned j = 0; j < 3; ++j)
+                    for (std::uint64_t i = 0; i < view.cliques().size; ++i)
                     {
-                        if (j)
+                        const auto c = view.cliques().at(i);
+                        if (!(c.topology_mask & base_mask))
+                            continue;
+                        validated_plain_clique_names(view, i, ids);
+                        // Building a cursor checks all exceptions (even zero ones) but doesn't list pairs
+                        (void)BaseFactorCursor::clique(view, i);
+                        put("[\"clique\",");
+                        number(c.nontrivial_mask & base_mask);
+                        put(",[");
+                        for (std::size_t j = 0; j < ids.size(); ++j)
+                        {
+                            if (j)
+                                put(",");
+                            number(ids[j]);
+                        }
+                        put("],[");
+                        for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
+                        {
+                            const auto e = view.clique_exceptions().at(c.exceptions_begin + j);
+                            if (j)
+                                put(",");
+                            put("[");
+                            number(e.first_index);
                             put(",");
-                        number(s.ranks[j]);
+                            number(e.second_index);
+                            put(",");
+                            number(e.nontrivial_mask & base_mask);
+                            put("]");
+                        }
+                        put("]]\n");
+                        ++cliques;
                     }
-                    put("],[");
-                    for (unsigned j = 0; j < 3; ++j)
+                    for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
                     {
-                        if (j)
+                        const auto s = view.query_small_s3().at(i);
+                        if (!(s.mask(0) & base_mask))
+                            continue;
+                        put("[\"clique\",");
+                        number((s.mask(0) >> 4) & base_mask);
+                        put(",[");
+                        for (unsigned j = 0; j < 3; ++j)
+                        {
+                            if (j)
+                                put(",");
+                            number(s.ranks[j]);
+                        }
+                        put("],[");
+                        for (unsigned j = 0; j < 3; ++j)
+                        {
+                            if (j)
+                                put(",");
+                            put("[");
+                            number(j == 2 ? 1 : 0);
                             put(",");
-                        put("[");
-                        number(j == 2 ? 1 : 0);
-                        put(",");
-                        number(j == 0 ? 1 : 2);
-                        put(",");
-                        number((s.mask(j + 1) >> 4) & base_mask);
-                        put("]");
+                            number(j == 0 ? 1 : 2);
+                            put(",");
+                            number((s.mask(j + 1) >> 4) & base_mask);
+                            put("]");
+                        }
+                        put("]]\n");
+                        ++cliques;
                     }
-                    put("]]\n");
-                    ++cliques;
+                    auto cursor = BaseFactorCursor::pairs(view);
+                    while (!cursor.empty())
+                    {
+                        const auto row = cursor.value();
+                        if (!bf_private_minimality::query_enabled() ||
+                            (row.nontrivial_mask & base_mask))
+                        {
+                            put("[\"pair\",");
+                            number(row.key.first);
+                            put(",");
+                            number(row.key.second);
+                            put(",");
+                            number(row.nontrivial_mask & base_mask);
+                            put("]\n");
+                            ++pairs;
+                        }
+                        cursor.advance();
+                    }
                 }
-                auto cursor = BaseFactorCursor::pairs(view);
-                while (!cursor.empty())
+                OrientedStream oriented(views, cert, nullptr,
+                                        bf_private_minimality::query_enabled()
+                                            ? (tv::known_predicates & ~tv::predicate_two_sep)
+                                            : tv::known_predicates);
+                while (!oriented.empty())
                 {
-                    const auto row = cursor.value();
-                    put("[\"pair\",");
+                    const auto row = oriented.value();
+                    put("[\"oriented\",");
                     number(row.key.first);
                     put(",");
                     number(row.key.second);
                     put(",");
-                    number(row.nontrivial_mask & base_mask);
+                    number(row.key.first_reverse);
+                    put(",");
+                    number(row.key.second_reverse);
+                    put(",");
+                    number(row.nontrivial_mask);
                     put("]\n");
-                    ++pairs;
-                    cursor.advance();
+                    ++relations;
+                    oriented.advance();
                 }
             }
-            OrientedStream oriented(views, cert);
-            while (!oriented.empty())
-            {
-                const auto row = oriented.value();
-                put("[\"oriented\",");
-                number(row.key.first);
-                put(",");
-                number(row.key.second);
-                put(",");
-                number(row.key.first_reverse);
-                put(",");
-                number(row.key.second_reverse);
-                put(",");
-                number(row.nontrivial_mask);
-                put("]\n");
-                ++relations;
-                oriented.advance();
-            }
+        }
+        else if (consume_profile)
+        {
+            consume_profile(0u,
+                            std::vector<std::uint64_t>(postings.counts().words_per_profile, 0u));
         }
         put("[\"footer\",");
         number(vertices);
@@ -4525,75 +5121,89 @@ namespace haplobubble
                 explicit_rows.push_back(
                     {{std::min(a, b), std::max(a, b)}, std::uint32_t(mask) << (4u * state)});
             };
-            std::vector<NameId> ids;
-            for (const auto &view : views)
+            if (bf_private_minimality::query_enabled())
             {
-                for (std::uint64_t i = 0; i < view.cliques().size; ++i)
-                {
-                    const auto c = view.cliques().at(i);
-                    validated_plain_clique_names(view, i, ids);
-                    // Checks every local exception, even zero ones, without expanding the clique
-                    (void)BaseFactorCursor::clique(view, i);
-                    Clique cursor;
-                    cursor.mask = c.nontrivial_mask & base_mask;
-                    cursor.endpoints.reserve(ids.size());
-                    for (const auto id : ids)
-                        cursor.endpoints.push_back(lex(id));
-                    cursor.exceptions.reserve(c.exceptions_count);
-                    for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
-                    {
-                        const auto e = view.clique_exceptions().at(c.exceptions_begin + j);
-                        const auto a = cursor.endpoints.at(e.first_index);
-                        const auto b = cursor.endpoints.at(e.second_index);
-                        cursor.exceptions.push_back(
-                            {{std::min(a, b), std::max(a, b)},
-                             static_cast<std::uint8_t>(e.nontrivial_mask & base_mask)});
-                    }
-                    std::sort(cursor.endpoints.begin(), cursor.endpoints.end());
-                    std::sort(cursor.exceptions.begin(), cursor.exceptions.end(),
-                              [](const auto &a, const auto &b) { return a.key < b.key; });
-                    cliques.push_back(std::move(cursor));
-                }
-                // S nodes with three vertices give only three pairs, so expanding them is cheap
-                for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
-                {
-                    const auto s = view.query_small_s3().at(i);
-                    if (!(s.ranks[0] < s.ranks[1] && s.ranks[1] < s.ranks[2]))
-                        fail("stats site S3 endpoint order");
-                    for (unsigned j = 0; j < 3; ++j)
-                        (void)lex(s.ranks[j]);
-                    for (unsigned j = 0; j < 4; ++j)
-                    {
-                        const auto mask = s.mask(j);
-                        const unsigned topology = mask & 15u, nontrivial = mask >> 4u;
-                        if ((!j && !topology) || (nontrivial & ~topology) ||
-                            (topology && (!tv::valid_topology_masks(topology, nontrivial) ||
-                                          !(topology & tv::predicate_two_sep))) ||
-                            (j && (topology & ~(s.mask(0) & 15u))))
-                            fail("stats site S3 masks");
-                        if (!j)
-                            continue;
-                        const auto a = j == 3 ? 1u : 0u, b = j == 1 ? 1u : 2u;
-                        explicit_row({{s.ranks[a], s.ranks[b], false, false},
-                                      static_cast<std::uint8_t>(topology),
-                                      static_cast<std::uint8_t>(nontrivial)},
-                                     nontrivial & base_mask);
-                    }
-                }
-                auto pairs = BaseFactorCursor::pairs(view);
-                while (!pairs.empty())
-                {
-                    const auto row = pairs.value();
-                    explicit_row(row, row.nontrivial_mask & base_mask);
-                    pairs.advance();
-                }
+                visit_all_minimum_rows(views, GlobalNamesRef::borrow(graph), names,
+                                       [&](const PartitionAllRow &row)
+                                       {
+                                           explicit_row({partition_all_oriented_key(row),
+                                                         row.topology_mask,
+                                                         row.nontrivial_topology_mask},
+                                                        row.nontrivial_topology_mask);
+                                       });
             }
-            OrientedStream oriented(views, cert);
-            while (!oriented.empty())
+            else
             {
-                const auto row = oriented.value();
-                explicit_row(row, row.nontrivial_mask);
-                oriented.advance();
+                std::vector<NameId> ids;
+                for (const auto &view : views)
+                {
+                    for (std::uint64_t i = 0; i < view.cliques().size; ++i)
+                    {
+                        const auto c = view.cliques().at(i);
+                        validated_plain_clique_names(view, i, ids);
+                        // Checks every local exception, even zero ones, without expanding the clique
+                        (void)BaseFactorCursor::clique(view, i);
+                        Clique cursor;
+                        cursor.mask = c.nontrivial_mask & base_mask;
+                        cursor.endpoints.reserve(ids.size());
+                        for (const auto id : ids)
+                            cursor.endpoints.push_back(lex(id));
+                        cursor.exceptions.reserve(c.exceptions_count);
+                        for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
+                        {
+                            const auto e = view.clique_exceptions().at(c.exceptions_begin + j);
+                            const auto a = cursor.endpoints.at(e.first_index);
+                            const auto b = cursor.endpoints.at(e.second_index);
+                            cursor.exceptions.push_back(
+                                {{std::min(a, b), std::max(a, b)},
+                                 static_cast<std::uint8_t>(e.nontrivial_mask & base_mask)});
+                        }
+                        std::sort(cursor.endpoints.begin(), cursor.endpoints.end());
+                        std::sort(cursor.exceptions.begin(), cursor.exceptions.end(),
+                                  [](const auto &a, const auto &b) { return a.key < b.key; });
+                        cliques.push_back(std::move(cursor));
+                    }
+                    // S nodes with three vertices give only three pairs, so expanding them is cheap
+                    for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
+                    {
+                        const auto s = view.query_small_s3().at(i);
+                        if (!(s.ranks[0] < s.ranks[1] && s.ranks[1] < s.ranks[2]))
+                            fail("stats site S3 endpoint order");
+                        for (unsigned j = 0; j < 3; ++j)
+                            (void)lex(s.ranks[j]);
+                        for (unsigned j = 0; j < 4; ++j)
+                        {
+                            const auto mask = s.mask(j);
+                            const unsigned topology = mask & 15u, nontrivial = mask >> 4u;
+                            if ((!j && !topology) || (nontrivial & ~topology) ||
+                                (topology && (!tv::valid_topology_masks(topology, nontrivial) ||
+                                              !(topology & tv::predicate_two_sep))) ||
+                                (j && (topology & ~(s.mask(0) & 15u))))
+                                fail("stats site S3 masks");
+                            if (!j)
+                                continue;
+                            const auto a = j == 3 ? 1u : 0u, b = j == 1 ? 1u : 2u;
+                            explicit_row({{s.ranks[a], s.ranks[b], false, false},
+                                          static_cast<std::uint8_t>(topology),
+                                          static_cast<std::uint8_t>(nontrivial)},
+                                         nontrivial & base_mask);
+                        }
+                    }
+                    auto pairs = BaseFactorCursor::pairs(view);
+                    while (!pairs.empty())
+                    {
+                        const auto row = pairs.value();
+                        explicit_row(row, row.nontrivial_mask & base_mask);
+                        pairs.advance();
+                    }
+                }
+                OrientedStream oriented(views, cert);
+                while (!oriented.empty())
+                {
+                    const auto row = oriented.value();
+                    explicit_row(row, row.nontrivial_mask);
+                    oriented.advance();
+                }
             }
             std::sort(explicit_rows.begin(), explicit_rows.end(),
                       [](const auto &a, const auto &b) { return a.key < b.key; });
@@ -6361,6 +6971,130 @@ namespace haplobubble
             });
     }
 
+    namespace
+    {
+        PartitionTopViewStreamResult capture_presence_pairs(
+            const std::vector<tv::TopViewRef> &views, GlobalNamesRef names, ProfileRef postings,
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                *authority)
+        {
+            // Same cursor as the explicit export, but no output file is opened
+            PartitionTopViewStreamResult captured;
+            g_presence_capture.delivered = 0u;
+            g_presence_capture.completed = false;
+            if (views.size() == 0u)
+            {
+                g_presence_capture.completed = true;
+                return captured;
+            }
+            captured.merge.shards = views.size();
+            TopViewNamespace namespace_view(views, names, postings, captured.merge, authority);
+            struct Entry
+            {
+                NameId first = 0u;
+                NameId second = 0u;
+                std::uint8_t topology = 0u;
+                std::uint8_t nontrivial = 0u;
+            };
+            struct Collect
+            {
+                std::vector<Entry> &entries;
+                void push(const PartitionAllRow &row)
+                {
+                    if (row.first == row.second)
+                        return; // one segment, no pair
+                    const auto a = std::min(row.first, row.second);
+                    const auto b = std::max(row.first, row.second);
+                    entries.push_back({a, b, row.topology_mask, row.nontrivial_topology_mask});
+                }
+            };
+            std::vector<Entry> entries;
+            {
+                BaseStream base(views, captured.merge, true, true);
+                OrientedStream oriented(views, captured.merge);
+                Collect sink{entries};
+                stream_final_rows<true>(base, oriented, namespace_view, sink, captured.merge);
+            }
+            std::sort(entries.begin(), entries.end(), [](const Entry &x, const Entry &y)
+                      { return x.first != y.first ? x.first < y.first : x.second < y.second; });
+            struct Rendered
+            {
+                std::string first;
+                std::string second;
+                Entry entry;
+            };
+            std::vector<Rendered> rendered;
+            for (std::size_t i = 0u; i != entries.size();)
+            {
+                Entry merged = entries[i];
+                std::size_t j = i + 1u;
+                for (; j != entries.size() && entries[j].first == merged.first &&
+                       entries[j].second == merged.second;
+                     ++j)
+                {
+                    merged.topology =
+                        static_cast<std::uint8_t>(merged.topology | entries[j].topology);
+                    merged.nontrivial =
+                        static_cast<std::uint8_t>(merged.nontrivial | entries[j].nontrivial);
+                }
+                i = j;
+                std::array<char, 20> storage_a{}, storage_b{};
+                std::string a(namespace_view.name(merged.first, storage_a));
+                std::string b(namespace_view.name(merged.second, storage_b));
+                if (a == b)
+                    fail("presence capture pair has one rendered name");
+                if (b < a)
+                    std::swap(a, b);
+                rendered.push_back({std::move(a), std::move(b), merged});
+            }
+            std::vector<Entry>().swap(entries);
+            std::sort(rendered.begin(), rendered.end(), [](const Rendered &x, const Rendered &y)
+                      { return x.first != y.first ? x.first < y.first : x.second < y.second; });
+            for (std::size_t i = 0u; i != rendered.size(); ++i)
+            {
+                const auto &row = rendered[i];
+                if (i != 0u && rendered[i - 1u].first == row.first &&
+                    rendered[i - 1u].second == row.second)
+                    fail("presence capture renders two canonical pairs identically");
+                PartitionPresencePair pair;
+                pair.first = row.first;
+                pair.second = row.second;
+                pair.topology_mask = row.entry.topology;
+                pair.nontrivial_topology_mask = row.entry.nontrivial;
+                pair.strength = namespace_view.classify(row.entry.first, row.entry.second);
+                namespace_view.presence_counts(row.entry.first, row.entry.second, pair.h_first,
+                                               pair.h_second, pair.shared);
+                g_presence_capture.consumer->push(pair);
+                ++g_presence_capture.delivered;
+            }
+            g_presence_capture.completed = true;
+            return captured;
+        }
+    }
+
+    ScopedPartitionPresencePairCapture::ScopedPartitionPresencePairCapture(
+        PartitionPresencePairConsumer &consumer)
+    {
+        if (g_presence_capture.consumer != nullptr)
+            fail("nested presence-pair capture");
+        g_presence_capture = {&consumer, 0u, false};
+    }
+
+    ScopedPartitionPresencePairCapture::~ScopedPartitionPresencePairCapture()
+    {
+        g_presence_capture.consumer = nullptr;
+    }
+
+    std::uint64_t ScopedPartitionPresencePairCapture::delivered() const noexcept
+    {
+        return g_presence_capture.delivered;
+    }
+
+    bool ScopedPartitionPresencePairCapture::completed() const noexcept
+    {
+        return g_presence_capture.completed;
+    }
+
     // Runs the all, isobubbles and allobubbles queries straight from one mapped partitioned index.
     namespace
     {
@@ -7102,6 +7836,41 @@ namespace haplobubble
             strict_fail("GLOBNAME payload fingerprint does not match haplotype postings");
         }
         return names;
+    }
+
+    bool try_write_empty_partition_haplotype_selection(const std::string &index_path,
+                                                       const std::string &output_path,
+                                                       CompactSelection selection)
+    {
+        if (selection != CompactSelection::Iso && selection != CompactSelection::Allo)
+            return false;
+        if (index_path.empty() || output_path.empty() || index_path == output_path)
+            strict_fail("empty haplotype projection paths");
+        namespace spi = spqr_partition_index;
+        spi::MappedOuterV4Index outer(index_path);
+        const auto postings = spi::haplotype_postings::bind_unique(outer);
+        // bind_unique already checked the encoding, so a zero row count does not mean empty
+        if (postings.encoding() != spi::haplotype_postings::Encoding::empty_implicit_zero)
+            return false;
+        const auto *names_section = outer.find_unique_section(spi::global_node_names_section_type);
+        if (!names_section)
+            strict_fail("generic SPQR reload requires GLOBNAME");
+        const auto names = bind_partition_strict_global_names(
+            outer.section_payload(*names_section), postings, outer.global_counts().nodes);
+        if (outer.find_unique_section(spi::oriented_shards_section_type))
+            strict_fail("generic raw SPQR query cannot consume oriented shards");
+        if (const auto *section = outer.find_unique_section(spi::graph_profile_section_type))
+        {
+            const auto profile = outer.section_payload(*section);
+            if (profile.size != 3u || std::memcmp(profile.data, "raw", 3u) != 0)
+                strict_fail("generic raw SPQR query requires the raw graph profile");
+        }
+        if (names.count() == 0u || names.count() > std::numeric_limits<std::uint32_t>::max())
+            strict_fail("canonical namespace exceeds u32");
+        write_empty_haplotype_selection_atomic(selection, output_path);
+        std::cerr << "[spqri-empty-support] projection=iso-or-allo "
+                     "source=validated-haplotype postings structural_query_skipped=1\n";
+        return true;
     }
 
     PartitionStrictStreamCertificate

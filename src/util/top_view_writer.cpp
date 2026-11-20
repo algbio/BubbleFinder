@@ -480,7 +480,7 @@ namespace spqr_partition_index::top_view
                 pair.second_atom >= data.endpoint_domain_size() ||
                 pair.first_atom >= pair.second_atom || pair.flags != 0u || pair.reserved != 0u ||
                 !valid_topology_masks(pair.topology_mask, pair.nontrivial_mask) ||
-                (pair.topology_mask & predicate_two_sep) == 0u ||
+                (pair.topology_mask & (predicate_two_sep | predicate_snarl)) == 0u ||
                 (i != 0u && !pair_factor_semantic_less(data, data.pair_factors[i - 1u], pair)))
             {
                 fail("pair factors are not sorted/reduced");
@@ -497,7 +497,7 @@ namespace spqr_partition_index::top_view
                   clique.exceptions_begin != exception_cursor)) ||
                 clique.endpoints_count < 2u || clique.flags != 0u || clique.reserved != 0u ||
                 !valid_topology_masks(clique.topology_mask, clique.nontrivial_mask) ||
-                (clique.topology_mask & predicate_two_sep) == 0u)
+                (clique.topology_mask & (predicate_two_sep | predicate_snarl)) == 0u)
             {
                 fail("clique header");
             }
@@ -1149,7 +1149,7 @@ namespace spqr_partition_index::top_view
             if (pair.first_atom >= atom_column.size || pair.second_atom >= atom_column.size ||
                 pair.first_atom >= pair.second_atom || pair.flags != 0u || pair.reserved != 0u ||
                 !valid_topology_masks(pair.topology_mask, pair.nontrivial_mask) ||
-                (pair.topology_mask & predicate_two_sep) == 0u ||
+                (pair.topology_mask & (predicate_two_sep | predicate_snarl)) == 0u ||
                 (i != 0u && !(pair_key(pair_column.at(i - 1u)) < pair_key(pair))))
             {
                 fail("mapped pair factors are not sorted/reduced");
@@ -1185,7 +1185,7 @@ namespace spqr_partition_index::top_view
                 clique.exceptions_begin != exception_cursor || clique.endpoints_count < 2u ||
                 clique.flags != 0u || clique.reserved != 0u ||
                 !valid_topology_masks(clique.topology_mask, clique.nontrivial_mask) ||
-                (clique.topology_mask & predicate_two_sep) == 0u)
+                (clique.topology_mask & (predicate_two_sep | predicate_snarl)) == 0u)
             {
                 fail("mapped clique header");
             }
@@ -3728,10 +3728,61 @@ namespace spqr_partition_index::top_view::writer
         // Those touching inner nodes use the general fallback below
         if (!query_small_s3.empty() && !overlay_cliques.empty())
         {
-            std::vector<std::uint8_t> touched(native_size(names.global_node_count), 0u);
-            for (const auto &c : overlay_cliques)
-                for (auto raw : c.endpoints)
-                    touched.at(raw) = 1u;
+            const auto probes =
+                checked_add(query_small_s3.size(),
+                            checked_add(query_small_s3.size(), query_small_s3.size(),
+                                        "small S3 membership probe count overflow"),
+                            "small S3 membership probe count overflow");
+            // A tiny index part should not clear a graph sized bitmap for a few lookups
+            bool sparse_touched = probes <= names.global_node_count / 64u;
+            std::uint64_t touched_occurrences = 0u;
+            if (sparse_touched)
+                for (const auto &c : overlay_cliques)
+                {
+                    touched_occurrences = checked_add(touched_occurrences, c.endpoints.size(),
+                                                      "small S3 overlay endpoint count overflow");
+                    unsigned lookup_bits = 1u;
+                    for (auto n = touched_occurrences; n > 1u; n >>= 1u)
+                        ++lookup_bits;
+                    const auto membership_work = checked_add(touched_occurrences, probes,
+                                                             "small S3 membership work overflow");
+                    if (membership_work > names.global_node_count / (64u * lookup_bits))
+                    {
+                        sparse_touched = false;
+                        break;
+                    }
+                }
+            std::vector<std::uint8_t> touched;
+            std::vector<std::uint64_t> touched_raws;
+            if (sparse_touched)
+            {
+                touched_raws.reserve(native_size(touched_occurrences));
+                for (const auto &c : overlay_cliques)
+                    for (auto raw : c.endpoints)
+                    {
+                        if (raw >= names.global_node_count)
+                            throw std::out_of_range("small S3 overlay endpoint outside namespace");
+                        touched_raws.push_back(raw);
+                    }
+                std::sort(touched_raws.begin(), touched_raws.end());
+                touched_raws.erase(std::unique(touched_raws.begin(), touched_raws.end()),
+                                   touched_raws.end());
+            }
+            else
+            {
+                touched.resize(native_size(names.global_node_count), 0u);
+                for (const auto &c : overlay_cliques)
+                    for (auto raw : c.endpoints)
+                        touched.at(raw) = 1u;
+            }
+            const auto is_touched = [&](std::uint64_t raw)
+            {
+                if (!sparse_touched)
+                    return touched.at(raw) != 0u;
+                if (raw >= names.global_node_count)
+                    throw std::out_of_range("small S3 probe endpoint outside namespace");
+                return std::binary_search(touched_raws.begin(), touched_raws.end(), raw);
+            };
             std::size_t out = 0;
             for (const auto &small : query_small_s3)
             {
@@ -3742,7 +3793,7 @@ namespace spqr_partition_index::top_view::writer
                     fail("query S3 must retain precisely the P poles");
                 unsigned touched_count = 0u;
                 for (auto rank : small.ranks)
-                    touched_count += touched.at(names.aliases(rank).at(0u)) != 0u;
+                    touched_count += is_touched(names.aliases(rank).at(0u));
                 if (touched_count < 2u)
                 {
                     query_small_s3[out++] = small;
@@ -3751,7 +3802,7 @@ namespace spqr_partition_index::top_view::writer
                 const unsigned first = q == 2u ? 1u : 0u;
                 const unsigned second = q == 0u ? 1u : 2u;
                 const unsigned interior = 3u - first - second;
-                if (touched.at(names.aliases(small.ranks[interior]).at(0u)) == 0u)
+                if (!is_touched(names.aliases(small.ranks[interior]).at(0u)))
                 {
                     auto a = names.aliases(small.ranks[first]).at(0u);
                     auto b = names.aliases(small.ranks[second]).at(0u);
@@ -4290,7 +4341,19 @@ namespace spqr_partition_index::top_view::writer
             {
                 const auto &pair = overlay_pairs[index];
                 if (!raw_pair_in_universe(pair.lo, pair.hi))
+                {
+                    // A snarl whose ends are not a separation pair is still a snarl, so keep its snarl bit.
+                    // Ultrabubble and superbubble labels come from the oriented relations
+                    const auto snarl =
+                        static_cast<std::uint8_t>(pair.topology_mask & predicate_snarl);
+                    if (snarl != 0u)
+                    {
+                        project_pair(pair.lo, pair.hi, snarl,
+                                     static_cast<std::uint8_t>(pair.nontrivial_topology_mask &
+                                                               predicate_snarl));
+                    }
                     continue;
+                }
                 project_pair(
                     pair.lo, pair.hi,
                     static_cast<std::uint8_t>(predicate_two_sep | pair.topology_mask),
@@ -4309,6 +4372,149 @@ namespace spqr_partition_index::top_view::writer
             std::vector<std::uint32_t> pair_hits, clique_hits;
             RawClique intersection;
             std::vector<PendingRawException> exceptions;
+            // If any snarl pair is not a 2 separation pair, emit the whole clique as a snarl factor.
+            // The OR merge later removes the doubles
+            RawClique residual;
+            const auto project_overlay_snarl_residual = [&](const RawClique &overlay)
+            {
+                constexpr std::uint8_t snarl = predicate_snarl;
+                const std::uint64_t k = overlay.endpoints.size();
+                if (k < 2u)
+                    return;
+                const auto snarl_effective = [&](std::uint64_t i, std::uint64_t j)
+                {
+                    return static_cast<std::uint8_t>(
+                        raw_clique_match(overlay, overlay.endpoints[i], overlay.endpoints[j])
+                            .topology &
+                        snarl);
+                };
+                if ((overlay.topology & snarl) == 0u)
+                {
+                    // Only explicit exceptions can carry a snarl bit
+                    for (const auto &exception : overlay.exceptions)
+                    {
+                        const auto first = overlay.endpoints[exception.first_index];
+                        const auto second = overlay.endpoints[exception.second_index];
+                        const auto topology = static_cast<std::uint8_t>(
+                            haplobubble::spqr_topology::effective_topology_mask(exception,
+                                                                                overlay.topology) &
+                            snarl);
+                        if (topology == 0u || raw_pair_in_universe(first, second))
+                            continue;
+                        project_pair(
+                            first, second, topology,
+                            static_cast<std::uint8_t>(exception.nontrivial_topology_mask & snarl));
+                    }
+                    return;
+                }
+                std::uint64_t snarl_pairs = k * (k - 1u) / 2u;
+                for (const auto &exception : overlay.exceptions)
+                {
+                    if ((haplobubble::spqr_topology::effective_topology_mask(exception,
+                                                                             overlay.topology) &
+                         snarl) == 0u)
+                        --snarl_pairs;
+                }
+                if (snarl_pairs == 0u)
+                    return;
+                // Upper bound on how many extra pairs are already among the separation pairs
+                std::uint64_t covered = 0u;
+                for (std::size_t b = 0u; b < pair_hits.size();)
+                {
+                    auto e = b + 1u;
+                    while (e < pair_hits.size() && pair_hits[e] == pair_hits[b])
+                        ++e;
+                    covered += (e - b == 2u) ? 1u : 0u;
+                    b = e;
+                }
+                for (std::size_t b = 0u; b < clique_hits.size();)
+                {
+                    auto e = b + 1u;
+                    while (e < clique_hits.size() && clique_hits[e] == clique_hits[b])
+                        ++e;
+                    const std::uint64_t c = e - b;
+                    covered += c * (c - 1u) / 2u;
+                    b = e;
+                }
+                bool outside = covered < snarl_pairs;
+                if (!outside)
+                {
+                    // Fast path. A separation pair clique that holds every endpoint of the extra clique covers all its pairs
+                    for (std::size_t hb = 0u; hb < clique_hits.size();)
+                    {
+                        auto he = hb + 1u;
+                        while (he < clique_hits.size() && clique_hits[he] == clique_hits[hb])
+                            ++he;
+                        if (he - hb != k)
+                        {
+                            hb = he;
+                            continue;
+                        }
+                        const RawClique &universe = universe_cliques[clique_hits[hb]];
+                        bool uncovered = false;
+                        for (const auto &exclusion : universe.exceptions)
+                        {
+                            const auto first = universe.endpoints[exclusion.first_index];
+                            const auto second = universe.endpoints[exclusion.second_index];
+                            const auto fi = std::lower_bound(overlay.endpoints.begin(),
+                                                             overlay.endpoints.end(), first);
+                            const auto si = std::lower_bound(overlay.endpoints.begin(),
+                                                             overlay.endpoints.end(), second);
+                            if (fi == overlay.endpoints.end() || *fi != first ||
+                                si == overlay.endpoints.end() || *si != second)
+                                continue;
+                            if ((raw_clique_match(overlay, first, second).topology & snarl) != 0u &&
+                                !raw_pair_in_universe(first, second))
+                            {
+                                uncovered = true;
+                                break;
+                            }
+                        }
+                        if (!uncovered)
+                            return; // all snarl pairs are also separation pairs
+                        outside = true;
+                        break;
+                    }
+                }
+                if (!outside && k <= 256u)
+                {
+                    for (std::uint64_t i = 0u; i + 1u < k && !outside; ++i)
+                        for (std::uint64_t j = i + 1u; j < k && !outside; ++j)
+                            outside =
+                                snarl_effective(i, j) != 0u &&
+                                !raw_pair_in_universe(overlay.endpoints[i], overlay.endpoints[j]);
+                }
+                else if (!outside)
+                {
+                    outside =
+                        true; // safe for huge extra cliques because the pair set does not change
+                }
+                if (!outside)
+                    return;
+                residual.endpoints.assign(overlay.endpoints.begin(), overlay.endpoints.end());
+                residual.exceptions.clear();
+                residual.topology = static_cast<std::uint8_t>(overlay.topology & snarl);
+                residual.nontrivial = static_cast<std::uint8_t>(overlay.nontrivial & snarl);
+                residual.factor_id = overlay.factor_id;
+                for (const auto &exception : overlay.exceptions)
+                {
+                    const auto topology = static_cast<std::uint8_t>(
+                        haplobubble::spqr_topology::effective_topology_mask(exception,
+                                                                            overlay.topology) &
+                        snarl);
+                    const auto nontrivial =
+                        static_cast<std::uint8_t>(exception.nontrivial_topology_mask & snarl);
+                    if (topology == residual.topology && nontrivial == residual.nontrivial)
+                        continue;
+                    haplobubble::spqr_topology::RawTopologyCliqueException value{};
+                    value.first_index = exception.first_index;
+                    value.second_index = exception.second_index;
+                    value.topology_mask_override = topology;
+                    value.nontrivial_topology_mask = nontrivial;
+                    residual.exceptions.push_back(value);
+                }
+                project_clique(residual);
+            };
             for (auto index = oc.first; index != oc.second; ++index)
             {
                 const RawClique &overlay = overlay_cliques[index];
@@ -4492,6 +4698,7 @@ namespace spqr_partition_index::top_view::writer
                     if (excluded != possible)
                         project_clique(intersection);
                 }
+                project_overlay_snarl_residual(overlay);
             }
             // Only plain pair masks can be ORed here, and cliques wait for the final step
             if (projection_lanes > 1u &&
@@ -4649,10 +4856,10 @@ namespace spqr_partition_index::top_view::writer
             std::vector<DirectedCandidateProbeFact>().swap(directed_probe_facts);
         }
 
+        // Do not filter ultrabubble and superbubble pairs by the separation pairs. A bubble whose ends
+        // span a whole block (like K4) has no separation pair and would be lost
         for (const auto &event : ub_events)
         {
-            if (!raw_pair_in_universe(event.first_raw_ordinal, event.second_raw_ordinal))
-                continue;
             std::uint32_t first = names.rank(event.first_raw_ordinal);
             std::uint32_t second = names.rank(event.second_raw_ordinal);
             if (first == second)
@@ -4691,9 +4898,6 @@ namespace spqr_partition_index::top_view::writer
         log_finalize("ultrabubbles_projected");
         for (const auto &event : sb_events)
         {
-            if (!raw_pair_in_universe(event.source_global_raw_ordinal,
-                                      event.target_global_raw_ordinal))
-                continue;
             std::uint32_t first = names.rank(event.source_global_raw_ordinal);
             std::uint32_t second = names.rank(event.target_global_raw_ordinal);
             if (first == second)
@@ -4761,10 +4965,7 @@ namespace spqr_partition_index::top_view::writer
                     local_groups.reserve(directed_join->groups.size());
                     for (const RawJoinedRelationGroup &raw_group : directed_join->groups)
                     {
-                        if (!raw_pair_in_universe(raw_group.key.first, raw_group.key.second))
-                        {
-                            continue;
-                        }
+                        // Same as above, so oriented bubbles are not filtered by the separation pair set
                         const std::uint32_t first = names.rank(raw_group.key.first);
                         const std::uint32_t second = names.rank(raw_group.key.second);
                         if (first == second)

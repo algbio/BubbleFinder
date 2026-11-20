@@ -41,6 +41,7 @@
 #include "util/spqr_partition_index.hpp"
 #include "stats/provenance/provenance.hpp"
 #include "util/spqri_builder.hpp"
+#include "util/minimality.hpp"
 #include "stats/requests.hpp"
 #include "io/graph_io.hpp"
 #include "util/context.hpp"
@@ -1409,6 +1410,180 @@ namespace bubblefinder::stats
             bool sealed_ = false;
         };
 
+        // Uses the path dictionary of the query output as is, with no renumbering
+        // Keeps only per path and per group data
+        class QueryCohortSupport
+        {
+          public:
+            QueryCohortSupport(const p::IndividualHaplotypeMapping &mapping, std::FILE *output,
+                               std::string source_sha, std::string mapping_sha)
+                : mapping_(mapping), output_(output)
+            {
+                for (const auto &[name, record] : mapping.records())
+                    if (record.path_role == p::MappingPathRole::CohortHaplotype)
+                        carrier_ids_.emplace(
+                            p::CohortCarrierKey{record.individual_id, record.haplotype_slot}, 0u);
+                if (carrier_ids_.empty())
+                    throw std::invalid_argument(
+                        "query-factors: cohort support mapping has no cohort carriers");
+                std::uint32_t index = 0u;
+                for (auto &[key, id] : carrier_ids_)
+                {
+                    if (index == UINT32_MAX)
+                        throw std::overflow_error("query-factors: cohort carrier domain");
+                    id = index++;
+                }
+                std::string header = "[\"header\",\"BFCSP1\"," + p::json_string(source_sha) + "," +
+                                     p::json_string(mapping_sha) + "," +
+                                     p::json_string(mapping.biological_release()) + "," +
+                                     p::json_string(mapping.cohort_id()) + ",[";
+                bool first = true;
+                for (const auto &[key, id] : carrier_ids_)
+                {
+                    if (!first)
+                        header += ',';
+                    first = false;
+                    header += '[' + p::json_string(key.individual_id) + ',' +
+                              p::json_string(key.haplotype_slot) + ']';
+                }
+                put(header + "]]\n");
+            }
+
+            void
+            bind(const gfa_wide::Graph &graph,
+                 const spqr_partition_index::logical_haplotypes::LogicalHaplotypePartition &logical)
+            {
+                namespace lh = spqr_partition_index::logical_haplotypes;
+                if (bound_ ||
+                    logical.eligibility_provenance != lh::EligibilityProvenance::ExplicitSource ||
+                    logical.record_to_logical.size() != graph.haplotype_paths.size() ||
+                    logical.fragment_record_indices.size() != graph.haplotype_paths.size())
+                    throw std::runtime_error(
+                        "query-factors: cohort logical binding absent or replayed");
+                std::set<std::string> seen;
+                for (std::size_t group_id = 0; group_id < logical.groups.size(); ++group_id)
+                {
+                    const auto &group = logical.groups[group_id];
+                    if (group.fragment_begin >= group.fragment_end ||
+                        group.fragment_end > logical.fragment_record_indices.size())
+                        throw std::runtime_error("query-factors: cohort fragment domain");
+                    std::optional<std::uint32_t> carrier;
+                    bool noncohort = false;
+                    for (auto i = group.fragment_begin; i < group.fragment_end; ++i)
+                    {
+                        const auto record_id = logical.fragment_record_indices[i];
+                        if (record_id >= graph.haplotype_paths.size() ||
+                            logical.record_to_logical[record_id] != group_id)
+                            throw std::runtime_error(
+                                "query-factors: cohort physical/logical binding");
+                        const auto &path = graph.haplotype_paths[record_id];
+                        std::string name;
+                        if (path.kind == 'P')
+                            name = path.name;
+                        else if (path.kind == 'W' && !path.sample.empty() && !path.locus.empty() &&
+                                 path.haplotype != std::numeric_limits<std::uint64_t>::max())
+                            name = path.sample + "#" + std::to_string(path.haplotype) + "#" +
+                                   path.locus;
+                        else
+                            throw std::invalid_argument(
+                                "query-factors: physical P/W identity is incomplete");
+                        const auto found = mapping_.records().find(name);
+                        if (found == mapping_.records().end() ||
+                            found->second.record_type != std::string(1u, path.kind) ||
+                            !seen.insert(name).second)
+                            throw std::invalid_argument(
+                                "query-factors: mapping does not exactly cover physical P/W paths");
+                        if (!path.eligible)
+                            continue;
+                        const auto &record = found->second;
+                        if (record.path_role == p::MappingPathRole::CohortHaplotype)
+                        {
+                            const auto id =
+                                carrier_ids_.at({record.individual_id, record.haplotype_slot});
+                            if (noncohort || (carrier && *carrier != id))
+                                throw std::invalid_argument(
+                                    "query-factors: logical fragments have ambiguous cohort mappings");
+                            carrier = id;
+                        }
+                        else
+                        {
+                            if (carrier)
+                                throw std::invalid_argument(
+                                    "query-factors: logical fragments mix cohort and noncohort paths");
+                            noncohort = true;
+                        }
+                    }
+                    if (group.eligible)
+                        eligible_carriers_.push_back(carrier);
+                }
+                if (seen.size() != mapping_.records().size())
+                    throw std::invalid_argument(
+                        "query-factors: mapping contains absent physical P/W paths");
+                bound_ = true;
+            }
+
+            void profile(std::uint32_t id, const std::vector<std::uint64_t> &words)
+            {
+                if (!bound_ || id != profiles_ ||
+                    words.size() != (eligible_carriers_.size() + 63u) / 64u)
+                    throw std::runtime_error(
+                        "query-factors: BFQF1 support profile identity/order changed");
+                projected_.clear();
+                for (std::size_t i = 0; i < words.size(); ++i)
+                {
+                    auto bits = words[i];
+                    if (id == 0u && bits)
+                        throw std::runtime_error("query-factors: source profile zero is not empty");
+                    while (bits)
+                    {
+                        const auto bit = i * 64u + static_cast<unsigned>(__builtin_ctzll(bits));
+                        if (bit >= eligible_carriers_.size())
+                            throw std::runtime_error(
+                                "query-factors: source profile padding is nonzero");
+                        if (eligible_carriers_[bit])
+                            projected_.push_back(*eligible_carriers_[bit]);
+                        bits &= bits - 1u;
+                    }
+                }
+                std::sort(projected_.begin(), projected_.end());
+                projected_.erase(std::unique(projected_.begin(), projected_.end()),
+                                 projected_.end());
+                std::string line = "[\"profile\"," + std::to_string(id) + ",[";
+                for (std::size_t i = 0; i < projected_.size(); ++i)
+                {
+                    if (i)
+                        line += ',';
+                    line += std::to_string(projected_[i]);
+                }
+                put(line + "]]\n");
+                ++profiles_;
+            }
+
+            void finish()
+            {
+                if (!bound_ || profiles_ == 0u)
+                    throw std::runtime_error("query-factors: incomplete cohort support dictionary");
+                put("[\"footer\"," + std::to_string(profiles_) + "]\n");
+            }
+
+            std::uint64_t profiles() const { return profiles_; }
+            std::uint64_t carriers() const { return carrier_ids_.size(); }
+
+          private:
+            void put(const std::string &text)
+            {
+                if (std::fwrite(text.data(), 1u, text.size(), output_) != text.size())
+                    throw std::runtime_error("query-factors: cohort support write");
+            }
+            const p::IndividualHaplotypeMapping &mapping_;
+            std::FILE *output_ = nullptr;
+            std::map<p::CohortCarrierKey, std::uint32_t> carrier_ids_;
+            std::vector<std::optional<std::uint32_t>> eligible_carriers_;
+            std::vector<std::uint32_t> projected_;
+            bool bound_ = false;
+            std::uint64_t profiles_ = 0;
+        };
+
         std::optional<int> maybe_run_query_factor_export(int argc, char **argv)
         {
             if (argc < 3 || std::string_view(argv[1]) != "stats" ||
@@ -1433,15 +1608,40 @@ namespace bubblefinder::stats
                 if (key == "-j")
                     key = "--threads";
                 if (key != "--records" && key != "--source" && key != "--output" &&
-                    key != "--report" && key != "--source-sha256" && key != "--threads")
+                    key != "--report" && key != "--source-sha256" && key != "--threads" &&
+                    key != "--minimality" && key != "--mapping" && key != "--mapping-sha256" &&
+                    key != "--support-output" && key != "--biological-release" &&
+                    key != "--cohort-id" && key != "--required-haplotype-slots")
                     throw std::invalid_argument("query-factors: unknown option " + key);
                 if (++i == argc || !opts.emplace(key, argv[i]).second)
-                    throw std::invalid_argument("query-factors: missing/repeated option");
+                    throw std::invalid_argument("query-factors: missing/repeated option " + key);
             }
             for (const auto *key : {"--source", "--output", "--report", "--source-sha256"})
                 if (!opts.count(key) || opts.at(key).empty())
                     throw std::invalid_argument("query-factors: missing required option");
             const bool sites = opts.at("--records") == "query-sites";
+            const auto minimality_mode =
+                opts.count("--minimality") ? opts.at("--minimality") : "off";
+            if (minimality_mode != "on" && minimality_mode != "off")
+                throw std::invalid_argument("query-factors: minimality must be on or off");
+            const bool minimality = minimality_mode == "on";
+            const std::array<const char *, 6> support_options = {
+                "--mapping",        "--mapping-sha256",
+                "--support-output", "--biological-release",
+                "--cohort-id",      "--required-haplotype-slots"};
+            const bool cohort_support =
+                std::any_of(support_options.begin(), support_options.end(),
+                            [&](const auto *key) { return opts.count(key) != 0u; });
+            if (cohort_support)
+            {
+                if (sites)
+                    throw std::invalid_argument(
+                        "query-factors: cohort support requires query-factors records");
+                for (const auto *key : support_options)
+                    if (!opts.count(key) || opts.at(key).empty())
+                        throw std::invalid_argument(
+                            std::string("query-factors: cohort support requires ") + key);
+            }
             unsigned threads = 1;
             if (opts.count("--threads"))
             {
@@ -1454,17 +1654,53 @@ namespace bubblefinder::stats
             const auto source = fs::absolute(opts.at("--source")).lexically_normal();
             const auto output = fs::absolute(opts.at("--output")).lexically_normal();
             const auto report = fs::absolute(opts.at("--report")).lexically_normal();
+            const auto support_output =
+                cohort_support ? fs::absolute(opts.at("--support-output")).lexically_normal()
+                               : fs::path{};
+            const auto mapping_path =
+                cohort_support ? fs::absolute(opts.at("--mapping")).lexically_normal() : fs::path{};
             if (output.parent_path() != report.parent_path() || output == report ||
                 source == output || source == report)
                 throw std::invalid_argument("query-factors: distinct sibling outputs required");
+            if (cohort_support &&
+                (support_output.parent_path() != output.parent_path() || support_output == output ||
+                 support_output == report || support_output == source || mapping_path == output ||
+                 mapping_path == report || mapping_path == support_output))
+                throw std::invalid_argument(
+                    "query-factors: distinct sibling support output required");
             require_hash(opts.at("--source-sha256"), "source_sha256");
             const FileStamp source_stamp(source);
             if (bfcore::sha256_file_hex(source) != opts.at("--source-sha256"))
                 throw std::invalid_argument("query-factors: source binding mismatch");
+            std::optional<FileStamp> mapping_stamp;
+            std::optional<p::IndividualHaplotypeMapping> mapping;
+            if (cohort_support)
+            {
+                require_hash(opts.at("--mapping-sha256"), "mapping_sha256");
+                mapping_stamp.emplace(mapping_path);
+                if (bfcore::sha256_file_hex(mapping_path) != opts.at("--mapping-sha256"))
+                    throw std::invalid_argument("query-factors: mapping binding mismatch");
+                std::vector<std::string> slots;
+                const auto &text = opts.at("--required-haplotype-slots");
+                for (std::size_t begin = 0u;;)
+                {
+                    const auto end = text.find(',', begin);
+                    slots.push_back(text.substr(begin, end - begin));
+                    if (end == std::string::npos)
+                        break;
+                    begin = end + 1u;
+                }
+                mapping.emplace(p::IndividualHaplotypeMapping::read_tsv(
+                    mapping_path,
+                    {opts.at("--biological-release"), opts.at("--cohort-id"), slots}));
+                mapping_stamp->require_unchanged(mapping_path);
+            }
             secure_temp::PrivateDirectory directory(output.parent_path().string(),
                                                     "query factor publication");
             require_absent_at(directory, output.filename().string());
             require_absent_at(directory, report.filename().string());
+            if (cohort_support)
+                require_absent_at(directory, support_output.filename().string());
             struct statfs filesystem
             {
             };
@@ -1474,6 +1710,19 @@ namespace bubblefinder::stats
             StagedClassFile artifact(directory);
             if (std::setvbuf(artifact.stream(), buffer.data(), _IOFBF, buffer.size()) != 0)
                 throw std::runtime_error("query-factors: buffer binding");
+            std::array<char, 65536> support_buffer{};
+            std::unique_ptr<StagedClassFile> support_file;
+            std::unique_ptr<QueryCohortSupport> support;
+            if (cohort_support)
+            {
+                support_file = std::make_unique<StagedClassFile>(directory);
+                if (std::setvbuf(support_file->stream(), support_buffer.data(), _IOFBF,
+                                 support_buffer.size()) != 0)
+                    throw std::runtime_error("query-factors: support buffer binding");
+                support = std::make_unique<QueryCohortSupport>(*mapping, support_file->stream(),
+                                                               opts.at("--source-sha256"),
+                                                               opts.at("--mapping-sha256"));
+            }
             secure_temp::PrivateDirectory scratch(output.parent_path().string(),
                                                   "query factor scratch");
             struct Descriptor
@@ -1487,6 +1736,14 @@ namespace bubblefinder::stats
                     ::unlinkat(dir.fd(), file.name.c_str(), 0);
                 }
             } descriptor{scratch, scratch.create_temp(".bf-query-factors-", ".scratch")};
+            const bool previous_minimality = bf_private_minimality::query_enabled();
+            bf_private_minimality::configure_query(minimality);
+            struct RestoreMinimality
+            {
+                bool previous;
+                ~RestoreMinimality() { bf_private_minimality::configure_query(previous); }
+            } restore_minimality{previous_minimality};
+            bf_private_minimality::ScopedQuery minimum_query_lifetime;
             bool consumed = false;
             ::spqr_set_thread_count(threads);
             spqr_index::build_transient_top_view_in_memory(
@@ -1503,13 +1760,60 @@ namespace bubblefinder::stats
                         haplobubble::export_prepared_top_view_query_sites(views, graph, profiles,
                                                                           artifact.stream());
                     else
-                        haplobubble::export_prepared_top_view_query_factors(views, graph, profiles,
-                                                                            artifact.stream());
-                });
+                        haplobubble::export_prepared_top_view_query_factors(
+                            views, graph, profiles, artifact.stream(),
+                            support ? haplobubble::PreparedQueryProfileConsumer(
+                                          [&](auto id, const auto &words)
+                                          { support->profile(id, words); })
+                                    : haplobubble::PreparedQueryProfileConsumer{});
+                },
+                {},
+                support ? spqr_index::TransientLogicalHaplotypeConsumer(
+                              [&](const auto &graph, const auto &logical)
+                              { support->bind(graph, logical); })
+                        : spqr_index::TransientLogicalHaplotypeConsumer{});
             if (!consumed)
                 throw std::runtime_error("query-factors: missing producer");
+            if (support)
+            {
+                support->finish();
+                support_file->seal();
+            }
             artifact.seal();
             source_stamp.require_unchanged(source);
+            if (mapping_stamp)
+                mapping_stamp->require_unchanged(mapping_path);
+            std::string support_receipt;
+            if (support)
+            {
+                support_receipt =
+                    ",\"mapping\":" + p::json_string(mapping_path.string()) +
+                    ",\"mapping_sha256\":" + p::json_string(opts.at("--mapping-sha256")) +
+                    ",\"biological_release\":" + p::json_string(mapping->biological_release()) +
+                    ",\"cohort_id\":" + p::json_string(mapping->cohort_id()) +
+                    ",\"support_output\":" + p::json_string(support_output.string()) +
+                    ",\"support_sha256\":" + p::json_string(support_file->sha256) +
+                    ",\"support_bytes\":" + std::to_string(support_file->bytes) +
+                    ",\"support_profiles\":" + std::to_string(support->profiles()) +
+                    ",\"support_carriers\":" + std::to_string(support->carriers()) +
+                    ",\"support_profile_identity\":\"BFQF1-source-presence-dictionary/v1\"" +
+                    ",\"population_filtered\":" + std::string(minimality ? "true" : "false") +
+                    ",\"candidate_universe\":" +
+                    p::json_string(minimality ? "structural-minima-union-native-families-all/v2"
+                                              : "current-all-oriented-nontrivial-pairs/v1");
+                support_receipt += ",\"required_haplotype_slots\":[";
+                for (std::size_t i = 0; i < mapping->policy().required_haplotype_slots.size(); ++i)
+                {
+                    if (i)
+                        support_receipt += ',';
+                    support_receipt +=
+                        p::json_string(mapping->policy().required_haplotype_slots[i]);
+                }
+                support_receipt += ']';
+                if (!minimality)
+                    support_receipt +=
+                        ",\"minimality\":\"off\",\"selected_universe\":\"current-all-oriented-nontrivial-pairs/v1\"";
+            }
             const std::string receipt =
                 "{\"schema\":" +
                 p::json_string(sites ? "bubblefinder.query-sites/v1"
@@ -1521,14 +1825,22 @@ namespace bubblefinder::stats
                 ",\"output\":" + p::json_string(output.string()) +
                 ",\"output_sha256\":" + p::json_string(artifact.sha256) +
                 ",\"output_bytes\":" + std::to_string(artifact.bytes) +
-                ",\"threads\":" + std::to_string(threads) + ",\"global_pair_count\":null}\n";
+                ",\"threads\":" + std::to_string(threads) + ",\"global_pair_count\":null" +
+                (minimality
+                     ? ",\"minimality\":\"on\",\"selected_universe\":\"structural-minima-union-native-families-all/v2\""
+                     : "") +
+                support_receipt + "}\n";
             StagedClassFile receipt_file(directory);
             if (std::fwrite(receipt.data(), 1, receipt.size(), receipt_file.stream()) !=
                 receipt.size())
                 throw std::runtime_error("query-factors: receipt write");
             receipt_file.seal();
             source_stamp.require_unchanged(source);
+            if (mapping_stamp)
+                mapping_stamp->require_unchanged(mapping_path);
             artifact.publish(output.filename().string());
+            if (support_file)
+                support_file->publish(support_output.filename().string());
             receipt_file.publish(report.filename().string());
             return 0;
         }
@@ -2769,12 +3081,7 @@ namespace bubblefinder::stats
             throw std::invalid_argument("stats build output and report must be distinct siblings");
         require_absent_at(directory, output.filename().string());
         require_absent_at(directory, report.filename().string());
-        struct statfs filesystem
-        {
-        };
-        if (::fstatfs(directory.fd(), &filesystem) != 0 || filesystem.f_type == 0x0bd00bd0)
-            throw std::invalid_argument(
-                "stats build requires verified non-Lustre publication storage");
+        bfcore::require_regular_file_publication(directory);
         if (!solve)
             throw std::invalid_argument("stats build requires the production structure builder");
         const FileStamp before(source);

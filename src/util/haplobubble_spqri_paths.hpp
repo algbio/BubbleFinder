@@ -5,8 +5,10 @@
 #include "util/haplobubble.hpp"
 #include "util/spqr_index.hpp"
 
-#include <vector>
+#include <cstdio>
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace haplobubble
 {
@@ -27,5 +29,12 @@ namespace haplobubble
     // check that each pair of steps is joined by a graph edge with the right sides
     // call while edge tables are loaded, and it does nothing if there are no paths
     void validate_spqri_haplotype_topology(const spqr_index::IndexedSpqrTree &index);
+
+    // Writes a .spqri back as the GFA it came from, with segments, links and paths
+    // The isobubble, allobubble and all modes then read that GFA, so both inputs give the same answer
+    void write_raw_spqri_as_gfa(const spqr_index::IndexedSpqrTree &index, std::FILE *out);
+
+    // Writes the index as GFA to a private temp file. The caller deletes it
+    std::string materialize_raw_spqri_as_gfa(const std::string &spqri_path);
 
 }

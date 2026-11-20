@@ -36,6 +36,7 @@
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,6 +49,9 @@
 #include "util/safe_files.hpp"
 #include "util/haplobubble_spqri_paths.hpp"
 #include "util/spqr_partition_strict_reload.hpp"
+#include "util/top_view.hpp"
+#include "util/all_topology.hpp"
+#include "util/spqr_partition_views.hpp"
 
 // Builds and writes the index of bubble candidates and the haplotype paths that visit their ends,
 // as text or binary.
@@ -6948,6 +6952,288 @@ namespace haplobubble
             [&](std::size_t i) -> const auto & { return records[i]; }, step_at);
     }
 
+    namespace
+    {
+
+        void gfa_write(std::FILE *out, std::string_view text)
+        {
+            if (!text.empty() && std::fwrite(text.data(), 1u, text.size(), out) != text.size())
+            {
+                throw std::runtime_error("could not write the GFA reconstructed from a .spqri");
+            }
+        }
+
+        void require_gfa_token(const std::string &value, const char *what)
+        {
+            if (value.empty())
+            {
+                throw std::runtime_error(std::string("a .spqri ") + what +
+                                         " name is empty and cannot be written as GFA");
+            }
+            for (const char c : value)
+            {
+                const auto byte = static_cast<unsigned char>(c);
+                if (byte <= 0x20u || byte == 0x7fu || c == ',')
+                {
+                    throw std::runtime_error(
+                        std::string("a .spqri ") + what + " name ('" + value +
+                        "') contains whitespace, a control byte or ',' and cannot be "
+                        "written as GFA for the isobubbles/allobubbles/all route");
+                }
+            }
+        }
+
+    }
+
+    void write_raw_spqri_as_gfa(const spqr_index::IndexedSpqrTree &index, std::FILE *out)
+    {
+        if (out == nullptr)
+            throw std::invalid_argument("null GFA output stream");
+        const std::string profile = spqr_index::canonical_graph_profile(index.graph_view);
+        if (!spqr_index::graph_profile_is_raw(profile))
+        {
+            throw std::runtime_error(
+                "isobubbles, allobubbles and all require direct SPQRI input with the "
+                "raw graph profile; this index uses profile '" +
+                profile + "'");
+        }
+        const std::uint32_t node_count = index.graph_node_count();
+        const std::uint64_t edge_count = index.graph_edge_count();
+        if (index.graph_edges.size() != edge_count ||
+            index.graph_edge_type_pairs.size() != index.graph_edges.size())
+        {
+            throw std::runtime_error(
+                "isobubbles, allobubbles and all require a .spqri with complete raw graph-edge "
+                "and endpoint-type tables; rebuild it with spqr-tree or spqri-create");
+        }
+        if (!index.haplotype_paths.empty() || !index.haplotype_steps.empty())
+        {
+            validate_spqri_haplotype_topology(index);
+        }
+
+        // Node names, plus the midpoints buildSnarlGraph adds on repeated links
+        const std::vector<std::uint32_t> lookup =
+            make_sparse_string_name_lookup(index, std::numeric_limits<std::size_t>::max(), true);
+        std::vector<std::string> names(node_count);
+        std::vector<std::uint8_t> generated(node_count, 0u);
+        for (std::uint32_t node = 0u; node < node_count; ++node)
+        {
+            names[node] =
+                graph_node_name(index, node, 0u, static_cast<std::size_t>(node) + 1u, lookup);
+            generated[node] = static_cast<std::uint8_t>(
+                names[node] == "_trash" || spqr_generated_name::is_trash_name(names[node], node));
+            if (generated[node] == 0u)
+                require_gfa_token(names[node], "segment");
+        }
+
+        gfa_write(out, "H\tVN:Z:1.0\n");
+        std::string line;
+        for (std::uint32_t node = 0u; node < node_count; ++node)
+        {
+            if (generated[node] != 0u)
+                continue;
+            line.assign("S\t").append(names[node]).append("\t*\n");
+            gfa_write(out, line);
+        }
+
+        // Side types are 1 for '+' (segment end) and 2 for '-' (segment start)
+        const auto write_link = [&](std::uint32_t first, std::uint8_t first_side,
+                                    std::uint32_t second, std::uint8_t second_side)
+        {
+            line.assign("L\t").append(names[first]).push_back('\t');
+            line.push_back(first_side == 1u ? '+' : '-');
+            line.append("\t").append(names[second]).push_back('\t');
+            line.push_back(second_side == 1u ? '-' : '+');
+            line.append("\t0M\n");
+            gfa_write(out, line);
+        };
+        struct MidpointIncidence
+        {
+            std::uint32_t other = 0u;
+            std::uint8_t other_side = 0u;
+            std::uint8_t own_side = 0u;
+        };
+        std::unordered_map<std::uint32_t, std::vector<MidpointIncidence>> midpoints;
+        for (std::size_t edge = 0u; edge < index.graph_edges.size(); ++edge)
+        {
+            const auto &record = index.graph_edges[edge];
+            const std::uint8_t packed = index.graph_edge_type_pairs[edge];
+            const auto source_side = static_cast<std::uint8_t>((packed >> 4u) & 0x0fu);
+            const auto target_side = static_cast<std::uint8_t>(packed & 0x0fu);
+            if (record.src >= node_count || record.dst >= node_count ||
+                !valid_endpoint_side(source_side) || !valid_endpoint_side(target_side))
+            {
+                throw std::runtime_error(".spqri contains an invalid raw graph edge");
+            }
+            const bool source_generated = generated[record.src] != 0u;
+            const bool target_generated = generated[record.dst] != 0u;
+            if (source_generated && target_generated)
+            {
+                throw std::runtime_error(
+                    ".spqri joins two generated midpoints; it cannot be written as GFA");
+            }
+            if (!source_generated && !target_generated)
+            {
+                write_link(record.src, source_side, record.dst, target_side);
+            }
+            else if (source_generated)
+            {
+                midpoints[record.src].push_back({record.dst, target_side, source_side});
+            }
+            else
+            {
+                midpoints[record.dst].push_back({record.src, source_side, target_side});
+            }
+        }
+        // A midpoint node added earlier splits one edge in two, so merge the two halves back
+        std::vector<std::uint32_t> midpoint_order;
+        midpoint_order.reserve(midpoints.size());
+        for (const auto &entry : midpoints)
+            midpoint_order.push_back(entry.first);
+        std::sort(midpoint_order.begin(), midpoint_order.end());
+        std::uint64_t contracted = 0u;
+        for (const std::uint32_t midpoint : midpoint_order)
+        {
+            const auto &incidences = midpoints.at(midpoint);
+            if (incidences.size() != 2u || incidences[0].own_side != 1u ||
+                incidences[1].own_side != 1u)
+            {
+                throw std::runtime_error(
+                    ".spqri generated midpoint is not a subdivided physical link; "
+                    "it cannot be written as GFA");
+            }
+            write_link(incidences[0].other, incidences[0].other_side, incidences[1].other,
+                       incidences[1].other_side);
+            ++contracted;
+        }
+        for (std::uint32_t node = 0u; node < node_count; ++node)
+        {
+            if (generated[node] != 0u && midpoints.find(node) == midpoints.end())
+            {
+                throw std::runtime_error(
+                    ".spqri has an isolated generated midpoint; it cannot be written as GFA");
+            }
+        }
+        (void)contracted;
+
+        // Write W lines for sample/haplotype paths, P lines otherwise
+        for (std::size_t path = 0u; path < index.haplotype_paths.size(); ++path)
+        {
+            const auto &record = index.haplotype_paths[path];
+            validate_haplotype_path_record(
+                record, static_cast<std::uint64_t>(path) + 1u,
+                static_cast<std::uint64_t>(index.haplotype_steps.size()));
+            std::string steps;
+            for (std::uint64_t step = record.step_begin; step < record.step_end; ++step)
+            {
+                const auto &value = index.haplotype_steps[static_cast<std::size_t>(step)];
+                if (value.node >= node_count || value.is_reverse > 1u ||
+                    generated[value.node] != 0u)
+                {
+                    throw std::runtime_error(".spqri haplotype step is not a GFA segment");
+                }
+                if (!steps.empty())
+                    steps.push_back(',');
+                steps.append(names[value.node]).push_back(value.is_reverse ? '-' : '+');
+            }
+            const auto optional_string = [&](std::uint32_t id) -> std::string
+            {
+                if (id == spqr_index::invalid_id)
+                    return {};
+                if (id >= index.strings.size())
+                    throw std::runtime_error(".spqri haplotype string id is invalid");
+                return index.name(id);
+            };
+            const std::string sample = optional_string(record.sample);
+            if (!sample.empty())
+            {
+                std::string locus = optional_string(record.locus);
+                if (locus.empty())
+                    locus = "*";
+                require_gfa_token(sample, "path sample");
+                require_gfa_token(locus, "path locus");
+                line.assign("W\t").append(sample).push_back('\t');
+                line.append(record.haplotype == spqr_index::invalid_u64
+                                ? std::string("*")
+                                : std::to_string(record.haplotype));
+                line.append("\t").append(locus).append("\t*\t*\t").append(steps);
+            }
+            else
+            {
+                std::string name = optional_string(record.name);
+                if (name.empty())
+                    name = "spqri_path_" + std::to_string(path + 1u);
+                require_gfa_token(name, "path");
+                line.assign("P\t").append(name).append("\t").append(steps).append("\t*");
+            }
+            if ((record.flags & spqr_index::haplotype_path_ineligible_flag) != 0u)
+                line.append("\tHC:Z:incomplete");
+            line.push_back('\n');
+            gfa_write(out, line);
+        }
+    }
+
+    std::string materialize_raw_spqri_as_gfa(const std::string &spqri_path)
+    {
+        struct stat before
+        {
+        };
+        if (::stat(spqri_path.c_str(), &before) != 0)
+            throw std::runtime_error("cannot stat .spqri input: " + spqri_path);
+        spqr_index::LoadOptions options;
+        options.load_haplotypes = true;
+        options.strict_linear_direct = true;
+        const auto index = spqr_index::IndexedSpqrTree::load_binary(spqri_path, options);
+
+        std::error_code error;
+        std::filesystem::path directory = std::filesystem::temp_directory_path(error);
+        if (error)
+            throw std::runtime_error("no temporary directory for the .spqri GFA replay");
+        std::string pattern = (directory / "bubblefinder-spqri-replay-XXXXXX.gfa").string();
+        std::vector<char> buffer(pattern.begin(), pattern.end());
+        buffer.push_back('\0');
+        const int descriptor = ::mkstemps(buffer.data(), 4);
+        if (descriptor < 0)
+            throw std::runtime_error(std::string("cannot create the .spqri GFA replay: ") +
+                                     std::strerror(errno));
+        const std::string path(buffer.data());
+        std::FILE *out = ::fdopen(descriptor, "wb");
+        if (out == nullptr)
+        {
+            ::close(descriptor);
+            std::remove(path.c_str());
+            throw std::runtime_error("cannot open the .spqri GFA replay");
+        }
+        try
+        {
+            write_raw_spqri_as_gfa(index, out);
+            if (std::fflush(out) != 0 || std::ferror(out) != 0)
+                throw std::runtime_error("cannot flush the .spqri GFA replay");
+        }
+        catch (...)
+        {
+            std::fclose(out);
+            std::remove(path.c_str());
+            throw;
+        }
+        if (std::fclose(out) != 0)
+        {
+            std::remove(path.c_str());
+            throw std::runtime_error("cannot close the .spqri GFA replay");
+        }
+        struct stat after
+        {
+        };
+        if (::stat(spqri_path.c_str(), &after) != 0 || after.st_size != before.st_size ||
+            after.st_mtim.tv_sec != before.st_mtim.tv_sec ||
+            after.st_mtim.tv_nsec != before.st_mtim.tv_nsec || after.st_ino != before.st_ino)
+        {
+            std::remove(path.c_str());
+            throw std::runtime_error(".spqri input changed while it was being read: " + spqri_path);
+        }
+        return path;
+    }
+
 }
 
 // Writes the bubble pair export straight from a mapped partitioned .spqri index.
@@ -7216,6 +7502,73 @@ namespace bfcore::haplobubble
             std::uint64_t emitted_ = 0u;
         };
 
+        // Writes the final pairs when the `all` results are loaded again,
+        // keeping only the chosen topology types
+        class PresencePairExportRowSink final : public ::haplobubble::PartitionPresencePairConsumer
+        {
+          public:
+            PresencePairExportRowSink(bool include_trivial, std::uint8_t allowed,
+                                      PairDatasetRowSink &output)
+                : include_trivial_(include_trivial), allowed_(allowed), output_(output)
+            {
+            }
+
+            void push(const ::haplobubble::PartitionPresencePair &pair) override
+            {
+                const auto topology = static_cast<std::uint8_t>(pair.topology_mask & allowed_);
+                const auto nontrivial =
+                    static_cast<std::uint8_t>(pair.nontrivial_topology_mask & topology);
+                if ((pair.nontrivial_topology_mask & ~pair.topology_mask) != 0u ||
+                    pair.shared > pair.h_first || pair.shared > pair.h_second ||
+                    pair.first.empty() || !(pair.first < pair.second))
+                {
+                    throw std::runtime_error("invalid mapped pair export reload pair");
+                }
+                const std::uint8_t output_mask = include_trivial_ ? topology : nontrivial;
+                if (output_mask == 0u)
+                    return;
+                PairSemantics semantics;
+                semantics.h_first = pair.h_first;
+                semantics.h_second = pair.h_second;
+                semantics.shared = pair.shared;
+                semantics.first_only = pair.h_first - pair.shared;
+                semantics.second_only = pair.h_second - pair.shared;
+                semantics.ambiguous = 0u; // presence is per haplotype
+                semantics.native_class =
+                    classify_native(semantics.h_first, semantics.h_second, semantics.first_only,
+                                    semantics.second_only);
+                if (semantics.native_class != native_class(pair.strength))
+                {
+                    throw std::runtime_error(
+                        "mapped pair export haplotype postings classification parity mismatch");
+                }
+                const std::string first(pair.first);
+                const std::string second(pair.second);
+                const std::string oriented = orientation(first, false, second, false);
+                output_.push(
+                    {first, second, 1u, oriented, semantics, output_mask,
+                     include_trivial_ && (topology & static_cast<std::uint8_t>(~nontrivial)) != 0u,
+                     nontrivial != 0u});
+                endpoints_.insert(first);
+                endpoints_.insert(second);
+                if (emitted_ == std::numeric_limits<std::uint64_t>::max())
+                {
+                    throw std::overflow_error("mapped pair export row counter overflow");
+                }
+                ++emitted_;
+            }
+
+            std::uint64_t emitted() const noexcept { return emitted_; }
+            std::uint64_t endpoints() const noexcept { return endpoints_.size(); }
+
+          private:
+            bool include_trivial_ = false;
+            std::uint8_t allowed_ = 0u;
+            PairDatasetRowSink &output_;
+            std::unordered_set<std::string> endpoints_;
+            std::uint64_t emitted_ = 0u;
+        };
+
         template <class Endpoint, class Resolver>
         std::string endpoint_name(const Endpoint &endpoint, const Resolver &resolve)
         {
@@ -7445,11 +7798,24 @@ namespace bfcore::haplobubble
             throw std::logic_error("mapped pair export route requires an active request");
         }
         const PairExportRequest &request = current_pair_export_request();
-        if (request.input_mode != InputMode::Spqri)
-        {
-            throw std::invalid_argument("mapped pair export route requires --input-mode spqri");
-        }
-        require_mapped_input_identity(request.input, index_path);
+        // An index given by the user gets full checks. A temporary index built by this run only checks each part
+        std::error_code same_error;
+        const bool user_index =
+            request.input_mode == InputMode::Spqri &&
+            std::filesystem::equivalent(request.input, index_path, same_error) && !same_error;
+        if (user_index)
+            require_mapped_input_identity(request.input, index_path);
+
+        // Use the normal `all` reload, after the input checks above
+        spqr_partition_index::MappedPartitionViews mapped(index_path);
+        ::haplobubble::spqr_topology::validate_mapped_shard_bindings(mapped, user_index);
+        (void)reader;
+        std::uint8_t allowed =
+            static_cast<std::uint8_t>(::haplobubble::TopologySnarl | ::haplobubble::TopologyTwoSep);
+        if (context.allIncludeSuperbubbles)
+            allowed = static_cast<std::uint8_t>(allowed | ::haplobubble::TopologySuperbubble);
+        if (context.allIncludeUltrabubbles)
+            allowed = static_cast<std::uint8_t>(allowed | ::haplobubble::TopologyUltrabubble);
 
         return run_pair_export_stream(
             request,
@@ -7459,33 +7825,27 @@ namespace bfcore::haplobubble
                 PairDatasetStreamCertificate stream;
                 stream.stream_version = 1u;
                 stream.evidence_semantics = std::string(logical_haplotype_presence_semantics);
-
-                const ::haplobubble::PartitionStrictMappedCertificate mapped =
-                    ::haplobubble::reload_partition_strict_mapped(
-                        reader, index_path, workers, ::haplobubble::CompactSelection::All,
-                        [&](const ::haplobubble::CanonicalPartitionTwoSep &canonical,
-                            const spqr_partition_index::haplotype_postings::View &postings)
-                        {
-                            MappedPairExportRowSink sink(canonical.candidates().names, postings,
-                                                         context.includeTrivial, output);
-                            const auto classifier = ::haplobubble::classify_partitioned_all_stream(
-                                canonical, postings, ::haplobubble::CompactSelection::All, sink);
-                            stream.endpoint_profiles = canonical.candidates().names.size();
-                            stream.pair_occurrences = sink.emitted();
-                            return classifier;
-                        });
-                if (mapped.selection != ::haplobubble::CompactSelection::All ||
-                    mapped.consumer_calls != 1u ||
-                    mapped.classifier.emitted_pairs != stream.pair_occurrences)
+                PresencePairExportRowSink sink(context.includeTrivial, allowed, output);
+                std::uint64_t delivered = 0u;
                 {
-                    throw std::runtime_error(
-                        "mapped pair export stream certificate reconciliation failed");
+                    ::haplobubble::ScopedPartitionPresencePairCapture capture(sink);
+                    (void)::haplobubble::compute_partition_spqr_to_tsv(
+                        mapped, index_path + ".d1-capture-never-written",
+                        ::haplobubble::CompactSelection::All, context.includeTrivial, workers);
+                    if (!capture.completed())
+                    {
+                        throw std::runtime_error(
+                            "mapped pair export reload did not reach its final pair stream");
+                    }
+                    delivered = capture.delivered();
                 }
+                stream.endpoint_profiles = sink.endpoints();
+                stream.pair_occurrences = sink.emitted();
                 if (sidecar != nullptr)
                 {
-                    sidecar->counter("partition_workers_requested", mapped.requested_workers);
-                    sidecar->counter("partition_workers_effective", mapped.effective_workers);
-                    sidecar->counter("mapped_classifier_pairs", mapped.classifier.input_pairs);
+                    sidecar->counter("partition_workers_requested", workers);
+                    sidecar->counter("partition_workers_effective", workers);
+                    sidecar->counter("mapped_classifier_pairs", delivered);
                 }
                 return stream;
             });
@@ -7957,12 +8317,11 @@ namespace bfcore::haplobubble
         {
             throw std::invalid_argument("mapped pair-export requires an explicit stream producer");
         }
-        if (request.input_mode != InputMode::Spqri || request.input.empty() ||
-            request.pairs_csv.empty() || request.summary_json.empty() ||
+        if (request.input.empty() || request.pairs_csv.empty() || request.summary_json.empty() ||
             request.benchmark_sidecar.empty())
         {
             throw std::invalid_argument(
-                "mapped pair-export requires SPQRI input and all output paths");
+                "mapped pair-export requires an input and all output paths");
         }
         const std::filesystem::path marker = pair_export_commit_marker_path(request);
         if (request.pairs_csv == request.summary_json ||
@@ -8152,15 +8511,16 @@ namespace bfcore::haplobubble
         {
             return;
         }
+        // The graph input modes only turn SP compression off or on. The output pairs are the same as with .spqri input
         if (active_request->input_mode == InputMode::GraphOff)
         {
             context.spCompressMode = Context::SpCompressMode::Off;
-            context.forcePartitionedSpqri = false;
+            context.forcePartitionedSpqri = true;
         }
         else if (active_request->input_mode == InputMode::GraphOn)
         {
             context.spCompressMode = Context::SpCompressMode::On;
-            context.forcePartitionedSpqri = false;
+            context.forcePartitionedSpqri = true;
         }
     }
 
