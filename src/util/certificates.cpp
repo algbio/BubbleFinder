@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1729,11 +1730,14 @@ namespace spqr_stats_io
 
     }
 
-    bfcore::spqr::BlockCertificate read_rust_numeric_certificate(std::istream &input,
-                                                                 U64 expected_block,
-                                                                 U64 expected_vertices,
-                                                                 U64 expected_edges)
+    bfcore::spqr::BlockCertificate
+    read_rust_numeric_certificate(std::istream &input, U64 expected_block, U64 expected_vertices,
+                                  U64 expected_edges, NumericCertificateTimings *timings)
     {
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point started;
+        if (timings)
+            started = Clock::now();
         // Check status and header before allocating tables of size V
         const auto status = read_u32(input);
         if (status == 2)
@@ -1744,6 +1748,25 @@ namespace spqr_stats_io
                 "original edge count changed");
         NameOrder names(expected_vertices);
         auto prepared = read_prepared(input, expected_vertices, expected_edges, names);
+        if (timings)
+        {
+            const auto readDone = Clock::now();
+            add(timings->read_validate_prepare_ns,
+                static_cast<U64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(readDone - started)
+                        .count()),
+                "numeric certificate read/validation timing");
+            started = readDone;
+        }
+        const auto finishTiming = [&]
+        {
+            if (timings)
+                add(timings->canonicalization_ns,
+                    static_cast<U64>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started)
+                            .count()),
+                    "numeric certificate canonicalization timing");
+        };
         bfcore::spqr::BlockCertificate result;
         result.block_id = std::to_string(expected_block);
         result.original_vertex_count = prepared.vertex_count;
@@ -1754,7 +1777,10 @@ namespace spqr_stats_io
         result.tree_edge_count = prepared.labels.size() - 1;
         result.semantic_sha256 = tree_digest(prepared);
         if (result.tree_edge_count == 0)
+        {
+            finishTiming();
             return result;
+        }
 
         auto &rows = result.numeric_incidences;
         {
@@ -1789,6 +1815,7 @@ namespace spqr_stats_io
                              std::tie(b.first, b.second, b.first_node_sha256, b.second_node_sha256);
                   });
         names.restore_vertices(rows);
+        finishTiming();
         return result;
     }
 

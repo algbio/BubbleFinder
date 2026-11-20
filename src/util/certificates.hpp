@@ -124,12 +124,19 @@ namespace bfcore::spqr
 namespace spqr_stats_io
 {
 
+    // optional coarse timings, with three clock reads per block, and none if timings is null
+    struct NumericCertificateTimings
+    {
+        std::uint64_t read_validate_prepare_ns = 0;
+        std::uint64_t canonicalization_ns = 0;
+    };
+
     // Reads format version 3 output from the Rust stats worker.
     // No string is made per endpoint
-    bfcore::spqr::BlockCertificate read_rust_numeric_certificate(std::istream &input,
-                                                                 std::uint64_t expected_block,
-                                                                 std::uint64_t expected_vertices,
-                                                                 std::uint64_t expected_edges);
+    bfcore::spqr::BlockCertificate
+    read_rust_numeric_certificate(std::istream &input, std::uint64_t expected_block,
+                                  std::uint64_t expected_vertices, std::uint64_t expected_edges,
+                                  NumericCertificateTimings *timings = nullptr);
 
 }
 

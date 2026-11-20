@@ -813,12 +813,33 @@ namespace bfcore::spqr_live
         static constexpr const char *timers[] = {
             "graph_materialization",       "decomposition_build", "normalize",   "compact",
             "certificate_materialization", "index_finalization",  "binary_write"};
-        for (const char *timer : timers)
+        const auto readTimer = [&](const char *timer)
         {
             const std::regex pattern(std::string("\\\"") + timer + "\\\"\\s*:\\s*([0-9]+)");
             std::smatch match;
             if (std::regex_search(json, match, pattern))
                 snapshot.phase_timings_ns[timer] = std::stoull(match[1].str());
+        };
+        for (const char *timer : timers)
+            readTimer(timer);
+        // Worker snapshots have no parent timers, so skip the regex work for them
+        if (json.find("\"parent_input_metadata\"") != std::string::npos)
+        {
+            static constexpr const char *parentTimers[] = {
+                "parent_input_metadata",
+                "parent_worker_dispatch_wait",
+                "parent_worker_reported_elapsed",
+                "parent_result_reread_validate_total",
+                "parent_certificate_read_validate_prepare",
+                "parent_certificate_block_canonicalization",
+                "parent_certificate_corpus_canonicalization",
+                "parent_result_receipt_validation",
+                "parent_report_generation_write",
+                "parent_report_atomic_output_total",
+                "parent_report_atomic_output_setup_flush_publish",
+                "parent_elapsed_through_report_publication"};
+            for (const char *timer : parentTimers)
+                readTimer(timer);
         }
         return snapshot;
     }

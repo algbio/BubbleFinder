@@ -10269,6 +10269,11 @@ namespace spqr_index
                         fragment->require_raw_projection_owner(*raw_binding,
                                                                "after raw TOPOLOGY write");
                     }
+                    else
+                    {
+                        // Nothing uses this part's data now, so free it
+                        fragment.reset();
+                    }
                     if (build_dir_spqr)
                     {
                         const auto dir_section_begin = std::chrono::steady_clock::now();
@@ -10467,10 +10472,83 @@ namespace spqr_index
         return !graph.haplotype_paths.empty();
     }
 
+    class StreamedGfaIndex final : public gfa_wide::private_detail::PresenceOnlyReceiver
+    {
+      public:
+        explicit StreamedGfaIndex(const std::string &output_path)
+            : writer_(output_path, {}), scratch_(output_path), presence_(presence_options(scratch_))
+        {
+        }
+
+        gfa_wide::private_detail::GfaPresenceOnly read(const std::string &path,
+                                                       gfa_wide::ReadProgress progress)
+        {
+            gfa_wide::private_detail::GfaPresenceOnly source;
+            writer_.add_section(
+                spqr_partition_index::global_haplotypes_section_type,
+                [&](std::ostream &out)
+                {
+                    haplotypes_.emplace(out);
+                    source = gfa_wide::private_detail::read_mmap_presence_only_deferred_names(
+                        path, 1u, *this, progress);
+                });
+            return source;
+        }
+
+        bool begin(const gfa_wide::Graph &graph, const std::vector<gfa_wide::HaplotypePath> &paths,
+                   std::uint64_t source_steps) override
+        {
+            using Haplotypes = happosts::private_detail::StreamingGlobalHaplotypesV4;
+            if (!Haplotypes::can_write(graph) || !presence_.begin(graph, paths, source_steps))
+                return false;
+            if (!haplotypes_->begin(graph, paths, source_steps))
+                throw std::logic_error("streaming GLOBHAPS admission changed");
+            return true;
+        }
+
+        void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) override
+        {
+            presence_.step(record, node, reverse);
+            haplotypes_->step(record, node, reverse);
+        }
+
+        void complete(std::uint64_t records, std::uint64_t source_steps) override
+        {
+            presence_.complete(records, source_steps);
+            haplotypes_->complete(records, source_steps);
+        }
+
+        spqr_partition_index::Writer &writer() noexcept { return writer_; }
+        std::uint64_t source_steps() const noexcept { return presence_.source_steps(); }
+
+        happosts::Prepared prepare(const gfa_wide::Graph &graph) { return presence_.finish(graph); }
+
+        happosts::GlobalHaplotypesReceipt receipt(const gfa_wide::Graph &graph,
+                                                  const happosts::Prepared &postings) const
+        {
+            return haplotypes_->receipt(graph, postings);
+        }
+
+      private:
+        static happosts::BuildOptions presence_options(const OutputSiblingScratch &scratch)
+        {
+            happosts::BuildOptions options;
+            options.scratch_directory = scratch.path();
+            options.capture_canonical_name_namespace = true;
+            return options;
+        }
+
+        spqr_partition_index::Writer writer_;
+        OutputSiblingScratch scratch_;
+        happosts::private_detail::StreamingDensePresence presence_;
+        std::optional<happosts::private_detail::StreamingGlobalHaplotypesV4> haplotypes_;
+    };
+
     static std::unique_ptr<topvw::CanonicalNameNamespaceStorage> write_gfa_partition_metadata(
         spqr_partition_index::Writer &writer, const gfa_wide::Graph &graph,
         const std::string &output_path, std::uint32_t threads, bool build_top_view,
-        const spqr_partition_index::SourceCarrierMetadata *source_carriers = nullptr)
+        const spqr_partition_index::SourceCarrierMetadata *source_carriers = nullptr,
+        StreamedGfaIndex *streamed = nullptr)
     {
         using Clock = std::chrono::steady_clock;
         const auto metadata_started = Clock::now();
@@ -10485,21 +10563,26 @@ namespace spqr_index
         const bool has_haplotypes = has_complete_gfa_haplotype_evidence(graph);
         // store the empty profile table too, so queries without paths give Unknown
 
-        // grouping needs only sample and haplotype, not the full walk text
-        const auto logical = spqr_partition_index::logical_haplotypes::private_detail::
-            group_explicit_source_profiles(graph);
-        log_metadata_phase("logical haplotypes grouped", metadata_started);
-
-        OutputSiblingScratch scratch(output_path);
-        happosts::BuildOptions options;
-        options.scratch_directory = scratch.path();
         const bool capture_names =
             build_top_view || (graph.node_count() != 0u &&
                                graph.node_count() <= std::numeric_limits<std::uint32_t>::max());
+        std::optional<OutputSiblingScratch> scratch;
+        happosts::BuildOptions options;
         options.capture_canonical_name_namespace = capture_names;
-        const auto happosts_prepare_started = Clock::now();
-        auto postings = happosts::prepare(graph, logical, options);
-        log_metadata_phase("haplotype postings prepared", happosts_prepare_started);
+        auto prepare_started = Clock::now();
+        auto postings = [&]
+        {
+            if (streamed)
+                return streamed->prepare(graph);
+            const auto logical = spqr_partition_index::logical_haplotypes::private_detail::
+                group_explicit_source_profiles(graph);
+            log_metadata_phase("logical haplotypes grouped", metadata_started);
+            scratch.emplace(output_path);
+            options.scratch_directory = scratch->path();
+            prepare_started = Clock::now();
+            return happosts::prepare(graph, logical, options);
+        }();
+        log_metadata_phase("haplotype postings prepared", prepare_started);
 
         std::optional<happosts::CanonicalNameNamespaceAuthority> standalone_authority;
         if (capture_names && postings.encoding() == happosts::Encoding::empty_implicit_zero)
@@ -10531,7 +10614,11 @@ namespace spqr_index
         log_metadata_phase("GLOBNAME written", globnam_started);
 
         std::optional<happosts::GlobalHaplotypesReceipt> globhaps;
-        if (has_haplotypes)
+        if (streamed)
+        {
+            globhaps.emplace(streamed->receipt(graph, postings));
+        }
+        else if (has_haplotypes)
         {
             const auto globhaps_started = Clock::now();
             writer.add_section(spqr_partition_index::global_haplotypes_section_type,
@@ -11271,44 +11358,21 @@ namespace spqr_index
         const spqr_partition_index::SourceCarrierMetadata *source_carriers = nullptr,
         bfcore::spqr_live::Writer *progress = nullptr,
         const TransientLogicalHaplotypeConsumer *logical_haplotype_consumer = nullptr,
-        happosts::private_detail::StreamingDensePresence *streamed_presence = nullptr)
+        happosts::private_detail::StreamingDensePresence *streamed_presence = nullptr,
+        StreamedGfaIndex *streamed_index = nullptr)
     {
         const std::string view = canonical_graph_profile(profile);
-        if (!graph_profile_is_supported_spqr_tree_profile(view))
-        {
-            throw std::invalid_argument("unsupported wide SPQR graph profile");
-        }
-        validate_top_view_configuration(view, build_dir_spqr, dir_sb_hook, build_top_view);
-        if (source_carriers != nullptr && (publication_mode != PublicationMode::FullIndex ||
-                                           in_memory_consumer != nullptr || view != "raw"))
-            throw std::invalid_argument("CARRMETA requires a full raw structural index");
-        const bool direct_in_memory = in_memory_consumer != nullptr;
-        if (streamed_presence && (!streamed_presence->completed() || !direct_in_memory ||
-                                  view != "raw" || threads != 1u || source_carriers ||
-                                  (logical_haplotype_consumer && *logical_haplotype_consumer)))
-            throw std::logic_error("streamed presence escaped its private query-only scope");
-        if (direct_in_memory && (publication_mode != PublicationMode::TransientTopView ||
-                                 !build_top_view || !*in_memory_consumer))
-        {
-            throw std::invalid_argument("invalid direct in-memory TOPVIEW consumer configuration");
-        }
-        using Clock = std::chrono::steady_clock;
-        const auto phase0 = Clock::now();
-        auto seconds_since = [](Clock::time_point point)
-        { return std::chrono::duration<double>(Clock::now() - point).count(); };
-
-        const bool has_haplotypes =
-            streamed_presence != nullptr || has_complete_gfa_haplotype_evidence(graph);
-        if (has_haplotypes && graph_profile_is_parallel_subdivided(view))
-        {
-            throw std::runtime_error(
-                "parallel-subdivided GFA cannot certify exact haplotype-step projection");
-        }
-
+        validate_dir_superbubble_configuration(view, build_dir_spqr, dir_sb_hook);
         if (progress)
             progress->set_phase_deferred("build_analysis_graph");
         // compute the GFA digests while topology and paths are both in memory
-        spqr_partition_index::Writer writer(output_path, {graph.node_count(), 0, 0, 0});
+        std::optional<spqr_partition_index::Writer> local_writer;
+        const spqr_partition_index::GlobalCounts counts{graph.node_count(), 0, 0, 0};
+        if (!streamed_index)
+            local_writer.emplace(output_path, counts);
+        auto &writer = streamed_index ? streamed_index->writer() : *local_writer;
+        if (streamed_index)
+            writer.set_global_counts(counts);
         std::optional<PreparedGfaTopViewMetadata> direct_metadata;
         std::unique_ptr<topvw::CanonicalNameNamespaceStorage> namespace_storage;
         if (direct_in_memory)
@@ -11319,8 +11383,9 @@ namespace spqr_index
         }
         else
         {
-            namespace_storage = write_gfa_partition_metadata(writer, graph, output_path, threads,
-                                                             build_top_view, source_carriers);
+            namespace_storage =
+                write_gfa_partition_metadata(writer, graph, output_path, threads, build_top_view,
+                                             source_carriers, streamed_index);
         }
         std::unique_ptr<TopViewCatalogue> top_view_catalogue;
         if (build_top_view)
@@ -11466,16 +11531,35 @@ namespace spqr_index
                                    in_memory_consumer != nullptr &&
                                    (!logical_haplotype_consumer || !*logical_haplotype_consumer) &&
                                    !require_source_carriers;
-        // the index saves walk ids and steps, not the walk text
+        // With the "raw" graph profile, paths stream through the same parser as `all`
+        // Other profiles keep the full paths
         const bool index_metadata_only =
             retain_source_metadata && publication_mode == PublicationMode::FullIndex &&
             canonical_graph_profile(profile) == "raw" && !require_source_carriers &&
             (!logical_haplotype_consumer || !*logical_haplotype_consumer);
         std::unique_ptr<OutputSiblingScratch> streamed_scratch;
         std::unique_ptr<happosts::private_detail::StreamingDensePresence> streamed_presence;
+        std::unique_ptr<StreamedGfaIndex> streamed_index;
         gfa_wide::Graph graph;
-        if (presence_only && threads == 1u && canonical_graph_profile(profile) == "raw" &&
-            build_top_view)
+        if (index_metadata_only && threads == 1u)
+        {
+            streamed_index = std::make_unique<StreamedGfaIndex>(output_path);
+            auto parsed = streamed_index->read(gfa_path, read_progress);
+            graph = std::move(parsed.topology);
+            if (!parsed.streamed)
+            {
+                // the stream was refused before writing, and the parser already built the full layout
+                streamed_index.reset();
+            }
+            else
+            {
+                std::cerr << "[spqri-meta] persistent GFA traversal stream; source_steps="
+                          << streamed_index->source_steps()
+                          << " physical_step_arrays=not_materialized\n";
+            }
+        }
+        else if (presence_only && threads == 1u && canonical_graph_profile(profile) == "raw" &&
+                 build_top_view)
         {
             streamed_scratch = std::make_unique<OutputSiblingScratch>(output_path);
             happosts::BuildOptions options;
@@ -11508,7 +11592,7 @@ namespace spqr_index
                                                         read_progress)
                     : gfa_wide::read_mmap(gfa_path, threads, retain_source_metadata);
         }
-        if (index_metadata_only)
+        if (index_metadata_only && !streamed_index)
         {
             std::cerr
                 << "[spqri-meta] persistent raw GFA: redundant W walk text not retained; decoded steps preserved\n";
@@ -11547,7 +11631,7 @@ namespace spqr_index
             graph, output_path, threads, max_component_workers, profile, macro_tree_cache,
             build_dir_spqr, dir_sb_hook, build_top_view, publication_mode, in_memory_consumer,
             source_carriers ? &*source_carriers : nullptr, progress, logical_haplotype_consumer,
-            streamed_presence.get());
+            streamed_presence.get(), streamed_index.get());
         std::cerr << "[spqri] metadata and shards written in " << seconds_since(phase)
                   << " s; total " << seconds_since(started) << " s\n";
     }
