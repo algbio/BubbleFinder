@@ -3,6 +3,7 @@
 // program allocate too much.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -14,10 +15,14 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iosfwd>
+#include <istream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -565,6 +570,179 @@ namespace bfcore::temporary_space
             return {};
         return std::make_shared<Allocation>(bytes, ram, fd);
     }
+}
+
+// Seekable input from a part of a file. Positions are relative to its start
+namespace bounded_io
+{
+
+    class FileInputBuffer final : public std::streambuf
+    {
+      public:
+        FileInputBuffer(const std::string &path, std::uint64_t offset, std::uint64_t size)
+        {
+            const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<off_type>::max());
+            if (offset > maximum || size > maximum - offset)
+            {
+                throw std::runtime_error("file input range is too large: " + path);
+            }
+            begin_ = static_cast<off_type>(offset);
+            size_ = static_cast<off_type>(size);
+            // Turn off the file buffer. Our range buffer does the read ahead
+            file_.pubsetbuf(nullptr, 0);
+            if (file_.open(path, std::ios::in | std::ios::binary) == nullptr)
+            {
+                throw std::runtime_error("cannot open file input range: " + path);
+            }
+            const auto end = file_.pubseekoff(0, std::ios::end, std::ios::in);
+            if (end == pos_type(off_type(-1)) || static_cast<off_type>(end) < begin_ + size_)
+            {
+                throw std::runtime_error("file input range is outside the file: " + path);
+            }
+            setg(buffer_.data(), buffer_.data(), buffer_.data());
+        }
+
+      protected:
+        int_type underflow() override
+        {
+            if (saved_current_ != nullptr)
+                return traits_type::eof();
+            if (gptr() != egptr())
+                return traits_type::to_int_type(*gptr());
+            const auto count = static_cast<std::streamsize>(
+                std::min<off_type>(size_ - next_, static_cast<off_type>(buffer_.size())));
+            const auto read = read_file(buffer_.data(), count);
+            setg(buffer_.data(), buffer_.data(), buffer_.data() + read);
+            return read == 0 ? traits_type::eof() : traits_type::to_int_type(*gptr());
+        }
+
+        std::streamsize xsgetn(char *output, std::streamsize count) override
+        {
+            if (count <= 0 || saved_current_ != nullptr)
+                return 0;
+            const auto buffered = std::min<std::streamsize>(count, egptr() - gptr());
+            if (buffered != 0)
+            {
+                std::memcpy(output, gptr(), static_cast<std::size_t>(buffered));
+                gbump(static_cast<int>(buffered));
+            }
+            const auto remaining = count - buffered;
+            if (remaining == 0)
+                return buffered;
+            if (remaining >= static_cast<std::streamsize>(buffer_.size()))
+            {
+                // Big reads go straight into the destination
+                setg(buffer_.data(), buffer_.data(), buffer_.data());
+                return buffered + read_file(output + buffered, remaining);
+            }
+            if (traits_type::eq_int_type(underflow(), traits_type::eof()))
+                return buffered;
+            const auto tail = std::min<std::streamsize>(remaining, egptr() - gptr());
+            std::memcpy(output + buffered, gptr(), static_cast<std::size_t>(tail));
+            gbump(static_cast<int>(tail));
+            return buffered + tail;
+        }
+
+        pos_type seekoff(off_type offset, std::ios_base::seekdir direction,
+                         std::ios_base::openmode mode) override
+        {
+            if ((mode & std::ios_base::in) == 0 || (mode & std::ios_base::out) != 0)
+            {
+                return pos_type(off_type(-1));
+            }
+            // Keep the cached bytes when column readers only ask for the size.
+            // While they are saved, an empty buffer means end of file
+            const auto position_before =
+                saved_current_ == nullptr ? next_ - (egptr() - gptr()) : size_;
+            off_type base = 0;
+            if (direction == std::ios_base::cur)
+                base = position_before;
+            else if (direction == std::ios_base::end)
+                base = size_;
+            else if (direction != std::ios_base::beg)
+                return pos_type(off_type(-1));
+            if (offset < -base || offset > size_ - base)
+                return pos_type(off_type(-1));
+            const off_type position = base + offset;
+            if (position == size_ && position != next_)
+            {
+                if (saved_current_ == nullptr)
+                {
+                    saved_current_ = gptr();
+                    saved_end_ = egptr();
+                    setg(buffer_.data(), buffer_.data(), buffer_.data());
+                }
+                return pos_type(position);
+            }
+            if (saved_current_ != nullptr)
+            {
+                setg(buffer_.data(), saved_current_, saved_end_);
+                saved_current_ = nullptr;
+            }
+            const off_type buffer_begin = next_ - (egptr() - eback());
+            if (position < buffer_begin || position > next_)
+            {
+                next_ = position;
+                setg(buffer_.data(), buffer_.data(), buffer_.data());
+            }
+            else
+            {
+                setg(eback(), eback() + (position - buffer_begin), egptr());
+            }
+            return pos_type(position);
+        }
+
+        pos_type seekpos(pos_type position, std::ios_base::openmode mode) override
+        {
+            return seekoff(static_cast<off_type>(position), std::ios_base::beg, mode);
+        }
+
+      private:
+        std::streamsize read_file(char *output, std::streamsize count)
+        {
+            if (count == 0 || next_ == size_)
+                return 0;
+            if (next_ != file_position_)
+            {
+                if (file_.pubseekpos(pos_type(begin_ + next_), std::ios::in) ==
+                    pos_type(off_type(-1)))
+                {
+                    throw std::runtime_error("cannot seek file input range");
+                }
+            }
+            const auto requested =
+                static_cast<std::streamsize>(std::min<off_type>(count, size_ - next_));
+            const auto read = file_.sgetn(output, requested);
+            next_ += read;
+            file_position_ = next_;
+            if (read != requested)
+                throw std::runtime_error("truncated file input range");
+            return read;
+        }
+
+        std::filebuf file_;
+        std::array<char, 8u * 1024u> buffer_;
+        off_type begin_ = 0;
+        off_type size_ = 0;
+        off_type next_ = 0;
+        off_type file_position_ = -1;
+        char *saved_current_ = nullptr;
+        char *saved_end_ = nullptr;
+    };
+
+    class FileInput final : public std::istream
+    {
+      public:
+        FileInput(const std::string &path, std::uint64_t offset, std::uint64_t size)
+            : std::istream(nullptr), buffer_(path, offset, size)
+        {
+            rdbuf(&buffer_);
+        }
+
+      private:
+        FileInputBuffer buffer_;
+    };
+
 }
 
 // A small group of threads that is joined when it is destroyed.

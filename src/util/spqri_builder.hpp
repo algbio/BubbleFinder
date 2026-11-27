@@ -227,13 +227,32 @@ namespace spqr_index
         std::vector<std::uint8_t> manifest_degrees;
     };
 
+    struct WidePayloadResultDeleter
+    {
+        void operator()(SpqrPayloadResult64 *result) const;
+    };
+
+    // Keeps the packed Rust data and stores endpoints once, so no C++ tree is built
+    struct PreparedWideSerializationPayload
+    {
+        std::uint64_t source_node_count = 0;
+        std::uint64_t source_edge_count = 0;
+        std::uint64_t node_count = 0;
+        std::uint64_t tree_node_count = 0;
+        gfa_wide::EdgeColumns graph;
+        std::unique_ptr<SpqrPayloadResult64, WidePayloadResultDeleter> result;
+
+        void write(std::ostream &out) const;
+    };
+
     // Prepared columns, not bytes. Building this does not write an index
     struct PreparedWideSerializationComponent
     {
         WideSnarlBlocks forest;
-        std::vector<spqr_partition_index::WideSpqrPayload> payloads;
+        // Trivial blocks get no tree data
+        std::vector<std::unique_ptr<PreparedWideSerializationPayload>> payloads;
         // Trivial blocks have no SPQR tree, so they keep a plain topology record instead
-        std::vector<std::optional<spqr_partition_index::topology_view::TopologyViewData>>
+        std::vector<std::unique_ptr<spqr_partition_index::topology_view::TopologyViewData>>
             trivial_topologies;
     };
     PreparedWideSerializationComponent

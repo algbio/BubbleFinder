@@ -253,6 +253,188 @@ namespace spqr_partition_index
 
 }
 
+// The component section (WIDECOMP) has a 48 byte header with 64 bit counts and root.
+// Format 1 stores all ids in 64 bit. Format 2 may mark local ids and global node ids as 32 bit.
+// Edge counts stay 64 bit
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace spqr_partition_index::wide_component_format
+{
+
+    inline constexpr std::array<char, 8> magic = {'B', 'F', 'W', 'C', 'O', 'M', 'P', '\0'};
+    inline constexpr std::uint32_t legacy_version = 1u;
+    inline constexpr std::uint32_t compact_version = 2u;
+    inline constexpr std::uint32_t identity_flag = 1u;
+    inline constexpr std::uint32_t local_u32_flag = 2u;
+    inline constexpr std::uint32_t mapping_u32_flag = 4u;
+    inline constexpr std::uint64_t header_bytes = 48u;
+    inline constexpr std::uint64_t u32_node_limit = std::uint64_t{1} << 32u;
+
+    inline std::uint64_t checked_add(std::uint64_t left, std::uint64_t right)
+    {
+        if (right > UINT64_MAX - left)
+        {
+            throw std::runtime_error("wide graph component is too large");
+        }
+        return left + right;
+    }
+
+    inline std::uint64_t checked_multiply(std::uint64_t left, std::uint64_t right)
+    {
+        if (left != 0u && right > UINT64_MAX / left)
+        {
+            throw std::runtime_error("wide graph component is too large");
+        }
+        return left * right;
+    }
+
+    struct Layout
+    {
+        std::uint32_t source_version = 0u;
+        std::uint32_t flags = 0u;
+        std::uint64_t root = 0u, nodes = 0u, edges = 0u, cuts = 0u;
+        std::uint64_t cut_offset = 0u, edge_offset = 0u, size = 0u;
+        unsigned local_bytes = 8u, mapping_bytes = 8u, edge_bytes = 17u;
+        bool identity = false;
+    };
+
+    inline Layout layout(std::uint32_t version, std::uint32_t flags, std::uint64_t root,
+                         std::uint64_t nodes, std::uint64_t edges, std::uint64_t cuts,
+                         std::uint64_t size, std::uint64_t global_nodes)
+    {
+        if (version != legacy_version && version != compact_version)
+        {
+            throw std::runtime_error("unsupported wide graph component");
+        }
+        const std::uint32_t allowed = version == legacy_version
+                                          ? identity_flag
+                                          : identity_flag | local_u32_flag | mapping_u32_flag;
+        if ((flags & ~allowed) != 0u ||
+            ((flags & identity_flag) != 0u && (flags & mapping_u32_flag) != 0u))
+        {
+            throw std::runtime_error("invalid wide graph component flags");
+        }
+        Layout result;
+        result.source_version = version;
+        result.flags = flags;
+        result.identity = (flags & identity_flag) != 0u;
+        result.root = root;
+        result.nodes = nodes;
+        result.edges = edges;
+        result.cuts = cuts;
+        result.local_bytes = (flags & local_u32_flag) != 0u ? 4u : 8u;
+        result.mapping_bytes = (flags & mapping_u32_flag) != 0u ? 4u : 8u;
+        result.edge_bytes = 2u * result.local_bytes + 1u;
+        if (nodes == 0u || edges == 0u || nodes > global_nodes || cuts > nodes ||
+            root >= global_nodes || (result.identity && root >= nodes) ||
+            ((result.local_bytes == 4u || result.mapping_bytes == 4u) && nodes > u32_node_limit))
+        {
+            throw std::runtime_error("invalid wide graph component counts");
+        }
+        result.cut_offset = checked_add(
+            header_bytes, result.identity ? 0u : checked_multiply(nodes, result.mapping_bytes));
+        result.edge_offset =
+            checked_add(result.cut_offset, checked_multiply(cuts, result.local_bytes));
+        result.size = checked_add(result.edge_offset, checked_multiply(edges, result.edge_bytes));
+        if (result.size != size)
+        {
+            throw std::runtime_error("invalid wide graph component size");
+        }
+        return result;
+    }
+
+    template <class Bytes>
+    std::uint64_t read_le(const Bytes &bytes, std::uint64_t offset, unsigned count)
+    {
+        if (count > 8u || offset > bytes.size || count > bytes.size - offset)
+        {
+            throw std::runtime_error("truncated wide graph component");
+        }
+        std::uint64_t value = 0u;
+        for (unsigned i = 0u; i < count; ++i)
+        {
+            value |= std::uint64_t(bytes.at(offset + i)) << (8u * i);
+        }
+        return value;
+    }
+
+    // Reads only the header, with no big allocation. The caller checks mappings, cuts and edges
+    template <class Bytes> Layout read_layout(const Bytes &bytes, std::uint64_t global_nodes)
+    {
+        if (bytes.size < header_bytes)
+        {
+            throw std::runtime_error("truncated wide graph component");
+        }
+        for (unsigned i = 0u; i < magic.size(); ++i)
+        {
+            if (bytes.at(i) != static_cast<unsigned char>(magic[i]))
+            {
+                throw std::runtime_error("unsupported wide graph component");
+            }
+        }
+        return layout(static_cast<std::uint32_t>(read_le(bytes, 8u, 4u)),
+                      static_cast<std::uint32_t>(read_le(bytes, 12u, 4u)), read_le(bytes, 16u, 8u),
+                      read_le(bytes, 24u, 8u), read_le(bytes, 32u, 8u), read_le(bytes, 40u, 8u),
+                      bytes.size, global_nodes);
+    }
+
+}
+
+// Reads a big graph component in place from the index file, without copying it.
+namespace spqr_partition_index
+{
+
+    // Reads both component file formats without copying. The bytes must stay alive
+    template <class Bytes> class WideGraphComponentView : public wide_component_format::Layout
+    {
+      public:
+        Bytes bytes;
+        std::uint64_t global_nodes = 0u;
+
+        WideGraphComponentView(Bytes input, std::uint64_t global)
+            : wide_component_format::Layout(wide_component_format::read_layout(input, global)),
+              bytes(input), global_nodes(global)
+        {
+        }
+
+        std::uint64_t global(std::uint64_t vertex) const
+        {
+            if (vertex >= nodes)
+                throw std::out_of_range("wide component query vertex");
+            const auto value =
+                identity ? vertex
+                         : wide_component_format::read_le(
+                               bytes, wide_component_format::header_bytes + mapping_bytes * vertex,
+                               mapping_bytes);
+            if (value >= global_nodes)
+                throw std::out_of_range("wide component query global vertex");
+            return value;
+        }
+
+        std::uint64_t cut(std::uint64_t ordinal) const
+        {
+            if (ordinal >= cuts)
+                throw std::out_of_range("wide component query cut");
+            return wide_component_format::read_le(bytes, cut_offset + local_bytes * ordinal,
+                                                  local_bytes);
+        }
+
+        std::array<std::uint64_t, 3> edge(std::uint64_t ordinal) const
+        {
+            if (ordinal >= edges)
+                throw std::out_of_range("wide component query edge");
+            const auto offset = edge_offset + edge_bytes * ordinal;
+            return {wide_component_format::read_le(bytes, offset, local_bytes),
+                    wide_component_format::read_le(bytes, offset + local_bytes, local_bytes),
+                    bytes.at(offset + 2u * local_bytes)};
+        }
+    };
+
+}
+
 // Checks id widths for queries only. It doesn't include the Source header,
 // so no graph is built just to check limits
 #include <array>
@@ -494,53 +676,15 @@ namespace spqr_partition_index::wide_width
         }
     };
 
-    struct CompleteHeader
-    {
-        std::uint64_t root = 0, nodes = 0, edges = 0, cuts = 0, cut_offset = 0, edge_offset = 0;
-        bool identity = false;
-    };
-    template <class Bytes>
-    std::uint64_t read_le(const Bytes &bytes, std::uint64_t offset, unsigned count)
-    {
-        if (count > 8u || offset > bytes.size || count > bytes.size - offset)
-            throw std::invalid_argument("wide width truncated component header");
-        std::uint64_t value = 0;
-        for (unsigned i = 0; i < count; ++i)
-            value |= std::uint64_t(bytes.at(offset + i)) << (8u * i);
-        return value;
-    }
+    using CompleteHeader = wide_component_format::Layout;
     // Checks only the fixed header and length. Source64 checks the rest later
     template <class Bytes>
     CompleteHeader validate_complete_header(const Bytes &bytes, std::uint64_t global_nodes)
     {
         require_retained_id(global_nodes);
-        constexpr std::array<unsigned char, 8> magic = {'B', 'F', 'W', 'C', 'O', 'M', 'P', 0};
-        if (bytes.size < 48u)
-            throw std::invalid_argument("wide width truncated complete header");
-        for (unsigned i = 0; i < magic.size(); ++i)
-            if (bytes.at(i) != magic[i])
-                throw std::invalid_argument("wide width complete header magic");
-        if (read_le(bytes, 8u, 4u) != 1u)
-            throw std::invalid_argument("wide width complete header version");
-        const auto flags = read_le(bytes, 12u, 4u);
-        if (flags > 1u)
-            throw std::invalid_argument("wide width complete header flags");
-        CompleteHeader h;
-        h.identity = flags != 0u;
-        h.root = read_le(bytes, 16u, 8u);
-        h.nodes = read_le(bytes, 24u, 8u);
-        h.edges = read_le(bytes, 32u, 8u);
-        h.cuts = read_le(bytes, 40u, 8u);
+        auto h = wide_component_format::read_layout(bytes, global_nodes);
         require_retained_id(h.nodes);
         require_component_edge64_count(h.edges);
-        if (!h.nodes || !h.edges || h.nodes > global_nodes || h.cuts > h.nodes ||
-            h.root >= global_nodes || (h.identity && h.root >= h.nodes))
-            throw std::invalid_argument("wide width complete component counts");
-        h.cut_offset = 48u + (h.identity ? 0u : 8u * h.nodes);
-        h.edge_offset = checked_add(h.cut_offset, 8u * h.cuts);
-        if (h.edge_offset > bytes.size || h.edges > (bytes.size - h.edge_offset) / 17u ||
-            h.edges * 17u != bytes.size - h.edge_offset)
-            throw std::invalid_argument("wide width complete component size");
         return h;
     }
     inline Probe complete_header_probe(const CompleteHeader &h) noexcept

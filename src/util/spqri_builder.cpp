@@ -2500,6 +2500,36 @@ namespace spqr_index
             return order;
         }
 
+        template <class PairAt, class Consume, class Observe>
+        void with_sorted_node_pairs(std::size_t edges, std::size_t nodes,
+                                    std::uint64_t fallback_node_domain, std::uint32_t threads,
+                                    const PairAt &pair_at, const Consume &consume,
+                                    const Observe &observe)
+        {
+            if (detail::use_compact_edge_order(edges, nodes, threads))
+            {
+                if (edges - 1 <= std::numeric_limits<std::uint32_t>::max())
+                {
+                    const auto order = detail::sort_compact_edge_order<detail::CompactEdgeIndex>(
+                        edges, pair_at, observe);
+                    consume([&](std::size_t i) { return order[i].get(); });
+                }
+                else
+                {
+                    const auto order = detail::sort_compact_edge_order<detail::PackedWideEdgeIndex>(
+                        edges, pair_at, observe);
+                    consume([&](std::size_t i) { return order[i].get(); });
+                }
+            }
+            else
+            {
+                constexpr std::uint64_t max_packed_node = (std::uint64_t{1} << 40) - 1;
+                const auto order = sort_by_node_pair(
+                    edges, threads, fallback_node_domain > max_packed_node, pair_at);
+                consume([&](std::size_t i) { return order[i]; });
+            }
+        }
+
         void orient_node_names(gfa_wide::Graph &graph, std::uint64_t source_nodes)
         {
             if (graph.has_numeric_node_names())
@@ -2570,25 +2600,25 @@ namespace spqr_index
                     std::swap(source, target);
                 return NodePair{source, target};
             };
-            constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
-            auto order =
-                sort_by_node_pair(edge_count, threads, graph.node_count() > packed_max, pair_at);
-            std::vector<std::uint8_t> multi(edge_count, 0);
-            for (std::size_t first = 0; first < order.size();)
+            std::vector<std::uint8_t> multi;
+            const auto mark_parallel = [&](const auto &index_at)
             {
-                std::size_t last = first + 1;
-                while (last < order.size() && pair_at(order[last]) == pair_at(order[first]))
-                    ++last;
-                if (last - first > 1)
+                multi.resize(edge_count);
+                for (std::size_t first = 0; first < edge_count;)
                 {
-                    for (std::size_t i = first; i < last; ++i)
-                    {
-                        multi[static_cast<std::size_t>(order[i])] = 1;
-                    }
+                    const auto pair = pair_at(index_at(first));
+                    std::size_t last = first + 1;
+                    while (last < edge_count && pair_at(index_at(last)) == pair)
+                        ++last;
+                    if (last - first > 1)
+                        for (std::size_t i = first; i < last; ++i)
+                            multi[index_at(i)] = 1;
+                    first = last;
                 }
-                first = last;
-            }
-            std::vector<std::uint64_t>().swap(order);
+            };
+            with_sorted_node_pairs(edge_count,
+                                   checked_size(graph.node_count(), "too many graph nodes"),
+                                   graph.node_count(), threads, pair_at, mark_parallel, [] {});
 
             const std::size_t workers =
                 std::max<std::size_t>(1, std::min<std::size_t>(threads, edge_count));
@@ -2713,27 +2743,29 @@ namespace spqr_index
                 const std::size_t index = static_cast<std::size_t>(edge);
                 return NodePair{candidates.source[index], candidates.target[index]};
             };
-            constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
-            auto order =
-                sort_by_node_pair(candidate_count, threads, output_nodes > packed_max, pair_at);
-            std::size_t unique_count = 0;
-            for (std::size_t i = 0; i < order.size(); ++i)
-            {
-                if (i == 0 || !(pair_at(order[i]) == pair_at(order[i - 1])))
-                    ++unique_count;
-            }
             gfa_wide::EdgeColumns edges;
-            edges.resize(unique_count, output_nodes == 0 ? 0 : output_nodes - 1);
-            std::size_t output = 0;
-            for (std::size_t i = 0; i < order.size(); ++i)
+            const auto emit_unique = [&](const auto &index_at)
             {
-                if (i != 0 && pair_at(order[i]) == pair_at(order[i - 1]))
-                    continue;
-                const std::size_t edge = static_cast<std::size_t>(order[i]);
-                edges.source[output] = candidates.source[edge];
-                edges.target[output] = candidates.target[edge];
-                edges.orientation[output++] = 0;
-            }
+                std::size_t unique_count = 0;
+                for (std::size_t i = 0; i < candidate_count; ++i)
+                    if (i == 0 || !(pair_at(index_at(i)) == pair_at(index_at(i - 1))))
+                        ++unique_count;
+                edges.resize(unique_count, output_nodes == 0 ? 0 : output_nodes - 1);
+                std::size_t output = 0;
+                for (std::size_t i = 0; i < candidate_count; ++i)
+                {
+                    if (i != 0 && pair_at(index_at(i)) == pair_at(index_at(i - 1)))
+                        continue;
+                    const auto pair = pair_at(index_at(i));
+                    edges.source[output] = pair.first;
+                    edges.target[output] = pair.second;
+                    edges.orientation[output++] = 0;
+                }
+            };
+            with_sorted_node_pairs(candidate_count,
+                                   checked_size(output_nodes, "too many oriented nodes"),
+                                   output_nodes, threads, pair_at, emit_unique, [] {});
+            candidates.clear();
             orient_node_names(graph, source_nodes);
             graph.edges = std::move(edges);
             graph.nodes = output_nodes;
@@ -6820,27 +6852,36 @@ namespace spqr_index
                 std::swap(source, target);
             return NodePair{source, target};
         };
-        constexpr std::uint64_t max_packed_node = (std::uint64_t(1) << 40) - 1;
-        auto order = sort_by_node_pair(edge_count, threads, component_node_count > max_packed_node,
-                                       edge_pair);
-        std::vector<std::uint8_t> multi(edge_count, 0);
-        for (std::size_t first = 0; first < order.size();)
+        std::vector<std::uint8_t> multi;
+        const auto mark_parallel_edges = [&](const auto &index_at)
         {
-            std::size_t last = first + 1;
-            while (last < order.size() && edge_pair(order[last]) == edge_pair(order[first]))
+            multi.resize(edge_count);
+            for (std::size_t first = 0; first < edge_count;)
             {
-                ++last;
-            }
-            if (last - first > 1)
-            {
-                for (std::size_t i = first; i < last; ++i)
+                const auto pair = edge_pair(index_at(first));
+                std::size_t last = first + 1;
+                while (last < edge_count && edge_pair(index_at(last)) == pair)
                 {
-                    multi[static_cast<std::size_t>(order[i])] = 1;
+                    ++last;
                 }
+                if (last - first > 1)
+                {
+                    for (std::size_t i = first; i < last; ++i)
+                    {
+                        multi[static_cast<std::size_t>(index_at(i))] = 1;
+                    }
+                }
+                first = last;
             }
-            first = last;
-        }
-        std::vector<std::uint64_t>().swap(order);
+        };
+        if (detail::use_compact_edge_order(edge_count, node_count, threads))
+            bfcore::profile_query_memory("spqri_wide_edge_sort_begin", node_count, edge_count);
+        with_sorted_node_pairs(edge_count, node_count, component_node_count, threads, edge_pair,
+                               mark_parallel_edges,
+                               [&] {
+                                   bfcore::profile_query_memory("spqri_wide_edge_sort_buffers",
+                                                                node_count, edge_count);
+                               });
 
         const std::size_t workers =
             std::max<std::size_t>(1, std::min<std::size_t>(threads, edge_count));
@@ -6873,10 +6914,13 @@ namespace spqr_index
         const std::uint64_t expanded_edges =
             checked_add(edge_count, middle_count, "too many wide SPQR edges");
         constexpr std::uint64_t packed_limit = (std::uint64_t(1) << 40) - 1;
+        const bool use_u32 = expanded_nodes <= std::numeric_limits<std::uint32_t>::max();
         const bool use_u64 = expanded_nodes > packed_limit;
         fragment.graph.reset(
-            use_u64 ? spqr_graph_new_edge_storage_u64(expanded_nodes, expanded_edges)
-                    : spqr_graph_new_split_packed_edge_storage_u40(expanded_nodes, expanded_edges));
+            use_u32 ? spqr_graph_new_split_edge_storage_u32(expanded_nodes, expanded_edges)
+            : use_u64
+                ? spqr_graph_new_edge_storage_u64(expanded_nodes, expanded_edges)
+                : spqr_graph_new_split_packed_edge_storage_u40(expanded_nodes, expanded_edges));
         std::uint64_t *edges_u64 = nullptr;
         std::uint32_t *source_low = nullptr;
         std::uint8_t *source_high = nullptr;
@@ -6885,6 +6929,15 @@ namespace spqr_index
         if (use_u64)
         {
             edges_u64 = spqr_graph_edge_storage_mut_u64(fragment.graph.get());
+        }
+        else if (use_u32)
+        {
+            if (fragment.graph &&
+                spqr_graph_allocate_split_edge_storage_target_u32(fragment.graph.get()))
+            {
+                source_low = spqr_graph_split_edge_storage_source_mut_u32(fragment.graph.get());
+                target_low = spqr_graph_split_edge_storage_target_mut_u32(fragment.graph.get());
+            }
         }
         else if (fragment.graph &&
                  spqr_graph_allocate_split_packed_edge_storage_target_u40(fragment.graph.get()))
@@ -6898,10 +6951,11 @@ namespace spqr_index
             target_high =
                 spqr_graph_split_packed_edge_storage_target_high_mut_u40(fragment.graph.get());
         }
-        if (!fragment.graph || (expanded_edges != 0 &&
-                                (use_u64 ? edges_u64 == nullptr
-                                         : source_low == nullptr || source_high == nullptr ||
-                                               target_low == nullptr || target_high == nullptr)))
+        if (!fragment.graph ||
+            (expanded_edges != 0 &&
+             (use_u64 ? edges_u64 == nullptr
+                      : source_low == nullptr || target_low == nullptr ||
+                            (!use_u32 && (source_high == nullptr || target_high == nullptr)))))
         {
             throw std::runtime_error("cannot allocate wide SPQR graph");
         }
@@ -6917,9 +6971,12 @@ namespace spqr_index
                 return;
             }
             source_low[edge] = static_cast<std::uint32_t>(source);
-            source_high[edge] = static_cast<std::uint8_t>(source >> 32);
             target_low[edge] = static_cast<std::uint32_t>(target);
-            target_high[edge] = static_cast<std::uint8_t>(target >> 32);
+            if (!use_u32)
+            {
+                source_high[edge] = static_cast<std::uint8_t>(source >> 32);
+                target_high[edge] = static_cast<std::uint8_t>(target >> 32);
+            }
             fragment.orientations[edge] = orientation;
         };
         parallel_ranges(
@@ -6994,8 +7051,10 @@ namespace spqr_index
         std::vector<std::uint8_t>().swap(fragment.orientations);
         if (progress)
             progress->set_phase_deferred("build_spqr_trees");
-        WideFragment::Result result{spqr_build_u64_payload_releasing(fragment.graph.get()),
-                                    spqr_payload_result_free_u64};
+        WideFragment::Result result{
+            // simple graph here, because loops are in their own blocks and parallel edges were split
+            spqr_build_u64_simple_payload_releasing(fragment.graph.get()),
+            spqr_payload_result_free_u64};
         if (!result)
             throw std::runtime_error("cannot build wide local SPQR tree");
         if (progress)
@@ -7231,7 +7290,7 @@ namespace spqr_index
                            {
                                spqr_partition_index::write_wide_graph_component(
                                    out, partition, component, forest.cut_vertices.values,
-                                   forest.cut_vertices.length);
+                                   forest.cut_vertices.length, graph.node_count());
                            });
 
         if (progress)
@@ -7323,7 +7382,16 @@ namespace spqr_index
                 }
                 const std::uint64_t shard = writer.shards().size();
                 const spqr_partition_index::ShardCounts counts{node_count, edge_count, 1, 1};
-                const WideBlockPayloadWriter write_payload{fragment, progress};
+                const auto write_payload = [&](std::ostream &out)
+                {
+                    // keep only the pending component rows before the Rust arrays are allocated
+                    if (keep_component_nodes)
+                    {
+                        keep_pending_component_nodes(partition);
+                        keep_component_nodes = false;
+                    }
+                    WideBlockPayloadWriter{fragment, progress}(out);
+                };
                 const bool full_component = node_count == component.node_count;
                 if (progress)
                     progress->set_phase_deferred("write_spqri_payload");
@@ -7341,11 +7409,6 @@ namespace spqr_index
                                      write_payload);
                 }
                 oriented_shards.push_back(static_cast<std::uint8_t>((component.root & 1u) == 0));
-                if (keep_component_nodes)
-                {
-                    keep_pending_component_nodes(partition);
-                    keep_component_nodes = false;
-                }
                 shard_nodes.push_back(node_count);
                 manifest.blocks.push_back({shard, spqr_partition_index::block_cut_wide_spqr_flag});
                 add_count(global.blocks, 1, "too many SPQR blocks");
@@ -7571,13 +7634,18 @@ namespace spqr_index
         }
     }
 
+    static WideSnarlBlock keep_wide_serialization_block(WideFragment &&fragment,
+                                                        PreparedWideSerializationComponent &result,
+                                                        std::size_t block_index);
+
     static WideSnarlBlocks build_wide_snarl_blocks_impl(
         gfa_wide::Graph &graph, gfa_wide::Partition &partition, std::size_t component_index,
         std::uint32_t threads, bool include_bridges, CompactTreeSlots *compact_trees,
         std::vector<LocalSpReductionHandle> *edge64_reductions = nullptr,
         TreeSlots *early_developed = nullptr,
         std::vector<std::pair<std::uint64_t, SpCompressStats>> *early_stats = nullptr,
-        SmallBlockSourcePool *source_pool = nullptr)
+        SmallBlockSourcePool *source_pool = nullptr,
+        PreparedWideSerializationComponent *serialization = nullptr)
     {
         if (component_index >= partition.components.size())
         {
@@ -7599,6 +7667,15 @@ namespace spqr_index
         WideSnarlBlocks result;
         const std::size_t block_count = forest.node_offsets.size() - 1;
         result.blocks.reserve(block_count);
+        if (serialization != nullptr)
+        {
+            if (!serialization->payloads.empty() || !serialization->trivial_topologies.empty() ||
+                compact_trees || edge64_reductions || early_developed || early_stats || source_pool)
+                throw std::logic_error(
+                    "wide serialization owners reused or mixed with query owners");
+            serialization->payloads.resize(block_count);
+            serialization->trivial_topologies.resize(block_count);
+        }
         if (compact_trees != nullptr)
         {
             if (!compact_trees->empty())
@@ -7710,7 +7787,10 @@ namespace spqr_index
                 else
                     compact_trees->emplace(block, std::move(staged_compact));
             }
-            WideSnarlBlock stored = keep_wide_snarl_block(std::move(fragment));
+            WideSnarlBlock stored =
+                serialization == nullptr
+                    ? keep_wide_snarl_block(std::move(fragment))
+                    : keep_wide_serialization_block(std::move(fragment), *serialization, block);
             if (source_pool != nullptr && staged_compact_bound &&
                 stored.graph.source_edge_count <= SmallBlockSourcePool::max_block_edges)
                 source_pool->absorb(block, stored.graph);
@@ -7775,8 +7855,10 @@ namespace spqr_index
         }
         using Result =
             std::unique_ptr<SpqrPayloadResult64, decltype(&spqr_payload_result_free_u64)>;
-        Result result{spqr_build_u64_payload_releasing(block.spqr_graph.release()),
+        Result result{spqr_build_u64_payload_releasing(block.spqr_graph.get()),
                       spqr_payload_result_free_u64};
+        // Rust frees the edge storage, but the handle is still ours to free
+        block.spqr_graph.reset();
         if (!result)
             throw std::runtime_error("cannot build wide local SPQR tree");
         return spqr_partition_index::make_wide_spqr_payload_from_payload_tree(
@@ -8070,7 +8152,7 @@ namespace spqr_index
             bfcore::profile_query_memory("source_context_finish_begin", component.node_count,
                                          component.edge_count);
         wide.topology_data = context.finish(std::move(cuts));
-        if (wide.topology_data.edges.size() != component.edge_count)
+        if (wide.topology_data.block_input_endpoints.size() != component.edge_count)
             throw std::invalid_argument("64-bit-edge live source edge coverage");
         if (profile_large)
             bfcore::profile_query_memory("source_context_finished", component.node_count,
@@ -8352,38 +8434,131 @@ namespace spqr_index
         return result;
     }
 
+    void WidePayloadResultDeleter::operator()(SpqrPayloadResult64 *result) const
+    {
+        spqr_payload_result_free_u64(result);
+    }
+
+    void PreparedWideSerializationPayload::write(std::ostream &out) const
+    {
+        spqr_partition_index::write_validated_wide_spqr_payload_tree(
+            out, spqr_payload_result_tree_u64(result.get()), source_node_count, source_edge_count,
+            node_count, graph);
+    }
+
+    static WideSnarlBlock keep_wide_serialization_block(WideFragment &&fragment,
+                                                        PreparedWideSerializationComponent &result,
+                                                        std::size_t block_index)
+    {
+        if (!fragment.graph || !spqr_graph_finalize_edge_storage_u64(fragment.graph.get()))
+            throw std::runtime_error("cannot finalize retained wide SPQR graph");
+        WideSnarlBlock block;
+        block.local_to_global = std::move(fragment.local_to_global);
+        block.graph.source_node_count = fragment.source_node_count;
+        block.graph.source_edge_count = fragment.source_edge_count;
+        block.graph.node_count = spqr_graph_num_nodes_u64(fragment.graph.get());
+        const auto edge_count = spqr_graph_num_edges_u64(fragment.graph.get());
+        if (edge_count != fragment.orientations.size())
+            throw std::runtime_error("retained wide SPQR graph columns differ");
+
+        auto payload = std::make_unique<PreparedWideSerializationPayload>();
+        payload->source_node_count = fragment.source_node_count;
+        payload->source_edge_count = fragment.source_edge_count;
+        payload->node_count = block.graph.node_count;
+        const auto count = checked_size(edge_count, "too many retained wide SPQR edges");
+        const auto max_node = payload->node_count == 0 ? 0 : payload->node_count - 1;
+        payload->graph.source.resize(count, max_node);
+        payload->graph.target.resize(count, max_node);
+        payload->graph.orientation = std::move(fragment.orientations);
+
+        // copy straight into the packed columns. The Rust graph is freed right below
+        SpqrPackedU40Column64 source{}, target{}, half_edges{};
+        const auto value = [](const SpqrPackedU40Column64 &column, std::size_t i)
+        { return std::uint64_t(column.low[i]) | (std::uint64_t(column.high[i]) << 32); };
+        if (spqr_graph_split_packed_edges_u40(fragment.graph.get(), &source, &target))
+        {
+            if (source.count != edge_count || target.count != edge_count ||
+                (edge_count != 0 && (!source.low || !source.high || !target.low || !target.high)))
+                throw std::runtime_error("incomplete retained wide SPQR endpoint columns");
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                payload->graph.source[i] = value(source, i);
+                payload->graph.target[i] = value(target, i);
+            }
+        }
+        else if (edge_count <= UINT64_MAX / 2 &&
+                 spqr_graph_packed_half_edges_u40(fragment.graph.get(), &half_edges))
+        {
+            if (half_edges.count != edge_count * 2 ||
+                (edge_count != 0 && (!half_edges.low || !half_edges.high)))
+                throw std::runtime_error("incomplete retained wide SPQR endpoint columns");
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                payload->graph.source[i] = value(half_edges, i * 2 + 1);
+                payload->graph.target[i] = value(half_edges, i * 2);
+            }
+        }
+        else
+        {
+            constexpr std::size_t chunk_size = 1u << 16;
+            std::vector<std::uint64_t> sources(std::min(count, chunk_size));
+            std::vector<std::uint64_t> targets(sources.size());
+            for (std::size_t first = 0; first < count; first += chunk_size)
+            {
+                const auto size = std::min(chunk_size, count - first);
+                if (!spqr_graph_copy_edges_u64(fragment.graph.get(), first, sources.data(),
+                                               targets.data(), size))
+                    throw std::runtime_error("cannot copy retained wide SPQR endpoints");
+                for (std::size_t i = 0; i < size; ++i)
+                {
+                    payload->graph.source[first + i] = sources[i];
+                    payload->graph.target[first + i] = targets[i];
+                }
+            }
+        }
+
+        if (payload->node_count < 3u || edge_count < 2u)
+        {
+            if (payload->node_count != payload->source_node_count ||
+                edge_count != payload->source_edge_count)
+                throw std::logic_error("trivial serialized wide block is subdivided");
+            std::vector<std::uint32_t> vertices(payload->node_count);
+            std::iota(vertices.begin(), vertices.end(), 0u);
+            spqr_partition_index::WideQueryTopologyBuilder topology(payload->node_count);
+            topology.append(vertices, payload->graph.source, payload->graph.target,
+                            payload->graph.orientation);
+            // only one block, so no cut points here. Component cuts are stored elsewhere
+            result.trivial_topologies.at(block_index) =
+                std::make_unique<topov::TopologyViewData>(topology.finish({}));
+            return block;
+        }
+
+        // loops and parallel edges were split off earlier, so this graph is simple
+        payload->result.reset(spqr_build_u64_simple_payload_releasing(fragment.graph.get()));
+        fragment.graph.reset();
+        if (!payload->result)
+            throw std::runtime_error("cannot build retained wide SPQR tree");
+        const auto *tree = spqr_payload_result_tree_u64(payload->result.get());
+        spqr_partition_index::validate_wide_spqr_payload_tree(tree, payload->source_node_count,
+                                                              payload->source_edge_count,
+                                                              payload->node_count, payload->graph);
+        SpqrPayloadTreeColumns64 columns{};
+        if (!spqr_payload_tree_columns_u64(tree, &columns))
+            throw std::runtime_error("retained wide SPQR tree columns missing");
+        payload->tree_node_count = columns.tree_nodes;
+        result.payloads.at(block_index) = std::move(payload);
+        return block;
+    }
+
     PreparedWideSerializationComponent
     prepare_wide_serialization_component(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                          std::size_t component_index, std::uint32_t threads)
     {
         PreparedWideSerializationComponent result;
-        // bridges stay in the graph, and only blocks the writer keeps get SPQR tree data
-        result.forest = build_wide_snarl_blocks(graph, partition, component_index, threads, false);
-        result.payloads.reserve(result.forest.blocks.size());
-        result.trivial_topologies.resize(result.forest.blocks.size());
-        for (std::size_t b = 0; b < result.forest.blocks.size(); ++b)
-        {
-            auto &block = result.forest.blocks[b];
-            if (block.graph.node_count < 3u || block.graph.sources.size() < 2u)
-            {
-                if (block.graph.node_count != block.graph.source_node_count ||
-                    block.graph.sources.size() != block.graph.source_edge_count)
-                    throw std::logic_error("trivial serialized wide block is subdivided");
-                std::vector<std::uint32_t> vertices(block.graph.node_count);
-                std::iota(vertices.begin(), vertices.end(), 0u);
-                spqr_partition_index::WideQueryTopologyBuilder topology(block.graph.node_count);
-                topology.append(vertices, block.graph.sources, block.graph.targets,
-                                block.graph.orientations);
-                // one block only, so no cut vertices here
-                // component cut vertices are added back when reload joins all blocks
-                result.trivial_topologies[b].emplace(topology.finish({}));
-                result.payloads.emplace_back();
-                block.spqr_graph.reset();
-                continue;
-            }
-            result.payloads.push_back(build_wide_snarl_payload(block, std::move(block.graph)));
-            result.payloads.back().validate();
-        }
+        // each kept block keeps only its packed columns and its Rust tree
+        result.forest =
+            build_wide_snarl_blocks_impl(graph, partition, component_index, threads, false, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr, &result);
         return result;
     }
 
@@ -10905,7 +11080,8 @@ namespace spqr_index
                                    [&](std::ostream &out)
                                    {
                                        spqr_partition_index::write_wide_graph_component(
-                                           out, partition, component, wide.forest.cut_vertices);
+                                           out, partition, component, wide.forest.cut_vertices,
+                                           cert.graph_nodes);
                                    });
                 const auto block_base = manifest.blocks.size();
                 const auto incidence_base = manifest.incidences.size();
@@ -10924,15 +11100,15 @@ namespace spqr_index
                     const auto &payload = wide.payloads[b];
                     const auto &block = wide.forest.blocks[b];
                     const auto physical_id = writer.shards().size();
-                    const bool trivial = wide.trivial_topologies[b].has_value();
+                    const bool trivial = static_cast<bool>(wide.trivial_topologies[b]);
+                    if (trivial == static_cast<bool>(payload))
+                        throw std::logic_error("retained wide block tree/trivial binding changed");
                     const spqr_partition_index::ShardCounts counts{
-                        trivial ? block.graph.source_node_count : payload.source_node_count,
-                        trivial ? block.graph.source_edge_count : payload.source_edge_count, 1u,
-                        1u};
+                        block.graph.source_node_count, block.graph.source_edge_count, 1u, 1u};
                     const auto write = [&](std::ostream &out)
                     {
-                        if (!trivial)
-                            payload.write(out);
+                        if (payload)
+                            payload->write(out);
                     };
                     if (block.identity_mapping)
                         writer.add_identity_shard(counts, write);
@@ -11124,11 +11300,13 @@ namespace spqr_index
                     const auto &wide = *shard->wide_serialization;
                     for (const auto &payload : wide.payloads)
                     {
-                        add_count(certificate.raw_tree_nodes, payload.tree_node_types.size(),
-                                  "serialized wide tree nodes");
-                        if (!payload.tree_node_types.empty())
+                        if (payload)
+                        {
+                            add_count(certificate.raw_tree_nodes, payload->tree_node_count,
+                                      "serialized wide tree nodes");
                             add_count(certificate.raw_tree_blocks, 1u,
                                       "serialized wide tree count");
+                        }
                     }
                     add_count(certificate.raw_blocks, wide.payloads.size(),
                               "serialized wide blocks");
@@ -11353,60 +11531,24 @@ namespace spqr_index
     static void build_partitioned_spqri_from_live_gfa(
         gfa_wide::Graph &graph, const std::string &output_path, std::uint32_t threads,
         std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
-        bool build_dir_spqr, const DirSpqrSuperbubbleHook *dir_sb_hook, bool build_top_view,
-        PublicationMode publication_mode, const TransientTopViewConsumer *in_memory_consumer,
-        const spqr_partition_index::SourceCarrierMetadata *source_carriers = nullptr,
-        bfcore::spqr_live::Writer *progress = nullptr,
-        const TransientLogicalHaplotypeConsumer *logical_haplotype_consumer = nullptr,
-        happosts::private_detail::StreamingDensePresence *streamed_presence = nullptr,
-        StreamedGfaIndex *streamed_index = nullptr)
+        bool build_dir_spqr, const DirSpqrSuperbubbleHook *dir_sb_hook,
+        bfcore::spqr_live::Writer *progress, bool write_name_order)
     {
         const std::string view = canonical_graph_profile(profile);
         validate_dir_superbubble_configuration(view, build_dir_spqr, dir_sb_hook);
         if (progress)
             progress->set_phase_deferred("build_analysis_graph");
-        // compute the GFA digests while topology and paths are both in memory
-        std::optional<spqr_partition_index::Writer> local_writer;
-        const spqr_partition_index::GlobalCounts counts{graph.node_count(), 0, 0, 0};
-        if (!streamed_index)
-            local_writer.emplace(output_path, counts);
-        auto &writer = streamed_index ? streamed_index->writer() : *local_writer;
-        if (streamed_index)
-            writer.set_global_counts(counts);
-        std::optional<PreparedGfaTopViewMetadata> direct_metadata;
-        std::unique_ptr<topvw::CanonicalNameNamespaceStorage> namespace_storage;
-        if (direct_in_memory)
+        spqr_partition_index::Writer writer(output_path, {graph.node_count(), 0, 0, 0});
+        write_graph_names(writer, graph);
+        if (write_name_order && graph.node_count() != 0u && graph.node_count() <= UINT32_MAX)
         {
-            direct_metadata.emplace(prepare_gfa_top_view_metadata_in_memory(
-                graph, output_path, false, logical_haplotype_consumer, streamed_presence));
-            namespace_storage = std::move(direct_metadata->names);
+            // the per node haplotype lists are written, so the node lengths in bp can be freed
+            std::vector<std::uint64_t>().swap(graph.node_bp_lengths);
+            std::vector<std::uint8_t>().swap(graph.node_bp_length_known);
         }
-        else
-        {
-            namespace_storage =
-                write_gfa_partition_metadata(writer, graph, output_path, threads, build_top_view,
-                                             source_carriers, streamed_index);
-        }
-        std::unique_ptr<TopViewCatalogue> top_view_catalogue;
-        if (build_top_view)
-        {
-            if (namespace_storage == nullptr)
-            {
-                throw std::logic_error("TOPVIEW namespace was not captured");
-            }
-            top_view_catalogue = std::make_unique<TopViewCatalogue>(*namespace_storage);
-        }
-        std::cerr << "[spqri] metadata sections sealed in " << seconds_since(phase0) << " s\n";
-        // metadata is done, and the query only needs names and profiles, so free the paths
-        if (has_haplotypes)
-        {
-            std::vector<gfa_wide::HaplotypePath>().swap(graph.haplotype_paths);
-            graph.haplotype_steps.nodes.clear();
-            std::vector<std::uint8_t>().swap(graph.haplotype_steps.reverse);
-        }
-        const auto partition_started = Clock::now();
-        if (progress)
-            progress->set_phase_deferred("build_analysis_graph");
+        std::vector<std::uint64_t>().swap(graph.node_bp_lengths);
+        std::vector<std::uint8_t>().swap(graph.node_bp_length_known);
+
         auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
 
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
@@ -11631,7 +11773,8 @@ namespace spqr_index
             graph, output_path, threads, max_component_workers, profile, macro_tree_cache,
             build_dir_spqr, dir_sb_hook, build_top_view, publication_mode, in_memory_consumer,
             source_carriers ? &*source_carriers : nullptr, progress, logical_haplotype_consumer,
-            streamed_presence.get(), streamed_index.get());
+            streamed_presence.get(), streamed_index.get(),
+            publication_mode == PublicationMode::FullIndex);
         std::cerr << "[spqri] metadata and shards written in " << seconds_since(phase)
                   << " s; total " << seconds_since(started) << " s\n";
     }
@@ -11720,153 +11863,10 @@ namespace spqr_index
         CreationReductionTimeline reduction_timeline(progress);
         if (progress)
             progress->set_phase_deferred("read_input");
-        std::cerr << "[spqri] reading GBZ once with " << threads << " threads\n";
-        auto source = gbz_partitioned_source::load(gbz_path, static_cast<int>(threads));
-        const auto loaded = Clock::now();
-        if (progress)
-            progress->set_phase_deferred("build_analysis_graph");
-        std::cerr << "[spqri] GBZ read in " << seconds_since(started)
-                  << " s; sealing haplotype evidence\n";
-
-        spqr_partition_index::Writer writer(output_path, {source.graph().node_count(), 0, 0, 0});
-        std::unique_ptr<topvw::CanonicalNameNamespaceStorage> namespace_storage;
-        {
-            const gfa_wide::Graph &graph = source.graph();
-            const gbwtgraph::GBZ &gbz = *source.path_source();
-            const gbwt::GBWT &index = gbz.index;
-
-            std::optional<happosts::GlobalNodeNamesReceipt> globnam;
-            writer.add_section(
-                spqr_partition_index::global_node_names_section_type, [&](std::ostream &out)
-                { globnam.emplace(happosts::write_global_node_names_with_receipt(out, graph)); });
-            if (!globnam.has_value())
-            {
-                throw std::runtime_error("GLOBNAM receipt was not emitted");
-            }
-
-            auto projection = source.seal_hapmap_projection(*globnam);
-
-            happosts::BuildOptions postings_options;
-            postings_options.scratch_directory = scratch.path();
-            postings_options.capture_canonical_name_namespace = build_top_view;
-            auto scientific_names = happosts::make_scientific_name_layout(
-                graph, *globnam, projection.view(), postings_options);
-            auto eligibility = happosts::make_embedded_gbwt_v3_eligibility_authority(
-                scientific_names, index, source.logical_grouping(), projection);
-
-            planes::Options plane_options;
-            plane_options.workers = threads;
-            plane_options.scratch_storage = planes::ScratchStorage::TemporaryFile;
-            plane_options.disk_limit_bytes = std::numeric_limits<std::uint64_t>::max();
-            plane_options.disk_reserve_bytes = std::uint64_t{4} * 1024u * 1024u * 1024u;
-            plane_options.scratch_directory = scratch.path();
-            auto plane = planes::build_forward_presence_bit_plane(
-                index, graph, projection, eligibility.logical_grouping_view(), plane_options);
-            if (!plane.has_topology_receipt())
-            {
-                throw std::runtime_error("fused GBZ scan did not produce topology evidence");
-            }
-            const auto records = make_gbz_haplotype_records(graph, plane.topology_receipt());
-            auto topology = happosts::make_source_bound_topology_receipt(plane.topology_receipt(),
-                                                                         graph, index, projection);
-
-            embedded::ProjectionDigest projection_digest;
-            projection_digest.sha256 = projection.receipt().mapping_sha256;
-            embedded::WriteOptions embedded_options;
-            embedded_options.scratch_directory = scratch.path();
-            auto embedded_prepared = embedded::prepare(index, projection_digest, embedded_options);
-            std::optional<embedded::Receipt> hapgbwt;
-            writer.add_section(spqr_partition_index::embedded_gbwt_section_type,
-                               [&](std::ostream &out)
-                               { hapgbwt.emplace(embedded_prepared.write(out)); });
-            if (!hapgbwt.has_value())
-            {
-                throw std::runtime_error("HAPGBWT receipt was not emitted");
-            }
-            embedded_prepared = embedded::Prepared();
-
-            std::optional<happosts::GlobalHaplotypesV3Receipt> globhaps;
-            writer.add_section(
-                spqr_partition_index::global_haplotypes_section_type,
-                [&](std::ostream &out)
-                {
-                    globhaps.emplace(happosts::write_global_haplotypes_v3_with_receipt(
-                        out, graph, index, records, *hapgbwt, projection, eligibility));
-                });
-            if (!globhaps.has_value())
-            {
-                throw std::runtime_error("GLOBHAPS v3 receipt was not emitted");
-            }
-
-            happosts::LogicalProfilePlaneSource plane_source(plane, threads);
-            auto postings = happosts::prepare_from_profile_planes(
-                plane_source, scientific_names, eligibility, topology, postings_options);
-            writer.add_section(spqr_partition_index::haplotype_postings_section_type,
-                               [&](std::ostream &out)
-                               { postings.write(out, *globnam, *globhaps); });
-            if (build_top_view)
-            {
-                auto authority =
-                    std::move(scientific_names)
-                        .take_canonical_name_namespace_authority(*globnam, projection.view());
-                if (!authority.valid() || !authority.has_projection_binding())
-                {
-                    throw std::logic_error("GBZ TOPVIEW namespace projection binding changed");
-                }
-                namespace_storage =
-                    std::make_unique<topvw::CanonicalNameNamespaceStorage>(std::move(authority));
-            }
-        }
-
-        std::unique_ptr<TopViewCatalogue> top_view_catalogue;
-        if (build_top_view)
-        {
-            if (namespace_storage == nullptr)
-            {
-                throw std::logic_error("GBZ TOPVIEW namespace was not captured");
-            }
-            top_view_catalogue = std::make_unique<TopViewCatalogue>(*namespace_storage);
-        }
-
-        gfa_wide::Graph &graph = source.begin_partitioning();
-        const auto evidence_finished = Clock::now();
-        std::cerr << "[spqri] GBZ evidence sealed in "
-                  << std::chrono::duration<double>(evidence_finished - loaded).count()
-                  << " s; partitioning components\n";
-        if (progress)
-            progress->set_phase_deferred("build_analysis_graph");
-        auto partition = gfa_wide::partition_connected_releasing_edges(graph, threads);
-        graph.edges.source.clear();
-        graph.edges.target.clear();
-        std::vector<std::uint8_t>().swap(graph.edges.orientation);
-
-        std::uint64_t graph_edges = 0;
-        std::uint64_t largest_component_edges = 0;
-        std::size_t last_wide_component = partition.components.size();
-        for (std::size_t index = 0; index < partition.components.size(); ++index)
-        {
-            const auto &component = partition.components[index];
-            add_count(graph_edges, component.edge_count, "too many GBZ edges");
-            largest_component_edges = std::max(largest_component_edges, component.edge_count);
-            if (!component.uses_u32_local_ids && component.edge_count != 0)
-            {
-                last_wide_component = index;
-            }
-        }
-        std::uint64_t component_count = partition.isolated_components;
-        add_count(component_count, static_cast<std::uint64_t>(partition.components.size()),
-                  "too many GBZ components");
-        spqr_partition_index::GlobalCounts global{graph.node_count(), graph_edges, component_count,
-                                                  0};
-        append_partition_body(
-            writer, graph, partition, global, graph_edges, largest_component_edges,
-            last_wide_component, threads, max_component_workers, view, macro_tree_cache,
-            build_dir_spqr, dir_sb_hook, top_view_catalogue.get(), MetadataEmission::AlreadyWritten,
-            PublicationMode::FullIndex, progress);
-        if (top_view_catalogue)
-            top_view_catalogue->write(writer);
-        writer.finish();
-        std::cerr << "[spqri] GBZ SPQRI written; total " << seconds_since(started) << " s\n";
+        auto graph = GBZParser::parse_owned_wide_file(gbz_path, static_cast<int>(threads));
+        build_partitioned_spqri_from_graph(
+            graph, output_path, threads, max_component_workers, profile, macro_tree_cache,
+            build_dir_spqr, dir_sb_hook, progress, false);
     }
 
 }

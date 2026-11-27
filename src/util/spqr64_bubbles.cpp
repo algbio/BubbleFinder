@@ -256,9 +256,9 @@ namespace haplobubble::spqr_topology::query64
             topov::TopologyBlockRecord block{};
 
             topov::MappedColumn<topov::TopologyNodeRecord> nodes{};
-            topov::QueryTopologyEdgeColumn edges{};
             topov::MappedTopologyCsrOffsetColumn csr_offsets{};
-            topov::QueryTopologyArcColumn csr_arcs{};
+            decltype(std::declval<const topov::QueryMappedTopologyView64 &>()
+                         .query_signed_arcs()) csr_arcs{};
             topov::MappedColumn<std::uint32_t> block_nodes{};
             topov::MappedColumn<std::uint8_t> degree_codes{};
             topov::MappedColumn<std::uint8_t> input_orientations{};
@@ -271,7 +271,7 @@ namespace haplobubble::spqr_topology::query64
             // Index into states. A triangle S leaf (three edges) under a P node is packed into the slot bits instead
             std::vector<std::uint32_t> state_slots;
             std::vector<BoundaryState> legacy_up;
-            topov::MappedExactBlockDegrees exact_degrees{};
+            topov::QueryExactBlockDegrees exact_degrees{};
             // A tree built in memory has no stored degrees, so count them per block during the input check
             std::vector<Counts> live_degrees;
             bool has_self_loops = false;
@@ -299,7 +299,6 @@ namespace haplobubble::spqr_topology::query64
         decltype(Shared::plan) &plan = shared->plan;
         decltype(Shared::block) &block = shared->block;
         decltype(Shared::nodes) &nodes = shared->nodes;
-        decltype(Shared::edges) &edges = shared->edges;
         decltype(Shared::csr_offsets) &csr_offsets = shared->csr_offsets;
         decltype(Shared::csr_arcs) &csr_arcs = shared->csr_arcs;
         decltype(Shared::block_nodes) &block_nodes = shared->block_nodes;
@@ -563,16 +562,13 @@ namespace haplobubble::spqr_topology::query64
                 return;
             }
             std::unordered_map<std::uint32_t, std::uint8_t> kinds;
-            for (std::uint64_t i = 0u; i < edges.size; ++i)
-            {
-                const auto &edge = edges.at(i);
-                if (edge.source != edge.target)
-                    continue;
-                if (edge.source >= nodes.size)
-                    throw std::runtime_error("TOPOLOGY self-loop node is out of range");
-                kinds[static_cast<std::uint32_t>(edge.source)] |=
-                    source_sign(edge.orientation) == target_sign(edge.orientation) ? 1u : 2u;
-            }
+            view.for_each_loop(
+                [&](std::uint32_t node, std::uint8_t orientation)
+                {
+                    if (node >= nodes.size)
+                        throw std::runtime_error("TOPOLOGY self-loop node is out of range");
+                    kinds[node] |= source_sign(orientation) == target_sign(orientation) ? 1u : 2u;
+                });
             for (const auto &entry : kinds)
             {
                 const std::uint32_t node = entry.first;
@@ -582,7 +578,7 @@ namespace haplobubble::spqr_topology::query64
                 const auto range = csr_range(node);
                 for (std::uint64_t at = range.first; at < range.second; ++at)
                 {
-                    const auto &arc = csr_arcs.at(at);
+                    const auto arc = csr_arcs.at(at, node);
                     if (arc.neighbor == node)
                         continue;
                     const auto signs = arc_signs(node, arc);
@@ -713,7 +709,8 @@ namespace haplobubble::spqr_topology::query64
                     total = live_degrees.at(inside.pole[pole]);
                 else
                 {
-                    const auto degree = exact_degrees.at(block.node_begin + inside.pole[pole]);
+                    const auto degree =
+                        exact_degrees.at(block.node_begin + inside.pole[pole], true);
                     total = {degree[0], degree[1]};
                 }
                 result.counts[pole] = subtract(total, inside.counts[pole]);
@@ -1105,46 +1102,27 @@ namespace haplobubble::spqr_topology::query64
             return {begin, end};
         }
 
-        std::pair<Sign, Sign> arc_signs(std::uint32_t from,
-                                        const topov::QueryTopologyArc64 &arc) const
+        template <class Arc>
+        std::pair<Sign, Sign> arc_signs(std::uint32_t from, const Arc &arc) const
         {
-            if (arc.edge >= edges.size || arc.neighbor >= nodes.size ||
+            if (arc.neighbor >= nodes.size || arc.departure > 1u || arc.arrival > 1u ||
                 (arc.flags & ~topov::allowed_arc_flags) != 0u)
             {
                 throw std::runtime_error("TOPOLOGY CSR arc is invalid");
             }
-            const auto &edge = edges.at(arc.edge);
-            const Sign first = source_sign(edge.orientation);
-            const Sign second = target_sign(edge.orientation);
-            if (edge.source == edge.target)
+            if (arc.neighbor == from)
             {
-                if (edge.source != from || arc.neighbor != from)
+                if (arc.flags != topov::arc_self_loop_first_flag &&
+                    arc.flags != topov::arc_self_loop_second_flag)
                 {
-                    throw std::runtime_error("TOPOLOGY self-loop arc mismatch");
+                    throw std::runtime_error("TOPOLOGY self-loop incidence is missing");
                 }
-                if (arc.flags == topov::arc_self_loop_first_flag)
-                {
-                    return {first, second};
-                }
-                if (arc.flags == topov::arc_self_loop_second_flag)
-                {
-                    return {second, first};
-                }
-                throw std::runtime_error("TOPOLOGY self-loop incidence is missing");
             }
-            if (arc.flags != 0u)
+            else if (arc.flags != 0u)
             {
                 throw std::runtime_error("TOPOLOGY non-loop arc has flags");
             }
-            if (edge.source == from && edge.target == arc.neighbor)
-            {
-                return {first, second};
-            }
-            if (edge.target == from && edge.source == arc.neighbor)
-            {
-                return {second, first};
-            }
-            throw std::runtime_error("TOPOLOGY CSR arc does not match its edge");
+            return {static_cast<Sign>(arc.departure), static_cast<Sign>(arc.arrival)};
         }
 
         std::uint32_t unique_neighbor(std::uint32_t node, Sign sign)
@@ -1188,7 +1166,7 @@ namespace haplobubble::spqr_topology::query64
             int repeated_loops = -1;
             for (std::uint64_t i = range.first; i < range.second && !ambiguous; ++i)
             {
-                const auto &arc = csr_arcs.at(i);
+                const auto arc = csr_arcs.at(i, node);
                 // Self loops were split by a middle node, so a loop reaches here only through that node
                 if (arc.neighbor == node)
                     continue;
@@ -1200,7 +1178,7 @@ namespace haplobubble::spqr_topology::query64
                         unsigned count = 0;
                         for (auto j = range.first; j < range.second && count < 2u; ++j)
                         {
-                            const auto loop = csr_arcs.at(j);
+                            const auto loop = csr_arcs.at(j, node);
                             if (loop.neighbor == node &&
                                 loop.flags == topov::arc_self_loop_first_flag)
                                 ++count;
@@ -1226,7 +1204,7 @@ namespace haplobubble::spqr_topology::query64
                 const auto trash_range = csr_range(arc.neighbor);
                 for (std::uint64_t j = trash_range.first; j < trash_range.second && !ambiguous; ++j)
                 {
-                    const auto &through = csr_arcs.at(j);
+                    const auto through = csr_arcs.at(j, arc.neighbor);
                     if (through.neighbor == node || trash(through.neighbor))
                         continue;
                     add_candidate(through.neighbor, slot, ambiguous);
@@ -1405,18 +1383,6 @@ namespace haplobubble::spqr_topology::query64
             // always false, because a loop makes its node a bad cut (see bind_loop_records)
             (void)node;
             return false;
-            const auto range = csr_range(node);
-            for (std::uint64_t i = range.first; i < range.second; ++i)
-            {
-                const auto &arc = csr_arcs.at(i);
-                const auto &edge = edges.at(arc.edge);
-                if (edge.source != node || edge.target != node)
-                    continue;
-                const auto signs = arc_signs(node, arc);
-                if (signs.first != signs.second)
-                    return true;
-            }
-            return false;
         }
 
         bool verify_small_component(const OrientedEndpoint &left, const OrientedEndpoint &right)
@@ -1471,7 +1437,7 @@ namespace haplobubble::spqr_topology::query64
                 const auto range = csr_range(current.first);
                 for (std::uint64_t i = range.first; i < range.second; ++i)
                 {
-                    const auto &arc = csr_arcs.at(i);
+                    const auto arc = csr_arcs.at(i, current.first);
                     const auto signs = arc_signs(current.first, arc);
                     if (signs.first != current.second)
                         continue;
@@ -1588,7 +1554,7 @@ namespace haplobubble::spqr_topology::query64
                         total = live_degrees.at(vertex);
                     else
                     {
-                        const auto degree = exact_degrees.at(block.node_begin + vertex);
+                        const auto degree = exact_degrees.at(block.node_begin + vertex, true);
                         total = {degree[0], degree[1]};
                     }
                     Counts one;
@@ -2235,9 +2201,8 @@ namespace haplobubble::spqr_topology::query64
             plan = &traversal_plan;
             block = topology_block;
             nodes = topology->nodes();
-            edges = topology->query_edges();
             csr_offsets = topology->csr_offsets();
-            csr_arcs = topology->query_csr_arcs();
+            csr_arcs = topology->query_signed_arcs();
             bind_loop_records(*topology);
             block_nodes = topology->block_nodes();
             degree_codes = topology->block_node_degree_codes();
@@ -2282,34 +2247,39 @@ namespace haplobubble::spqr_topology::query64
                     throw std::runtime_error("TOPOLOGY block node is out of range");
                 }
             }
-            for (std::uint64_t i = block.input_edge_begin; i < block.input_edge_end; ++i)
-            {
-                const auto endpoint = input_endpoints.at(i);
-                if (endpoint.source >= block_node_count() ||
-                    endpoint.target >= block_node_count() ||
-                    (input_orientations.at(i) & ~std::uint8_t{3u}) != 0u)
+            // with no loops in the graph there is no per block loop state to find
+            const bool validated_loop_free =
+                !exact_degrees.empty() && exact_degrees.has_legacy_loop_degrees() &&
+                (topology->header().flags & topov::has_self_loop_incidences_flag) == 0u;
+            if (!validated_loop_free)
+                for (std::uint64_t i = block.input_edge_begin; i < block.input_edge_end; ++i)
                 {
-                    throw std::runtime_error("TOPOLOGY block input edge is invalid");
-                }
-                const auto orientation = input_orientations.at(i);
-                if (build_live_degrees)
-                {
-                    add(live_degrees[endpoint.source], source_sign(orientation));
-                    add(live_degrees[endpoint.target], endpoint.source == endpoint.target
-                                                           ? source_sign(orientation)
-                                                           : target_sign(orientation));
-                }
-                if (endpoint.source == endpoint.target)
-                {
-                    has_self_loops = true;
-                    // Stored degrees count self loops another way, so fall back here
-                    if (!build_live_degrees)
+                    const auto endpoint = input_endpoints.at(i);
+                    if (endpoint.source >= block_node_count() ||
+                        endpoint.target >= block_node_count() ||
+                        (input_orientations.at(i) & ~std::uint8_t{3u}) != 0u)
                     {
-                        derive_outside = false;
-                        verify_outside = false;
+                        throw std::runtime_error("TOPOLOGY block input edge is invalid");
+                    }
+                    const auto orientation = input_orientations.at(i);
+                    if (build_live_degrees)
+                    {
+                        add(live_degrees[endpoint.source], source_sign(orientation));
+                        add(live_degrees[endpoint.target], endpoint.source == endpoint.target
+                                                               ? source_sign(orientation)
+                                                               : target_sign(orientation));
+                    }
+                    if (endpoint.source == endpoint.target)
+                    {
+                        has_self_loops = true;
+                        // the caches count a self loop's source sign twice, like the snarl DP
+                        if (!build_live_degrees && !exact_degrees.has_legacy_loop_degrees())
+                        {
+                            derive_outside = false;
+                            verify_outside = false;
+                        }
                     }
                 }
-            }
 
             states.clear();
             state_slots.clear();
@@ -2394,8 +2364,8 @@ namespace haplobubble::spqr_topology::query64
                                             total = live_degrees.at(leaf_down.pole[p]);
                                         else
                                         {
-                                            const auto d = exact_degrees.at(block.node_begin +
-                                                                            leaf_down.pole[p]);
+                                            const auto d = exact_degrees.at(
+                                                block.node_begin + leaf_down.pole[p], true);
                                             total = {d[0], d[1]};
                                         }
                                         const auto inside = unique_sign(leaf_down.counts[p]);
@@ -2645,9 +2615,8 @@ namespace haplobubble::spqr_topology::query64
         s.topology = &topology;
         s.block = block;
         s.nodes = topology.nodes();
-        s.edges = topology.query_edges();
         s.csr_offsets = topology.csr_offsets();
-        s.csr_arcs = topology.query_csr_arcs();
+        s.csr_arcs = topology.query_signed_arcs();
         s.bind_loop_records(topology);
         s.known_p_enabled = false;
         s.known_p_owner = invalid32;
@@ -2698,11 +2667,8 @@ namespace haplobubble::spqr_topology::query64
             const auto range = s.csr_range(node);
             for (auto i = range.first; i < range.second; ++i)
             {
-                const auto arc = s.csr_arcs.at(i);
-                if (arc.flags == topov::arc_self_loop_second_flag)
-                    continue;
-                const auto edge = s.edges.at(arc.edge);
-                if (edge.source != node || edge.target != node)
+                const auto arc = s.csr_arcs.at(i, node);
+                if (arc.neighbor != node || arc.flags != topov::arc_self_loop_first_flag)
                     continue;
                 const auto signs = s.arc_signs(node, arc);
                 const bool mixed = signs.first != signs.second;
@@ -2907,9 +2873,8 @@ namespace haplobubble::spqr_topology::query64
         impl.legacy_signed_loop_triviality =
             impl.signed_sink && impl.signed_sink->legacy_loop_triviality();
         impl.nodes = topology.nodes();
-        impl.edges = topology.query_edges();
         impl.csr_offsets = topology.csr_offsets();
-        impl.csr_arcs = topology.query_csr_arcs();
+        impl.csr_arcs = topology.query_signed_arcs();
         impl.bind_loop_records(topology);
         impl.unique_neighbors.clear();
         std::vector<std::uint32_t>().swap(impl.dense_unique_neighbors);
@@ -3006,7 +2971,7 @@ namespace haplobubble::spqr_topology::query64
                     const auto range = impl.csr_range(frame.first);
                     for (std::uint64_t i = range.first; i < range.second; ++i)
                     {
-                        const auto &arc = impl.csr_arcs.at(i);
+                        const auto arc = impl.csr_arcs.at(i, frame.first);
                         if (arc.neighbor < component.node_begin ||
                             arc.neighbor >= component.node_end)
                         {
@@ -7677,6 +7642,19 @@ namespace haplobubble::spqr_topology::query64
             return static_cast<std::uint8_t>((orientation & 2u) == 0u ? 1u : 0u);
         }
 
+        template <class Arc>
+        void validate_signed_arc(const Arc &arc, std::uint32_t from, std::uint64_t node_count)
+        {
+            if (arc.neighbor >= node_count || arc.departure > 1u || arc.arrival > 1u ||
+                (arc.flags & ~topov::allowed_arc_flags) != 0u ||
+                (arc.neighbor == from ? (arc.flags != topov::arc_self_loop_first_flag &&
+                                         arc.flags != topov::arc_self_loop_second_flag)
+                                      : arc.flags != 0u))
+            {
+                throw std::runtime_error("ultrabubble TOPOLOGY signed CSR arc is invalid");
+            }
+        }
+
         template <bool Global> class BorrowedBlockNodes
         {
           public:
@@ -7902,7 +7880,7 @@ namespace haplobubble::spqr_topology::query64
             std::vector<std::uint8_t> confined_masks;
             BorrowedBlockEdges block_edges;
             std::vector<std::array<std::uint64_t, 2>> block_degree;
-            topov::MappedExactBlockDegrees mapped_block_degrees;
+            topov::QueryExactBlockDegrees mapped_block_degrees;
             std::vector<std::uint32_t> virtual_edge_to_parent;
 
             const topov::TopologyCutRecord *cache_cuts_data = nullptr;
@@ -8358,28 +8336,35 @@ namespace haplobubble::spqr_topology::query64
                                  bool unique_destinations = false) const
         {
             const auto offsets = view.csr_offsets();
-            const auto arcs = view.query_csr_arcs();
-            const auto edges = view.query_edges();
+            const auto arcs = view.query_signed_arcs();
+            const auto node_count = view.nodes().size;
             const auto begin = offsets.at(node);
             const auto end = offsets.at(std::uint64_t(node) + 1u);
+            if (begin > end || end > arcs.size)
+            {
+                throw std::runtime_error("ultrabubble TOPOLOGY CSR offsets are invalid");
+            }
+            std::array<std::uint64_t, 2> result{};
+            if (!unique_destinations)
+            {
+                for (auto at = begin; at != end; ++at)
+                {
+                    const auto arc = arcs.at(at, node);
+                    validate_signed_arc(arc, node, node_count);
+                    checked_add(result[arc.departure], 1u, "global side degree");
+                }
+                return result;
+            }
             const auto visit = [&](const auto &append)
             {
                 for (auto at = begin; at != end; ++at)
                 {
-                    const auto &arc = arcs.at(at);
-                    const auto &edge = edges.at(arc.edge);
-                    const bool from_source =
-                        edge.source == node && (edge.source != edge.target ||
-                                                arc.flags == topov::arc_self_loop_first_flag);
-                    const auto side = from_source ? ultrabubble_source_sign(edge.orientation)
-                                                  : ultrabubble_target_sign(edge.orientation);
-                    const auto arrival = from_source ? ultrabubble_target_sign(edge.orientation)
-                                                     : ultrabubble_source_sign(edge.orientation);
-                    append(side, 2u * std::uint64_t(arc.neighbor) + (arrival ^ 1u));
+                    const auto arc = arcs.at(at, node);
+                    validate_signed_arc(arc, node, node_count);
+                    append(arc.departure, 2u * std::uint64_t(arc.neighbor) + (arc.arrival ^ 1u));
                 }
             };
-            std::array<std::uint64_t, 2> result{};
-            if (end >= begin && end - begin <= 16u)
+            if (end - begin <= 16u)
             {
                 std::array<std::array<std::uint64_t, 16>, 2> destinations;
                 std::array<std::size_t, 2> sizes{};
@@ -8390,10 +8375,7 @@ namespace haplobubble::spqr_topology::query64
                     auto first = destinations[side].begin();
                     auto last = first + sizes[side];
                     std::sort(first, last);
-                    result[side] =
-                        unique_destinations
-                            ? static_cast<std::uint64_t>(std::unique(first, last) - first)
-                            : static_cast<std::uint64_t>(sizes[side]);
+                    result[side] = static_cast<std::uint64_t>(std::unique(first, last) - first);
                 }
                 return result;
             }
@@ -8404,10 +8386,8 @@ namespace haplobubble::spqr_topology::query64
             {
                 auto &values = destinations[side];
                 std::sort(values.begin(), values.end());
-                result[side] = unique_destinations
-                                   ? static_cast<std::uint64_t>(
-                                         std::unique(values.begin(), values.end()) - values.begin())
-                                   : static_cast<std::uint64_t>(values.size());
+                result[side] = static_cast<std::uint64_t>(
+                    std::unique(values.begin(), values.end()) - values.begin());
             }
             return result;
         }
@@ -8428,8 +8408,6 @@ namespace haplobubble::spqr_topology::query64
             const auto block_nodes_column = view.block_nodes();
             const auto degree_codes = view.block_node_degree_codes();
             const auto csr_offsets = view.csr_offsets();
-            const auto csr_arcs = view.query_csr_arcs();
-            const auto edges = view.query_edges();
             if (degree_codes.size != block_nodes_column.size)
             {
                 throw std::runtime_error("ultrabubble kernel requires block-node degree codes");
@@ -8479,55 +8457,8 @@ namespace haplobubble::spqr_topology::query64
                         throw std::runtime_error(
                             "four-port predictor cut node is outside TOPOLOGY CSR");
                     }
-                    auto &global = cut_global_side_degree[static_cast<std::size_t>(cut_index)];
-                    const std::uint64_t begin = csr_offsets.at(cut.node);
-                    const std::uint64_t end =
-                        csr_offsets.at(static_cast<std::uint64_t>(cut.node) + 1u);
-                    for (std::uint64_t at = begin; at != end; ++at)
-                    {
-                        const auto &arc = csr_arcs.at(at);
-                        if (arc.edge >= edges.size)
-                        {
-                            throw std::runtime_error(
-                                "four-port predictor CSR edge is outside TOPOLOGY");
-                        }
-                        const auto &edge = edges.at(arc.edge);
-                        std::uint8_t sign = 0u;
-                        if (edge.source == edge.target)
-                        {
-                            if (edge.source != cut.node)
-                            {
-                                throw std::runtime_error(
-                                    "four-port predictor self-loop incidence changed");
-                            }
-                            if (arc.flags == topov::arc_self_loop_first_flag)
-                            {
-                                sign = ultrabubble_source_sign(edge.orientation);
-                            }
-                            else if (arc.flags == topov::arc_self_loop_second_flag)
-                            {
-                                sign = ultrabubble_target_sign(edge.orientation);
-                            }
-                            else
-                            {
-                                throw std::runtime_error(
-                                    "four-port predictor self-loop flag changed");
-                            }
-                        }
-                        else if (edge.source == cut.node)
-                        {
-                            sign = ultrabubble_source_sign(edge.orientation);
-                        }
-                        else if (edge.target == cut.node)
-                        {
-                            sign = ultrabubble_target_sign(edge.orientation);
-                        }
-                        else
-                        {
-                            throw std::runtime_error("four-port predictor CSR incidence changed");
-                        }
-                        checked_add(global[sign], 1u, "four-port predictor global side degree");
-                    }
+                    cut_global_side_degree[static_cast<std::size_t>(cut_index)] =
+                        exact_global_side_degree(view, cut.node);
                 }
                 std::uint8_t plus_blocks = 0u;
                 std::uint8_t minus_blocks = 0u;
@@ -8570,22 +8501,23 @@ namespace haplobubble::spqr_topology::query64
                 for (std::uint64_t i = 0; i != cuts.size; ++i)
                 {
                     const auto node = cuts.at(i).node;
-                    global_side_degree_overrides.emplace(node,
-                                                         exact_global_side_degree(view, node));
+                    global_side_degree_overrides.emplace(
+                        node, four_port_predict
+                                  ? cut_global_side_degree[static_cast<std::size_t>(i)]
+                                  : exact_global_side_degree(view, node));
                 }
                 if ((view.header().flags & topov::has_self_loop_incidences_flag) != 0u)
                 {
-                    for (std::uint64_t i = 0; i != edges.size; ++i)
-                    {
-                        const auto &edge = edges.at(i);
-                        if (edge.source == edge.target &&
-                            global_side_degree_overrides.find(edge.source) ==
-                                global_side_degree_overrides.end())
+                    view.for_each_loop(
+                        [&](std::uint32_t node, std::uint8_t)
                         {
-                            global_side_degree_overrides.emplace(
-                                edge.source, exact_global_side_degree(view, edge.source));
-                        }
-                    }
+                            if (global_side_degree_overrides.find(node) ==
+                                global_side_degree_overrides.end())
+                            {
+                                global_side_degree_overrides.emplace(
+                                    node, exact_global_side_degree(view, node));
+                            }
+                        });
                 }
                 for (const auto &entry : global_side_degree_overrides)
                 {
@@ -8631,13 +8563,12 @@ namespace haplobubble::spqr_topology::query64
             const auto degree_codes = view.block_node_degree_codes();
             const auto input_orientations = view.block_input_orientations();
             const auto input_endpoints = view.block_input_endpoints();
-            const auto input_ids = view.query_block_input_edge_ids();
             if (block_record.node_begin > block_record.node_end ||
                 block_record.node_end > block_nodes_column.size ||
                 block_record.input_edge_begin > block_record.input_edge_end ||
                 block_record.input_edge_end > input_orientations.size ||
                 block_record.input_edge_end > input_endpoints.size ||
-                block_record.input_edge_end > input_ids.size ||
+                block_record.input_edge_end > view.header().edge_count ||
                 degree_codes.size != block_nodes_column.size)
             {
                 throw std::invalid_argument("ultrabubble block ranges are invalid");
@@ -8871,13 +8802,12 @@ namespace haplobubble::spqr_topology::query64
             const auto degree_codes = view.block_node_degree_codes();
             const auto input_orientations = view.block_input_orientations();
             const auto input_endpoints = view.block_input_endpoints();
-            const auto input_ids = view.query_block_input_edge_ids();
             if (block_record.node_begin > block_record.node_end ||
                 block_record.node_end > block_nodes_column.size ||
                 block_record.input_edge_begin > block_record.input_edge_end ||
                 block_record.input_edge_end > input_orientations.size ||
                 block_record.input_edge_end > input_endpoints.size ||
-                block_record.input_edge_end > input_ids.size ||
+                block_record.input_edge_end > view.header().edge_count ||
                 degree_codes.size != block_nodes_column.size)
             {
                 throw std::invalid_argument("non-tree ultrabubble block ranges are invalid");
@@ -9214,8 +9144,7 @@ namespace haplobubble::spqr_topology::query64
             const std::uint32_t from = topology_nodes.at(from_local);
             const std::uint32_t to = topology_nodes.at(to_local);
             const auto offsets = topology->csr_offsets();
-            const auto arcs = topology->query_csr_arcs();
-            const auto edges = topology->query_edges();
+            const auto arcs = topology->query_signed_arcs();
             if (static_cast<std::uint64_t>(from) + 1u >= offsets.size)
             {
                 throw std::logic_error("four-port predictor directed-arc CSR is incomplete");
@@ -9223,23 +9152,10 @@ namespace haplobubble::spqr_topology::query64
             for (std::uint64_t at = offsets.at(from);
                  at != offsets.at(static_cast<std::uint64_t>(from) + 1u); ++at)
             {
-                const auto &arc = arcs.at(at);
-                if (arc.edge >= edges.size)
-                {
-                    throw std::logic_error("four-port predictor directed-arc edge is invalid");
-                }
-                const auto &edge = edges.at(arc.edge);
-                if (edge.source == from && edge.target == to &&
-                    ultrabubble_source_sign(edge.orientation) == from_split_side &&
-                    static_cast<std::uint8_t>(ultrabubble_target_sign(edge.orientation) ^ 1u) ==
-                        to_split_side)
-                {
-                    return true;
-                }
-                if (edge.target == from && edge.source == to &&
-                    ultrabubble_target_sign(edge.orientation) == from_split_side &&
-                    static_cast<std::uint8_t>(ultrabubble_source_sign(edge.orientation) ^ 1u) ==
-                        to_split_side)
+                const auto arc = arcs.at(at, from);
+                validate_signed_arc(arc, from, topology->nodes().size);
+                if (arc.neighbor == to && arc.departure == from_split_side &&
+                    static_cast<std::uint8_t>(arc.arrival ^ 1u) == to_split_side)
                 {
                     return true;
                 }
@@ -11092,6 +11008,7 @@ namespace haplobubble::spqr_topology::query64
         {
             enumerate_trivial(sink, signed_sink);
             // quick filter. A whole block candidate needs exactly 2 tips. Check before building graphs
+            bool whole_block_candidate = true;
             if (std::getenv("BF_DISABLE_WHOLE_BLOCK_TIP_PREFILTER") == nullptr)
             {
                 unsigned tips = 0u;
@@ -11100,12 +11017,17 @@ namespace haplobubble::spqr_topology::query64
                     if ((sides[0] != k_no_side) != (sides[1] != k_no_side))
                     {
                         if (++tips > 2u)
-                            return;
+                            break;
                     }
                 }
-                if (tips != 2u)
-                    return;
+                whole_block_candidate = tips == 2u;
             }
+            if (side_profiles.capacity() >= 100000u)
+                std::vector<std::array<std::uint64_t, 2>>().swap(side_profiles);
+            else
+                side_profiles.clear();
+            if (!whole_block_candidate)
+                return;
             enumerate_whole_block(sink, signed_sink);
         }
 

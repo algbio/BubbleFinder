@@ -72,12 +72,15 @@ namespace spqr_partition_index
     };
 
     void write_global_node_names(std::ostream &out, const gfa_wide::Graph &graph);
+    // When the global node count is known and ids fit, use the smaller id format
     void write_wide_graph_component(std::ostream &out, const gfa_wide::Partition &partition,
                                     const gfa_wide::ComponentRange &component,
-                                    const std::uint64_t *cut_vertices, std::uint64_t cut_count);
+                                    const std::uint64_t *cut_vertices, std::uint64_t cut_count,
+                                    std::uint64_t global_node_count = 0);
     void write_wide_graph_component(std::ostream &out, const gfa_wide::Partition &partition,
                                     const gfa_wide::ComponentRange &component,
-                                    const std::vector<std::uint64_t> &cut_vertices);
+                                    const std::vector<std::uint64_t> &cut_vertices,
+                                    std::uint64_t global_node_count = 0);
     WideGraphComponent read_wide_graph_component(std::istream &in, std::uint64_t size,
                                                  std::uint64_t global_nodes);
 
@@ -3653,6 +3656,8 @@ namespace haplobubble::spqr_topology
         std::uint32_t child_offsets_len = 0u;
         const std::uint32_t *children = nullptr;
         std::uint32_t children_len = 0u;
+        // The 64 bit query tree has u64 child offsets though links fit in u32. Set only one of the two
+        const std::uint64_t *wide_child_offsets = nullptr;
     };
 
     class SpqrTraversalPlan
@@ -3688,17 +3693,22 @@ namespace haplobubble::spqr_topology
         friend SpqrTraversalPlan
         build_spqr_traversal_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &);
         friend SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &);
+        friend SpqrTraversalPlan borrow_validated_spqr_traversal_plan(const SpqrTraversalColumns &,
+                                                                      NodeSpan, NodeSpan);
 
         std::uint32_t block_ = spqr_partition_index::spqr_view::invalid_id;
         std::uint32_t root_ = spqr_partition_index::spqr_view::invalid_id;
         std::uintptr_t parent_binding_address_ = 0;
         std::uintptr_t child_offsets_binding_address_ = 0;
+        bool wide_child_offsets_binding_ = false;
         std::vector<std::uint32_t> parents_;
         std::vector<std::uint32_t> child_offsets_;
         std::vector<std::uint32_t> children_;
         std::vector<std::uint32_t> preorder_;
         std::vector<std::uint32_t> postorder_;
         NodeSpan borrowed_parents_, borrowed_child_offsets_, borrowed_children_;
+        spqr_partition_index::spqr_view::BorrowedSpqrSpan<std::uint64_t>
+            borrowed_wide_child_offsets_;
         NodeSpan borrowed_preorder_, borrowed_postorder_;
     };
 
@@ -3706,6 +3716,12 @@ namespace haplobubble::spqr_topology
     SpqrTraversalPlan
     build_spqr_traversal_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree);
     SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &columns);
+
+    // The caller already checked the tree and built these DFS arrays. Keep them all alive.
+    // Use the full builder above for unchecked trees
+    SpqrTraversalPlan borrow_validated_spqr_traversal_plan(const SpqrTraversalColumns &columns,
+                                                           SpqrTraversalPlan::NodeSpan preorder,
+                                                           SpqrTraversalPlan::NodeSpan postorder);
 
     // Fast check before each run. The full check is done once when building the plan
     void require_spqr_traversal_plan_binding(

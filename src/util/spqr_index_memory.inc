@@ -1683,16 +1683,7 @@ static IndexedSpqrTree load_binary_region(const std::string &path, std::uint64_t
 {
     if (size == 0)
         throw std::runtime_error("empty embedded binary SPQR index: " + path);
-    if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
-    {
-        throw std::runtime_error("embedded binary SPQR index offset is too large: " + path);
-    }
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in)
-        throw std::runtime_error("cannot open binary SPQR index: " + path);
-    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!in)
-        throw std::runtime_error("cannot seek embedded binary SPQR index: " + path);
+    bounded_io::FileInput in(path, offset, size);
     LoadOptions region_options = options;
     region_options.binary_file_offset_bias = offset;
     region_options.binary_logical_file_size = size;

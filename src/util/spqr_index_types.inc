@@ -443,13 +443,24 @@ namespace detail
             throw std::runtime_error("failed while writing binary SPQR index string");
     }
 
-    inline std::string read_string(std::istream &in, const char *what)
+    inline std::string read_string(std::istream &in, const char *what, std::uint64_t input_size = 0)
     {
         const std::uint64_t n64 = read_scalar<std::uint64_t>(in, what);
         const std::size_t n = static_cast<std::size_t>(n64);
-        if (n64 != static_cast<std::uint64_t>(n))
+        if (n64 != static_cast<std::uint64_t>(n) ||
+            n64 > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
         {
             throw std::runtime_error(std::string("binary SPQR index string too large: ") + what);
+        }
+        if (input_size != 0)
+        {
+            const auto position = in.tellg();
+            if (position < 0 || static_cast<std::uint64_t>(position) > input_size ||
+                n64 > input_size - static_cast<std::uint64_t>(position))
+            {
+                throw std::runtime_error(std::string("truncated binary SPQR index string: ") +
+                                         what);
+            }
         }
         std::string s(n, '\0');
         if (n != 0)

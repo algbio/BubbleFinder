@@ -8,12 +8,14 @@
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "util/spqr64_index_reader.hpp"
+#include "io/partitioned_input.hpp"
 #include "spqr_tree.h"
 
 // Reads and checks the stored SPQR data of big blocks, where some arrays are packed into 40 bit values.
@@ -290,6 +292,33 @@ namespace spqr_partition_index
             }
         }
 
+        void write_split_u32_column(std::ostream &out, const std::uint32_t *source,
+                                    const std::uint32_t *target, std::uint64_t edge_count)
+        {
+            if (edge_count && (!source || !target))
+                throw std::runtime_error("invalid compact SPQR source column");
+            if (edge_count > UINT64_MAX / 2)
+                throw std::overflow_error("wide SPQR graph is too large");
+            const auto half_edges = 2 * edge_count;
+            write_number(out, packed_chunk_size);
+            std::vector<std::uint32_t> low(
+                static_cast<std::size_t>(std::min<std::uint64_t>(packed_chunk_size, half_edges)));
+            const std::array<std::uint8_t, 65536> zero_high{};
+            for (std::uint64_t first = 0; first < half_edges; first += packed_chunk_size)
+            {
+                const auto count = std::min<std::uint64_t>(packed_chunk_size, half_edges - first);
+                for (std::uint64_t local = 0; local < count; ++local)
+                {
+                    const auto half = first + local;
+                    low[static_cast<std::size_t>(local)] = (half & 1 ? source : target)[half / 2];
+                }
+                write_values(out, low.data(), count);
+                for (std::uint64_t written = 0; written < count; written += zero_high.size())
+                    write_values(out, zero_high.data(),
+                                 std::min<std::uint64_t>(zero_high.size(), count - written));
+            }
+        }
+
         template <class Store>
         void read_packed_values(std::istream &in, std::uint64_t count, Store &&store)
         {
@@ -374,6 +403,15 @@ namespace spqr_partition_index
                 return;
             }
 
+            const std::uint32_t *compact_source = nullptr;
+            const std::uint32_t *compact_target = nullptr;
+            if (spqr_graph_split_edges_u32(graph, &compact_source, &compact_target))
+            {
+                write_number(out, packed_u40);
+                write_split_u32_column(out, compact_source, compact_target, edge_count);
+                return;
+            }
+
             SpqrPackedU40Column64 source{};
             SpqrPackedU40Column64 target{};
             if (spqr_graph_split_packed_edges_u40(graph, &source, &target))
@@ -399,6 +437,41 @@ namespace spqr_partition_index
                                                         count);
                     if (!copied)
                         throw std::runtime_error("cannot read wide SPQR graph edges");
+                    write_values(out, values.data(), count);
+                }
+            }
+        }
+
+        void write_graph(std::ostream &out, const gfa_wide::EdgeColumns &graph,
+                         std::uint64_t node_count)
+        {
+            const auto edge_count = static_cast<std::uint64_t>(graph.source.size());
+            write_number(out, edge_count);
+            if (!graph.source.uses_u64() && !graph.target.uses_u64() && node_count <= u40_max)
+            {
+                write_number(out, packed_u40);
+                write_split_packed_column(
+                    out, {graph.source.low_data(), graph.source.high_data(), edge_count},
+                    {graph.target.low_data(), graph.target.high_data(), edge_count}, edge_count);
+                return;
+            }
+            write_number(out, raw_u64);
+            std::vector<std::uint64_t> values;
+            for (const auto *column : {&graph.source, &graph.target})
+            {
+                if (column->uses_u64())
+                {
+                    write_values(out, column->u64_data(), edge_count);
+                    continue;
+                }
+                // u40_max is a reserved value in the file, so a graph that uses it is stored as plain 64 bit values
+                for (std::uint64_t first = 0; first < edge_count; first += packed_chunk_size)
+                {
+                    const auto count =
+                        std::min<std::uint64_t>(packed_chunk_size, edge_count - first);
+                    values.resize(static_cast<std::size_t>(count));
+                    for (std::uint64_t i = 0; i < count; ++i)
+                        values[i] = (*column)[first + i];
                     write_values(out, values.data(), count);
                 }
             }
@@ -448,11 +521,11 @@ namespace spqr_partition_index
                                });
         }
 
+        template <class Sources, class Targets, class Orientations>
         void validate_graph_projection(std::uint64_t source_node_count,
                                        std::uint64_t source_edge_count, std::uint64_t node_count,
-                                       const std::vector<std::uint64_t> &sources,
-                                       const std::vector<std::uint64_t> &targets,
-                                       const std::vector<std::uint8_t> &orientations)
+                                       const Sources &sources, const Targets &targets,
+                                       const Orientations &orientations)
         {
             if (sources.size() != targets.size() || sources.size() != orientations.size())
             {
@@ -534,7 +607,7 @@ namespace spqr_partition_index
             std::vector<std::uint8_t> orientations;
         };
 
-        WideSpqrPrefix read_prefix(std::istream &in, bool validate_graph)
+        template <class Prefix> Prefix read_prefix_header(std::istream &in)
         {
             std::array<char, magic.size()> file_magic{};
             in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
@@ -551,7 +624,7 @@ namespace spqr_partition_index
                 throw std::runtime_error("unsupported wide SPQR payload flags");
             }
 
-            WideSpqrPrefix prefix;
+            Prefix prefix;
             prefix.source_node_count = read_number<std::uint64_t>(in);
             prefix.source_edge_count = read_number<std::uint64_t>(in);
             prefix.node_count = read_number<std::uint64_t>(in);
@@ -560,6 +633,12 @@ namespace spqr_partition_index
                 throw std::runtime_error("invalid wide SPQR source node count");
             }
             prefix.root = read_number<std::uint64_t>(in);
+            return prefix;
+        }
+
+        WideSpqrPrefix read_prefix(std::istream &in, bool validate_graph)
+        {
+            auto prefix = read_prefix_header<WideSpqrPrefix>(in);
             read_graph(in, prefix.node_count, prefix.sources, prefix.targets);
             prefix.orientations = read_vector<std::uint8_t>(in);
             if (validate_graph)
@@ -762,7 +841,7 @@ namespace spqr_partition_index
             write_values(out, mapping.data(), mapping.size());
         }
 
-        std::vector<std::uint64_t> read_mapping(std::istream &in)
+        template <class Mapping> std::vector<Mapping> read_mapping(std::istream &in)
         {
             const std::uint64_t count = read_number<std::uint64_t>(in);
             if (count > std::numeric_limits<std::size_t>::max())
@@ -776,155 +855,387 @@ namespace spqr_partition_index
                 require_bytes(in, count, 5);
             else
                 throw std::runtime_error("unsupported wide SPQR mapping encoding");
-            std::vector<std::uint64_t> mapping(static_cast<std::size_t>(count));
-            if (encoding == raw_u64)
+            std::vector<Mapping> mapping(static_cast<std::size_t>(count));
+            if constexpr (std::is_same_v<Mapping, std::uint64_t>)
             {
-                read_values(in, mapping.data(), count);
+                if (encoding == raw_u64)
+                {
+                    read_values(in, mapping.data(), count);
+                }
+                else
+                {
+                    read_packed_values(in, count, [&](std::uint64_t index, std::uint64_t node)
+                                       { mapping[static_cast<std::size_t>(index)] = node; });
+                }
             }
-            else if (encoding == packed_u40)
+            else
             {
-                read_packed_values(in, count, [&](std::uint64_t index, std::uint64_t node)
-                                   { mapping[static_cast<std::size_t>(index)] = node; });
+                static_assert(std::is_same_v<Mapping, std::uint32_t>);
+                // 64 bit values that do not fit become UINT32_MAX, so the checker rejects them as usual
+                if (encoding == raw_u64)
+                {
+                    std::array<std::uint64_t, 8192> scratch;
+                    for (std::uint64_t first = 0; first < count; first += scratch.size())
+                    {
+                        const auto size = std::min<std::uint64_t>(scratch.size(), count - first);
+                        read_values(in, scratch.data(), size);
+                        for (std::uint64_t i = 0; i < size; ++i)
+                        {
+                            mapping[static_cast<std::size_t>(first + i)] =
+                                static_cast<std::uint32_t>(
+                                    std::min<std::uint64_t>(scratch[i], UINT32_MAX));
+                        }
+                    }
+                }
+                else
+                {
+                    const auto chunk = read_number<std::uint32_t>(in);
+                    if (!chunk)
+                        throw std::runtime_error("invalid packed SPQR chunk size");
+                    require_bytes(in, count, 5);
+                    std::array<std::uint8_t, 65536> high;
+                    for (std::uint64_t first = 0; first < count; first += chunk)
+                    {
+                        const auto size = std::min<std::uint64_t>(chunk, count - first);
+                        read_values(in, mapping.data() + first, size);
+                        for (std::uint64_t offset = 0; offset < size; offset += high.size())
+                        {
+                            const auto length = std::min<std::uint64_t>(high.size(), size - offset);
+                            read_values(in, high.data(), length);
+                            if (std::any_of(high.begin(), high.begin() + length,
+                                            [](std::uint8_t value) { return value != 0; }))
+                            {
+                                for (std::uint64_t i = 0; i < length; ++i)
+                                    if (high[i])
+                                        mapping[static_cast<std::size_t>(first + offset + i)] =
+                                            UINT32_MAX;
+                            }
+                        }
+                    }
+                }
             }
             return mapping;
         }
 
+        template <class Sources, class Targets, class MappingAt, class EdgeAt>
+        void validate_tree_columns(const SpqrPayloadTreeColumns64 &columns,
+                                   std::uint64_t node_count, const Sources &sources,
+                                   const Targets &targets, MappingAt &&mapping_at, EdgeAt &&edge_at)
+        {
+            constexpr std::uint64_t invalid = std::numeric_limits<std::uint64_t>::max();
+            if (columns.tree_nodes == 0 ||
+                columns.tree_nodes >= std::numeric_limits<std::size_t>::max() ||
+                columns.root >= columns.tree_nodes || !columns.node_types ||
+                !columns.node_parents || !columns.children_offsets || !columns.skeleton_offsets ||
+                !columns.node_mapping_offsets || !columns.skeleton_num_nodes ||
+                (columns.children != 0 && !columns.child_nodes))
+            {
+                throw std::runtime_error("invalid wide SPQR tree columns");
+            }
+            const std::size_t tree_nodes = static_cast<std::size_t>(columns.tree_nodes);
+            const auto offsets_valid =
+                [&](const std::uint64_t *offsets, std::uint64_t values, const char *message)
+            {
+                if (offsets[0] != 0 || offsets[tree_nodes] != values ||
+                    !std::is_sorted(offsets, offsets + tree_nodes + 1))
+                {
+                    throw std::runtime_error(message);
+                }
+            };
+            offsets_valid(columns.children_offsets, columns.children,
+                          "invalid wide SPQR child offsets");
+            offsets_valid(columns.skeleton_offsets, columns.skeleton_edges,
+                          "invalid wide SPQR skeleton offsets");
+            offsets_valid(columns.node_mapping_offsets, columns.node_mapping,
+                          "invalid wide SPQR node mapping offsets");
+            // one bit per tree node, to spot repeated children
+            std::vector<std::uint64_t> seen(tree_nodes / 64 + (tree_nodes % 64 != 0), 0);
+            const auto was_seen = [&](std::uint64_t node)
+            { return (seen[static_cast<std::size_t>(node / 64)] >> (node % 64)) & 1u; };
+            const auto mark_seen = [&](std::uint64_t node)
+            { seen[static_cast<std::size_t>(node / 64)] |= std::uint64_t(1) << (node % 64); };
+            mark_seen(columns.root);
+            for (std::size_t parent = 0; parent < tree_nodes; ++parent)
+            {
+                if (columns.node_types[parent] > SPQR_NODE_TYPE_R)
+                {
+                    throw std::runtime_error("invalid wide SPQR node type");
+                }
+                const std::uint64_t stored_parent = columns.node_parents[parent];
+                if ((parent == columns.root && stored_parent != invalid) ||
+                    (parent != columns.root &&
+                     (stored_parent >= tree_nodes || stored_parent == parent)))
+                {
+                    throw std::runtime_error("invalid wide SPQR parent");
+                }
+                if (columns.node_mapping_offsets[parent + 1] -
+                        columns.node_mapping_offsets[parent] !=
+                    columns.skeleton_num_nodes[parent])
+                {
+                    throw std::runtime_error("invalid wide SPQR node mapping size");
+                }
+                for (std::uint64_t i = columns.children_offsets[parent];
+                     i < columns.children_offsets[parent + 1]; ++i)
+                {
+                    const std::uint64_t child = columns.child_nodes[static_cast<std::size_t>(i)];
+                    if (child >= tree_nodes || columns.node_parents[child] != parent ||
+                        was_seen(child))
+                    {
+                        throw std::runtime_error("invalid wide SPQR child");
+                    }
+                    mark_seen(child);
+                }
+            }
+            for (std::size_t node = 0; node < tree_nodes; ++node)
+            {
+                if (!was_seen(node))
+                    throw std::runtime_error("disconnected wide SPQR tree");
+            }
+
+            for (std::uint64_t i = 0; i < columns.node_mapping; ++i)
+            {
+                if (mapping_at(i) >= node_count)
+                    throw std::runtime_error("invalid wide SPQR node mapping");
+            }
+            for (std::size_t tree = 0; tree < tree_nodes; ++tree)
+            {
+                const std::uint64_t skeleton_nodes = columns.skeleton_num_nodes[tree];
+                const std::uint64_t mapping_begin = columns.node_mapping_offsets[tree];
+                for (std::uint64_t i = columns.skeleton_offsets[tree];
+                     i < columns.skeleton_offsets[tree + 1]; ++i)
+                {
+                    const auto edge = edge_at(i);
+                    if (edge.src >= skeleton_nodes || edge.dst >= skeleton_nodes)
+                    {
+                        throw std::runtime_error("invalid wide SPQR skeleton endpoint");
+                    }
+
+                    const bool real = edge.real_edge != invalid;
+                    const bool virtual_edge = edge.virtual_id != invalid;
+                    if (real)
+                    {
+                        if (edge.real_edge >= sources.size() || virtual_edge ||
+                            edge.twin_tree_node != invalid || edge.twin_edge != invalid)
+                        {
+                            throw std::runtime_error("invalid wide SPQR real edge");
+                        }
+                        const std::uint64_t src = mapping_at(mapping_begin + edge.src);
+                        const std::uint64_t dst = mapping_at(mapping_begin + edge.dst);
+                        if (!((src == sources[edge.real_edge] && dst == targets[edge.real_edge]) ||
+                              (src == targets[edge.real_edge] && dst == sources[edge.real_edge])))
+                        {
+                            throw std::runtime_error("wide SPQR real edge has wrong endpoints");
+                        }
+                        continue;
+                    }
+                    if (!virtual_edge)
+                    {
+                        if (edge.twin_tree_node != invalid || edge.twin_edge != invalid)
+                        {
+                            throw std::runtime_error("invalid empty wide SPQR edge");
+                        }
+                        continue;
+                    }
+                    if (edge.twin_tree_node >= tree_nodes ||
+                        edge.twin_edge >= columns.skeleton_offsets[edge.twin_tree_node + 1] -
+                                              columns.skeleton_offsets[edge.twin_tree_node])
+                    {
+                        throw std::runtime_error("invalid wide SPQR twin edge");
+                    }
+                    const std::size_t twin_index = static_cast<std::size_t>(
+                        columns.skeleton_offsets[edge.twin_tree_node] + edge.twin_edge);
+                    const auto twin = edge_at(twin_index);
+                    if (twin.real_edge != invalid || twin.virtual_id != edge.virtual_id ||
+                        twin.twin_tree_node != tree ||
+                        twin.twin_edge != i - columns.skeleton_offsets[tree])
+                    {
+                        throw std::runtime_error("wide SPQR twin edge is not reciprocal");
+                    }
+                    if (columns.node_parents[tree] != edge.twin_tree_node &&
+                        columns.node_parents[edge.twin_tree_node] != tree)
+                    {
+                        throw std::runtime_error("wide SPQR twin does not follow the tree");
+                    }
+                    if (twin.src >= columns.skeleton_num_nodes[edge.twin_tree_node] ||
+                        twin.dst >= columns.skeleton_num_nodes[edge.twin_tree_node])
+                    {
+                        throw std::runtime_error("invalid wide SPQR skeleton endpoint");
+                    }
+                    const std::uint64_t twin_mapping =
+                        columns.node_mapping_offsets[edge.twin_tree_node];
+                    const std::uint64_t src = mapping_at(mapping_begin + edge.src);
+                    const std::uint64_t dst = mapping_at(mapping_begin + edge.dst);
+                    const std::uint64_t twin_src = mapping_at(twin_mapping + twin.src);
+                    const std::uint64_t twin_dst = mapping_at(twin_mapping + twin.dst);
+                    if (!((src == twin_src && dst == twin_dst) ||
+                          (src == twin_dst && dst == twin_src)))
+                    {
+                        throw std::runtime_error("wide SPQR twin edge has different poles");
+                    }
+                }
+            }
+        }
+
+        // Reads the tree arrays from the Rust storage without copying. Each access uses constant memory
+        class PayloadTreeColumns
+        {
+          public:
+            SpqrPayloadTreeColumns64 columns{};
+
+            explicit PayloadTreeColumns(const SpqrPayloadTree64 *tree)
+            {
+                if (!spqr_payload_tree_columns_u64(tree, &columns))
+                    throw std::runtime_error("wide SPQR payload columns are incomplete");
+                plain_edges_ = spqr_payload_tree_skeleton_edges_u64(tree);
+                packed_edges_ = spqr_payload_tree_packed_skeleton_u64(tree, &packed_);
+                if (packed_edges_)
+                {
+                    if (packed_.edge_count != columns.skeleton_edges ||
+                        (columns.skeleton_edges != 0 && !packed_.edge_words) ||
+                        !packed_skeleton_fits(packed_))
+                        throw std::runtime_error("invalid packed SPQR skeleton");
+                    const auto pairs = packed_.first_tree.count;
+                    check_bytes(columns.skeleton_edges, 16);
+                    check_bytes(pairs, 20);
+                    check_packed_column(packed_.first_tree, pairs);
+                    check_packed_column(packed_.first_edge, pairs);
+                    check_packed_column(packed_.second_tree, pairs);
+                    check_packed_column(packed_.second_edge, pairs);
+                }
+                else if (columns.skeleton_edges != 0 && !plain_edges_)
+                {
+                    throw std::runtime_error("wide SPQR skeleton columns are incomplete");
+                }
+                packed_mapping_ = spqr_payload_tree_node_mapping_u40(tree, &mapping_);
+                if (packed_mapping_)
+                    check_packed_column(mapping_, columns.node_mapping);
+                else if (columns.node_mapping != 0 && !columns.node_mapping_values)
+                    throw std::runtime_error("wide SPQR node mapping columns are incomplete");
+            }
+
+            std::uint64_t mapping(std::uint64_t index) const
+            {
+                return packed_mapping_ ? value(mapping_, index)
+                                       : columns.node_mapping_values[index];
+            }
+
+            WideSkeletonEdge edge(std::uint64_t index) const
+            {
+                if (!packed_edges_)
+                {
+                    const auto &edge = plain_edges_[index];
+                    return {edge.src,
+                            edge.dst,
+                            edge.real_edge,
+                            edge.virtual_id,
+                            edge.twin_tree_node,
+                            edge.twin_edge_idx};
+                }
+                const auto low = packed_.edge_words[index * 2];
+                const auto high = packed_.edge_words[index * 2 + 1];
+                constexpr auto invalid = std::numeric_limits<std::uint64_t>::max();
+                const auto src = low & u40_max;
+                const auto dst = (low >> 40) | ((high & 0xffff) << 24);
+                const auto identity = decode_u40(static_cast<std::uint32_t>(high >> 16),
+                                                 static_cast<std::uint8_t>(high >> 48));
+                const auto kind = static_cast<std::uint8_t>(high >> 56);
+                WideSkeletonEdge edge{src == u40_max ? invalid : src,
+                                      dst == u40_max ? invalid : dst,
+                                      invalid,
+                                      invalid,
+                                      invalid,
+                                      invalid};
+                if (kind == skeleton_real)
+                {
+                    if (identity == invalid)
+                        throw std::runtime_error("invalid packed SPQR real edge");
+                    edge.real_edge = identity;
+                }
+                else if (kind == skeleton_first || kind == skeleton_second)
+                {
+                    if (identity < packed_.first_virtual || identity == invalid ||
+                        identity - packed_.first_virtual >= packed_.first_tree.count)
+                        throw std::runtime_error("invalid packed SPQR virtual edge");
+                    const auto pair = identity - packed_.first_virtual;
+                    edge.virtual_id = identity;
+                    edge.twin_tree_node = value(
+                        kind == skeleton_first ? packed_.second_tree : packed_.first_tree, pair);
+                    edge.twin_edge = value(
+                        kind == skeleton_first ? packed_.second_edge : packed_.first_edge, pair);
+                }
+                else if (kind != skeleton_empty || identity != invalid)
+                {
+                    throw std::runtime_error("invalid packed SPQR skeleton state");
+                }
+                return edge;
+            }
+
+          private:
+            static std::uint64_t value(const SpqrPackedU40Column64 &column, std::uint64_t index)
+            {
+                return decode_u40(column.low[index], column.high[index]);
+            }
+            const SkeletonEdge64 *plain_edges_ = nullptr;
+            SpqrPackedSkeleton64 packed_{};
+            SpqrPackedU40Column64 mapping_{};
+            bool packed_edges_ = false;
+            bool packed_mapping_ = false;
+        };
+
+    }
+
+    void validate_wide_spqr_payload_tree(const SpqrPayloadTree64 *tree,
+                                         std::uint64_t source_node_count,
+                                         std::uint64_t source_edge_count, std::uint64_t node_count,
+                                         const gfa_wide::EdgeColumns &graph)
+    {
+        validate_graph_projection(source_node_count, source_edge_count, node_count, graph.source,
+                                  graph.target, graph.orientation);
+        const PayloadTreeColumns view(tree);
+        validate_tree_columns(
+            view.columns, node_count, graph.source, graph.target, [&](std::uint64_t i)
+            { return view.mapping(i); }, [&](std::uint64_t i) { return view.edge(i); });
+    }
+
+    template <class Payload, class Edges>
+    static void validate_payload(const Payload &data, const Edges &skeleton_edges)
+    {
+        validate_graph_projection(data.source_node_count, data.source_edge_count, data.node_count,
+                                  data.sources, data.targets, data.orientations);
+        const auto tree_nodes = data.tree_node_types.size();
+        if (data.tree_node_parents.size() != tree_nodes ||
+            data.skeleton_node_counts.size() != tree_nodes)
+            throw std::runtime_error("invalid wide SPQR tree columns");
+        check_offsets(data.tree_child_offsets, tree_nodes, data.tree_children.size(),
+                      "invalid wide SPQR child offsets");
+        check_offsets(data.skeleton_offsets, tree_nodes, skeleton_edges.size(),
+                      "invalid wide SPQR skeleton offsets");
+        check_offsets(data.node_mapping_offsets, tree_nodes, data.node_mapping.size(),
+                      "invalid wide SPQR node mapping offsets");
+        // mapping values come through the accessor below, even when already in u32
+        const SpqrPayloadTreeColumns64 columns{
+            data.root,
+            static_cast<std::uint64_t>(tree_nodes),
+            static_cast<std::uint64_t>(data.tree_children.size()),
+            static_cast<std::uint64_t>(skeleton_edges.size()),
+            static_cast<std::uint64_t>(data.node_mapping.size()),
+            data.tree_node_types.data(),
+            data.tree_node_parents.data(),
+            data.tree_child_offsets.data(),
+            data.tree_children.data(),
+            data.skeleton_offsets.data(),
+            data.node_mapping_offsets.data(),
+            nullptr,
+            data.skeleton_node_counts.data()};
+        validate_tree_columns(
+            columns, data.node_count, data.sources, data.targets,
+            [&](std::uint64_t i) { return data.node_mapping[static_cast<std::size_t>(i)]; },
+            [&](std::uint64_t i) { return skeleton_edges[static_cast<std::size_t>(i)]; });
     }
 
     void WideSpqrPayload::validate() const
     {
-        validate_graph_projection(source_node_count, source_edge_count, node_count, sources,
-                                  targets, orientations);
-
-        constexpr std::uint64_t invalid = std::numeric_limits<std::uint64_t>::max();
-        const std::size_t tree_nodes = tree_node_types.size();
-        if (tree_nodes == 0 || tree_nodes == std::numeric_limits<std::size_t>::max() ||
-            root >= tree_nodes || tree_node_parents.size() != tree_nodes ||
-            skeleton_node_counts.size() != tree_nodes)
-        {
-            throw std::runtime_error("invalid wide SPQR tree columns");
-        }
-        check_offsets(tree_child_offsets, tree_nodes, tree_children.size(),
-                      "invalid wide SPQR child offsets");
-        check_offsets(skeleton_offsets, tree_nodes, skeleton_edges.size(),
-                      "invalid wide SPQR skeleton offsets");
-        check_offsets(node_mapping_offsets, tree_nodes, node_mapping.size(),
-                      "invalid wide SPQR node mapping offsets");
-
-        std::vector<std::uint8_t> seen(tree_nodes, 0);
-        seen[static_cast<std::size_t>(root)] = 1;
-        for (std::size_t parent = 0; parent < tree_nodes; ++parent)
-        {
-            if (tree_node_types[parent] > SPQR_NODE_TYPE_R)
-            {
-                throw std::runtime_error("invalid wide SPQR node type");
-            }
-            const std::uint64_t stored_parent = tree_node_parents[parent];
-            if ((parent == root && stored_parent != invalid) ||
-                (parent != root && (stored_parent >= tree_nodes || stored_parent == parent)))
-            {
-                throw std::runtime_error("invalid wide SPQR parent");
-            }
-            if (node_mapping_offsets[parent + 1] - node_mapping_offsets[parent] !=
-                skeleton_node_counts[parent])
-            {
-                throw std::runtime_error("invalid wide SPQR node mapping size");
-            }
-            for (std::uint64_t i = tree_child_offsets[parent]; i < tree_child_offsets[parent + 1];
-                 ++i)
-            {
-                const std::uint64_t child = tree_children[static_cast<std::size_t>(i)];
-                if (child >= tree_nodes || tree_node_parents[child] != parent || seen[child] != 0)
-                {
-                    throw std::runtime_error("invalid wide SPQR child");
-                }
-                seen[child] = 1;
-            }
-        }
-        if (std::find(seen.begin(), seen.end(), 0) != seen.end())
-        {
-            throw std::runtime_error("disconnected wide SPQR tree");
-        }
-
-        for (std::uint64_t node : node_mapping)
-        {
-            if (node >= node_count)
-                throw std::runtime_error("invalid wide SPQR node mapping");
-        }
-        for (std::size_t tree = 0; tree < tree_nodes; ++tree)
-        {
-            const std::uint64_t skeleton_nodes = skeleton_node_counts[tree];
-            const std::uint64_t mapping_begin = node_mapping_offsets[tree];
-            for (std::uint64_t i = skeleton_offsets[tree]; i < skeleton_offsets[tree + 1]; ++i)
-            {
-                const auto &edge = skeleton_edges[static_cast<std::size_t>(i)];
-                if (edge.src >= skeleton_nodes || edge.dst >= skeleton_nodes)
-                {
-                    throw std::runtime_error("invalid wide SPQR skeleton endpoint");
-                }
-
-                const bool real = edge.real_edge != invalid;
-                const bool virtual_edge = edge.virtual_id != invalid;
-                if (real)
-                {
-                    if (edge.real_edge >= sources.size() || virtual_edge ||
-                        edge.twin_tree_node != invalid || edge.twin_edge != invalid)
-                    {
-                        throw std::runtime_error("invalid wide SPQR real edge");
-                    }
-                    const std::uint64_t src =
-                        node_mapping[static_cast<std::size_t>(mapping_begin + edge.src)];
-                    const std::uint64_t dst =
-                        node_mapping[static_cast<std::size_t>(mapping_begin + edge.dst)];
-                    if (!((src == sources[edge.real_edge] && dst == targets[edge.real_edge]) ||
-                          (src == targets[edge.real_edge] && dst == sources[edge.real_edge])))
-                    {
-                        throw std::runtime_error("wide SPQR real edge has wrong endpoints");
-                    }
-                    continue;
-                }
-                if (!virtual_edge)
-                {
-                    if (edge.twin_tree_node != invalid || edge.twin_edge != invalid)
-                    {
-                        throw std::runtime_error("invalid empty wide SPQR edge");
-                    }
-                    continue;
-                }
-                if (edge.twin_tree_node >= tree_nodes ||
-                    edge.twin_edge >= skeleton_offsets[edge.twin_tree_node + 1] -
-                                          skeleton_offsets[edge.twin_tree_node])
-                {
-                    throw std::runtime_error("invalid wide SPQR twin edge");
-                }
-                const std::size_t twin_index = static_cast<std::size_t>(
-                    skeleton_offsets[edge.twin_tree_node] + edge.twin_edge);
-                const auto &twin = skeleton_edges[twin_index];
-                if (twin.real_edge != invalid || twin.virtual_id != edge.virtual_id ||
-                    twin.twin_tree_node != tree || twin.twin_edge != i - skeleton_offsets[tree])
-                {
-                    throw std::runtime_error("wide SPQR twin edge is not reciprocal");
-                }
-                if (tree_node_parents[tree] != edge.twin_tree_node &&
-                    tree_node_parents[edge.twin_tree_node] != tree)
-                {
-                    throw std::runtime_error("wide SPQR twin does not follow the tree");
-                }
-                const std::uint64_t twin_mapping = node_mapping_offsets[edge.twin_tree_node];
-                const std::uint64_t src =
-                    node_mapping[static_cast<std::size_t>(mapping_begin + edge.src)];
-                const std::uint64_t dst =
-                    node_mapping[static_cast<std::size_t>(mapping_begin + edge.dst)];
-                const std::uint64_t twin_src =
-                    node_mapping[static_cast<std::size_t>(twin_mapping + twin.src)];
-                const std::uint64_t twin_dst =
-                    node_mapping[static_cast<std::size_t>(twin_mapping + twin.dst)];
-                if (!((src == twin_src && dst == twin_dst) || (src == twin_dst && dst == twin_src)))
-                {
-                    throw std::runtime_error("wide SPQR twin edge has different poles");
-                }
-            }
-        }
+        validate_payload(*this, skeleton_edges);
     }
 
     void WideSpqrPayload::write(std::ostream &out) const
@@ -950,9 +1261,26 @@ namespace spqr_partition_index
         write_mapping(out, node_mapping);
     }
 
+    template <class Payload, class ReadEdges>
+    static Payload read_payload_tree(std::istream &in, Payload payload, ReadEdges read_edges)
+    {
+        payload.tree_node_types = read_vector<std::uint8_t>(in);
+        payload.tree_node_parents = read_vector<std::uint64_t>(in);
+        payload.tree_child_offsets = read_vector<std::uint64_t>(in);
+        payload.tree_children = read_vector<std::uint64_t>(in);
+        payload.skeleton_offsets = read_vector<std::uint64_t>(in);
+        payload.skeleton_node_counts = read_vector<std::uint64_t>(in);
+        payload.skeleton_edges = read_edges(in, payload);
+        payload.node_mapping_offsets = read_vector<std::uint64_t>(in);
+        using Mapping = typename decltype(payload.node_mapping)::value_type;
+        payload.node_mapping = read_mapping<Mapping>(in);
+        validate_payload(payload, payload.skeleton_edges);
+        return payload;
+    }
+
     WideSpqrPayload WideSpqrPayload::read(std::istream &in)
     {
-        WideSpqrPrefix prefix = read_prefix(in, false);
+        auto prefix = read_prefix(in, false);
         WideSpqrPayload payload;
         payload.source_node_count = prefix.source_node_count;
         payload.source_edge_count = prefix.source_edge_count;
@@ -961,19 +1289,157 @@ namespace spqr_partition_index
         payload.sources = std::move(prefix.sources);
         payload.targets = std::move(prefix.targets);
         payload.orientations = std::move(prefix.orientations);
-        payload.tree_node_types = read_vector<std::uint8_t>(in);
-        payload.tree_node_parents = read_vector<std::uint64_t>(in);
-        payload.tree_child_offsets = read_vector<std::uint64_t>(in);
-        payload.tree_children = read_vector<std::uint64_t>(in);
-        payload.skeleton_offsets = read_vector<std::uint64_t>(in);
-        payload.skeleton_node_counts = read_vector<std::uint64_t>(in);
-        payload.skeleton_edges = read_skeleton_edges(
-            in, payload.skeleton_offsets, payload.skeleton_node_counts, payload.sources.size());
-        payload.node_mapping_offsets = read_vector<std::uint64_t>(in);
-        payload.node_mapping = read_mapping(in);
-        payload.validate();
-        return payload;
+        return read_payload_tree(in, std::move(payload),
+                                 [](auto &source, const auto &columns)
+                                 {
+                                     return read_skeleton_edges(source, columns.skeleton_offsets,
+                                                                columns.skeleton_node_counts,
+                                                                columns.sources.size());
+                                 });
     }
+
+    namespace
+    {
+
+        class WidePayloadMemoryBuffer final : public std::streambuf
+        {
+          public:
+            WidePayloadMemoryBuffer(const std::uint8_t *bytes, std::uint64_t size)
+            {
+                if (!bytes || size > PTRDIFF_MAX)
+                    throw std::invalid_argument("invalid wide SPQR shard span");
+                auto *first = const_cast<char *>(reinterpret_cast<const char *>(bytes));
+                setg(first, first, first + size);
+            }
+
+          private:
+            pos_type seekoff(off_type offset, std::ios::seekdir dir,
+                             std::ios::openmode mode) override
+            {
+                if (!(mode & std::ios::in))
+                    return pos_type(-1);
+                const auto size = egptr() - eback();
+                const auto base = dir == std::ios::beg   ? 0
+                                  : dir == std::ios::cur ? gptr() - eback()
+                                  : dir == std::ios::end ? size
+                                                         : -1;
+                if (base < 0 || offset < -base || offset > size - base)
+                    return pos_type(-1);
+                setg(eback(), eback() + base + offset, egptr());
+                return pos_type(base + offset);
+            }
+            pos_type seekpos(pos_type pos, std::ios::openmode mode) override
+            {
+                return seekoff(off_type(pos), std::ios::beg, mode);
+            }
+        };
+
+        const std::uint8_t *take_mapped_bytes(std::istream &input, const std::uint8_t *bytes,
+                                              std::uint64_t count, std::uint64_t width)
+        {
+            require_bytes(input, count, width);
+            const auto position = input.tellg();
+            input.seekg(static_cast<std::streamoff>(count * width), std::ios::cur);
+            if (!input)
+                throw std::runtime_error("truncated mapped wide SPQR payload");
+            return bytes + static_cast<std::streamoff>(position);
+        }
+
+    }
+
+    WideSkeletonEdgeView WideSkeletonEdgeView::read(std::istream &input, const std::uint8_t *bytes)
+    {
+        WideSkeletonEdgeView result;
+        result.size_ = read_number<std::uint64_t>(input);
+        const auto encoding = read_number<std::uint8_t>(input);
+        if (encoding == raw_skeleton)
+        {
+            result.rows_ = take_mapped_bytes(input, bytes, result.size_, 48);
+            return result;
+        }
+        if (encoding != packed_skeleton)
+            throw std::runtime_error("unsupported wide SPQR skeleton encoding");
+
+        result.packed_ = true;
+        result.first_virtual_ = read_number<std::uint64_t>(input);
+        result.pair_count_ = read_number<std::uint64_t>(input);
+        if (result.first_virtual_ > u40_max || result.pair_count_ > u40_max - result.first_virtual_)
+            throw std::runtime_error("invalid packed SPQR virtual edge range");
+        for (auto &column : result.pairs_)
+        {
+            column.chunk = read_number<std::uint32_t>(input);
+            if (column.chunk == 0)
+                throw std::runtime_error("invalid packed SPQR chunk size");
+            column.bytes = take_mapped_bytes(input, bytes, result.pair_count_, 5);
+        }
+        result.rows_ = take_mapped_bytes(input, bytes, result.size_, 16);
+        return result;
+    }
+
+    template <class Mapping>
+    MappedWideSpqrPayloadFor<Mapping>
+    MappedWideSpqrPayloadFor<Mapping>::read(const std::uint8_t *bytes, std::uint64_t size)
+    {
+        WidePayloadMemoryBuffer buffer(bytes, size);
+        std::istream input(&buffer);
+        auto prefix = read_prefix_header<MappedWideSpqrPayloadFor>(input);
+        if (prefix.node_count > std::numeric_limits<Mapping>::max())
+            throw std::overflow_error("wide SPQR query mapping domain exceeds u32");
+        return read_body(input, bytes, std::move(prefix));
+    }
+
+    template <class Mapping>
+    std::optional<MappedWideSpqrPayloadFor<Mapping>>
+    MappedWideSpqrPayloadFor<Mapping>::read_if_mapping_fits(const std::uint8_t *bytes,
+                                                            std::uint64_t size)
+    {
+        WidePayloadMemoryBuffer buffer(bytes, size);
+        std::istream input(&buffer);
+        auto prefix = read_prefix_header<MappedWideSpqrPayloadFor>(input);
+        if (prefix.node_count > std::numeric_limits<Mapping>::max())
+            return std::nullopt;
+        return read_body(input, bytes, std::move(prefix));
+    }
+
+    template <class Mapping>
+    MappedWideSpqrPayloadFor<Mapping>
+    MappedWideSpqrPayloadFor<Mapping>::read_body(std::istream &input, const std::uint8_t *bytes,
+                                                 MappedWideSpqrPayloadFor prefix)
+    {
+        const auto edges = read_number<std::uint64_t>(input);
+        if (edges > std::numeric_limits<std::size_t>::max())
+            throw std::overflow_error("wide SPQR graph is too large");
+        prefix.sources.size_ = prefix.targets.size_ = edges;
+        prefix.sources.source_ = true;
+        const auto encoding = read_number<std::uint8_t>(input);
+        if (encoding == raw_u64)
+        {
+            prefix.sources.rows_ = take_mapped_bytes(input, bytes, edges, 8);
+            prefix.targets.rows_ = take_mapped_bytes(input, bytes, edges, 8);
+        }
+        else if (encoding == packed_u40 && edges <= UINT64_MAX / 2)
+        {
+            const auto chunk = read_number<std::uint32_t>(input);
+            if (!chunk)
+                throw std::runtime_error("invalid packed SPQR chunk size");
+            prefix.sources.chunk_ = prefix.targets.chunk_ = chunk;
+            prefix.sources.half_edges_ = prefix.targets.half_edges_ = 2 * edges;
+            prefix.sources.rows_ = prefix.targets.rows_ =
+                take_mapped_bytes(input, bytes, edges, 10);
+        }
+        else
+            throw std::runtime_error("unsupported wide SPQR graph encoding");
+        prefix.orientations.size_ = read_number<std::uint64_t>(input);
+        prefix.orientations.rows_ = take_mapped_bytes(input, bytes, prefix.orientations.size_, 1);
+        auto result = read_payload_tree(input, std::move(prefix), [&](auto &source, const auto &)
+                                        { return WideSkeletonEdgeView::read(source, bytes); });
+        if (input.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("wide SPQR payload trailing bytes");
+        return result;
+    }
+
+    template struct MappedWideSpqrPayloadFor<std::uint64_t>;
+    template struct MappedWideSpqrPayloadFor<std::uint32_t>;
 
     bool is_wide_spqr_payload(std::istream &in)
     {
@@ -1283,6 +1749,89 @@ namespace spqr_partition_index
         return root_position;
     }
 
+    namespace
+    {
+        void write_payload_tree_columns(std::ostream &out, const SpqrPayloadTree64 *tree,
+                                        const SpqrPayloadTreeColumns64 &columns)
+        {
+            write_column(out, columns.node_types, columns.tree_nodes);
+            write_column(out, columns.node_parents, columns.tree_nodes);
+            write_column(out, columns.children_offsets, columns.tree_nodes + 1);
+            write_column(out, columns.child_nodes, columns.children);
+            write_column(out, columns.skeleton_offsets, columns.tree_nodes + 1);
+            write_column(out, columns.skeleton_num_nodes, columns.tree_nodes);
+
+            SpqrPackedSkeleton64 packed_edges{};
+            const SkeletonEdge64 *plain_edges = spqr_payload_tree_skeleton_edges_u64(tree);
+            if (spqr_payload_tree_packed_skeleton_u64(tree, &packed_edges) &&
+                packed_skeleton_fits(packed_edges))
+            {
+                write_skeleton_edges(out, packed_edges, columns.skeleton_edges);
+            }
+            else
+            {
+                if (plain_edges != nullptr)
+                {
+                    write_skeleton_edges(out, plain_edges, columns.skeleton_edges);
+                }
+                else
+                {
+                    write_number(out, columns.skeleton_edges);
+                    write_number(out, raw_skeleton);
+                    constexpr std::uint64_t chunk_size = 1u << 20;
+                    std::vector<SkeletonEdge64> edges;
+                    for (std::uint64_t first = 0; first < columns.skeleton_edges;
+                         first += chunk_size)
+                    {
+                        const std::uint64_t count =
+                            std::min(chunk_size, columns.skeleton_edges - first);
+                        edges.resize(static_cast<std::size_t>(count));
+                        if (!spqr_payload_tree_copy_skeleton_edges_u64(tree, first, edges.data(),
+                                                                       count))
+                        {
+                            throw std::runtime_error("cannot read compact SPQR skeleton edges");
+                        }
+                        write_raw_edges(out, edges.data(), count);
+                    }
+                }
+            }
+
+            write_column(out, columns.node_mapping_offsets, columns.tree_nodes + 1);
+            write_number(out, columns.node_mapping);
+            SpqrPackedU40Column64 packed_mapping{};
+            if (spqr_payload_tree_node_mapping_u40(tree, &packed_mapping))
+            {
+                write_number(out, packed_u40);
+                write_packed_column(out, packed_mapping, columns.node_mapping);
+            }
+            else
+            {
+                write_number(out, raw_u64);
+                if (columns.node_mapping_values != nullptr)
+                {
+                    write_values(out, columns.node_mapping_values, columns.node_mapping);
+                }
+                else
+                {
+                    constexpr std::uint64_t chunk_size = 1u << 20;
+                    std::vector<std::uint64_t> mapping;
+                    for (std::uint64_t first = 0; first < columns.node_mapping; first += chunk_size)
+                    {
+                        const std::uint64_t count =
+                            std::min(chunk_size, columns.node_mapping - first);
+                        mapping.resize(static_cast<std::size_t>(count));
+                        if (!spqr_payload_tree_copy_node_mapping_u64(tree, first, mapping.data(),
+                                                                     count))
+                        {
+                            throw std::runtime_error("cannot read compact SPQR node mapping");
+                        }
+                        write_values(out, mapping.data(), count);
+                    }
+                }
+            }
+        }
+    }
+
     void finish_wide_spqr_payload_from_graph(std::ostream &out, const SpqrPayloadTree64 *tree,
                                              std::streampos root_position)
     {
@@ -1319,79 +1868,34 @@ namespace spqr_partition_index
         out.seekp(end);
         if (!out)
             throw std::runtime_error("cannot write wide SPQR payload");
-        write_column(out, columns.node_types, columns.tree_nodes);
-        write_column(out, columns.node_parents, columns.tree_nodes);
-        write_column(out, columns.children_offsets, columns.tree_nodes + 1);
-        write_column(out, columns.child_nodes, columns.children);
-        write_column(out, columns.skeleton_offsets, columns.tree_nodes + 1);
-        write_column(out, columns.skeleton_num_nodes, columns.tree_nodes);
+        write_payload_tree_columns(out, tree, columns);
+    }
 
-        SpqrPackedSkeleton64 packed_edges{};
-        const SkeletonEdge64 *plain_edges = spqr_payload_tree_skeleton_edges_u64(tree);
-        if (spqr_payload_tree_packed_skeleton_u64(tree, &packed_edges) &&
-            packed_skeleton_fits(packed_edges))
+    void write_validated_wide_spqr_payload_tree(std::ostream &out, const SpqrPayloadTree64 *tree,
+                                                std::uint64_t source_node_count,
+                                                std::uint64_t source_edge_count,
+                                                std::uint64_t node_count,
+                                                const gfa_wide::EdgeColumns &graph)
+    {
+        SpqrPayloadTreeColumns64 columns{};
+        if (!spqr_payload_tree_columns_u64(tree, &columns) || columns.tree_nodes == 0 ||
+            columns.tree_nodes == std::numeric_limits<std::uint64_t>::max() ||
+            columns.root >= columns.tree_nodes || source_node_count > node_count ||
+            source_edge_count > graph.source.size() || graph.source.size() != graph.target.size() ||
+            graph.source.size() != graph.orientation.size())
         {
-            write_skeleton_edges(out, packed_edges, columns.skeleton_edges);
+            throw std::invalid_argument("invalid retained wide SPQR payload");
         }
-        else
-        {
-            if (plain_edges != nullptr)
-            {
-                write_skeleton_edges(out, plain_edges, columns.skeleton_edges);
-            }
-            else
-            {
-                write_number(out, columns.skeleton_edges);
-                write_number(out, raw_skeleton);
-                constexpr std::uint64_t chunk_size = 1u << 20;
-                std::vector<SkeletonEdge64> edges;
-                for (std::uint64_t first = 0; first < columns.skeleton_edges; first += chunk_size)
-                {
-                    const std::uint64_t count =
-                        std::min(chunk_size, columns.skeleton_edges - first);
-                    edges.resize(static_cast<std::size_t>(count));
-                    if (!spqr_payload_tree_copy_skeleton_edges_u64(tree, first, edges.data(),
-                                                                   count))
-                    {
-                        throw std::runtime_error("cannot read compact SPQR skeleton edges");
-                    }
-                    write_raw_edges(out, edges.data(), count);
-                }
-            }
-        }
-
-        write_column(out, columns.node_mapping_offsets, columns.tree_nodes + 1);
-        write_number(out, columns.node_mapping);
-        SpqrPackedU40Column64 packed_mapping{};
-        if (spqr_payload_tree_node_mapping_u40(tree, &packed_mapping))
-        {
-            write_number(out, packed_u40);
-            write_packed_column(out, packed_mapping, columns.node_mapping);
-        }
-        else
-        {
-            write_number(out, raw_u64);
-            if (columns.node_mapping_values != nullptr)
-            {
-                write_values(out, columns.node_mapping_values, columns.node_mapping);
-            }
-            else
-            {
-                constexpr std::uint64_t chunk_size = 1u << 20;
-                std::vector<std::uint64_t> mapping;
-                for (std::uint64_t first = 0; first < columns.node_mapping; first += chunk_size)
-                {
-                    const std::uint64_t count = std::min(chunk_size, columns.node_mapping - first);
-                    mapping.resize(static_cast<std::size_t>(count));
-                    if (!spqr_payload_tree_copy_node_mapping_u64(tree, first, mapping.data(),
-                                                                 count))
-                    {
-                        throw std::runtime_error("cannot read compact SPQR node mapping");
-                    }
-                    write_values(out, mapping.data(), count);
-                }
-            }
-        }
+        out.write(magic.data(), magic.size());
+        write_number(out, version);
+        write_number(out, identity_prefix_projection);
+        write_number(out, source_node_count);
+        write_number(out, source_edge_count);
+        write_number(out, node_count);
+        write_number(out, columns.root);
+        write_graph(out, graph, node_count);
+        write_vector(out, graph.orientation);
+        write_payload_tree_columns(out, tree, columns);
     }
 
 }
@@ -1428,7 +1932,7 @@ namespace spqr_partition_index::topology_view
             if (begin > end || end > size)
                 fail(what);
         }
-        template <class Data> void validate_topology_view_structure_impl(const Data &data)
+        void validate_topology_view_structure(const QueryTopologyData64 &data)
         {
             if (!is_little_endian())
             {
@@ -1439,45 +1943,73 @@ namespace spqr_partition_index::topology_view
 
             const std::uint64_t component_count = count(data.components.size(), "component count");
             const std::uint64_t node_count = count(data.nodes.size(), "node count");
-            const std::uint64_t edge_count = count(data.edges.size(), "edge count");
-            const std::uint64_t arc_count = count(data.csr_arcs.size(), "arc count");
+            const std::uint64_t edge_count = count(data.block_input_endpoints.size(), "edge count");
+            const std::uint64_t arc_count = count(data.csr_neighbors.size(), "arc count");
             const std::uint64_t block_count = count(data.blocks.size(), "block count");
             const std::uint64_t block_nodes = count(data.block_nodes.size(), "block nodes");
-            const std::uint64_t block_input_edges =
-                count(data.block_input_edge_ids.size(), "block input edges");
             const std::uint64_t cuts = count(data.cuts.size(), "cuts");
             const std::uint64_t cut_incidences =
                 count(data.cut_incidences.size(), "cut incidences");
 
-            if constexpr (std::is_same_v<Data, QueryTopologyData64>)
+            if (node_count >= invalid_id || block_count >= invalid_id ||
+                component_count >= invalid_id || data.shard_index != UINT64_MAX ||
+                data.shard_offset != 0u || data.shard_size != 0u)
             {
-                // counts must stay below the reserved ids, and edge ids are 64 bit
-                if (node_count >= invalid_id || block_count >= invalid_id ||
-                    component_count >= invalid_id || edge_count == UINT64_MAX ||
-                    data.shard_index != UINT64_MAX || data.shard_offset != 0u ||
-                    data.shard_size != 0u)
-                {
-                    fail("64-bit query identifier/storage domain");
-                }
+                fail("64-bit query identifier/storage domain");
             }
 
             if (data.csr_offsets.size() != data.nodes.size() + 1u || data.csr_offsets.empty() ||
                 data.csr_offsets.front() != 0 || data.csr_offsets.back() != arc_count ||
+                data.csr_signs.size() != arc_count ||
                 arc_count != multiply(edge_count, 2, "CSR arc count"))
             {
                 fail("CSR columns");
             }
-            for (std::size_t i = 1; i < data.csr_offsets.size(); ++i)
-            {
-                if (data.csr_offsets[i - 1] > data.csr_offsets[i] ||
-                    data.csr_offsets[i] > arc_count)
-                    fail("CSR offsets");
-            }
-            if (data.block_input_orientations.size() != data.block_input_edge_ids.size() ||
-                data.block_input_endpoints.size() != data.block_input_edge_ids.size())
-            {
+            if (data.block_input_orientations.size() != edge_count)
                 fail("block input columns");
+            if (!data.exact_degree_counts.empty() &&
+                data.exact_degree_counts.size() != multiply(block_nodes, 2, "exact degrees"))
+                fail("exact degree columns");
+            for (const auto &item : data.exact_degree_overflow)
+            {
+                if (item.first >= data.exact_degree_counts.size() ||
+                    data.exact_degree_counts[item.first] != UINT8_MAX || item.second < UINT8_MAX ||
+                    item.second > arc_count)
+                    fail("exact degree overflow entry");
             }
+            if (data.snarl_loop_bits.size() > block_nodes / 64u + (block_nodes % 64u != 0u) ||
+                (!data.snarl_loop_adjustments.empty() && data.exact_degree_counts.empty()))
+                fail("legacy loop degree shape");
+            const auto read_degree = [&](std::uint64_t index)
+            {
+                const auto value = data.exact_degree_counts[index];
+                return value == UINT8_MAX ? data.exact_degree_overflow.at(index)
+                                          : std::uint64_t(value);
+            };
+            for (const auto &item : data.snarl_loop_adjustments)
+            {
+                const auto local = item.first;
+                const auto delta = item.second;
+                if (local >= block_nodes || local / 64u >= data.snarl_loop_bits.size() ||
+                    ((data.snarl_loop_bits[local / 64u] >> (local % 64u)) & 1u) == 0u ||
+                    delta == std::numeric_limits<std::int64_t>::min())
+                    fail("legacy loop degree entry");
+                const auto plus = read_degree(2u * local), minus = read_degree(2u * local + 1u);
+                if (delta >= 0)
+                {
+                    const auto amount = static_cast<std::uint64_t>(delta);
+                    if (minus < amount || plus > UINT64_MAX - amount)
+                        fail("legacy loop degree adjustment");
+                }
+                else
+                {
+                    const auto amount = static_cast<std::uint64_t>(-delta);
+                    if (plus < amount || minus > UINT64_MAX - amount)
+                        fail("legacy loop degree adjustment");
+                }
+            }
+            if (bool(data.flags & has_self_loop_incidences_flag) != !data.loops.empty())
+                fail("loop catalogue flag");
             const bool has_block_node_degrees =
                 (data.flags & has_block_node_degree_codes_flag) != 0;
             if (has_block_node_degrees)
@@ -1515,26 +2047,18 @@ namespace spqr_partition_index::topology_view
                     fail("reserved node metadata");
                 }
             }
-            for (const auto &edge : data.edges)
+            for (std::uint64_t from = 0; from < node_count; ++from)
             {
-                if (edge.source >= node_count || edge.target >= node_count)
-                    fail("edge endpoints");
-                if constexpr (std::is_same_v<Data, QueryTopologyData64>)
+                const auto first = data.csr_offsets[from], last = data.csr_offsets[from + 1u];
+                validate_range(first, last, arc_count, "CSR offsets");
+                for (auto i = first; i < last; ++i)
                 {
-                    if (edge.source_edge_id >= edge_count || edge.orientation > 3u ||
-                        edge.reserved0 != 0u || edge.reserved1 != 0u || edge.reserved2 != 0u)
-                        fail("64-bit query edge identity/signs");
-                }
-            }
-            for (const auto &arc : data.csr_arcs)
-            {
-                if (arc.neighbor >= node_count || arc.edge >= edge_count ||
-                    (arc.flags & ~allowed_arc_flags) != 0)
-                    fail("CSR arc");
-                if constexpr (std::is_same_v<Data, QueryTopologyData64>)
-                {
-                    if (arc.reserved0 != 0u || arc.reserved1 != 0u || arc.reserved2 != 0u)
-                        fail("64-bit query CSR reserved fields");
+                    const auto neighbor = data.csr_neighbors[i];
+                    const auto flags = data.csr_signs[i] >> 2u;
+                    const bool loop =
+                        flags == arc_self_loop_first_flag || flags == arc_self_loop_second_flag;
+                    if (neighbor >= node_count || (neighbor == from ? !loop : flags != 0u))
+                        fail("signed CSR incidence");
                 }
             }
             for (const TopologyComponentRecord &component : data.components)
@@ -1547,6 +2071,8 @@ namespace spqr_partition_index::topology_view
                                "component blocks");
                 validate_range(component.cut_begin, component.cut_end, cuts, "component cuts");
             }
+            std::size_t loop_index = 0;
+            std::uint64_t next_edge = 0;
             for (std::size_t i = 0; i < data.blocks.size(); ++i)
             {
                 const TopologyBlockRecord &block = data.blocks[i];
@@ -1554,8 +2080,11 @@ namespace spqr_partition_index::topology_view
                     fail("block identity");
                 validate_range(block.node_begin, block.node_end, block_nodes, "block nodes");
                 const std::uint64_t local_nodes = block.node_end - block.node_begin;
-                validate_range(block.input_edge_begin, block.input_edge_end, block_input_edges,
+                validate_range(block.input_edge_begin, block.input_edge_end, edge_count,
                                "block input edges");
+                if (block.input_edge_begin != next_edge)
+                    fail("block input edge order");
+                next_edge = block.input_edge_end;
                 for (std::uint64_t j = block.node_begin; j != block.node_end; ++j)
                 {
                     if (data.block_nodes[static_cast<std::size_t>(j)] >= node_count)
@@ -1570,14 +2099,17 @@ namespace spqr_partition_index::topology_view
                     {
                         fail("block input endpoints");
                     }
-                    if (data.block_input_edge_ids[static_cast<std::size_t>(j)] >= edge_count)
+                    const auto orientation = data.block_input_orientations[j];
+                    if (orientation > 3u)
+                        fail("64-bit query input orientation");
+                    if (endpoint.source == endpoint.target)
                     {
-                        fail("block input edge id");
-                    }
-                    if constexpr (std::is_same_v<Data, QueryTopologyData64>)
-                    {
-                        if (data.block_input_orientations[static_cast<std::size_t>(j)] > 3u)
-                            fail("64-bit query input orientation");
+                        if (loop_index >= data.loops.size())
+                            fail("missing loop record");
+                        const auto &loop = data.loops[loop_index++];
+                        if (loop.node != data.block_nodes[block.node_begin + endpoint.source] ||
+                            loop.orientation != orientation)
+                            fail("loop catalogue order");
                     }
                 }
                 if (has_block_node_degrees)
@@ -1593,6 +2125,8 @@ namespace spqr_partition_index::topology_view
                     }
                 }
             }
+            if (next_edge != edge_count || loop_index != data.loops.size())
+                fail("incomplete input edge or loop catalogue");
             for (const TopologyCutRecord &cut : data.cuts)
             {
                 if (cut.node >= node_count || cut.component >= component_count)
@@ -1633,11 +2167,11 @@ namespace spqr_partition_index::topology_view
     QueryMappedTopologyView64::bind_owned_once(const QueryTopologyData64 &data,
                                                const LiveTopologyLogicalBinding &binding)
     {
-        validate_topology_view_structure_impl(data);
+        validate_topology_view_structure(data);
         if (binding.shard_index == UINT64_MAX ||
             data.components.size() != binding.counts.components ||
             data.nodes.size() != binding.counts.nodes ||
-            data.edges.size() != binding.counts.edges ||
+            data.block_input_endpoints.size() != binding.counts.edges ||
             data.blocks.size() != binding.counts.blocks)
             fail("owned logical binding");
         const auto mapping = binding.local_to_global;
@@ -1665,9 +2199,9 @@ namespace spqr_partition_index::topology_view
         view.header_ = {required_header_flags | data.flags,
                         data.components.size(),
                         data.nodes.size(),
-                        data.edges.size(),
+                        data.block_input_endpoints.size(),
                         data.blocks.size(),
-                        data.csr_arcs.size(),
+                        data.csr_neighbors.size(),
                         data.cuts.size(),
                         data.cut_incidences.size(),
                         binding.shard_index};
@@ -1699,13 +2233,27 @@ namespace spqr_partition_index::topology_view
         return b.local_to_global.empty() ? b.global_node_begin + local
                                          : b.local_to_global.at(local);
     }
-    MappedExactBlockDegrees QueryMappedTopologyView64::exact_block_degrees() const
+    QueryExactBlockDegrees QueryMappedTopologyView64::exact_block_degrees() const
     {
+        QueryExactBlockDegrees result;
         if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
-            return narrow->exact_block_degrees();
+        {
+            result.narrow = narrow->exact_block_degrees();
+            result.size = result.narrow.size;
+            return result;
+        }
         if (!valid())
             fail("64-bit query owner is not bound");
-        return {};
+        const auto &data = *std::get<OwnedBinding>(backing_).data;
+        if (!data.exact_degree_counts.empty())
+        {
+            result.packed = data.exact_degree_counts.data();
+            result.size = data.exact_degree_counts.size() / 2u;
+            result.overflow = &data.exact_degree_overflow;
+            result.loop_bits = {data.snarl_loop_bits.data(), data.snarl_loop_bits.size()};
+            result.loop_adjustments = &data.snarl_loop_adjustments;
+        }
+        return result;
     }
 #define QUERY64_COLUMN(method, type, field)                                                        \
     MappedColumn<type> QueryMappedTopologyView64::method() const                                   \
@@ -1736,86 +2284,53 @@ namespace spqr_partition_index::topology_view
         const auto &v = std::get<OwnedBinding>(backing_).data->csr_offsets;
         return {v.empty() ? nullptr : v.data(), nullptr, static_cast<std::uint64_t>(v.size())};
     }
-    QueryTopologyEdgeColumn QueryMappedTopologyView64::query_edges() const
+    QuerySignedArcColumn QueryMappedTopologyView64::query_signed_arcs() const
     {
         if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
         {
-            const auto v = narrow->edges();
-            return {v, nullptr, v.size};
+            const auto arcs = narrow->csr_arcs();
+            return {arcs, narrow->edges(), nullptr, nullptr, arcs.size};
         }
         if (!valid())
             fail("64-bit query owner is not bound");
-        const auto &v = std::get<OwnedBinding>(backing_).data->edges;
-        return {{}, v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
-    }
-    QueryTopologyArcColumn QueryMappedTopologyView64::query_csr_arcs() const
-    {
-        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
-        {
-            const auto v = narrow->csr_arcs();
-            return {v, nullptr, v.size};
-        }
-        if (!valid())
-            fail("64-bit query owner is not bound");
-        const auto &v = std::get<OwnedBinding>(backing_).data->csr_arcs;
-        return {{}, v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
-    }
-    QueryTopologyInputEdgeColumn QueryMappedTopologyView64::query_block_input_edge_ids() const
-    {
-        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
-        {
-            const auto v = narrow->block_input_edge_ids();
-            return {v.data, nullptr, v.size};
-        }
-        if (!valid())
-            fail("64-bit query owner is not bound");
-        const auto &v = std::get<OwnedBinding>(backing_).data->block_input_edge_ids;
-        return {nullptr, v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
-    }
-    QueryTopologyEdge64 QueryTopologyEdgeColumn::at(std::uint64_t index) const
-    {
-        if (index >= size)
-            throw std::out_of_range("query TOPOLOGY edge index");
-        if (wide_data != nullptr)
-            return wide_data[static_cast<std::size_t>(index)];
-        const auto value = narrow.at(index);
-        return {value.source,
-                value.target,
-                value.source_edge_id == invalid_id ? UINT64_MAX
-                                                   : std::uint64_t(value.source_edge_id),
-                value.orientation,
-                value.reserved0,
-                value.reserved1,
-                value.reserved2};
+        const auto &data = *std::get<OwnedBinding>(backing_).data;
+        return {
+            {}, {}, data.csr_neighbors.data(), data.csr_signs.data(), data.csr_neighbors.size()};
     }
 
-    QueryTopologyArc64 QueryTopologyArcColumn::at(std::uint64_t index) const
+    MappedColumn<QueryLoopRecord> QueryMappedTopologyView64::owned_loops() const
     {
-        if (index >= size)
-            throw std::out_of_range("query TOPOLOGY CSR arc index");
-        if (wide_data != nullptr)
-            return wide_data[static_cast<std::size_t>(index)];
-        const auto value = narrow.at(index);
-        QueryTopologyArc64 arc{};
-        arc.neighbor = value.neighbor;
-        arc.edge = value.edge == invalid_id ? UINT64_MAX : std::uint64_t(value.edge);
-        arc.flags = value.flags;
-        arc.reserved0 = value.reserved0;
-        arc.reserved1 = value.reserved1;
-        arc.reserved2 = value.reserved2;
-        return arc;
+        if (!valid() || !std::holds_alternative<OwnedBinding>(backing_))
+            fail("64-bit query owned loop catalogue");
+        const auto &loops = std::get<OwnedBinding>(backing_).data->loops;
+        return {loops.data(), loops.size()};
     }
 
-    std::uint64_t QueryTopologyInputEdgeColumn::at(std::uint64_t index) const
+    QuerySignedArc QuerySignedArcColumn::narrow_at(std::uint64_t index, std::uint32_t from) const
     {
-        if (index >= size)
-            throw std::out_of_range("query TOPOLOGY input edge index");
-        if (wide_data != nullptr)
-            return wide_data[static_cast<std::size_t>(index)];
-        if (narrow_data == nullptr)
-            fail("query input edge access");
-        const auto value = narrow_data[static_cast<std::size_t>(index)];
-        return value == invalid_id ? UINT64_MAX : std::uint64_t(value);
+        const auto arc = narrow.at(index);
+        const auto edge = narrow_edges.at(arc.edge);
+        if (edge.orientation > 3u)
+            fail("borrowed CSR edge orientation");
+        const auto source = static_cast<std::uint8_t>(edge.orientation & 1u);
+        const auto target = static_cast<std::uint8_t>(1u - ((edge.orientation >> 1u) & 1u));
+        if (edge.source == edge.target)
+        {
+            if (edge.source != from || arc.neighbor != from)
+                fail("borrowed CSR loop endpoint");
+            if (arc.flags == arc_self_loop_first_flag)
+                return {arc.neighbor, source, target, arc.flags};
+            if (arc.flags == arc_self_loop_second_flag)
+                return {arc.neighbor, target, source, arc.flags};
+        }
+        else if (arc.flags == 0u)
+        {
+            if (edge.source == from && edge.target == arc.neighbor)
+                return {arc.neighbor, source, target, 0u};
+            if (edge.target == from && edge.source == arc.neighbor)
+                return {arc.neighbor, target, source, 0u};
+        }
+        fail("borrowed CSR incidence");
     }
 
 }

@@ -1557,9 +1557,7 @@ namespace spqr_partition_index
     {
 
         constexpr std::array<char, 8> magic = {'B', 'F', 'N', 'A', 'M', 'E', 'S', '\0'};
-        constexpr std::array<char, 8> component_magic = {'B', 'F', 'W', 'C', 'O', 'M', 'P', '\0'};
         constexpr std::uint32_t version = 2;
-        constexpr std::uint32_t component_version = 1;
 
         template <class T> void write_number(std::ostream &out, T value)
         {
@@ -1586,24 +1584,6 @@ namespace spqr_partition_index
                 value |= static_cast<T>(read_u8(in)) << shift;
             }
             return value;
-        }
-
-        std::uint64_t names_checked_add(std::uint64_t left, std::uint64_t right)
-        {
-            if (right > std::numeric_limits<std::uint64_t>::max() - left)
-            {
-                throw std::runtime_error("wide graph component is too large");
-            }
-            return left + right;
-        }
-
-        std::uint64_t checked_multiply(std::uint64_t left, std::uint64_t right)
-        {
-            if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
-            {
-                throw std::runtime_error("wide graph component is too large");
-            }
-            return left * right;
         }
 
         std::size_t names_as_size(std::uint64_t value)
@@ -1847,10 +1827,14 @@ namespace spqr_partition_index
 
     void write_wide_graph_component(std::ostream &out, const gfa_wide::Partition &partition,
                                     const gfa_wide::ComponentRange &component,
-                                    const std::uint64_t *cut_vertices, std::uint64_t cut_count)
+                                    const std::uint64_t *cut_vertices, std::uint64_t cut_count,
+                                    std::uint64_t global_node_count)
     {
+        namespace format = wide_component_format;
         if (component.node_count == 0 || component.edge_count == 0 ||
-            (component.root >= component.node_count && component.identity_mapping))
+            (component.root >= component.node_count && component.identity_mapping) ||
+            (global_node_count != 0u &&
+             (component.node_count > global_node_count || component.root >= global_node_count)))
         {
             throw std::runtime_error("invalid wide graph component");
         }
@@ -1877,6 +1861,7 @@ namespace spqr_partition_index
             throw std::runtime_error("invalid wide graph component edges");
         }
         const std::uint64_t *mapping = nullptr;
+        bool mapping_fits_u32 = true;
         if (!component.identity_mapping)
         {
             const std::size_t node_begin = names_as_size(component.node_begin);
@@ -1887,8 +1872,25 @@ namespace spqr_partition_index
                 throw std::runtime_error("invalid wide graph component mapping");
             }
             mapping = partition.local_to_global_nodes.data() + node_begin;
-            detail::require_injective_mapping(mapping, component.node_count,
-                                              "duplicate wide graph component mapping");
+            detail::MappingUniquenessWorkspace seen;
+            seen.reset(component.node_count, global_node_count);
+            bool has_root = false;
+            for (std::size_t node = 0; node < node_count; ++node)
+            {
+                const std::uint64_t global = mapping[node];
+                if (global_node_count != 0u && global >= global_node_count)
+                {
+                    throw std::runtime_error("invalid wide graph component mapping");
+                }
+                if (!seen.insert(global))
+                {
+                    throw std::runtime_error("duplicate wide graph component mapping");
+                }
+                has_root = has_root || global == component.root;
+                mapping_fits_u32 = mapping_fits_u32 && global <= UINT32_MAX;
+            }
+            if (!has_root)
+                throw std::runtime_error("wide graph component root is not mapped");
         }
         if (cut_count > component.node_count || (cut_count != 0 && cut_vertices == nullptr))
         {
@@ -1904,28 +1906,42 @@ namespace spqr_partition_index
             }
             previous = cut_vertices[names_as_size(i)];
         }
-        out.write(component_magic.data(), component_magic.size());
-        write_number<std::uint32_t>(out, component_version);
-        write_number<std::uint32_t>(out, component.identity_mapping ? 1u : 0u);
+        const bool local_u32 =
+            global_node_count != 0u && component.node_count <= format::u32_node_limit;
+        const bool mapping_u32 = local_u32 && mapping != nullptr && mapping_fits_u32;
+        const std::uint32_t flags = (component.identity_mapping ? format::identity_flag : 0u) |
+                                    (local_u32 ? format::local_u32_flag : 0u) |
+                                    (mapping_u32 ? format::mapping_u32_flag : 0u);
+        const unsigned local_bytes = local_u32 ? 4u : 8u;
+        const unsigned edge_bytes = 2u * local_bytes + 1u;
+        out.write(format::magic.data(), format::magic.size());
+        write_number<std::uint32_t>(out,
+                                    local_u32 ? format::compact_version : format::legacy_version);
+        write_number<std::uint32_t>(out, flags);
         write_number<std::uint64_t>(out, component.root);
         write_number<std::uint64_t>(out, component.node_count);
         write_number<std::uint64_t>(out, component.edge_count);
         write_number<std::uint64_t>(out, cut_count);
         if (mapping != nullptr)
         {
-            bool has_root = false;
             for (std::uint64_t node = 0; node < component.node_count; ++node)
             {
                 const std::uint64_t global = mapping[names_as_size(node)];
-                has_root = has_root || global == component.root;
-                write_number<std::uint64_t>(out, global);
+                if (mapping_u32)
+                    write_number<std::uint32_t>(out, static_cast<std::uint32_t>(global));
+                else
+                    write_number<std::uint64_t>(out, global);
             }
-            if (!has_root)
-                throw std::runtime_error("wide graph component root is not mapped");
         }
         for (std::uint64_t cut = 0; cut < cut_count; ++cut)
         {
-            write_number<std::uint64_t>(out, cut_vertices[names_as_size(cut)]);
+            if (local_u32)
+            {
+                write_number<std::uint32_t>(
+                    out, static_cast<std::uint32_t>(cut_vertices[names_as_size(cut)]));
+            }
+            else
+                write_number<std::uint64_t>(out, cut_vertices[names_as_size(cut)]);
         }
         std::array<char, 17 * 4096> buffer{};
         std::size_t used = 0;
@@ -1942,16 +1958,16 @@ namespace spqr_partition_index
             {
                 throw std::runtime_error("invalid wide graph component edge");
             }
-            if (used + 17 > buffer.size())
+            if (used + edge_bytes > buffer.size())
             {
                 out.write(buffer.data(), static_cast<std::streamsize>(used));
                 used = 0;
             }
-            for (unsigned shift = 0; shift != 64; shift += 8)
+            for (unsigned shift = 0; shift != local_bytes * 8u; shift += 8)
             {
                 buffer[used++] = static_cast<char>(source >> shift);
             }
-            for (unsigned shift = 0; shift != 64; shift += 8)
+            for (unsigned shift = 0; shift != local_bytes * 8u; shift += 8)
             {
                 buffer[used++] = static_cast<char>(target >> shift);
             }
@@ -1964,58 +1980,44 @@ namespace spqr_partition_index
 
     void write_wide_graph_component(std::ostream &out, const gfa_wide::Partition &partition,
                                     const gfa_wide::ComponentRange &component,
-                                    const std::vector<std::uint64_t> &cut_vertices)
+                                    const std::vector<std::uint64_t> &cut_vertices,
+                                    std::uint64_t global_node_count)
     {
         write_wide_graph_component(out, partition, component, cut_vertices.data(),
-                                   cut_vertices.size());
+                                   cut_vertices.size(), global_node_count);
     }
 
     WideGraphComponent read_wide_graph_component(std::istream &in, std::uint64_t size,
                                                  std::uint64_t global_nodes)
     {
-        if (size < 48)
+        namespace format = wide_component_format;
+        if (size < format::header_bytes)
             throw std::runtime_error("truncated wide graph component");
-        std::array<char, component_magic.size()> file_magic{};
+        std::array<char, format::magic.size()> file_magic{};
         in.read(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
-        if (!in || file_magic != component_magic ||
-            read_number<std::uint32_t>(in) != component_version)
+        if (!in || file_magic != format::magic)
         {
             throw std::runtime_error("unsupported wide graph component");
         }
+        const std::uint32_t file_version = read_number<std::uint32_t>(in);
         const std::uint32_t flags = read_number<std::uint32_t>(in);
-        if ((flags & ~1u) != 0)
-            throw std::runtime_error("invalid wide graph component flags");
         WideGraphComponent component;
-        component.identity_mapping = (flags & 1u) != 0;
         component.root = read_number<std::uint64_t>(in);
         component.node_count = read_number<std::uint64_t>(in);
         const std::uint64_t edge_count = read_number<std::uint64_t>(in);
         const std::uint64_t cut_count = read_number<std::uint64_t>(in);
-        if (component.node_count == 0 || edge_count == 0 || cut_count > component.node_count ||
-            component.root >= global_nodes)
-        {
-            throw std::runtime_error("invalid wide graph component counts");
-        }
-        std::uint64_t expected = 48;
-        if (!component.identity_mapping)
-        {
-            expected = names_checked_add(expected, checked_multiply(component.node_count, 8));
-        }
-        else if (component.node_count > global_nodes || component.root >= component.node_count)
-        {
-            throw std::runtime_error("invalid identity wide graph component");
-        }
-        expected = names_checked_add(expected, checked_multiply(cut_count, 8));
-        expected = names_checked_add(expected, checked_multiply(edge_count, 17));
-        if (expected != size)
-            throw std::runtime_error("invalid wide graph component size");
+        const auto layout =
+            format::layout(file_version, flags, component.root, component.node_count, edge_count,
+                           cut_count, size, global_nodes);
+        component.identity_mapping = layout.identity;
         if (!component.identity_mapping)
         {
             component.local_to_global.resize(names_as_size(component.node_count));
             bool has_root = false;
             for (auto &node : component.local_to_global)
             {
-                node = read_number<std::uint64_t>(in);
+                node = layout.mapping_bytes == 4u ? read_number<std::uint32_t>(in)
+                                                  : read_number<std::uint64_t>(in);
                 if (node >= global_nodes)
                     throw std::runtime_error("invalid wide graph component mapping");
                 has_root = has_root || node == component.root;
@@ -2030,7 +2032,8 @@ namespace spqr_partition_index
         std::uint64_t previous = 0;
         for (std::size_t i = 0; i < component.cut_vertices.size(); ++i)
         {
-            const std::uint64_t cut = read_number<std::uint64_t>(in);
+            const std::uint64_t cut = layout.local_bytes == 4u ? read_number<std::uint32_t>(in)
+                                                               : read_number<std::uint64_t>(in);
             if (cut >= component.node_count || (i != 0 && cut <= previous))
             {
                 throw std::runtime_error("invalid wide graph component cut vertices");
@@ -2041,8 +2044,10 @@ namespace spqr_partition_index
         component.edges.resize(names_as_size(edge_count), component.node_count - 1);
         for (std::size_t edge = 0; edge < component.edges.source.size(); ++edge)
         {
-            const std::uint64_t source = read_number<std::uint64_t>(in);
-            const std::uint64_t target = read_number<std::uint64_t>(in);
+            const std::uint64_t source = layout.local_bytes == 4u ? read_number<std::uint32_t>(in)
+                                                                  : read_number<std::uint64_t>(in);
+            const std::uint64_t target = layout.local_bytes == 4u ? read_number<std::uint32_t>(in)
+                                                                  : read_number<std::uint64_t>(in);
             const std::uint8_t orientation = read_u8(in);
             if (source >= component.node_count || target >= component.node_count || orientation > 3)
             {
@@ -2115,8 +2120,7 @@ namespace spqr_partition_index
             return left + right;
         }
 
-        std::uint64_t view_checked_multiply(std::uint64_t left, std::uint64_t right,
-                                            const char *detail)
+        std::uint64_t checked_multiply(std::uint64_t left, std::uint64_t right, const char *detail)
         {
             if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
             {
@@ -2379,8 +2383,8 @@ namespace spqr_partition_index
             }
             offsets_offset = header_bytes;
             offset_count = trash_begin + 1u;
-            const std::uint64_t offsets_bytes = view_checked_multiply(
-                offset_count, sizeof(std::uint64_t), "stored offset table size");
+            const std::uint64_t offsets_bytes =
+                checked_multiply(offset_count, sizeof(std::uint64_t), "stored offset table size");
             const std::uint64_t byte_count_offset =
                 view_checked_add(offsets_offset, offsets_bytes, "stored offset table end");
             bytes_offset = view_checked_add(byte_count_offset, sizeof(std::uint64_t),
@@ -2395,11 +2399,11 @@ namespace spqr_partition_index
             std::uint64_t previous = 0;
             for (std::uint64_t i = 0; i < offset_count; ++i)
             {
-                const std::uint64_t offset = read_le_u64(
-                    payload, view_checked_add(offsets_offset,
-                                              view_checked_multiply(i, sizeof(std::uint64_t),
-                                                                    "stored offset index"),
-                                              "stored offset address"));
+                const std::uint64_t offset =
+                    read_le_u64(payload, view_checked_add(offsets_offset,
+                                                          checked_multiply(i, sizeof(std::uint64_t),
+                                                                           "stored offset index"),
+                                                          "stored offset address"));
                 if ((i == 0 && offset != 0) || offset < previous || offset > byte_count)
                 {
                     fail("stored name offsets");
@@ -2449,7 +2453,7 @@ namespace spqr_partition_index
         if (index >= offset_count_)
             throw std::out_of_range("stored global name offset");
         const std::uint64_t relative =
-            view_checked_multiply(index, sizeof(std::uint64_t), "stored global name offset index");
+            checked_multiply(index, sizeof(std::uint64_t), "stored global name offset index");
         return read_le_u64(payload_, view_checked_add(offsets_offset_, relative,
                                                       "stored global name offset address"));
     }

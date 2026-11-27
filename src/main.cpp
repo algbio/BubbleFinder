@@ -255,6 +255,19 @@ using namespace spqr_compat;
 static std::vector<std::string> g_process_argv;
 static std::unique_ptr<bfcore::spqr_live::Writer> g_spqr_command_live_progress;
 static bool g_spqri_progress_work = false;
+
+namespace partitioned_snarls {
+struct ShardPayloadLocation
+{
+    std::uint64_t offset = 0;
+    std::uint64_t size = 0;
+};
+
+ShardPayloadLocation readShardPayloadLocation(
+    const std::string& path,
+    const spqr_partition_index::ShardDescriptor& descriptor);
+}
+
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
 static bool g_spqr_stats = false;
 enum class SpqrStatsBackend { Rust, Ogdf, Sage, All };
@@ -1839,6 +1852,56 @@ static void writeSpqrStatsIndexBlocks(
     }
 }
 
+static void writeSpqrStatsTopologyBlocks(
+    std::ostream& out,
+    const spqr_partition_index::topology_view::MappedTopologyView& topology,
+    SpqrStatsInput& stats)
+{
+    const auto blocks = topology.blocks();
+    const auto blockNodes = topology.block_nodes();
+    const auto endpoints = topology.block_input_endpoints();
+    const auto& counts = topology.counts();
+    if (blocks.size != counts.blocks ||
+        endpoints.size != topology.block_input_edge_ids().size) {
+        throw std::runtime_error("SPQR stats TOPOLOGY shard count mismatch");
+    }
+
+    std::uint64_t nextNode = 0;
+    std::uint64_t nextEdge = 0;
+    for (std::uint64_t block = 0; block < blocks.size; ++block) {
+        const auto& record = blocks.at(block);
+        if (record.block != block || record.component >= counts.components ||
+            record.node_begin != nextNode || record.node_end < nextNode ||
+            record.node_end > blockNodes.size ||
+            record.input_edge_begin != nextEdge || record.input_edge_end < nextEdge ||
+            record.input_edge_end > endpoints.size) {
+            throw std::runtime_error("SPQR stats TOPOLOGY block range is invalid");
+        }
+        const auto nodeCount = record.node_end - record.node_begin;
+        std::uint64_t edgeCount = 0;
+        for (auto edge = record.input_edge_begin; edge < record.input_edge_end; ++edge) {
+            const auto& endpoint = endpoints.at(edge);
+            if (endpoint.source >= nodeCount || endpoint.target >= nodeCount) {
+                throw std::runtime_error("SPQR stats TOPOLOGY endpoint is out of range");
+            }
+            if (endpoint.source != endpoint.target) ++edgeCount;
+        }
+        spqr_stats_io::write_block_header(out, nodeCount, edgeCount);
+        for (auto edge = record.input_edge_begin; edge < record.input_edge_end; ++edge) {
+            const auto& endpoint = endpoints.at(edge);
+            if (endpoint.source == endpoint.target) continue;
+            spqr_stats_io::write_u64(out, endpoint.source);
+            spqr_stats_io::write_u64(out, endpoint.target);
+        }
+        if (spqr_stats_io::eligible(nodeCount, edgeCount)) ++stats.eligible_blocks;
+        nextNode = record.node_end;
+        nextEdge = record.input_edge_end;
+    }
+    if (nextNode != blockNodes.size || nextEdge != endpoints.size) {
+        throw std::runtime_error("SPQR stats TOPOLOGY block ranges are incomplete");
+    }
+}
+
 static SpqrStatsInput writeSpqrStatsBlocks(const std::string &path)
 {
     SpqrStatsInput stats;
@@ -1857,58 +1920,62 @@ static SpqrStatsInput writeSpqrStatsBlocks(const std::string &path)
     }
 
     const spqr_partition_index::Reader reader(g_spqr_stats_index_path);
+    reader.validate();
     stats.blocks = reader.global_counts().blocks;
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot create SPQR stats block stream");
     spqr_stats_io::write_header(out, stats.blocks);
 
-    const std::string payloadPath = makeSpqrStatsTemp(false);
-    struct RemovePayload {
-        std::string path;
-        ~RemovePayload() { std::remove(path.c_str()); }
-    } removePayload{payloadPath};
+    std::optional<spqr_partition_index::MappedPartitionViews> mapped;
     std::uint64_t writtenBlocks = 0;
     for (std::size_t shard = 0; shard < reader.shards().size(); ++shard) {
-        {
-            std::ofstream payload(payloadPath, std::ios::binary | std::ios::trunc);
-            if (!payload) throw std::runtime_error("cannot create temporary SPQR stats shard");
-            reader.copy_payload(shard, payload);
-            if (!payload) throw std::runtime_error("cannot finish temporary SPQR stats shard");
-        }
-        std::ifstream probe(payloadPath, std::ios::binary);
-        if (!probe) throw std::runtime_error("cannot read temporary SPQR stats shard");
-        const auto &descriptor = reader.shards()[shard];
-        if (spqr_partition_index::is_wide_spqr_payload(probe)) {
-            if (descriptor.counts.blocks != 1)
-                throw std::runtime_error("invalid wide SPQR stats shard");
-            auto graph = spqr_partition_index::read_wide_spqr_graph(probe);
-            std::uint64_t edgeCount = 0;
-            for (std::size_t edge = 0; edge < graph.sources.size(); ++edge)
-                if (graph.sources[edge] != graph.targets[edge]) ++edgeCount;
-            spqr_stats_io::write_block_header(out, graph.node_count, edgeCount);
-            for (std::size_t edge = 0; edge < graph.sources.size(); ++edge) {
-                const auto source = graph.sources[edge];
-                const auto target = graph.targets[edge];
-                if (source == target) continue;
-                if (source >= graph.node_count || target >= graph.node_count)
-                    throw std::runtime_error("wide SPQR stats endpoint is out of range");
-                spqr_stats_io::write_u64(out, source);
-                spqr_stats_io::write_u64(out, target);
+        const auto& descriptor = reader.shards()[shard];
+        const auto payload = partitioned_snarls::readShardPayloadLocation(
+            g_spqr_stats_index_path, descriptor);
+        if (payload.size == 0) {
+            if (!mapped) mapped.emplace(g_spqr_stats_index_path);
+            const auto* section = mapped->find_topology_section(shard);
+            if (section == nullptr) {
+                throw std::runtime_error("missing TOPOLOGY section for SPQR stats shard");
             }
-            if (spqr_stats_io::eligible(graph.node_count, edgeCount))
-                ++stats.eligible_blocks;
+            const auto bytes = mapped->index().mapped_bytes();
+            const auto topology =
+                spqr_partition_index::topology_view::MappedTopologyView::bind(
+                    bytes.data, bytes.size, section->descriptor, descriptor, shard);
+            writeSpqrStatsTopologyBlocks(out, topology, stats);
         } else {
-            probe.close();
-            spqr_index::LoadOptions options;
-            options.skip_graph_edge_tables = true;
-            options.skip_graph_node_degrees = true;
-            options.skip_real_edge_types = true;
-            options.skip_macro_tree_cache = true;
-            const auto index = spqr_index::IndexedSpqrTree::load_binary(
-                payloadPath, options);
-            if (index.block_count() != descriptor.counts.blocks)
-                throw std::runtime_error("partitioned SPQR stats shard count mismatch");
-            writeSpqrStatsIndexBlocks(out, index, stats);
+            bounded_io::FileInput probe(g_spqr_stats_index_path, payload.offset, payload.size);
+            if (spqr_partition_index::is_wide_spqr_payload(probe)) {
+                if (descriptor.counts.blocks != 1)
+                    throw std::runtime_error("invalid wide SPQR stats shard");
+                auto graph = spqr_partition_index::read_wide_spqr_graph(probe);
+                std::uint64_t edgeCount = 0;
+                for (std::size_t edge = 0; edge < graph.sources.size(); ++edge)
+                    if (graph.sources[edge] != graph.targets[edge]) ++edgeCount;
+                spqr_stats_io::write_block_header(out, graph.node_count, edgeCount);
+                for (std::size_t edge = 0; edge < graph.sources.size(); ++edge) {
+                    const auto source = graph.sources[edge];
+                    const auto target = graph.targets[edge];
+                    if (source == target) continue;
+                    if (source >= graph.node_count || target >= graph.node_count)
+                        throw std::runtime_error("wide SPQR stats endpoint is out of range");
+                    spqr_stats_io::write_u64(out, source);
+                    spqr_stats_io::write_u64(out, target);
+                }
+                if (spqr_stats_io::eligible(graph.node_count, edgeCount))
+                    ++stats.eligible_blocks;
+            } else {
+                spqr_index::LoadOptions options;
+                options.skip_graph_edge_tables = true;
+                options.skip_graph_node_degrees = true;
+                options.skip_real_edge_types = true;
+                options.skip_macro_tree_cache = true;
+                const auto index = spqr_index::IndexedSpqrTree::load_binary_region(
+                    g_spqr_stats_index_path, payload.offset, payload.size, options);
+                if (index.block_count() != descriptor.counts.blocks)
+                    throw std::runtime_error("partitioned SPQR stats shard count mismatch");
+                writeSpqrStatsIndexBlocks(out, index, stats);
+            }
         }
         spqr_stats_io::add(writtenBlocks, descriptor.counts.blocks,
                            "partitioned SPQR blocks");
@@ -29754,8 +29821,7 @@ static bool populateSpqriBlockInputEdgeOrderFromBCTree(
 namespace partitioned_snarls {
 void validatePartitionedIndexDeep(
     const spqr_partition_index::Reader& reader,
-    const std::string& path,
-    const std::string& scratchPath);
+    const std::string& path);
 }
 
 template <typename WriteTemporary>
@@ -29867,7 +29933,7 @@ static void runSpqrIndexCommand()
                 spqr_partition_index::Reader reader(temporaryPath);
                 reader.validate();
                 partitioned_snarls::validatePartitionedIndexDeep(
-                    reader, temporaryPath, C.outputPath);
+                    reader, temporaryPath);
             });
         std::cerr << "[spqr-index] wrote " << C.outputPath << "\n";
         return;
@@ -30126,12 +30192,6 @@ ShardMapping readShardMapping(
     return mapping;
 }
 
-struct ShardPayloadLocation
-{
-    std::uint64_t offset = 0;
-    std::uint64_t size = 0;
-};
-
 ShardPayloadLocation readShardPayloadLocation(
     const std::string& path,
     const spqr_partition_index::ShardDescriptor& descriptor)
@@ -30167,10 +30227,10 @@ ShardPayloadLocation readShardPayloadLocation(
     }
     const std::uint64_t payload_offset =
         descriptor.offset + header_bytes + mapping_bytes;
-    if (payload_size > descriptor.size ||
-        payload_offset > std::numeric_limits<std::uint64_t>::max() - payload_size ||
-        descriptor.offset > payload_offset ||
-        payload_offset + payload_size != descriptor.offset + descriptor.size) {
+    const std::uint64_t payload_relative_offset = header_bytes + mapping_bytes;
+    if (payload_relative_offset > descriptor.size ||
+        payload_size != descriptor.size - payload_relative_offset ||
+        payload_offset > std::numeric_limits<std::uint64_t>::max() - payload_size) {
         throw std::runtime_error("partitioned shard payload size mismatch");
     }
     return {payload_offset, payload_size};

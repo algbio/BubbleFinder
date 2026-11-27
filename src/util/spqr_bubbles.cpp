@@ -12654,6 +12654,24 @@ namespace haplobubble::spqr_topology
             std::uint32_t next_child = 0;
         };
 
+        bool has_child_offsets(const SpqrTraversalColumns &columns) noexcept
+        {
+            return (columns.child_offsets != nullptr) != (columns.wide_child_offsets != nullptr);
+        }
+
+        std::uintptr_t child_offsets_address(const SpqrTraversalColumns &columns) noexcept
+        {
+            return columns.wide_child_offsets
+                       ? reinterpret_cast<std::uintptr_t>(columns.wide_child_offsets)
+                       : reinterpret_cast<std::uintptr_t>(columns.child_offsets);
+        }
+
+        std::uint64_t child_offset(const SpqrTraversalColumns &columns, std::uint32_t index)
+        {
+            return columns.wide_child_offsets ? columns.wide_child_offsets[index]
+                                              : columns.child_offsets[index];
+        }
+
     }
 
     bool SpqrTraversalPlan::valid() const noexcept
@@ -12661,14 +12679,20 @@ namespace haplobubble::spqr_topology
         if (!borrowed_parents_.empty())
         {
             const auto n = borrowed_parents_.size();
+            const bool wide = !borrowed_wide_child_offsets_.empty();
             return block_ != spqr_partition_index::spqr_view::invalid_id && root_ < n &&
                    n <= std::numeric_limits<std::uint32_t>::max() &&
-                   borrowed_child_offsets_.size() == n + 1u &&
+                   (wide ? borrowed_child_offsets_.empty() &&
+                               borrowed_wide_child_offsets_.size() == n + 1u
+                         : borrowed_child_offsets_.size() == n + 1u) &&
                    borrowed_children_.size() + 1u == n && borrowed_preorder_.size() == n &&
-                   borrowed_postorder_.size() == n &&
+                   borrowed_postorder_.size() == n && parent_binding_address_ != 0 &&
+                   child_offsets_binding_address_ != 0 && wide_child_offsets_binding_ == wide &&
                    borrowed_parents_.data()[root_] == spqr_partition_index::spqr_view::invalid_id &&
-                   borrowed_child_offsets_.data()[0] == 0u &&
-                   borrowed_child_offsets_.data()[n] == n - 1u &&
+                   (wide ? borrowed_wide_child_offsets_.data()[0]
+                         : borrowed_child_offsets_.data()[0]) == 0u &&
+                   (wide ? borrowed_wide_child_offsets_.data()[n]
+                         : borrowed_child_offsets_.data()[n]) == n - 1u &&
                    borrowed_preorder_.data()[0] == root_ &&
                    borrowed_postorder_.data()[n - 1u] == root_;
         }
@@ -12702,8 +12726,13 @@ namespace haplobubble::spqr_topology
         }
         if (!borrowed_parents_.empty())
         {
-            const auto begin = borrowed_child_offsets_.at(tree_node);
-            const auto end = borrowed_child_offsets_.at(static_cast<std::uint64_t>(tree_node) + 1u);
+            const auto next = static_cast<std::uint64_t>(tree_node) + 1u;
+            const auto begin = borrowed_wide_child_offsets_.empty()
+                                   ? borrowed_child_offsets_.at(tree_node)
+                                   : borrowed_wide_child_offsets_.at(tree_node);
+            const auto end = borrowed_wide_child_offsets_.empty()
+                                 ? borrowed_child_offsets_.at(next)
+                                 : borrowed_wide_child_offsets_.at(next);
             if (begin > end || end > borrowed_children_.size())
                 reroot_fail("mapped child range");
             return borrowed_children_.subspan(begin, end);
@@ -12749,20 +12778,20 @@ namespace haplobubble::spqr_topology
     {
         return valid() && block_ == columns.block && root_ == columns.root &&
                tree_node_count() == columns.node_count && columns.parents != nullptr &&
-               columns.child_offsets != nullptr &&
-               columns.child_offsets_len == columns.node_count + 1u &&
+               has_child_offsets(columns) && columns.child_offsets_len == columns.node_count + 1u &&
                reinterpret_cast<std::uintptr_t>(columns.parents) == parent_binding_address_ &&
-               reinterpret_cast<std::uintptr_t>(columns.child_offsets) ==
-                   child_offsets_binding_address_;
+               child_offsets_address(columns) == child_offsets_binding_address_ &&
+               wide_child_offsets_binding_ == (columns.wide_child_offsets != nullptr);
     }
 
     SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &columns)
     {
         const std::uint32_t node_count = columns.node_count;
         const std::uint32_t root = columns.root;
-        if (node_count == 0 || root == spqr_partition_index::spqr_view::invalid_id ||
-            root >= node_count || columns.block == spqr_partition_index::spqr_view::invalid_id ||
-            columns.parents == nullptr || columns.child_offsets == nullptr ||
+        if (node_count == 0 || node_count == spqr_partition_index::spqr_view::invalid_id ||
+            root == spqr_partition_index::spqr_view::invalid_id || root >= node_count ||
+            columns.block == spqr_partition_index::spqr_view::invalid_id ||
+            columns.parents == nullptr || !has_child_offsets(columns) ||
             columns.child_offsets_len != node_count + 1u ||
             columns.children_len != node_count - 1u ||
             (columns.children_len != 0u && columns.children == nullptr))
@@ -12778,8 +12807,8 @@ namespace haplobubble::spqr_topology
         plan.children_.reserve(static_cast<std::size_t>(node_count) - 1u);
 
         plan.parent_binding_address_ = reinterpret_cast<std::uintptr_t>(columns.parents);
-        plan.child_offsets_binding_address_ =
-            reinterpret_cast<std::uintptr_t>(columns.child_offsets);
+        plan.child_offsets_binding_address_ = child_offsets_address(columns);
+        plan.wide_child_offsets_binding_ = columns.wide_child_offsets != nullptr;
 
         for (std::uint32_t node = 0; node < node_count; ++node)
         {
@@ -12802,8 +12831,8 @@ namespace haplobubble::spqr_topology
             }
             plan.child_offsets_[node] = static_cast<std::uint32_t>(plan.children_.size());
 
-            const std::uint32_t child_begin = columns.child_offsets[node];
-            const std::uint32_t child_end = columns.child_offsets[node + 1u];
+            const auto child_begin = child_offset(columns, node);
+            const auto child_end = child_offset(columns, node + 1u);
             if (child_begin > child_end || child_end > columns.children_len)
             {
                 reroot_fail("source child range");
@@ -12813,7 +12842,7 @@ namespace haplobubble::spqr_topology
                 plan.children_.size();
             if (child_end - child_begin > room)
                 reroot_fail("child count overflow");
-            for (std::uint32_t offset = child_begin; offset < child_end; ++offset)
+            for (std::uint64_t offset = child_begin; offset < child_end; ++offset)
             {
                 const std::uint32_t child = columns.children[offset];
                 if (child == spqr_partition_index::spqr_view::invalid_id || child >= node_count ||
@@ -12878,6 +12907,40 @@ namespace haplobubble::spqr_topology
         return plan;
     }
 
+    SpqrTraversalPlan borrow_validated_spqr_traversal_plan(const SpqrTraversalColumns &columns,
+                                                           SpqrTraversalPlan::NodeSpan preorder,
+                                                           SpqrTraversalPlan::NodeSpan postorder)
+    {
+        if (columns.node_count == 0u ||
+            columns.node_count == spqr_partition_index::spqr_view::invalid_id ||
+            columns.block == spqr_partition_index::spqr_view::invalid_id ||
+            columns.root >= columns.node_count || columns.parents == nullptr ||
+            !has_child_offsets(columns) || columns.child_offsets_len != columns.node_count + 1u ||
+            columns.children_len != columns.node_count - 1u ||
+            (columns.children_len != 0u && columns.children == nullptr) ||
+            preorder.data() == nullptr || postorder.data() == nullptr ||
+            preorder.size() != columns.node_count || postorder.size() != columns.node_count)
+            reroot_fail("persisted navigation identity");
+        SpqrTraversalPlan plan;
+        plan.block_ = columns.block;
+        plan.root_ = columns.root;
+        plan.parent_binding_address_ = reinterpret_cast<std::uintptr_t>(columns.parents);
+        plan.child_offsets_binding_address_ = child_offsets_address(columns);
+        plan.wide_child_offsets_binding_ = columns.wide_child_offsets != nullptr;
+        plan.borrowed_parents_ = {columns.parents, columns.node_count};
+        if (columns.wide_child_offsets)
+            plan.borrowed_wide_child_offsets_ = {columns.wide_child_offsets,
+                                                 columns.child_offsets_len};
+        else
+            plan.borrowed_child_offsets_ = {columns.child_offsets, columns.child_offsets_len};
+        plan.borrowed_children_ = {columns.children, columns.children_len};
+        plan.borrowed_preorder_ = preorder;
+        plan.borrowed_postorder_ = postorder;
+        if (!plan.valid())
+            reroot_fail("persisted navigation columns");
+        return plan;
+    }
+
     SpqrTraversalPlan build_spqr_traversal_plan(const BorrowedSpqrTree &tree)
     {
         if (!tree.valid())
@@ -12889,20 +12952,11 @@ namespace haplobubble::spqr_topology
         const auto post = tree.traversal_postorder();
         if (!pre.empty() || !post.empty())
         {
-            SpqrTraversalPlan plan;
-            plan.block_ = tree.block();
-            plan.root_ = tree.root();
-            plan.parent_binding_address_ = reinterpret_cast<std::uintptr_t>(parents.data());
-            plan.child_offsets_binding_address_ =
-                reinterpret_cast<std::uintptr_t>(child_offsets.data());
-            plan.borrowed_parents_ = parents;
-            plan.borrowed_child_offsets_ = child_offsets;
-            plan.borrowed_children_ = children;
-            plan.borrowed_preorder_ = pre;
-            plan.borrowed_postorder_ = post;
-            if (!plan.valid())
-                reroot_fail("persisted navigation columns");
-            return plan;
+            return borrow_validated_spqr_traversal_plan(
+                {tree.block(), tree.root(), tree.tree_node_count(), parents.data(),
+                 child_offsets.data(), static_cast<std::uint32_t>(child_offsets.size()),
+                 children.data(), static_cast<std::uint32_t>(children.size())},
+                pre, post);
         }
         return build_spqr_traversal_plan(
             {tree.block(), tree.root(), tree.tree_node_count(), parents.data(),
