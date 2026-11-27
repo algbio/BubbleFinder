@@ -3912,6 +3912,8 @@ namespace spqr_partition_index::top_view::writer
             // Small index parts keep only the sorted node ids they use, not the whole graph
             std::vector<std::uint64_t> keys;
             std::vector<std::uint64_t> offsets;
+            // Use 32 bit offsets when the total incidence count fits
+            std::vector<std::uint32_t> compact_offsets;
             std::vector<std::uint32_t> incidences;
             std::uint64_t nonempty = 0u;
 
@@ -3926,10 +3928,22 @@ namespace spqr_partition_index::top_view::writer
                         return {nullptr, nullptr};
                     raw = static_cast<std::uint64_t>(it - keys.begin());
                 }
-                if (raw + 1u >= offsets.size())
-                    return {nullptr, nullptr};
-                const std::uint64_t begin = offsets[static_cast<std::size_t>(raw)];
-                const std::uint64_t end = offsets[static_cast<std::size_t>(raw + 1u)];
+                const auto slot = static_cast<std::size_t>(raw);
+                std::uint64_t begin, end;
+                if (!compact_offsets.empty())
+                {
+                    if (raw + 1u >= compact_offsets.size())
+                        return {nullptr, nullptr};
+                    begin = compact_offsets[slot];
+                    end = compact_offsets[slot + 1u];
+                }
+                else
+                {
+                    if (raw + 1u >= offsets.size())
+                        return {nullptr, nullptr};
+                    begin = offsets[slot];
+                    end = offsets[slot + 1u];
+                }
                 const std::uint32_t *base = incidences.data();
                 return {base + static_cast<std::size_t>(begin),
                         base + static_cast<std::size_t>(end)};
@@ -3968,40 +3982,65 @@ namespace spqr_partition_index::top_view::writer
                 result.nonempty = result.keys.size();
                 return result;
             }
-            result.offsets.assign(raw_count + 1u, 0u);
-            std::uint64_t total = 0u;
-            visit(
-                [&](std::uint64_t raw, std::uint32_t)
-                {
-                    if (raw >= names.global_node_count)
-                        fail("incidence raw ordinal is outside namespace");
-                    auto &count = result.offsets[static_cast<std::size_t>(raw + 1u)];
-                    if (count == 0u)
-                        ++result.nonempty;
-                    ++count;
-                    ++total;
-                });
-            for (std::size_t i = 1u; i != result.offsets.size(); ++i)
+            const auto fill_dense = [&](auto &offsets)
             {
-                result.offsets[i] = checked_add(result.offsets[i], result.offsets[i - 1u],
-                                                "dense incidence prefix overflow");
-            }
-            result.incidences.resize(native_size(total));
-            std::vector<std::uint32_t> cursor(raw_count, 0u);
-            visit(
-                [&](std::uint64_t raw, std::uint32_t index)
+                using Offset = typename std::decay_t<decltype(offsets)>::value_type;
+                offsets.assign(raw_count + 1u, 0u);
+                std::uint64_t total = 0u;
+                visit(
+                    [&](std::uint64_t raw, std::uint32_t)
+                    {
+                        if (raw >= names.global_node_count)
+                            fail("incidence raw ordinal is outside namespace");
+                        auto &row_count = offsets[static_cast<std::size_t>(raw + 1u)];
+                        if (row_count == 0u)
+                            ++result.nonempty;
+                        if (row_count == std::numeric_limits<Offset>::max() || total == count)
+                            fail("dense incidence count overflow");
+                        ++row_count;
+                        ++total;
+                    });
+                if (total != count)
+                    fail("dense incidence count mismatch");
+                for (std::size_t i = 1u; i != offsets.size(); ++i)
                 {
-                    const std::size_t slot = static_cast<std::size_t>(raw);
-                    const std::uint64_t position = checked_add(result.offsets[slot], cursor[slot]++,
-                                                               "dense incidence cursor overflow");
-                    result.incidences[native_size(position)] = index;
-                });
+                    const auto prefix =
+                        checked_add(offsets[i], offsets[i - 1u], "dense incidence prefix overflow");
+                    if (prefix > std::numeric_limits<Offset>::max())
+                        fail("dense incidence offset overflow");
+                    offsets[i] = static_cast<Offset>(prefix);
+                }
+                result.incidences.resize(native_size(total));
+                // Move each row start forward in place, so no second N sized array is needed
+                visit(
+                    [&](std::uint64_t raw, std::uint32_t index)
+                    {
+                        const auto slot = static_cast<std::size_t>(raw);
+                        const std::uint64_t position = offsets[slot]++;
+                        if (position >= total)
+                            fail("dense incidence cursor overflow");
+                        result.incidences[native_size(position)] = index;
+                    });
+                // The starts are now row ends. Shift them right to get the CSR offsets back
+                for (std::size_t i = raw_count; i != 0u; --i)
+                    offsets[i] = offsets[i - 1u];
+                offsets[0] = 0u;
+            };
+            if (count <= std::numeric_limits<std::uint32_t>::max())
+                fill_dense(result.compact_offsets);
+            else
+                fill_dense(result.offsets);
             return result;
         };
+        const bool need_clique_incidence =
+            !overlay_pairs.empty() || !overlay_cliques.empty() ||
+            (shadow_four_port_probe && !directed_probe_facts.empty());
         std::uint64_t clique_incidence_count = 0u;
-        for (const auto &clique : universe_cliques)
-            clique_incidence_count = checked_add(clique_incidence_count, clique.endpoints.size(),
-                                                 "clique incidence count overflow");
+        if (need_clique_incidence)
+            for (const auto &clique : universe_cliques)
+                clique_incidence_count =
+                    checked_add(clique_incidence_count, clique.endpoints.size(),
+                                "clique incidence count overflow");
         DenseIncidenceIndex clique_incidence = build_dense_incidence(
             clique_incidence_count,
             [&](const auto &add)
@@ -4011,7 +4050,7 @@ namespace spqr_partition_index::top_view::writer
                         add(raw, index);
             });
         DenseIncidenceIndex pair_incidence = build_dense_incidence(
-            2ull * universe_pairs.size(),
+            overlay_cliques.empty() ? 0u : 2ull * universe_pairs.size(),
             [&](const auto &add)
             {
                 for (std::uint32_t index = 0; index != universe_pairs.size(); ++index)
@@ -4856,6 +4895,14 @@ namespace spqr_partition_index::top_view::writer
             std::vector<DirectedCandidateProbeFact>().swap(directed_probe_facts);
         }
 
+        // Done with the full pair and clique sets
+        // Free them and their incidence indexes before projecting groups
+        std::vector<haplobubble::CanonicalTwoSepKey>().swap(universe_pairs);
+        std::vector<RawClique>().swap(universe_cliques);
+        clique_incidence = {};
+        pair_incidence = {};
+        log_finalize("raw_catalogues_released");
+
         // Do not filter ultrabubble and superbubble pairs by the separation pairs. A bubble whose ends
         // span a whole block (like K4) has no separation pair and would be lost
         for (const auto &event : ub_events)
@@ -5081,15 +5128,6 @@ namespace spqr_partition_index::top_view::writer
             }
         }
         log_finalize("relation_groups_reduced", projected_relation_count, relation_groups.size());
-        std::vector<haplobubble::CanonicalTwoSepKey>().swap(universe_pairs);
-        std::vector<RawClique>().swap(universe_cliques);
-        std::vector<std::uint64_t>().swap(clique_incidence.offsets);
-        std::vector<std::uint32_t>().swap(clique_incidence.incidences);
-        clique_incidence.nonempty = 0u;
-        std::vector<std::uint64_t>().swap(pair_incidence.offsets);
-        std::vector<std::uint32_t>().swap(pair_incidence.incidences);
-        pair_incidence.nonempty = 0u;
-        log_finalize("raw_catalogues_released");
         if (shadow_four_port_details || shadow_four_port_predict || shadow_four_port_detail_hist)
         {
             std::sort(shadow_ub_details.begin(), shadow_ub_details.end(),

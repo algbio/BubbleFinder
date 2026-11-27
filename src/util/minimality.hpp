@@ -1128,9 +1128,35 @@ namespace bf_private_minimality
         return {block, tree_node, std::move(edges),
                 SerialCycleKernel(std::move(vertices), std::move(adjacency), admission)};
     }
+}
 
+// Summaries of the two sides of each cut in the directed SPQR tree
+// Readers may point to their parent's data instead of copying it
+#include <array>
+#include <limits>
+
+namespace bf_private_minimality
+{
     class NativeCutSideAtomicity
     {
+      public:
+        static constexpr std::size_t real_slot = std::numeric_limits<std::size_t>::max();
+        struct ImmutableSide
+        {
+            std::uint32_t local, twin_local;
+            std::uint8_t type;
+        };
+        // The tree columns must stay alive and must not change while this table exists
+        struct ImmutableIncidences
+        {
+            const std::uint32_t *parent_edges = nullptr;
+            const std::uint32_t *parent_twin_edges = nullptr;
+            const std::uint8_t *node_types = nullptr;
+            const void *context = nullptr;
+            std::size_t (*delegated_source)(const void *, std::size_t) = nullptr;
+        };
+
+      private:
         static constexpr std::uint32_t bad = std::numeric_limits<std::uint32_t>::max();
         static constexpr std::uint64_t local_mask = (std::uint64_t{1} << 30) - 1;
         struct Side
@@ -1151,14 +1177,52 @@ namespace bf_private_minimality
         static_assert(sizeof(CompactLink) == 24, "compact cut record");
         std::vector<Link> links_;
         std::vector<CompactLink> compact_;
+        // Separate arrays avoid padding, so each tree link takes 9 bytes
+        static_assert(sizeof(std::array<std::uint32_t, 2>) == 8, "compact cut pole pair");
+        std::vector<std::array<std::uint32_t, 2>> borrowed_poles_;
+        std::vector<std::uint8_t> borrowed_flags_;
+        ImmutableIncidences immutable_;
         const std::uint32_t *parents_;
-        std::uint32_t root_;
+        std::uint32_t root_, nodes_;
         std::uint64_t raw_bound_ = 0, incidence_bound_ = 0;
         std::vector<std::pair<std::size_t, std::size_t>> delegated_;
-        bool resolved_ = false;
-        std::size_t size() const { return compact_.empty() ? links_.size() : compact_.size(); }
+        bool borrowed_storage_ = false, borrowed_delegations_ = false, resolved_ = false;
+        std::size_t size() const { return nodes_; }
+        std::size_t link_index(std::size_t child) const
+        {
+            if (child >= size() || child == root_)
+                throw std::invalid_argument("exact cut outside actual tree link");
+            return child - (child > root_);
+        }
+        ImmutableSide immutable_side(std::size_t slot) const
+        {
+            link_index(slot / 2);
+            const auto child = slot / 2;
+            const auto parent = parents_[child];
+            if (parent >= size() || parent == child)
+                throw std::invalid_argument("invalid immutable exact cut parent");
+            const auto local = immutable_.parent_edges[child],
+                       twin = immutable_.parent_twin_edges[child];
+            const auto value = slot % 2 ? ImmutableSide{twin, local, immutable_.node_types[parent]}
+                                        : ImmutableSide{local, twin, immutable_.node_types[child]};
+            if (value.local == bad || value.twin_local == bad || value.type > 2)
+                throw std::invalid_argument("invalid immutable exact cut coordinates/type");
+            return value;
+        }
+        std::uint8_t verdict(std::size_t slot) const
+        {
+            if (!borrowed_storage_)
+                return side(slot).atomic;
+            return static_cast<std::uint8_t>(
+                (borrowed_flags_.at(link_index(slot / 2)) >> (2 * (slot % 2))) & 3u);
+        }
         Side side(std::size_t slot) const
         {
+            if (borrowed_storage_)
+            {
+                const auto value = immutable_side(slot);
+                return {value.local, value.twin_local, value.type, verdict(slot)};
+            }
             if (compact_.empty())
                 return links_.at(slot / 2).sides[slot % 2];
             const auto word = compact_.at(slot / 2).sides[slot % 2];
@@ -1170,6 +1234,14 @@ namespace bf_private_minimality
         }
         void set_side(std::size_t slot, Side value)
         {
+            if (borrowed_storage_)
+            {
+                auto &flags = borrowed_flags_.at(link_index(slot / 2));
+                const auto shift = 2 * (slot % 2);
+                flags =
+                    static_cast<std::uint8_t>((flags & ~(3u << shift)) | (value.atomic << shift));
+                return;
+            }
             if (compact_.empty())
             {
                 links_.at(slot / 2).sides[slot % 2] = value;
@@ -1184,6 +1256,11 @@ namespace bf_private_minimality
         }
         Pair poles(std::size_t child) const
         {
+            if (borrowed_storage_)
+            {
+                const auto &c = borrowed_poles_.at(link_index(child));
+                return {c[0], c[1]};
+            }
             if (compact_.empty())
                 return links_.at(child).poles;
             const auto &c = compact_.at(child);
@@ -1191,6 +1268,14 @@ namespace bf_private_minimality
         }
         void set_poles(std::size_t child, Pair value)
         {
+            if (borrowed_storage_)
+            {
+                if (value.second >= raw_bound_)
+                    throw std::invalid_argument("compact cut poles outside immutable RAW bound");
+                borrowed_poles_.at(link_index(child)) = {static_cast<std::uint32_t>(value.first),
+                                                         static_cast<std::uint32_t>(value.second)};
+                return;
+            }
             if (compact_.empty())
             {
                 links_.at(child).poles = value;
@@ -1202,18 +1287,44 @@ namespace bf_private_minimality
             c.first = static_cast<std::uint32_t>(value.first);
             c.second = static_cast<std::uint32_t>(value.second);
         }
+        void resolve_delegation(std::size_t destination, std::size_t source)
+        {
+            if (source == real_slot || source == destination || source / 2 >= size() ||
+                source / 2 == root_)
+                throw std::invalid_argument("invalid P2 delegated cut summary");
+            const auto s = side(source);
+            if (s.type == 1 || s.atomic > 1)
+                throw std::invalid_argument("unresolved or P/P delegated exact cut");
+            auto d = side(destination);
+            d.atomic = s.atomic;
+            set_side(destination, d);
+        }
 
       public:
-        static constexpr std::size_t real_slot = std::numeric_limits<std::size_t>::max();
         NativeCutSideAtomicity(std::uint32_t nodes, std::uint32_t root,
                                const std::uint32_t *parents, std::uint64_t raw_bound = 0,
-                               std::uint64_t incidence_bound = 0)
-            : parents_(parents), root_(root)
+                               std::uint64_t incidence_bound = 0,
+                               ImmutableIncidences immutable = {nullptr, nullptr, nullptr, nullptr,
+                                                                nullptr})
+            : immutable_(immutable), parents_(parents), root_(root), nodes_(nodes)
         {
             if (!nodes || root >= nodes || !parents || parents[root] != bad)
                 throw std::invalid_argument("exact cut table requires an immutable rooted tree");
-            if (raw_bound && raw_bound <= std::numeric_limits<std::uint32_t>::max() &&
-                incidence_bound && incidence_bound <= local_mask)
+            if ((immutable.parent_edges || immutable.parent_twin_edges || immutable.node_types ||
+                 immutable.context || immutable.delegated_source) &&
+                (!immutable.parent_edges || !immutable.parent_twin_edges || !immutable.node_types ||
+                 !immutable.context || !immutable.delegated_source))
+                throw std::invalid_argument("incomplete immutable exact cut capability");
+            if (immutable.context && raw_bound &&
+                raw_bound <= std::uint64_t(std::numeric_limits<std::uint32_t>::max()) + 1u)
+            {
+                raw_bound_ = raw_bound;
+                borrowed_storage_ = true;
+                borrowed_poles_.resize(std::size_t(nodes) - 1u);
+                borrowed_flags_.assign(std::size_t(nodes) - 1u, 15u);
+            }
+            else if (raw_bound && raw_bound <= std::numeric_limits<std::uint32_t>::max() &&
+                     incidence_bound && incidence_bound <= local_mask)
             {
                 raw_bound_ = raw_bound;
                 incidence_bound_ = incidence_bound;
@@ -1222,7 +1333,14 @@ namespace bf_private_minimality
             else
                 links_.resize(nodes);
         }
-        bool uses_compact_storage() const { return !compact_.empty(); }
+        bool uses_compact_storage() const { return borrowed_storage_ || !compact_.empty(); }
+        bool borrows_immutable_incidences() const { return borrowed_storage_; }
+        std::size_t retained_summary_bytes() const
+        {
+            return links_.capacity() * sizeof(Link) + compact_.capacity() * sizeof(CompactLink) +
+                   borrowed_poles_.capacity() * sizeof(borrowed_poles_[0]) +
+                   borrowed_flags_.capacity() + delegated_.capacity() * sizeof(delegated_[0]);
+        }
         std::size_t slot(std::uint32_t node, std::uint32_t neighbor) const
         {
             if (node >= size() || neighbor >= size() || node == neighbor)
@@ -1239,24 +1357,41 @@ namespace bf_private_minimality
             if (resolved_ || value.first >= value.second || type > 2 || atomic > 2 ||
                 index / 2 == root_ || local == bad || twin_local == bad)
                 throw std::invalid_argument("exact cut summary outside binding domain");
-            if (side(index).atomic != 3)
+            if (verdict(index) != 3)
                 throw std::invalid_argument("duplicate exact directed cut summary");
-            if (side(index ^ 1).atomic != 3 && poles(index / 2) != value)
+            if (borrowed_storage_)
+            {
+                const auto expected = immutable_side(index);
+                if (local != expected.local || twin_local != expected.twin_local ||
+                    type != expected.type)
+                    throw std::invalid_argument(
+                        "exact cut disagrees with immutable coordinates/type");
+            }
+            if (verdict(index ^ 1) != 3 && poles(index / 2) != value)
                 throw std::invalid_argument("exact cut reciprocal poles disagree");
-            if (!compact_.empty() && (value.second >= raw_bound_ || local >= incidence_bound_ ||
-                                      twin_local >= incidence_bound_))
+            if ((borrowed_storage_ && value.second >= raw_bound_) ||
+                (!compact_.empty() && (value.second >= raw_bound_ || local >= incidence_bound_ ||
+                                       twin_local >= incidence_bound_)))
                 throw std::invalid_argument("compact cut summary outside immutable bounds");
+            if (atomic == 2)
+            {
+                if (type != 1 || delegated_to == real_slot || delegated_to == index ||
+                    delegated_to / 2 >= size() || delegated_to / 2 == root_ ||
+                    (borrowed_storage_ &&
+                     immutable_.delegated_source(immutable_.context, index) != delegated_to))
+                    throw std::invalid_argument("invalid P2 delegated cut summary");
+            }
+            else if (delegated_to != real_slot)
+                throw std::invalid_argument("atomic/non-atomic direct side must not delegate");
             set_poles(index / 2, value);
             set_side(index, {local, twin_local, type, atomic});
             if (atomic == 2)
             {
-                if (type != 1 || delegated_to == real_slot || delegated_to == index ||
-                    delegated_to / 2 >= size())
-                    throw std::invalid_argument("invalid P2 delegated cut summary");
-                delegated_.push_back({index, delegated_to});
+                if (borrowed_storage_)
+                    borrowed_delegations_ = true;
+                else
+                    delegated_.push_back({index, delegated_to});
             }
-            else if (delegated_to != real_slot)
-                throw std::invalid_argument("atomic/non-atomic direct side must not delegate");
         }
         void resolve()
         {
@@ -1271,15 +1406,22 @@ namespace bf_private_minimality
                         throw std::invalid_argument(
                             "incomplete/nonreciprocal/unnormalized exact cut summaries");
                 }
-            for (const auto &[destination, source] : delegated_)
+            if (borrowed_storage_ && borrowed_delegations_)
             {
-                const auto s = side(source);
-                if (s.type == 1 || s.atomic > 1)
-                    throw std::invalid_argument("unresolved or P/P delegated exact cut");
-                auto d = side(destination);
-                d.atomic = s.atomic;
-                set_side(destination, d);
+                for (std::size_t child = 0; child < size(); ++child)
+                    if (child != root_)
+                        for (std::size_t direction = 0; direction < 2; ++direction)
+                        {
+                            const auto destination = child * 2 + direction;
+                            if (verdict(destination) == 2)
+                                resolve_delegation(
+                                    destination,
+                                    immutable_.delegated_source(immutable_.context, destination));
+                        }
             }
+            else
+                for (const auto &[destination, source] : delegated_)
+                    resolve_delegation(destination, source);
             resolved_ = true;
         }
         std::uint8_t atomic(std::size_t index) const
@@ -1288,7 +1430,7 @@ namespace bf_private_minimality
                 throw std::logic_error("exact cut table is not resolved");
             if (index == real_slot)
                 return 1;
-            const auto value = side(index).atomic;
+            const auto value = verdict(index);
             if (value > 1)
                 throw std::logic_error("exact cut unresolved verdict");
             return value;
@@ -1297,6 +1439,16 @@ namespace bf_private_minimality
         {
             if (!resolved_)
                 throw std::logic_error("exact cut table is not resolved");
+            if (borrowed_storage_)
+            {
+                for (std::size_t i = 0; i < borrowed_flags_.size(); ++i)
+                    if (borrowed_flags_[i] & 5u)
+                    {
+                        const auto &pair = borrowed_poles_[i];
+                        sink(Pair{pair[0], pair[1]});
+                    }
+                return;
+            }
             for (std::size_t child = 0; child < size(); ++child)
                 if (child != root_)
                     if (atomic(child * 2) || atomic(child * 2 + 1))
@@ -2778,6 +2930,52 @@ namespace bf_private_minimality
         std::vector<std::size_t> branches;
     };
 
+    inline NativeCutSideAtomicity::ImmutableSide minimum64_immutable_cut_side(const void *context,
+                                                                              std::size_t index)
+    {
+        const auto &tree =
+            *static_cast<const spqr_partition_index::query64::KernelTreeReader *>(context);
+        const auto child = static_cast<std::uint32_t>(index / 2);
+        const auto local = tree.transient_parent_edge(child);
+        const auto twin = tree.transient_parent_twin_edge(child);
+        return index % 2
+                   ? NativeCutSideAtomicity::ImmutableSide{twin, local,
+                                                           tree.node_type(tree.raw_parent(child))}
+                   : NativeCutSideAtomicity::ImmutableSide{local, twin, tree.node_type(child)};
+    }
+
+    inline std::size_t minimum64_immutable_cut_delegation(const void *context, std::size_t index)
+    {
+        const auto &tree =
+            *static_cast<const spqr_partition_index::query64::KernelTreeReader *>(context);
+        const auto child = static_cast<std::uint32_t>(index / 2);
+        const auto node = index % 2 ? tree.raw_parent(child) : child;
+        const auto local = minimum64_immutable_cut_side(context, index).local;
+        const auto sk = tree.skeleton(node);
+        if (tree.node_type(node) != 1u || sk.edge_count() != 2u || local >= 2u)
+            throw std::invalid_argument("minimum64 immutable delegation outside virtual P2");
+        const auto other = sk.edge(1u - local);
+        const auto neighbor = other.twin_tree_node;
+        if (minimum64_is_real_edge(other.real_edge) || neighbor >= tree.tree_node_count() ||
+            neighbor == node)
+            throw std::invalid_argument("minimum64 immutable delegation lacks virtual complement");
+        if (tree.raw_parent(node) == neighbor)
+            return std::size_t(node) * 2u + 1u;
+        if (tree.raw_parent(neighbor) == node)
+            return std::size_t(neighbor) * 2u;
+        throw std::invalid_argument("minimum64 immutable delegation outside actual tree incidence");
+    }
+
+    inline NativeCutSideAtomicity::ImmutableIncidences
+    minimum64_immutable_cut_incidences(const spqr_partition_index::query64::KernelTreeReader &tree)
+    {
+        const auto columns = tree.prepared_parent_columns();
+        if (columns.edges.empty())
+            return {};
+        return {columns.edges.data(), columns.twins.data(), columns.types.data(), &tree,
+                minimum64_immutable_cut_delegation};
+    }
+
     inline std::vector<Pair> collect_minimum_pairs64(
         const spqr_partition_index::query64::KernelTreeReader &source,
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
@@ -2830,7 +3028,8 @@ namespace bf_private_minimality
             physical_count <= std::numeric_limits<std::uint64_t>::max() - virtual_count
                 ? physical_count + virtual_count
                 : 0u;
-        NativeCutSideAtomicity cuts(n, tree.root(), parents.data(), raw_nodes, incidence_bound);
+        NativeCutSideAtomicity cuts(n, tree.root(), parents.data(), raw_nodes, incidence_bound,
+                                    minimum64_immutable_cut_incidences(tree));
         std::vector<Minimum64Cycle> cycles;
         std::vector<Pair> retained;
         std::array<std::uint64_t, 3> observed_types{};

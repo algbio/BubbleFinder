@@ -480,12 +480,19 @@ namespace haplobubble
                 const std::vector<tv::TopViewRef> &views, GlobalNamesRef names, ProfileRef postings,
                 PartitionTopViewMergeCertificate &certificate,
                 const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
-                    *authority = nullptr)
-                : views_(views), names_(names), postings_(postings), certificate_(certificate)
+                    *authority = nullptr,
+                const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                    *minimum_names = nullptr)
+                : minimum_names_(minimum_names), views_(views), names_(names), postings_(postings),
+                  certificate_(certificate)
             {
                 if (views_.empty())
                     fail("no TOPVIEW shards");
                 canonical_names_ = views_.front().header().canonical_name_count;
+                if (minimum_names_ && (minimum_names_->graph_nodes() != names_.count() ||
+                                       minimum_names_->canonical_names() != names_.count() ||
+                                       canonical_names_ != names_.count()))
+                    fail("certified minimum needs an injective canonical namespace");
                 if (authority && authority->canonical_names() == names_.count() &&
                     authority->canonical_names() == canonical_names_ &&
                     !explicit_final_rows_requested() &&
@@ -508,7 +515,7 @@ namespace haplobubble
                     }
                 }
                 validate_and_merge_atoms();
-                if (!entries_.empty())
+                if (!minimum_names_ && !entries_.empty())
                     build_lookup();
             }
 
@@ -516,6 +523,8 @@ namespace haplobubble
 
             std::string_view name(NameId id, std::array<char, 20> &storage) const
             {
+                if (minimum_names_)
+                    return rendered_name(names_.name(minimum_raw(id)), storage);
                 if (direct_authority_)
                 {
                     if (id >= direct_profiles_.size() || direct_profiles_[id] == tv::invalid_id)
@@ -723,6 +732,14 @@ namespace haplobubble
             }
 
           private:
+            std::uint64_t minimum_raw(NameId rank) const
+            {
+                const auto aliases = minimum_names_->aliases(rank);
+                if (aliases.size != 1u)
+                    fail("certified minimum endpoint alias");
+                return aliases.at(0u);
+            }
+
             void validate_direct_profiles()
             {
                 direct_profiles_.assign(canonical_names_, tv::invalid_id);
@@ -805,6 +822,8 @@ namespace haplobubble
 
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
                 *direct_authority_ = nullptr;
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
+                *minimum_names_ = nullptr;
             std::vector<std::uint32_t> direct_profiles_;
             struct ReferencedAtom
             {
@@ -1169,6 +1188,12 @@ namespace haplobubble
 
             CachedProfile profile(std::uint32_t rank)
             {
+                if (minimum_names_)
+                {
+                    CachedProfile result;
+                    result.direct_id = postings_.profile_id(minimum_raw(rank));
+                    return result;
+                }
                 if (direct_authority_)
                 {
                     if (rank >= direct_profiles_.size() || direct_profiles_[rank] == tv::invalid_id)
@@ -2867,7 +2892,7 @@ namespace haplobubble
         {
           public:
             AllMinimumBaseStream(const std::vector<tv::TopViewRef> &views,
-                                 const bf_private_minimality::SparseNativeMinimumJoin &join,
+                                 const bf_private_minimality::SparseNativeMinimumJoin *join,
                                  const std::vector<std::pair<NameId, NameId>> &selected,
                                  PartitionTopViewMergeCertificate &certificate, bool expanded,
                                  const std::vector<InputRange> *native_ranges = nullptr,
@@ -2875,8 +2900,13 @@ namespace haplobubble
                                  std::size_t end = std::numeric_limits<std::size_t>::max())
                 : native_(views, certificate, expanded, expanded, native_ranges,
                           tv::predicate_snarl),
-                  physical_(join, selected, begin, end), certificate_(certificate)
+                  selected_(selected), position_(begin), end_(std::min(end, selected.size())),
+                  certificate_(certificate)
             {
+                if (join)
+                    physical_.emplace(*join, selected, begin, end);
+                else if (!expanded || begin > end_)
+                    fail("invalid certified minimum stream interval");
                 advance();
             }
             bool empty() const noexcept { return empty_; }
@@ -2888,15 +2918,20 @@ namespace haplobubble
             }
             void advance()
             {
-                if (native_.empty() && physical_.empty())
+                const bool no_physical = position_ == end_;
+                if (native_.empty() && no_physical)
                 {
                     empty_ = true;
                     return;
                 }
-                const auto key = physical_.empty() ? PartitionAllOrientedKey{}
-                                                   : partition_all_oriented_key(physical_.value());
+                PartitionAllOrientedKey key{};
+                if (!no_physical)
+                {
+                    const auto &pair = selected_[position_];
+                    key = {pair.first, pair.second, false, false};
+                }
                 const bool use_native =
-                    !native_.empty() && (physical_.empty() || !(key < native_.value().key));
+                    !native_.empty() && (no_physical || !(key < native_.value().key));
                 if (use_native)
                 {
                     current_ = native_.value();
@@ -2904,11 +2939,20 @@ namespace haplobubble
                 }
                 else
                     current_ = {key, 0u, 0u};
-                if (!physical_.empty() && key == current_.key)
+                if (!no_physical && key == current_.key)
                 {
-                    current_.topology_mask |= physical_.value().topology_mask;
-                    current_.nontrivial_mask |= physical_.value().nontrivial_topology_mask;
-                    physical_.advance();
+                    if (physical_)
+                    {
+                        current_.topology_mask |= physical_->value().topology_mask;
+                        current_.nontrivial_mask |= physical_->value().nontrivial_topology_mask;
+                        physical_->advance();
+                    }
+                    else
+                    {
+                        current_.topology_mask |= tv::predicate_two_sep;
+                        current_.nontrivial_mask |= tv::predicate_two_sep;
+                    }
+                    ++position_;
                     add(certificate_.base_factor_occurrences, 1u,
                         "ALL minimum physical occurrences");
                     if (!use_native)
@@ -2919,7 +2963,10 @@ namespace haplobubble
 
           private:
             BaseStream native_;
-            bf_private_minimality::SparseNativeMinimumJoin::PhysicalCursor physical_;
+            const std::vector<std::pair<NameId, NameId>> &selected_;
+            std::size_t position_;
+            std::size_t end_;
+            std::optional<bf_private_minimality::SparseNativeMinimumJoin::PhysicalCursor> physical_;
             PartitionTopViewMergeCertificate &certificate_;
             StructuralRow current_{};
             bool empty_ = true;
@@ -3133,7 +3180,7 @@ namespace haplobubble
                                   !std::getenv("BF_DISABLE_PARALLEL_PAIR_OUTPUT");
             if (!parallel)
             {
-                AllMinimumBaseStream base(views, join, selected, certificate, false);
+                AllMinimumBaseStream base(views, &join, selected, certificate, false);
                 OrientedStream oriented(views, certificate, nullptr,
                                         tv::known_predicates & ~tv::predicate_two_sep);
                 stream_final_rows(base, oriented, names, writer, certificate);
@@ -3200,7 +3247,7 @@ namespace haplobubble
                 {
                     const auto &batch = batches[index];
                     auto &c = partial[index];
-                    AllMinimumBaseStream base(views, join, selected, c, false, &batch.pairs,
+                    AllMinimumBaseStream base(views, &join, selected, c, false, &batch.pairs,
                                               batch.selected_begin, batch.selected_end);
                     OrientedStream oriented(views, c, &batch.oriented,
                                             tv::known_predicates & ~tv::predicate_two_sep);
@@ -3391,7 +3438,8 @@ namespace haplobubble
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
                 *authority = nullptr,
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
-                *minimum_authority = nullptr)
+                *minimum_authority = nullptr,
+            bool certified_minimum = false)
         {
             using bf_private_minimality::Pair;
             // Reuse the table from global node id to name rank. A second copy can take several GiB
@@ -3449,6 +3497,12 @@ namespace haplobubble
                 const auto rank = ranks ? ranks->rank(value) : fallback_ranks[value];
                 if (rank == tv::invalid_id || rank >= canonical_names)
                     fail("minimum raw endpoint absent from native namespace");
+                if (certified_minimum)
+                {
+                    const auto aliases = ranks->aliases(rank);
+                    if (aliases.size != 1u || aliases.at(0u) != value)
+                        fail("certified minimum canonical endpoint mismatch");
+                }
                 return rank;
             };
             for (const auto &pair : raw)
@@ -3477,7 +3531,7 @@ namespace haplobubble
             const auto &selected = minimum.pairs;
             bf_private_minimality::SparseNativeMinimumJoin join(views, true, true, &selected);
             PartitionTopViewMergeCertificate certificate;
-            AllMinimumBaseStream base(views, join, selected, certificate, true);
+            AllMinimumBaseStream base(views, &join, selected, certificate, true);
             OrientedStream oriented(views, certificate, nullptr,
                                     tv::known_predicates & ~tv::predicate_two_sep);
             struct Sink
@@ -3495,7 +3549,8 @@ namespace haplobubble
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
                 *authority = nullptr,
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
-                *minimum_authority = nullptr)
+                *minimum_authority = nullptr,
+            bool certified_minimum = false)
         {
             validate_selection(selection);
             if (output_path.empty())
@@ -3504,6 +3559,13 @@ namespace haplobubble
             {
                 fail("in-memory TOPVIEW owner binding");
             }
+            if (certified_minimum &&
+                (!minimum_authority || !bf_private_minimality::query_enabled() ||
+                 selection != CompactSelection::All || !bubblefinder::stats::query_expanded_pairs ||
+                 bubblefinder::stats::query_count_unique_pairs ||
+                 !bubblefinder::stats::query_factors_output.empty() ||
+                 g_presence_capture.consumer != nullptr))
+                fail("certified minimum renderer requires expanded ALL alone");
 
             if (g_presence_capture.consumer != nullptr)
                 return capture_presence_pairs(views, names, postings, authority);
@@ -3534,7 +3596,8 @@ namespace haplobubble
             }
             result.merge.shards = views.size();
             ReloadPhaseTimer timer;
-            TopViewNamespace namespace_view(views, names, postings, result.merge, authority);
+            TopViewNamespace namespace_view(views, names, postings, result.merge, authority,
+                                            certified_minimum ? minimum_authority : nullptr);
             timer.mark("namespace");
 
             const std::vector<PartitionAllStreamSinkSpec> sinks = {{selection, output_path}};
@@ -3543,10 +3606,13 @@ namespace haplobubble
             bool producer_called = false;
             if (bf_private_minimality::query_enabled())
             {
-                auto minimum = take_native_minimum_selection(views, names, namespace_view.size(),
-                                                             authority, minimum_authority);
+                auto minimum =
+                    take_native_minimum_selection(views, names, namespace_view.size(), authority,
+                                                  minimum_authority, certified_minimum);
                 const auto &selected = minimum.pairs;
-                bf_private_minimality::SparseNativeMinimumJoin join(views, true, true, &selected);
+                std::optional<bf_private_minimality::SparseNativeMinimumJoin> join;
+                if (!certified_minimum)
+                    join.emplace(views, true, true, &selected);
                 if (selection == CompactSelection::All)
                 {
                     result.writer = write_partition_all_streams_atomic_mapped(
@@ -3560,8 +3626,8 @@ namespace haplobubble
                             const bool expanded = bubblefinder::stats::query_expanded_pairs;
                             if (expanded)
                             {
-                                AllMinimumBaseStream base(views, join, selected, result.merge,
-                                                          true);
+                                AllMinimumBaseStream base(views, join ? &*join : nullptr, selected,
+                                                          result.merge, true);
                                 OrientedStream oriented(views, result.merge, nullptr,
                                                         tv::known_predicates &
                                                             ~tv::predicate_two_sep);
@@ -3570,7 +3636,7 @@ namespace haplobubble
                             }
                             else
                             {
-                                emit_all_minimum_pair_rows(views, join, selected, namespace_view,
+                                emit_all_minimum_pair_rows(views, *join, selected, namespace_view,
                                                            writer, result.merge, workers);
                                 emit_plain_clique_factors(views, namespace_view, writer,
                                                           result.merge, workers,
@@ -3578,7 +3644,7 @@ namespace haplobubble
                             }
                         });
                 }
-                else if (!join.has_oriented_relations())
+                else if (!join->has_oriented_relations())
                 {
                     constexpr std::size_t batch_width = 4096u;
                     const auto batches =
@@ -3605,7 +3671,7 @@ namespace haplobubble
                                         static_cast<std::size_t>(ordinal) * batch_width;
                                     const auto end =
                                         begin + std::min(batch_width, selected.size() - begin);
-                                    join.visit_unoriented_rows(
+                                    join->visit_unoriented_rows(
                                         selected, begin, end, [&](NameId a, NameId b)
                                         { return namespace_view.classify(a, b); },
                                         [&](const PartitionAllRow &row) { output.push(row); });
@@ -3616,7 +3682,7 @@ namespace haplobubble
                 {
                     if (workers > 1u && selected.size() >= 32768u)
                         namespace_view.prepare_parallel_profiles();
-                    const auto rows = join.resolve_ordered(
+                    const auto rows = join->resolve_ordered(
                         selected, [&](NameId a, NameId b) { return namespace_view.classify(a, b); },
                         workers);
                     std::cerr << "[minimality] output=oriented-fallback selected_pairs="
@@ -3693,17 +3759,20 @@ namespace haplobubble
         const PartitionTopViewMergeCertificate &certificate,
         const PartitionAllStreamCertificate &writer)
     {
+        const bool has_selected_pairs =
+            certificate.minimum_projection && certificate.selected_physical_pairs != 0u;
         const bool inconsistent_zero_atoms =
             certificate.atom_records == 0u &&
             (certificate.alias_raws != 0u || certificate.pair_factors != 0u ||
              certificate.clique_factors != 0u || certificate.clique_endpoints != 0u ||
              certificate.clique_exceptions != 0u || certificate.oriented_relations != 0u ||
-             certificate.base_factor_occurrences != 0u || certificate.base_unique_pairs != 0u ||
              certificate.oriented_unique_rows != 0u || certificate.exact_key_merges != 0u ||
-             certificate.final_rows != 0u || certificate.iso_rows != 0u ||
-             certificate.allo_rows != 0u || certificate.unknown_rows != 0u ||
              certificate.profile_cache_misses != 0u || certificate.union_profiles != 0u ||
-             certificate.peak_factor_heap_entries != 0u);
+             certificate.peak_factor_heap_entries != 0u ||
+             certificate.base_unique_pairs > certificate.selected_physical_pairs ||
+             (!has_selected_pairs &&
+              (certificate.base_factor_occurrences != 0u || certificate.base_unique_pairs != 0u ||
+               certificate.final_rows != 0u)));
         if (certificate.reader_version != 1u ||
             (certificate.shards == 0u && certificate.atom_records != 0u) ||
             certificate.canonical_names == 0u || inconsistent_zero_atoms ||
@@ -4080,6 +4149,14 @@ namespace haplobubble
 
     namespace
     {
+        // Throws away each pair it gets. The walk still checks them, and the minimum collector keeps the results
+        class CertifiedMinimumTwoSepSink final : public CanonicalTwoSepSink
+        {
+          public:
+            void push(const CanonicalTwoSepOccurrence &) override {}
+            void push_clique(const CanonicalTwoSepCliqueView &) override {}
+        };
+
         template <class Source>
         PartitionTopViewStreamResult compute_structural_partition_spqr_to_tsv(
             const Source &mapped, GlobalNamesRef names, ProfileRef postings,
@@ -4094,6 +4171,19 @@ namespace haplobubble
             bf_private_minimality::ScopedQuery minimum_query;
             const bool minimum_enabled = bf_private_minimality::query_enabled();
             const auto node_count = names.count();
+            const bool injective_names = namespace_view.canonical_names() == node_count;
+            const bool certified_minimum = query_edge64_source<Source> && injective_names &&
+                                           minimum_enabled && selection == CompactSelection::All &&
+                                           bubblefinder::stats::query_expanded_pairs &&
+                                           !bubblefinder::stats::query_count_unique_pairs &&
+                                           bubblefinder::stats::query_factors_output.empty() &&
+                                           g_presence_capture.consumer == nullptr &&
+                                           !std::getenv("BF_DISABLE_MINIMUM_CATALOGUE_ELISION");
+            const bool rank_endpoints = (!query_logical_source(mapped) ||
+                                         (query_edge64_source<Source> &&
+                                          !std::getenv("BF_DISABLE_WIDE_QUERY_RANK_ENDPOINTS"))) &&
+                                        injective_names && !explicit_final_rows_requested() &&
+                                        bubblefinder::stats::query_factors_output.empty();
             std::vector<tv::TopViewData> products;
             std::vector<spi::ShardDescriptor> descriptors;
             products.reserve(mapped.shard_count());
@@ -4241,10 +4331,13 @@ namespace haplobubble
                     try
                     {
                         // All passes on this block finish before the worker moves on
+                        CertifiedMinimumTwoSepSink certified_sink;
                         spqr_topology::IntraRawOutputs outputs;
                         if (!small_phase && intra_enabled)
                         {
-                            if (parallel_two_sep_factors)
+                            if (certified_minimum)
+                                outputs.two_sep_factors = &certified_sink;
+                            else if (parallel_two_sep_factors)
                                 outputs.two_sep_factors = &facts.at_lane(worker, policy_lane_count);
                             for (std::uint32_t i = 0; i < intra_workers; ++i)
                             {
@@ -4314,10 +4407,15 @@ namespace haplobubble
                                         (sequential_phased ||
                                          query_tree_node_count(raw_tree) >= 100000u ||
                                          std::getenv("BF_TEST_INTRA_SPQR_SMALL") != nullptr);
+                                    auto &wide_factors =
+                                        certified_minimum
+                                            ? static_cast<CanonicalTwoSepSink &>(certified_sink)
+                                            : static_cast<CanonicalTwoSepSink &>(
+                                                  use_intra ? sink : factor_sink);
                                     const auto block_certificate =
                                         spqr_topology::query64::run_owned_query64_raw_block(
                                             owner, topology, block, node_count, global_block,
-                                            wide_workspaces[worker], use_intra ? sink : factor_sink,
+                                            wide_workspaces[worker], wide_factors,
                                             has_tree ? snarl : sink, has_tree ? ultra : sink,
                                             has_tree ? &ultra : &sink,
                                             use_intra ? &outputs : nullptr,
@@ -4506,10 +4604,7 @@ namespace haplobubble
                 // Wait for the previous finish step first. This keeps the part order, and only one runs at a time
                 finish_pending();
                 tw::ShardBinding binding;
-                binding.query_rank_endpoints = !query_logical_source(mapped) &&
-                                               namespace_view.canonical_names() == node_count &&
-                                               !explicit_final_rows_requested() &&
-                                               bubblefinder::stats::query_factors_output.empty();
+                binding.query_rank_endpoints = rank_endpoints;
                 binding.shard_index = shard;
                 binding.shard_node_count = shard_counts.nodes;
                 if (overlap_shards && shard + 1u < mapped.shard_count() &&
@@ -4559,8 +4654,8 @@ namespace haplobubble
                                                 : tv::TopViewRef::borrow(data));
             return stream_bound_top_views_to_tsv(
                 views, names, postings, output_path, selection, include_trivial, workers,
-                logical_unbound ? nullptr : &namespace_view,
-                bf_private_minimality::query_enabled() ? &namespace_view : nullptr);
+                !logical_unbound || rank_endpoints ? &namespace_view : nullptr,
+                minimum_enabled ? &namespace_view : nullptr, certified_minimum);
         }
 #ifdef BF_PRIVATE_QUERY64_INSTANTIATION
         template PartitionTopViewStreamResult

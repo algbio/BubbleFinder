@@ -23124,8 +23124,7 @@ readGlobalHaplotypes(const spqr_partition_index::Reader& reader,
 
 void validatePartitionedIndexDeep(
     const spqr_partition_index::Reader& reader,
-    const std::string& path,
-    const std::string& scratchPath)
+    const std::string& path)
 {
     // Also check each section read here. Reader::validate() only checks the file layout
     const std::string graphProfile = readGraphProfile(reader);
@@ -23410,29 +23409,13 @@ void validatePartitionedIndexDeep(
         throw std::runtime_error("partitioned global block count mismatch");
     }
 
-    const auto slash = scratchPath.find_last_of("/\\");
-    std::string temporaryPath =
-        slash == std::string::npos ? "." :
-        slash == 0 ? "/" : scratchPath.substr(0, slash);
-    if (!temporaryPath.empty() && temporaryPath.back() != '/') {
-        temporaryPath.push_back('/');
-    }
-    temporaryPath += ".bubblefinder_validate_spqri_XXXXXX";
-    std::vector<char> temporary(temporaryPath.begin(), temporaryPath.end());
-    temporary.push_back('\0');
-    const int fd = ::mkstemp(temporary.data());
-    if (fd < 0) {
-        throw std::runtime_error("cannot create temporary partitioned shard validator");
-    }
-    temporaryPath.assign(temporary.data());
-    struct RemovePayload {
-        std::string path;
-        ~RemovePayload() { std::remove(path.c_str()); }
-    } removePayload{temporaryPath};
-    if (::close(fd) != 0) {
-        throw std::runtime_error("cannot close temporary partitioned shard validator");
-    }
-
+    // Only the newest index format can be read in place with mmap. Older formats use the stream reader
+    const bool canMapWidePayloads = [&] {
+        bounded_io::FileInput header(path, 8u, 8u);
+        return static_cast<std::uint32_t>(
+                   readLittleU64(header, "partitioned index format")) ==
+            spqr_partition_index::format_version;
+    }();
     std::optional<spqr_partition_index::MappedPartitionViews> mappedViews;
     for (std::size_t shardNumber = 0;
          shardNumber < reader.shards().size();
@@ -23721,60 +23704,65 @@ void validatePartitionedIndexDeep(
                     true);
             }
         } else {
-            {
-                std::ofstream output(
-                    temporaryPath, std::ios::binary | std::ios::trunc);
-                if (!output) {
-                    throw std::runtime_error(
-                        "cannot create temporary partitioned shard");
-                }
-                reader.copy_payload(shardNumber, output);
-                output.close();
-                if (!output) {
-                    throw std::runtime_error(
-                        "cannot finish temporary partitioned shard");
-                }
-            }
-
-            std::ifstream probe(temporaryPath, std::ios::binary);
-            if (!probe) {
-                throw std::runtime_error("cannot read partitioned shard payload");
-            }
+            bounded_io::FileInput probe(
+                path, payloadLocation.offset, payloadLocation.size);
             wide = spqr_partition_index::is_wide_spqr_payload(probe);
             if (wide) {
-                const auto payload =
-                    spqr_partition_index::WideSpqrPayload::read(probe);
-                if (payload.source_node_count != descriptor.counts.nodes ||
-                    payload.source_edge_count != descriptor.counts.edges ||
-                    descriptor.counts.components != 1 ||
-                    descriptor.counts.blocks != 1) {
-                    throw std::runtime_error("wide partitioned shard count mismatch");
-                }
-                for (std::size_t edge = 0; edge < payload.sources.size(); ++edge) {
-                    const std::uint8_t orientation = payload.orientations[edge];
-                    if (payload.sources[edge] < mapping.count) {
-                        observeCutEndpoint(
-                            mapping.at(static_cast<std::size_t>(payload.sources[edge])),
-                            orientation & 1u);
+                const auto validateWidePayload = [&](const auto& payload) {
+                    if (payload.source_node_count != descriptor.counts.nodes ||
+                        payload.source_edge_count != descriptor.counts.edges ||
+                        descriptor.counts.components != 1 ||
+                        descriptor.counts.blocks != 1) {
+                        throw std::runtime_error("wide partitioned shard count mismatch");
                     }
-                    if (payload.targets[edge] < mapping.count) {
-                        observeCutEndpoint(
-                            mapping.at(static_cast<std::size_t>(payload.targets[edge])),
-                            static_cast<std::uint8_t>(
-                                ((orientation >> 1u) & 1u) ^ 1u));
+                    for (std::size_t edge = 0; edge < payload.sources.size(); ++edge) {
+                        const std::uint8_t orientation = payload.orientations[edge];
+                        if (payload.sources[edge] < mapping.count) {
+                            observeCutEndpoint(
+                                mapping.at(static_cast<std::size_t>(payload.sources[edge])),
+                                orientation & 1u);
+                        }
+                        if (payload.targets[edge] < mapping.count) {
+                            observeCutEndpoint(
+                                mapping.at(static_cast<std::size_t>(payload.targets[edge])),
+                                static_cast<std::uint8_t>(
+                                    ((orientation >> 1u) & 1u) ^ 1u));
+                        }
                     }
-                }
-                if (probe.peek() != std::char_traits<char>::eof()) {
-                    throw std::runtime_error(
-                        "wide partitioned shard has trailing data");
+                };
+                if (canMapWidePayloads) {
+                    if (!mappedViews) mappedViews.emplace(path);
+                    const auto& mappedIndex = mappedViews->index();
+                    const auto& mappedShard = mappedIndex.shard(shardNumber);
+                    const auto bytes = mappedIndex.shard_payload(mappedShard);
+                    if (mappedShard.payload_offset != payloadLocation.offset ||
+                        bytes.size != payloadLocation.size) {
+                        throw std::runtime_error(
+                            "mapped wide partitioned shard payload range mismatch");
+                    }
+                    // The file stays mapped while this data is used, and reads stay inside this part of the index
+                    const auto payload =
+                        spqr_partition_index::MappedWideSpqrPayload::read(
+                            bytes.data, bytes.size);
+                    validateWidePayload(payload);
+                } else {
+                    const auto payload =
+                        spqr_partition_index::WideSpqrPayload::read(probe);
+                    validateWidePayload(payload);
+                    if (probe.peek() != std::char_traits<char>::eof()) {
+                        throw std::runtime_error(
+                            "wide partitioned shard has trailing data");
+                    }
+                    if (probe.bad()) {
+                        throw std::runtime_error("cannot read wide partitioned shard payload");
+                    }
                 }
             } else {
-                probe.close();
                 spqr_index::LoadOptions options;
                 options.load_graph_components = true;
                 options.load_haplotypes = true;
-                const auto index = spqr_index::IndexedSpqrTree::load_binary(
-                    temporaryPath, options);
+                const auto index = spqr_index::IndexedSpqrTree::load_binary_region(
+                    path, payloadLocation.offset, payloadLocation.size, options);
                 if (index.graph_node_count() != descriptor.counts.nodes ||
                     index.graph_edge_count() != descriptor.counts.edges ||
                     index.component_count() != descriptor.counts.components ||

@@ -1496,7 +1496,7 @@ namespace haplobubble::query64
         }
         GenericSpqrEdge owned_edge_at(const void *state, std::uint64_t index)
         {
-            const auto &e = static_cast<const storage::Tree *>(state)->skeleton_edges.at(index);
+            const auto e = static_cast<const storage::Tree *>(state)->skeleton_edges.at(index);
             return {e.source,     e.target,         e.real_edge,
                     e.virtual_id, e.twin_tree_node, e.twin_edge_index};
         }
@@ -1582,7 +1582,16 @@ namespace haplobubble::query64
 
     GenericSpqrTreeView borrow_owned_generic_spqr_tree(const storage::Tree &d)
     {
-        (void)storage::TreeReader::bind_owned(d);
+        const auto reader = storage::TreeReader::bind_owned(d);
+        if (d.mapped_edges)
+        {
+            GenericSpqrTreeView result;
+            result.tree_nodes = reader.tree_node_count();
+            result.root = reader.root();
+            result.logical_tree = std::make_shared<storage::TreeReader>(reader);
+            result.parents = result.logical_tree->node_parents().data();
+            return result;
+        }
         return {d.node_types.size(),
                 d.root,
                 d.node_parents.data(),
@@ -1621,8 +1630,8 @@ namespace haplobubble::query64
         GenericSpqrTreeView result;
         result.tree_nodes = d.tree_node_count();
         result.root = d.root();
-        result.compact = std::make_shared<storage::TreeReader>(d.private_reader());
-        result.parents = result.compact->node_parents().data();
+        result.logical_tree = std::make_shared<storage::TreeReader>(d.private_reader());
+        result.parents = result.logical_tree->node_parents().data();
         return result;
     }
 
@@ -1632,13 +1641,13 @@ namespace haplobubble::query64
                                  CanonicalTwoSepSink &sink, TwoSepInternalFactorScratch &scratch)
     {
         (void)storage::count32(tree.tree_nodes);
-        if (tree_node >= tree.tree_nodes || (!tree.compact && tree.node_types == nullptr))
+        if (tree_node >= tree.tree_nodes || (!tree.logical_tree && tree.node_types == nullptr))
         {
             fail("internal factor input");
         }
         TwoSepInternalFactorCertificate result;
-        const std::uint8_t type =
-            tree.compact ? tree.compact->node_type(tree_node) : tree.node_types[tree_node];
+        const std::uint8_t type = tree.logical_tree ? tree.logical_tree->node_type(tree_node)
+                                                    : tree.node_types[tree_node];
         if (type == SPQR_NODE_TYPE_R)
         {
             ++result.r_nodes;
@@ -1649,8 +1658,8 @@ namespace haplobubble::query64
             fail("internal factor node type");
         }
         std::optional<storage::SkeletonReader> logical;
-        if (tree.compact)
-            logical.emplace(tree.compact->skeleton(tree_node));
+        if (tree.logical_tree)
+            logical.emplace(tree.logical_tree->skeleton(tree_node));
         if ((!logical && (tree.mapping_offsets.size != tree.tree_nodes + 1u ||
                           tree.skeleton_node_counts == nullptr ||
                           tree.skeleton_offsets.size != tree.tree_nodes + 1u ||
@@ -1811,17 +1820,16 @@ namespace haplobubble::query64
                                const std::function<void(const TreeEdgeTwinPoles &)> &validate,
                                const std::function<void(const TreeEdgeTwinPoles &)> &callback)
     {
-        if (tree.compact)
+        if (tree.logical_tree)
         {
-            auto reader = tree.compact->private_reader();
-            if (!reader.compact_backed() || reader.tree_node_count() != tree.tree_nodes ||
-                reader.root() != tree.root)
+            auto reader = tree.logical_tree->private_reader();
+            if ((!reader.compact_backed() && !reader.mapped_wide_backed()) ||
+                reader.tree_node_count() != tree.tree_nodes || reader.root() != tree.root)
                 fail("compact twin-pole binding");
             const auto nodes = reader.tree_node_count();
             const auto root = reader.root();
             if (!nodes || reader.raw_parent(root) != no_id || !reader.has_transient_parent_edges())
                 fail("compact rooted schedule");
-            // the tree was already checked in Rust, so no extra index or rescan here
             scratch.reset(0);
             const auto pair_at = [&](std::uint32_t child)
             {
@@ -1846,7 +1854,7 @@ namespace haplobubble::query64
                 return TreeEdgeTwinPoles{child, parent, local, twin, first, second};
             };
             TwinPoleTraversalCertificate result;
-            result.real_incidences = reader.compact_real_incidences();
+            result.real_incidences = reader.logical_real_incidences();
             for (std::uint32_t n = 0; n < nodes; ++n)
                 if (n != root)
                 {
@@ -2126,12 +2134,13 @@ namespace haplobubble::query64
         if (tree.tree_nodes == 0)
             fail("tree is empty");
         (void)storage::count32(tree.tree_nodes);
-        if (tree.compact)
+        if (tree.logical_tree)
         {
-            if (!tree.compact->compact_backed() ||
-                tree.compact->tree_node_count() != tree.tree_nodes ||
-                tree.compact->root() != tree.root ||
-                tree.parents != tree.compact->node_parents().data())
+            if ((!tree.logical_tree->compact_backed() &&
+                 !tree.logical_tree->mapped_wide_backed()) ||
+                tree.logical_tree->tree_node_count() != tree.tree_nodes ||
+                tree.logical_tree->root() != tree.root ||
+                tree.parents != tree.logical_tree->node_parents().data())
                 fail("compact factor binding");
             CanonicalTwoSepFactorView result;
             result.tree_ = std::move(tree);
@@ -2172,8 +2181,9 @@ namespace haplobubble::query64
                                      TwoSepInternalFactorScratch &internal_scratch) const
     {
         auto tree = tree_;
-        if (tree.compact)
-            tree.compact = std::make_shared<storage::TreeReader>(tree.compact->private_reader());
+        if (tree.logical_tree)
+            tree.logical_tree =
+                std::make_shared<storage::TreeReader>(tree.logical_tree->private_reader());
 
         if (projection.to_raw_global == nullptr || projection.invalid_raw == nullptr ||
             projection.block_nodes == 0 || projection.raw_nodes == 0)

@@ -1255,8 +1255,8 @@ namespace haplobubble::query64
         const void *edge_state = nullptr;
         GenericSpqrEdgeAt edge_at = nullptr;
         const std::uint8_t *node_types = nullptr;
-        // per worker reader, set only for compact trees
-        std::shared_ptr<storage::TreeReader> compact;
+        // Set when the tree is stored compressed or mapped with 64 bit ids. Plain arrays are read directly
+        std::shared_ptr<storage::TreeReader> logical_tree;
     };
     // Inputs must already be checked and stay alive and unchanged. No array is rebuilt
     GenericSpqrTreeView borrow_owned_generic_spqr_tree(const storage::Tree &);
