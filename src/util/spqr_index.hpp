@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "util/graph_index.hpp"
 #include "util/safe_files.hpp"
+#include "util/graph_index.hpp"
 #include "util/spqr_partition_views.hpp"
 
 #include <algorithm>

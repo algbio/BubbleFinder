@@ -131,8 +131,16 @@ namespace gbz_partitioned_source
     {
         if (!path_source_)
             fail("path source owner is empty");
-        logical_grouping_.require_source(path_source_->index);
-        validate_stepless_graph(graph_, *path_source_, logical_grouping_.receipt());
+        logical_grouping_->require_source(path_source_->index);
+        validate_stepless_graph(graph_, *path_source_, logical_grouping_->receipt());
+    }
+
+    const spqr_partition_index::gbwt_logical_haplotypes::Capability &
+    PartitionedSource::logical_grouping() const
+    {
+        if (!logical_grouping_)
+            fail("logical grouping was released");
+        return *logical_grouping_;
     }
 
     spqr_haplotype_projection::ProjectionCapability PartitionedSource::seal_hapmap_projection(
@@ -140,7 +148,7 @@ namespace gbz_partitioned_source
         const spqr_haplotype_projection::BuildOptions &options)
     {
         if (!path_source_)
-            fail("path source owner is moved-from");
+            fail("path source was released");
         if (partitioning_started_)
         {
             fail("cannot seal HAPMAP projection after partitioning started");
@@ -150,13 +158,30 @@ namespace gbz_partitioned_source
             fail("HAPMAP projection was already sealed");
         }
         globnam.require_source(graph_);
-        logical_grouping_.require_source(path_source_->index);
+        logical_grouping_->require_source(path_source_->index);
         auto result = spqr_haplotype_projection::build_gbwt_projection(path_source_->graph, graph_,
                                                                        globnam, options);
         result.require_global_source(graph_);
         result.require_gbwt_source(path_source_->index);
         hapmap_projection_sealed_ = true;
         return result;
+    }
+
+    void PartitionedSource::release_path_source_after_evidence()
+    {
+        if (!hapmap_projection_sealed_)
+        {
+            fail("cannot release path source before HAPMAP projection is sealed");
+        }
+        if (partitioning_started_)
+        {
+            fail("cannot release path source after partitioning started");
+        }
+        if (!path_source_)
+            fail("path source was already released");
+        // Free the haplotype grouping first, because it points into the GBWT
+        logical_grouping_.reset();
+        path_source_.reset();
     }
 
     gfa_wide::Graph &PartitionedSource::begin_partitioning()
@@ -179,7 +204,7 @@ namespace gbz_partitioned_source
             throw std::invalid_argument("partitioned GBZ source thread count must be positive");
         }
 
-        // the only place the GBZ is loaded, it is kept for the haplotype data later
+        // Load the GBZ file only once. Sharing it keeps the GBWT alive until paths are read
         auto mutable_path_source = std::make_shared<gbwtgraph::GBZ>(
             GBZParser::load_topology_file(gbz_path, threads, true));
         auto logical_grouping = spqr_partition_index::gbwt_logical_haplotypes::derive_default(

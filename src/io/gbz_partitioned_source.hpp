@@ -5,6 +5,7 @@
 #include "util/index_haplotypes.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace gbwtgraph
@@ -32,12 +33,10 @@ namespace gbz_partitioned_source
         ~PartitionedSource() = default;
 
         const gfa_wide::Graph &graph() const noexcept { return graph_; }
+        // Empty after release_path_source_after_evidence()
         const StreamedPathSource &path_source() const noexcept { return path_source_; }
-        const spqr_partition_index::gbwt_logical_haplotypes::Capability &
-        logical_grouping() const noexcept
-        {
-            return logical_grouping_;
-        }
+        // Throws once release_path_source_after_evidence() was called
+        const spqr_partition_index::gbwt_logical_haplotypes::Capability &logical_grouping() const;
         int threads() const noexcept { return threads_; }
         bool hapmap_projection_sealed() const noexcept { return hapmap_projection_sealed_; }
 
@@ -45,7 +44,12 @@ namespace gbz_partitioned_source
             const spqr_partition_index::haplotype_postings::GlobalNodeNamesReceipt &globnam,
             const spqr_haplotype_projection::BuildOptions &options = {});
 
-        // call once, and the graph object does not move
+        // Frees the GBZ path data once nothing reads it any more.
+        // Call it after the haplotype map is built and before begin_partitioning()
+        void release_path_source_after_evidence();
+
+        // Call once to start splitting the graph into index parts. The returned Graph does not move
+        // and can still read its paths
         gfa_wide::Graph &begin_partitioning();
 
       private:
@@ -56,7 +60,7 @@ namespace gbz_partitioned_source
 
         gfa_wide::Graph graph_;
         StreamedPathSource path_source_;
-        spqr_partition_index::gbwt_logical_haplotypes::Capability logical_grouping_;
+        std::optional<spqr_partition_index::gbwt_logical_haplotypes::Capability> logical_grouping_;
         int threads_ = 1;
         bool hapmap_projection_sealed_ = false;
 

@@ -3083,7 +3083,8 @@ write_zstd_chunk_directory_payload(std::ostream &out,
 
 static void preload_zstd_chunk_directory(const std::string &path,
                                          const std::vector<SectionEntryDisk> &sections,
-                                         std::uint64_t offset_bias = 0)
+                                         std::uint64_t offset_bias = 0,
+                                         std::uint64_t legacy_offset_bias = 0)
 {
 #if BF_HAVE_ZSTD
     const SectionEntryDisk *directory = find_section(sections, section_id_zstd_chunk_directory);
@@ -3133,6 +3134,8 @@ static void preload_zstd_chunk_directory(const std::string &path,
                 (void)detail::read_scalar<std::uint32_t>(in, "zstd chunk directory reserved");
                 section.offset =
                     detail::read_scalar<std::uint64_t>(in, "zstd chunk directory section offset");
+                if (legacy_offset_bias != 0 && section.offset >= legacy_offset_bias)
+                    section.offset -= legacy_offset_bias;
                 section.encoded_size = detail::read_scalar<std::uint64_t>(
                     in, "zstd chunk directory section encoded size");
                 section.decoded_size = detail::read_scalar<std::uint64_t>(
@@ -3163,6 +3166,8 @@ static void preload_zstd_chunk_directory(const std::string &path,
                     ZstdChunkEntryDisk chunk;
                     chunk.offset =
                         detail::read_scalar<std::uint64_t>(in, "zstd chunk directory chunk offset");
+                    if (legacy_offset_bias != 0 && chunk.offset >= legacy_offset_bias)
+                        chunk.offset -= legacy_offset_bias;
                     chunk.encoded_size = detail::read_scalar<std::uint64_t>(
                         in, "zstd chunk directory chunk encoded size");
                     chunk.decoded_offset = detail::read_scalar<std::uint64_t>(
@@ -3229,6 +3234,8 @@ static void preload_zstd_chunk_directory(const std::string &path,
 #else
     (void)path;
     (void)sections;
+    (void)offset_bias;
+    (void)legacy_offset_bias;
 #endif
 }
 
@@ -3261,8 +3268,7 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
         throw std::runtime_error("unsupported sectioned binary SPQR runtime version in " + path);
     }
     (void)detail::read_scalar<std::uint64_t>(in, "sectioned runtime flags");
-    const std::uint64_t table_offset =
-        detail::read_scalar<std::uint64_t>(in, "section table offset");
+    std::uint64_t table_offset = detail::read_scalar<std::uint64_t>(in, "section table offset");
 
     const std::uint64_t offset_bias = options.binary_file_offset_bias;
     const std::streampos header_position = in.tellg();
@@ -3270,13 +3276,7 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
     {
         throw std::runtime_error("cannot determine section table position while reading " + path);
     }
-    const std::uint64_t header_position_physical = static_cast<std::uint64_t>(header_position);
-    if (header_position_physical < offset_bias)
-    {
-        throw std::runtime_error("embedded binary SPQR header precedes its payload base in " +
-                                 path);
-    }
-    const std::uint64_t header_position_logical = header_position_physical - offset_bias;
+    const std::uint64_t header_end = static_cast<std::uint64_t>(header_position);
     std::uint64_t file_size = options.binary_logical_file_size;
     if (file_size == 0)
     {
@@ -3287,28 +3287,46 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
             throw std::runtime_error("cannot determine binary SPQR index size while reading " +
                                      path);
         }
-        const std::uint64_t end_physical = static_cast<std::uint64_t>(end_position);
-        if (end_physical < offset_bias)
-        {
-            throw std::runtime_error("binary SPQR input ends before its payload base in " + path);
-        }
-        file_size = end_physical - offset_bias;
+        file_size = static_cast<std::uint64_t>(end_position);
     }
-    in.seekg(header_position, std::ios::beg);
-    if (!in)
-    {
-        throw std::runtime_error("cannot restore section table position while reading " + path);
-    }
+
     constexpr std::uint64_t table_header_size = 16u;
     constexpr std::uint64_t section_entry_size = 40u;
-    if (table_offset < header_position_logical || table_offset > file_size ||
-        file_size - table_offset < table_header_size ||
-        table_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+    const auto table_fits = [&](std::uint64_t candidate)
+    {
+        return candidate >= header_end && candidate <= file_size &&
+               file_size - candidate >= table_header_size &&
+               candidate <= static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
+    };
+    const auto complete_table = [&](std::uint64_t candidate)
+    {
+        if (!table_fits(candidate))
+            return false;
+        const auto entry_bytes = file_size - candidate - table_header_size;
+        if (entry_bytes % section_entry_size != 0)
+            return false;
+        seekg_u64(in, candidate, "embedded section table");
+        return detail::read_scalar<std::uint32_t>(in, "section table magic") ==
+                   section_table_magic &&
+               detail::read_scalar<std::uint32_t>(in, "section table version") == 1u &&
+               detail::read_scalar<std::uint64_t>(in, "section count") ==
+                   entry_bytes / section_entry_size;
+    };
+    // Some parts of the index store offsets from the file start.
+    // Prefer offsets from the section start when that table is complete
+    std::uint64_t legacy_offset_bias = 0;
+    if (offset_bias != 0 && table_offset >= offset_bias && !complete_table(table_offset) &&
+        complete_table(table_offset - offset_bias))
+    {
+        legacy_offset_bias = offset_bias;
+        table_offset -= offset_bias;
+    }
+    if (!table_fits(table_offset))
     {
         throw std::runtime_error("invalid binary SPQR section table bounds in " + path);
     }
 
-    seekg_u64(in, offset_bias + table_offset, "section table");
+    seekg_u64(in, table_offset, "section table");
     const std::uint32_t table_magic = detail::read_scalar<std::uint32_t>(in, "section table magic");
     if (table_magic != section_table_magic)
     {
@@ -3342,6 +3360,16 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
     for (std::uint32_t i = 0; i < section_count; ++i)
     {
         SectionEntryDisk section = read_section_entry(in);
+        if (legacy_offset_bias != 0)
+        {
+            if (section.offset < legacy_offset_bias + header_end ||
+                section.offset - legacy_offset_bias > table_offset ||
+                section.encoded_size > table_offset - (section.offset - legacy_offset_bias))
+            {
+                throw std::runtime_error("invalid legacy embedded SPQR section bounds in " + path);
+            }
+            section.offset -= legacy_offset_bias;
+        }
         if (section.offset > file_size || section.encoded_size > file_size - section.offset)
         {
             throw std::runtime_error("binary SPQR section lies outside the input file in " + path);
@@ -3353,7 +3381,7 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
                 throw std::runtime_error("strict direct SPQR input has an unknown section id in " +
                                          path);
             }
-            if (section.offset < header_position_logical || section.offset > table_offset ||
+            if (section.offset < header_end || section.offset > table_offset ||
                 section.encoded_size > table_offset - section.offset)
             {
                 throw std::runtime_error(
@@ -3375,7 +3403,7 @@ void read_sectioned_runtime_binary(std::istream &in, const std::string &path,
         sections.push_back(section);
     }
 
-    read_columnar_runtime_binary(path, sections, options);
+    read_columnar_runtime_binary(path, sections, options, legacy_offset_bias);
 }
 
 void read_binary(std::istream &in, const std::string &path,
@@ -3392,9 +3420,10 @@ void read_binary(std::istream &in, const std::string &path,
     {
         throw std::runtime_error("unsupported binary SPQR index version in " + path);
     }
-    format_version = detail::read_string(in, "format version");
-    format_url = detail::read_string(in, "format url");
-    graph_view = canonical_graph_profile(detail::read_string(in, "graph view"));
+    const auto input_size = options.binary_logical_file_size;
+    format_version = detail::read_string(in, "format version", input_size);
+    format_url = detail::read_string(in, "format url", input_size);
+    graph_view = canonical_graph_profile(detail::read_string(in, "graph view", input_size));
     read_sectioned_runtime_binary(in, path, options);
 }
 
@@ -6761,10 +6790,10 @@ void write_columnar_sectioned_runtime_binary(std::ostream &out) const
 
 void read_columnar_runtime_binary(const std::string &path,
                                   const std::vector<SectionEntryDisk> &sections,
-                                  const LoadOptions &options)
+                                  const LoadOptions &options, std::uint64_t legacy_offset_bias)
 {
     const std::uint64_t offset_bias = options.binary_file_offset_bias;
-    preload_zstd_chunk_directory(path, sections, offset_bias);
+    preload_zstd_chunk_directory(path, sections, offset_bias, legacy_offset_bias);
 
     ColumnarRuntimeHeaderDisk header;
     const SectionEntryDisk header_section =
