@@ -81,24 +81,21 @@ namespace haplobubble::spqr_topology::query64
         friend DirectedFeedbackArcResult
         compute_directed_feedback_arcs(const DirectedCsrView &, DirectedFeedbackArcWorkspace &);
         friend struct DirectedFeedbackArcAccess;
+        friend struct BidirectedFeedbackEdgeAccess;
 
-        std::vector<std::uint8_t> edge_id_seen_;
-        std::vector<std::uint8_t> visited_;
-        std::vector<std::uint32_t> finish_order_;
+        // Reused for the final feedback bitmap after the edge id check
+        std::vector<std::uint8_t> edge_mark_;
         std::vector<std::uint32_t> component_;
         std::vector<std::uint32_t> component_sizes_;
         std::vector<std::uint8_t> component_cyclic_;
-        std::vector<std::uint64_t> reverse_offsets_;
-        std::vector<std::uint64_t> reverse_cursor_;
-        std::vector<std::uint32_t> reverse_sources_;
+        // Holds the reverse CSR while finding SCCs, then the CSR of the SCC with cycles
+        std::vector<std::uint64_t> csr_offsets_;
+        std::vector<std::uint32_t> csr_targets_;
         std::vector<std::uint32_t> stack_nodes_;
         std::vector<std::uint64_t> stack_cursors_;
 
         std::vector<std::uint32_t> node_to_scc_;
         std::vector<std::uint32_t> scc_to_node_;
-        std::vector<std::uint64_t> scc_offsets_;
-        std::vector<std::uint64_t> scc_cursor_;
-        std::vector<std::uint32_t> scc_targets_;
         std::vector<std::uint64_t> scc_edge_ids_;
 
         std::vector<std::uint8_t> colour_;
@@ -116,7 +113,6 @@ namespace haplobubble::spqr_topology::query64
 
         std::vector<std::uint64_t> indegree_;
         std::vector<std::uint32_t> queue_;
-        std::vector<std::uint8_t> feedback_mark_;
         std::vector<std::uint64_t> feedback_edge_ids_;
     };
 
@@ -210,6 +206,7 @@ namespace haplobubble::spqr_topology::query64
         friend BidirectedTwoTipResult
         analyze_bidirected_two_tip_acyclic(const BidirectedGraphView &, std::uint32_t,
                                            std::uint32_t, BidirectedGraphWorkspace &);
+        friend struct BidirectedFeedbackEdgeAccess;
 
         std::vector<std::uint64_t> offsets_;
         std::vector<std::uint64_t> cursor_;
@@ -272,8 +269,6 @@ namespace haplobubble::spqr_topology::query64
 
         BidirectedGraphWorkspace orientation_;
         DirectedFeedbackArcWorkspace directed_;
-        std::vector<std::uint64_t> offsets_;
-        std::vector<std::uint64_t> cursor_;
         std::vector<std::uint32_t> targets_;
         std::vector<std::uint64_t> dense_edge_ids_;
         std::vector<std::uint64_t> feedback_edge_ids_;
@@ -807,6 +802,17 @@ namespace spqr_index
         return result;
     }
 
+    inline WideBlocks build_wide_blocks(std::uint64_t node_count, const std::uint32_t *sources,
+                                        const std::uint32_t *targets, std::uint64_t edge_count,
+                                        bool compact = false)
+    {
+        return take_wide_blocks(
+            compact ? spqr_wide_bc_tree_from_arrays_compact_u32(node_count, sources, targets,
+                                                                edge_count)
+                    : spqr_wide_bc_tree_from_arrays_u32(node_count, sources, targets, edge_count),
+            compact);
+    }
+
     inline WideBlocks build_wide_blocks(std::uint64_t node_count, const std::uint32_t *source_low,
                                         const std::uint8_t *source_high,
                                         const std::uint32_t *target_low,
@@ -828,6 +834,16 @@ namespace spqr_index
             spqr_wide_bc_tree_from_arrays_u64(node_count, sources, targets, edge_count), false);
     }
 
+    inline WideBlocks build_wide_cyclic_blocks(std::uint64_t node_count,
+                                               const std::uint32_t *sources,
+                                               const std::uint32_t *targets,
+                                               std::uint64_t edge_count)
+    {
+        return take_wide_blocks(spqr_wide_bc_tree_from_arrays_cyclic_compact_u32(
+                                    node_count, sources, targets, edge_count),
+                                true);
+    }
+
     inline WideBlocks
     build_wide_cyclic_blocks(std::uint64_t node_count, const std::uint32_t *source_low,
                              const std::uint8_t *source_high, const std::uint32_t *target_low,
@@ -846,6 +862,16 @@ namespace spqr_index
     {
         return take_wide_blocks(
             spqr_wide_bc_tree_from_arrays_cyclic_u64(node_count, sources, targets, edge_count),
+            false);
+    }
+
+    inline WideBlocks build_wide_ordered_blocks(std::uint64_t node_count,
+                                                const std::uint32_t *sources,
+                                                const std::uint32_t *targets,
+                                                std::uint64_t edge_count)
+    {
+        return take_wide_blocks(
+            spqr_wide_bc_tree_from_arrays_ordered_u32(node_count, sources, targets, edge_count),
             false);
     }
 

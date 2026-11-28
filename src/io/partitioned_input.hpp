@@ -55,8 +55,10 @@ namespace gfa_wide
 
         void resize(std::size_t size, std::uint64_t max_value)
         {
-            wide_ = max_value > packed_max;
-            if (wide_)
+            storage_ = max_value > packed_max                                  ? Storage::u64
+                       : max_value > std::numeric_limits<std::uint32_t>::max() ? Storage::u40
+                                                                               : Storage::u32;
+            if (uses_u64())
             {
                 std::vector<std::uint32_t>().swap(low_);
                 std::vector<std::uint8_t>().swap(high_);
@@ -66,7 +68,10 @@ namespace gfa_wide
             {
                 std::vector<std::uint64_t>().swap(values_);
                 low_.resize(size);
-                high_.resize(size);
+                if (uses_u32())
+                    std::vector<std::uint8_t>().swap(high_);
+                else
+                    high_.resize(size);
             }
         }
 
@@ -75,17 +80,18 @@ namespace gfa_wide
             std::vector<std::uint32_t>().swap(low_);
             std::vector<std::uint8_t>().swap(high_);
             std::vector<std::uint64_t>().swap(values_);
-            wide_ = false;
+            storage_ = Storage::u40;
         }
 
         void reserve(std::size_t size)
         {
-            if (wide_)
+            if (uses_u64())
                 values_.reserve(size);
             else
             {
                 low_.reserve(size);
-                high_.reserve(size);
+                if (!uses_u32())
+                    high_.reserve(size);
             }
         }
 
@@ -93,88 +99,121 @@ namespace gfa_wide
         {
             if (size > this->size())
                 throw std::out_of_range("wide GFA column truncation");
-            if (wide_)
+            if (uses_u64())
                 values_.resize(size);
             else
             {
                 low_.resize(size);
-                high_.resize(size);
+                if (!uses_u32())
+                    high_.resize(size);
             }
         }
 
         void reverse()
         {
-            if (wide_)
+            if (uses_u64())
                 std::reverse(values_.begin(), values_.end());
             else
             {
                 std::reverse(low_.begin(), low_.end());
-                std::reverse(high_.begin(), high_.end());
+                if (!uses_u32())
+                    std::reverse(high_.begin(), high_.end());
             }
         }
 
         void push_back(std::uint64_t value)
         {
-            if (!wide_ && value > packed_max)
-                promote();
-            if (wide_)
+            if (!uses_u64() && value > packed_max)
+                promote_u64();
+            else if (uses_u32() && value > std::numeric_limits<std::uint32_t>::max())
+            {
+                high_.resize(low_.size(), 0);
+                storage_ = Storage::u40;
+            }
+            if (uses_u64())
                 values_.push_back(value);
             else
             {
                 low_.push_back(static_cast<std::uint32_t>(value));
-                high_.push_back(static_cast<std::uint8_t>(value >> 32));
+                if (!uses_u32())
+                    high_.push_back(static_cast<std::uint8_t>(value >> 32));
             }
         }
 
-        std::size_t size() const noexcept { return wide_ ? values_.size() : low_.size(); }
+        std::size_t size() const noexcept { return uses_u64() ? values_.size() : low_.size(); }
         bool empty() const noexcept { return size() == 0; }
-        bool uses_u64() const noexcept { return wide_; }
-        const std::uint32_t *low_data() const noexcept { return wide_ ? nullptr : low_.data(); }
-        const std::uint8_t *high_data() const noexcept { return wide_ ? nullptr : high_.data(); }
-        const std::uint64_t *u64_data() const noexcept { return wide_ ? values_.data() : nullptr; }
+        bool uses_u32() const noexcept { return storage_ == Storage::u32; }
+        bool uses_u64() const noexcept { return storage_ == Storage::u64; }
+        const std::uint32_t *u32_data() const noexcept
+        {
+            return uses_u32() ? low_.data() : nullptr;
+        }
+        const std::uint32_t *low_data() const noexcept
+        {
+            return uses_u64() ? nullptr : low_.data();
+        }
+        const std::uint8_t *high_data() const noexcept
+        {
+            return storage_ == Storage::u40 ? high_.data() : nullptr;
+        }
+        const std::uint64_t *u64_data() const noexcept
+        {
+            return uses_u64() ? values_.data() : nullptr;
+        }
 
         Reference operator[](std::size_t index) { return Reference(*this, index); }
 
         std::uint64_t operator[](std::size_t index) const noexcept { return get(index); }
 
       private:
+        enum class Storage : std::uint8_t
+        {
+            u32,
+            u40,
+            u64
+        };
         static constexpr std::uint64_t packed_max = (std::uint64_t(1) << 40) - 1;
 
         void set(std::size_t index, std::uint64_t value)
         {
-            if (wide_)
+            if (uses_u64())
             {
                 values_[index] = value;
                 return;
             }
-            if (value > packed_max)
+            if (value > (uses_u32() ? std::numeric_limits<std::uint32_t>::max() : packed_max))
+            {
                 throw std::overflow_error("wide GFA id does not fit its column");
+            }
             low_[index] = static_cast<std::uint32_t>(value);
-            high_[index] = static_cast<std::uint8_t>(value >> 32);
+            if (!uses_u32())
+                high_[index] = static_cast<std::uint8_t>(value >> 32);
         }
 
         std::uint64_t get(std::size_t index) const noexcept
         {
-            if (wide_)
+            if (uses_u64())
                 return values_[index];
+            if (uses_u32())
+                return low_[index];
             return static_cast<std::uint64_t>(low_[index]) |
                    (static_cast<std::uint64_t>(high_[index]) << 32);
         }
 
-        void promote()
+        void promote_u64()
         {
             values_.resize(low_.size());
             for (std::size_t i = 0; i < low_.size(); ++i)
                 values_[i] = get(i);
             std::vector<std::uint32_t>().swap(low_);
             std::vector<std::uint8_t>().swap(high_);
-            wide_ = true;
+            storage_ = Storage::u64;
         }
 
         std::vector<std::uint32_t> low_;
         std::vector<std::uint8_t> high_;
         std::vector<std::uint64_t> values_;
-        bool wide_ = false;
+        Storage storage_ = Storage::u40;
     };
 
     struct EdgeColumns

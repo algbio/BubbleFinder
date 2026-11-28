@@ -25,7 +25,7 @@ namespace haplobubble::query64
         spqr_partition_index::topology_view::TopologyBlockRecord block{};
         const std::uint32_t *block_nodes = nullptr;
         std::uint64_t block_node_values = 0;
-        const spqr_partition_index::topology_view::TopologyNodeRecord *nodes = nullptr;
+        topov::QueryTopologyNodeColumn nodes{};
         std::uint64_t topology_nodes = 0;
         std::uint64_t raw_nodes = 0;
     };
@@ -47,11 +47,11 @@ namespace haplobubble::query64
         }
         const std::uint32_t shard_local =
             storage.block_nodes[static_cast<std::size_t>(block_node_index)];
-        if (shard_local >= storage.topology_nodes || storage.nodes == nullptr)
+        if (shard_local >= storage.topology_nodes || storage.nodes.data == nullptr)
         {
             projection_fail("topology block node is outside shard");
         }
-        if ((storage.nodes[shard_local].flags & topov::node_trash_flag) != 0)
+        if ((storage.nodes.flags(shard_local) & topov::node_trash_flag) != 0)
         {
             throw std::runtime_error("strict 2sep projected topology pole is trash");
         }
@@ -92,7 +92,7 @@ namespace haplobubble::query64
         storage.block = block;
         storage.block_nodes = block_nodes.data;
         storage.block_node_values = block_nodes.size;
-        storage.nodes = nodes.data;
+        storage.nodes = nodes;
         storage.topology_nodes = nodes.size;
         storage.raw_nodes = raw_nodes;
 
