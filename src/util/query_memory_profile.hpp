@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__GLIBC__)
@@ -28,6 +29,12 @@ namespace bfcore
         ::clock_gettime(CLOCK_MONOTONIC, &stamp);
         const auto page_size = ::sysconf(_SC_PAGESIZE);
         available = available && page_size > 0;
+        unsigned long long peak_rss_bytes = 0;
+#ifdef __linux__
+        rusage usage{};
+        if (::getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss > 0)
+            peak_rss_bytes = static_cast<unsigned long long>(usage.ru_maxrss) * 1024u;
+#endif
         char allocator[160] = " malloc_stats=unavailable";
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
         // glibc 2.33 or newer, with bytes in arenas, free in arenas (not given back), and in mmaps
@@ -75,10 +82,11 @@ namespace bfcore
 #endif
         std::fprintf(
             stderr,
-            "[query-memory] stage=%s nodes=%llu edges=%llu steady_ns=%llu rss_available=%u rss_bytes=%llu%s\n",
+            "[query-memory] stage=%s nodes=%llu edges=%llu steady_ns=%llu rss_available=%u rss_bytes=%llu peak_rss_bytes=%llu%s\n",
             stage, static_cast<unsigned long long>(nodes), static_cast<unsigned long long>(edges),
             static_cast<unsigned long long>(stamp.tv_sec) * 1000000000ull + stamp.tv_nsec,
             unsigned(available),
-            available ? resident * static_cast<unsigned long long>(page_size) : 0ull, allocator);
+            available ? resident * static_cast<unsigned long long>(page_size) : 0ull,
+            peak_rss_bytes, allocator);
     }
 }

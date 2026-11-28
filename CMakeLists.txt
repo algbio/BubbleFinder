@@ -412,6 +412,7 @@ add_library(bubblefinder_all_topology OBJECT
     ${BUBBLEFINDER_ALL_TOPOLOGY_SOURCES})
 target_include_directories(bubblefinder_all_topology PRIVATE
     src external/spqr-rust/include)
+target_link_libraries(bubblefinder_all_topology PRIVATE ${CRYPTO_TARGET})
 
 # A3 Level-2 order-independent scientific pair certificate.
 

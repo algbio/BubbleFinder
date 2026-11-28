@@ -412,7 +412,11 @@ namespace bubblefinder::stats
             const auto read_done = Clock::now();
             // Reuse the BC tree's component count, so no second pass and no extra adjacency copy
             auto blocks =
-                graph.edges.source.uses_u64()
+                graph.edges.source.uses_u32()
+                    ? spqr_index::build_wide_blocks(
+                          graph.node_count(), graph.edges.source.u32_data(),
+                          graph.edges.target.u32_data(), graph.edge_count(), o.blocks.empty())
+                : graph.edges.source.uses_u64()
                     ? spqr_index::build_wide_blocks(
                           graph.node_count(), graph.edges.source.u64_data(),
                           graph.edges.target.u64_data(), graph.edge_count())
