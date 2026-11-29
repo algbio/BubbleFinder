@@ -12678,6 +12678,13 @@ namespace haplobubble::spqr_topology
     {
         if (!borrowed_parents_.empty())
         {
+            // Only the builder for borrowed arrays fills the orders.
+            // Checking sizes also catches a traversal plan that was moved from
+            if (!preorder_.empty())
+            {
+                return preorder_.size() == borrowed_parents_.size() &&
+                       postorder_.size() == borrowed_parents_.size();
+            }
             const auto n = borrowed_parents_.size();
             const bool wide = !borrowed_wide_child_offsets_.empty();
             return block_ != spqr_partition_index::spqr_view::invalid_id && root_ < n &&
@@ -12749,7 +12756,7 @@ namespace haplobubble::spqr_topology
 
     SpqrTraversalPlan::NodeSpan SpqrTraversalPlan::preorder() const noexcept
     {
-        if (!borrowed_parents_.empty())
+        if (!borrowed_preorder_.empty())
             return borrowed_preorder_;
         return {preorder_.empty() ? nullptr : preorder_.data(),
                 static_cast<std::uint64_t>(preorder_.size())};
@@ -12757,7 +12764,7 @@ namespace haplobubble::spqr_topology
 
     SpqrTraversalPlan::NodeSpan SpqrTraversalPlan::postorder() const noexcept
     {
-        if (!borrowed_parents_.empty())
+        if (!borrowed_postorder_.empty())
             return borrowed_postorder_;
         return {postorder_.empty() ? nullptr : postorder_.data(),
                 static_cast<std::uint64_t>(postorder_.size())};
@@ -12902,6 +12909,106 @@ namespace haplobubble::spqr_topology
         {
             reroot_fail("disconnected tree");
         }
+        if (!plan.valid())
+            reroot_fail("internal construction");
+        return plan;
+    }
+
+    SpqrTraversalPlan build_borrowed_spqr_traversal_plan(const SpqrTraversalColumns &columns)
+    {
+        const std::uint32_t node_count = columns.node_count;
+        const std::uint32_t root = columns.root;
+        if (node_count == 0u || node_count == spqr_partition_index::spqr_view::invalid_id ||
+            root >= node_count || columns.block == spqr_partition_index::spqr_view::invalid_id ||
+            columns.parents == nullptr || !has_child_offsets(columns) ||
+            columns.child_offsets_len != node_count + 1u ||
+            columns.children_len != node_count - 1u ||
+            (columns.children_len != 0u && columns.children == nullptr))
+        {
+            reroot_fail("tree identity");
+        }
+
+        SpqrTraversalPlan plan;
+        plan.block_ = columns.block;
+        plan.root_ = root;
+        plan.parent_binding_address_ = reinterpret_cast<std::uintptr_t>(columns.parents);
+        plan.child_offsets_binding_address_ = child_offsets_address(columns);
+        plan.wide_child_offsets_binding_ = columns.wide_child_offsets != nullptr;
+        plan.borrowed_parents_ = {columns.parents, node_count};
+        if (columns.wide_child_offsets)
+            plan.borrowed_wide_child_offsets_ = {columns.wide_child_offsets,
+                                                 columns.child_offsets_len};
+        else
+            plan.borrowed_child_offsets_ = {columns.child_offsets, columns.child_offsets_len};
+        plan.borrowed_children_ = {columns.children, columns.children_len};
+
+        // Choose the offset width once. The DFS reads the source arrays directly
+        const auto build_orders = [&](const auto *offsets)
+        {
+            for (std::uint32_t node = 0u; node < node_count; ++node)
+            {
+                const std::uint32_t parent = columns.parents[node];
+                if (node == root)
+                {
+                    if (parent != spqr_partition_index::spqr_view::invalid_id)
+                        reroot_fail("root parent");
+                }
+                else if (parent == spqr_partition_index::spqr_view::invalid_id ||
+                         parent >= node_count || parent == node)
+                {
+                    reroot_fail("non-root parent");
+                }
+                const auto child_begin = offsets[node];
+                const auto child_end = offsets[node + 1u];
+                if (child_begin > child_end || child_end > columns.children_len)
+                    reroot_fail("source child range");
+                for (std::uint64_t offset = child_begin; offset < child_end; ++offset)
+                {
+                    const std::uint32_t child = columns.children[offset];
+                    if (child == spqr_partition_index::spqr_view::invalid_id ||
+                        child >= node_count || child == node)
+                        reroot_fail("child node");
+                }
+            }
+            if (offsets[0] != 0u || offsets[node_count] != columns.children_len)
+                reroot_fail("tree arc count");
+
+            plan.preorder_.reserve(node_count);
+            plan.postorder_.reserve(node_count);
+            std::vector<std::uint8_t> state(node_count, 0u);
+            std::vector<TraversalFrame> stack;
+            stack.reserve(node_count);
+            state[root] = 1u;
+            plan.preorder_.push_back(root);
+            stack.push_back({root, static_cast<std::uint32_t>(offsets[root])});
+            while (!stack.empty())
+            {
+                TraversalFrame &frame = stack.back();
+                const auto child_end = offsets[static_cast<std::size_t>(frame.node) + 1u];
+                if (frame.next_child != child_end)
+                {
+                    const std::uint32_t child = columns.children[frame.next_child++];
+                    if (columns.parents[child] != frame.node)
+                        reroot_fail("parent-child mismatch");
+                    if (state[child] != 0u)
+                        reroot_fail("cycle or duplicate child");
+                    state[child] = 1u;
+                    plan.preorder_.push_back(child);
+                    stack.push_back({child, static_cast<std::uint32_t>(offsets[child])});
+                    continue;
+                }
+                state[frame.node] = 2u;
+                plan.postorder_.push_back(frame.node);
+                stack.pop_back();
+            }
+        };
+        if (columns.wide_child_offsets)
+            build_orders(columns.wide_child_offsets);
+        else
+            build_orders(columns.child_offsets);
+
+        if (plan.preorder_.size() != node_count || plan.postorder_.size() != node_count)
+            reroot_fail("disconnected tree");
         if (!plan.valid())
             reroot_fail("internal construction");
         return plan;

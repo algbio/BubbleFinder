@@ -890,6 +890,13 @@ namespace spqr_index
         using LocalSpReductionHandle =
             std::unique_ptr<SpCompressHandle, LocalSpCompressHandleDeleter>;
 
+        struct Edge64SourceReduction
+        {
+            LocalSpReductionHandle handle;
+            std::vector<std::uint32_t> sources;
+            std::vector<std::uint32_t> targets;
+        };
+
         struct LocalSpReductionInput
         {
             std::vector<SpCompressInputEdge> edges;
@@ -6046,6 +6053,7 @@ namespace spqr_index
 
         std::size_t size() const noexcept { return count; }
         bool owns_all_edges() const noexcept { return begin == 0 && count == edges->size(); }
+        bool uses_u32() const noexcept { return edges->source.uses_u32(); }
         bool uses_u64() const noexcept { return edges->source.uses_u64(); }
         std::uint64_t source(std::size_t edge) const { return edges->source[begin + edge]; }
         std::uint64_t target(std::size_t edge) const { return edges->target[begin + edge]; }
@@ -6054,29 +6062,42 @@ namespace spqr_index
             return edges->orientation[begin + edge];
         }
 
+        template <class Value> const Value *data_at(const Value *values) const noexcept
+        {
+            return count == 0 || values == nullptr ? nullptr : values + begin;
+        }
+
+        const std::uint32_t *source_u32() const noexcept
+        {
+            return data_at(edges->source.u32_data());
+        }
+        const std::uint32_t *target_u32() const noexcept
+        {
+            return data_at(edges->target.u32_data());
+        }
         const std::uint32_t *source_low() const noexcept
         {
-            return count == 0 ? nullptr : edges->source.low_data() + begin;
+            return data_at(edges->source.low_data());
         }
         const std::uint8_t *source_high() const noexcept
         {
-            return count == 0 ? nullptr : edges->source.high_data() + begin;
+            return data_at(edges->source.high_data());
         }
         const std::uint32_t *target_low() const noexcept
         {
-            return count == 0 ? nullptr : edges->target.low_data() + begin;
+            return data_at(edges->target.low_data());
         }
         const std::uint8_t *target_high() const noexcept
         {
-            return count == 0 ? nullptr : edges->target.high_data() + begin;
+            return data_at(edges->target.high_data());
         }
         const std::uint64_t *source_u64() const noexcept
         {
-            return count == 0 ? nullptr : edges->source.u64_data() + begin;
+            return data_at(edges->source.u64_data());
         }
         const std::uint64_t *target_u64() const noexcept
         {
-            return count == 0 ? nullptr : edges->target.u64_data() + begin;
+            return data_at(edges->target.u64_data());
         }
 
         void release_source() { edges->source.clear(); }
@@ -6089,11 +6110,19 @@ namespace spqr_index
     {
         if (!cyclic_only)
         {
+            if (input.uses_u32())
+                return build_wide_blocks(nodes, input.source_u32(), input.target_u32(),
+                                         input.size(), true);
             if (input.uses_u64())
                 return build_wide_blocks(nodes, input.source_u64(), input.target_u64(),
                                          input.size());
             return build_wide_blocks(nodes, input.source_low(), input.source_high(),
                                      input.target_low(), input.target_high(), input.size(), true);
+        }
+        if (input.uses_u32())
+        {
+            return build_wide_cyclic_blocks(nodes, input.source_u32(), input.target_u32(),
+                                            input.size());
         }
         if (input.uses_u64())
         {
@@ -6570,7 +6599,10 @@ namespace spqr_index
         const CutIndex *cut_index, CutIncidenceCollector *cut_incidences,
         std::uint64_t manifest_block, std::uint32_t threads, bool release_input_columns,
         spqrv::CompactSpqrTree *query_compact_tree = nullptr,
-        LocalSpReductionHandle *query_edge64_reduction = nullptr)
+        Edge64SourceReduction *query_edge64_reduction = nullptr, bool last_query_block = false,
+        std::vector<std::uint32_t> *query_component_nodes = nullptr,
+        const std::function<void()> &release_consumed_mapping = {},
+        std::vector<std::uint32_t> *persisted_compact_mapping = nullptr)
     {
         check_wide_block(forest, block);
         const std::uint64_t node_begin = forest.node_offsets[block];
@@ -6593,13 +6625,40 @@ namespace spqr_index
             checked_size(component_node_count, "too many component nodes");
         const bool direct_component_nodes = node_count == component_size;
         if (!direct_component_nodes)
-            fragment.local_to_global.resize(node_count);
+        {
+            if (query_component_nodes)
+                query_component_nodes->resize(node_count);
+            else if (persisted_compact_mapping)
+                persisted_compact_mapping->resize(node_count);
+            else
+                fragment.local_to_global.resize(node_count);
+        }
         std::unique_ptr<LocalNodeMap> local_by_component;
         if (!direct_component_nodes)
         {
             local_by_component =
                 std::make_unique<LocalNodeMap>(component_size, node_count, threads);
         }
+        const auto record_node = [&](std::size_t local, std::uint64_t component_node)
+        {
+            if (query_component_nodes)
+            {
+                (*query_component_nodes)[local] =
+                    spqr_partition_index::wide_query_detail::id32(component_node);
+            }
+            else
+            {
+                const auto global = identity_mapping
+                                        ? component_node
+                                        : component_node_mapping[checked_size(
+                                              component_node, "too many component nodes")];
+                // the caller checks that global ids fit in 32 bits (UINT32_MAX is valid)
+                if (persisted_compact_mapping)
+                    (*persisted_compact_mapping)[local] = static_cast<std::uint32_t>(global);
+                else
+                    fragment.local_to_global[local] = global;
+            }
+        };
         const auto add_block_nodes = [&](std::size_t begin, std::size_t end)
         {
             for (std::size_t local = begin; local < end; ++local)
@@ -6612,10 +6671,7 @@ namespace spqr_index
                 }
                 local_by_component->set(checked_size(component_node, "too many component nodes"),
                                         local);
-                fragment.local_to_global[local] =
-                    identity_mapping ? component_node
-                                     : component_node_mapping[checked_size(
-                                           component_node, "too many component nodes")];
+                record_node(local, component_node);
             }
         };
         if (!direct_component_nodes)
@@ -6640,8 +6696,7 @@ namespace spqr_index
                         throw std::runtime_error("wide BC-tree block has too many nodes");
                     }
                     local_by_component->set(index, next_local);
-                    fragment.local_to_global[next_local] =
-                        identity_mapping ? component_node : component_node_mapping[index];
+                    record_node(next_local, component_node);
                     if (cut_index != nullptr)
                     {
                         const std::size_t cut = cut_index->find(component_node);
@@ -6702,6 +6757,10 @@ namespace spqr_index
             }
         }
 
+        // this block has its own mapping now, so the shared one can be freed
+        if (release_consumed_mapping)
+            release_consumed_mapping();
+
         const auto local_node = [&](std::uint64_t component_node)
         {
             if (component_node >= component_node_count)
@@ -6731,60 +6790,104 @@ namespace spqr_index
             return edge;
         };
 
-        // only the 64 bit edge query path uses this. No 32 bit copy is made
-        const bool reduce_edge64 = query_edge64_reduction != nullptr &&
+        // rows keep their order, sign and count. Edge numbers stay 64 bit
+        const bool source_nontrivial = node_count >= 3u && edge_count >= 2u;
+        const bool reduce_edge64 = query_edge64_reduction != nullptr && source_nontrivial &&
                                    construction_sp_reduction.load(std::memory_order_relaxed) &&
                                    !skip_edge64_tiny_cycle_reduction(node_count, edge_count);
-        if (query_edge64_reduction != nullptr &&
-            (reduce_edge64 || node_count < 3u || edge_count < 2u))
+        if (query_edge64_reduction != nullptr && (reduce_edge64 || !source_nontrivial))
         {
             auto &source = fragment.query_source_graph;
             source.source_node_count = source.node_count = node_count;
             source.source_edge_count = edge_count;
-            source.sources.resize(edge_count);
-            source.targets.resize(edge_count);
             source.orientations.resize(edge_count);
-            parallel_ranges(edge_count, threads,
-                            [&](std::size_t begin, std::size_t end)
-                            {
-                                for (auto e = begin; e < end; ++e)
-                                {
-                                    const auto original = block_edge(e);
-                                    source.sources[e] = local_node(input.source(original));
-                                    source.targets[e] = local_node(input.target(original));
-                                    source.orientations[e] = input.orientation(original);
-                                }
-                            });
+            const auto fill_source = [&](auto &sources, auto &targets)
+            {
+                using Endpoint = typename std::decay_t<decltype(sources)>::value_type;
+                sources.resize(edge_count);
+                targets.resize(edge_count);
+                parallel_ranges(
+                    edge_count, threads,
+                    [&](std::size_t begin, std::size_t end)
+                    {
+                        for (auto e = begin; e < end; ++e)
+                        {
+                            const auto original = block_edge(e);
+                            sources[e] = static_cast<Endpoint>(local_node(input.source(original)));
+                            targets[e] = static_cast<Endpoint>(local_node(input.target(original)));
+                            source.orientations[e] = input.orientation(original);
+                        }
+                    });
+            };
+            const bool compact_input = reduce_edge64 && node_count < UINT32_MAX &&
+                                       !std::getenv("BF_DISABLE_EDGE64_COMPACT_REDUCTION_INPUT");
+            if (compact_input)
+                fill_source(query_edge64_reduction->sources, query_edge64_reduction->targets);
+            else
+                fill_source(source.sources, source.targets);
             if (release_input_columns)
             {
                 input.release_source();
                 input.release_target();
                 input.release_orientation();
             }
+            if (compact_input && last_query_block)
+            {
+                // the last block has copied all rows, so free them (cut vertices are kept)
+                forest.nodes = {};
+                forest.edges = {};
+                spqr_wide_bc_tree_release_block_memberships_u64(forest.tree.get());
+            }
             if (local_by_component)
                 local_by_component->release();
-            if (reduce_edge64 && node_count >= 3u && edge_count >= 2u)
+            if (reduce_edge64)
             {
                 if (edge_count >= SP_COMPRESS_TAG_BIT)
                     throw std::overflow_error(
                         "64-bit-edge compression source exceeds leaf tag domain");
                 std::vector<std::uint8_t> contractible(node_count, 0u);
-                for (std::size_t e = 0; e < edge_count; ++e)
+                const auto mark_contractible = [&](const auto &sources, const auto &targets)
                 {
-                    for (auto v : {source.sources[e], source.targets[e]})
-                        if (contractible[v] < 3u)
-                            ++contractible[v];
+                    for (std::size_t e = 0; e < edge_count; ++e)
+                    {
+                        for (auto v : {sources[e], targets[e]})
+                            if (contractible[v] < 3u)
+                                ++contractible[v];
+                    }
+                    for (auto &degree : contractible)
+                        degree = degree == 2u;
+                    if (edge_count >= 1000000u)
+                        std::cerr << "[wide-query-compress64] start nodes=" << node_count
+                                  << " edges=" << edge_count << '\n';
+                };
+                auto &reduced = *query_edge64_reduction;
+                if (compact_input)
+                {
+                    mark_contractible(reduced.sources, reduced.targets);
+                    // metrics queries read the full core data, so keep it when they are on
+                    const bool core_catalogue_readers =
+                        bfcore::native_metrics::active() ||
+                        bfcore::native_metrics::query_blocks_active();
+                    reduced.handle.reset(
+                        core_catalogue_readers
+                            ? sp_compress_indexed_query_ffi_u32(
+                                  node_count, reduced.sources.data(), reduced.targets.data(),
+                                  edge_count, contractible.data(), contractible.size())
+                            : sp_compress_indexed_query_consuming_ffi_u32(
+                                  node_count, reduced.sources.data(), reduced.targets.data(),
+                                  edge_count, contractible.data(), contractible.size()));
                 }
-                for (auto &degree : contractible)
-                    degree = degree == 2u;
-                if (edge_count >= 1000000u)
-                    std::cerr << "[wide-query-compress64] start nodes=" << node_count
-                              << " edges=" << edge_count << '\n';
-                query_edge64_reduction->reset(sp_compress_indexed_ffi_u64(
-                    node_count, source.sources.data(), source.targets.data(), edge_count,
-                    contractible.data(), contractible.size(), 1u));
-                if (!*query_edge64_reduction || !sp_compress_success(query_edge64_reduction->get()))
+                else
+                {
+                    mark_contractible(source.sources, source.targets);
+                    reduced.handle.reset(sp_compress_indexed_ffi_u64(
+                        node_count, source.sources.data(), source.targets.data(), edge_count,
+                        contractible.data(), contractible.size(), 1u));
+                }
+                if (!reduced.handle || !sp_compress_success(reduced.handle.get()))
                     throw std::runtime_error("64-bit-edge query source reduction failed");
+                if (edge_count >= 1000000u)
+                    bfcore::profile_query_memory("source_reducer_finished", node_count, edge_count);
             }
             return fragment;
         }
@@ -7060,8 +7163,8 @@ namespace spqr_index
         if (progress)
             progress->set_phase_deferred("write_spqri_payload");
         fragment.graph.reset();
-        spqr_partition_index::finish_wide_spqr_payload_from_graph(
-            out, spqr_payload_result_tree_u64(result.get()), root_position);
+        spqr_partition_index::finish_wide_spqr_payload_from_graph_consuming(out, result.release(),
+                                                                            root_position);
     }
 
     struct WideBlockPayloadWriter
@@ -7365,10 +7468,29 @@ namespace spqr_index
                     forest.node_offsets[block + 1] - node_begin, "too many block nodes");
                 const bool release_input_columns =
                     release_wide_input && block == release_block && input.owns_all_edges();
+                const bool full_component = node_count == component.node_count;
+                // Index parts keep node ids in 32 bits and the writer widens them.
+                // Up to 2^32 nodes fit
+                const bool compact_partial_mapping =
+                    !full_component && graph.node_count() <= std::uint64_t{UINT32_MAX} + 1u;
+                std::vector<std::uint32_t> compact_mapping;
+                std::function<void()> release_consumed_mapping;
+                // do this before the edge sort, because the kept map is no bigger than the sort buffers
+                if (threads == 1 && release_wide_input && block == release_block &&
+                    !full_component && !component.identity_mapping &&
+                    partition.local_to_global_nodes.size() - component.node_count <= edge_count)
+                {
+                    release_consumed_mapping = [&]
+                    {
+                        finish_cuts();
+                        keep_pending_component_nodes(partition);
+                    };
+                }
                 WideFragment fragment = prepare_wide_block_payload(
                     mapping, component.node_count, component.identity_mapping, input, forest, block,
                     cut_index.get(), cut_incidences.get(), manifest.blocks.size(), threads,
-                    release_input_columns);
+                    release_input_columns, nullptr, nullptr, false, nullptr,
+                    release_consumed_mapping, compact_partial_mapping ? &compact_mapping : nullptr);
                 if (block == release_block)
                 {
                     finish_cuts();
@@ -7377,7 +7499,7 @@ namespace spqr_index
                     {
                         partition.wide_edge_indices.clear();
                         release_wide_input = false;
-                        keep_component_nodes = true;
+                        keep_component_nodes = !release_consumed_mapping;
                     }
                 }
                 const std::uint64_t shard = writer.shards().size();
@@ -7390,9 +7512,9 @@ namespace spqr_index
                         keep_pending_component_nodes(partition);
                         keep_component_nodes = false;
                     }
+                    std::vector<std::uint32_t>().swap(compact_mapping);
                     WideBlockPayloadWriter{fragment, progress}(out);
                 };
-                const bool full_component = node_count == component.node_count;
                 if (progress)
                     progress->set_phase_deferred("write_spqri_payload");
                 if (component.identity_mapping && full_component)
@@ -7402,6 +7524,10 @@ namespace spqr_index
                 else if (full_component)
                 {
                     writer.add_shard(counts, mapping, component.node_count, write_payload);
+                }
+                else if (compact_partial_mapping)
+                {
+                    writer.add_compact_mapping_shard(counts, compact_mapping, write_payload);
                 }
                 else
                 {
@@ -7641,11 +7767,12 @@ namespace spqr_index
     static WideSnarlBlocks build_wide_snarl_blocks_impl(
         gfa_wide::Graph &graph, gfa_wide::Partition &partition, std::size_t component_index,
         std::uint32_t threads, bool include_bridges, CompactTreeSlots *compact_trees,
-        std::vector<LocalSpReductionHandle> *edge64_reductions = nullptr,
+        std::vector<Edge64SourceReduction> *edge64_reductions = nullptr,
         TreeSlots *early_developed = nullptr,
         std::vector<std::pair<std::uint64_t, SpCompressStats>> *early_stats = nullptr,
         SmallBlockSourcePool *source_pool = nullptr,
-        PreparedWideSerializationComponent *serialization = nullptr)
+        PreparedWideSerializationComponent *serialization = nullptr,
+        std::vector<std::vector<std::uint32_t>> *query_component_nodes = nullptr)
     {
         if (component_index >= partition.components.size())
         {
@@ -7720,6 +7847,8 @@ namespace spqr_index
             }
         }
         const bool releasing = release_block != block_count;
+        if (query_component_nodes)
+            query_component_nodes->resize(block_count);
         if (releasing)
         {
             result.blocks.resize(block_count);
@@ -7770,7 +7899,9 @@ namespace spqr_index
                 cut_index.get(), cut_incidences.get(), block, threads,
                 releasing && block == release_block,
                 compact_trees == nullptr ? nullptr : &staged_compact,
-                edge64_reductions == nullptr ? nullptr : &edge64_reductions->at(block));
+                edge64_reductions == nullptr ? nullptr : &edge64_reductions->at(block),
+                position + 1u == block_count,
+                query_component_nodes ? &query_component_nodes->at(block) : nullptr);
             const bool staged_compact_bound = staged_compact.valid();
             if (compact_trees != nullptr && staged_compact.valid())
             {
@@ -7794,7 +7925,7 @@ namespace spqr_index
             if (source_pool != nullptr && staged_compact_bound &&
                 stored.graph.source_edge_count <= SmallBlockSourcePool::max_block_edges)
                 source_pool->absorb(block, stored.graph);
-            if (stored.local_to_global.empty())
+            if (!query_component_nodes && stored.local_to_global.empty())
             {
                 if (component.identity_mapping)
                 {
@@ -7907,6 +8038,7 @@ namespace spqr_index
     {
         topov::QueryTopologyData64 topology_data;
         std::optional<topov::QueryMappedTopologyView64> topology;
+        std::vector<std::uint32_t> compact_mapping;
         std::vector<std::unique_ptr<Edge64QueryTreeOwner>> trees;
         // stats only for blocks that went through the reducer, in block order
         std::vector<std::pair<std::uint64_t, SpCompressStats64>> reduction_stats;
@@ -7954,33 +8086,64 @@ namespace spqr_index
         auto &wide = *result->edge64;
         const bool compressed =
             use_query_compression && construction_sp_reduction.load(std::memory_order_relaxed);
-        std::vector<LocalSpReductionHandle> reductions;
-        auto forest = build_wide_snarl_blocks_impl(graph, partition, component_index, threads, true,
-                                                   nullptr, compressed ? &reductions : nullptr);
-        result->mapping.resize(component.node_count);
-        if (component.identity_mapping)
-            std::iota(result->mapping.begin(), result->mapping.end(), std::uint64_t{0});
-        else
-            std::copy_n(component_nodes(partition, component), component.node_count,
-                        result->mapping.begin());
+        const bool use_component_nodes =
+            std::getenv("BF_DISABLE_EDGE64_LOCAL_BLOCK_NODES") == nullptr;
+        std::vector<Edge64SourceReduction> reductions;
+        std::vector<std::vector<std::uint32_t>> block_component_nodes;
+        auto forest = build_wide_snarl_blocks_impl(
+            graph, partition, component_index, threads, true, nullptr,
+            compressed ? &reductions : nullptr, nullptr, nullptr, nullptr, nullptr,
+            use_component_nodes ? &block_component_nodes : nullptr);
+        const bool allow_compact_mapping =
+            std::getenv("BF_DISABLE_EDGE64_COMPACT_COMPONENT_MAPPING") == nullptr;
+        const bool implicit_mapping = allow_compact_mapping && component.identity_mapping;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        const bool use_compact_mapping =
+            allow_compact_mapping && !component.identity_mapping &&
+            graph.node_count() <= std::numeric_limits<std::uint32_t>::max();
+#else
+        constexpr bool use_compact_mapping = false;
+#endif
         std::unique_ptr<LocalNodeMap> inverse;
-        if (!component.identity_mapping)
+        if (component.identity_mapping)
         {
-            inverse =
-                std::make_unique<LocalNodeMap>(graph.node_count(), component.node_count, threads);
-            for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
+            if (!implicit_mapping)
             {
-                const auto global = result->mapping[v];
-                if (global >= graph.node_count() || inverse->get(global) != inverse->missing())
+                result->mapping.resize(component.node_count);
+                std::iota(result->mapping.begin(), result->mapping.end(), std::uint64_t{0});
+            }
+        }
+        else
+        {
+            const auto *mapping = component_nodes(partition, component);
+            if (!use_component_nodes)
+                inverse = std::make_unique<LocalNodeMap>(graph.node_count(), component.node_count,
+                                                         threads);
+            if (use_compact_mapping)
+                wide.compact_mapping.reserve(component.node_count);
+            else
+                result->mapping.reserve(component.node_count);
+            for (std::uint32_t v = 0; v < component.node_count; ++v)
+            {
+                const auto global = mapping[v];
+                if (global >= graph.node_count() ||
+                    (inverse && inverse->get(global) != inverse->missing()))
                     throw std::invalid_argument(
                         "64-bit-edge component mapping outside graph or duplicated");
-                inverse->set(global, v);
+                if (inverse)
+                    inverse->set(global, v);
+                if (use_compact_mapping)
+                    wide.compact_mapping.push_back(static_cast<std::uint32_t>(global));
+                else
+                    result->mapping.push_back(global);
             }
         }
         if (profile_large)
             bfcore::profile_query_memory("source_context_begin", component.node_count,
                                          component.edge_count);
-        spi::WideQueryTopologyBuilder64 context(component.node_count);
+        const bool share_input_endpoints =
+            compressed && std::getenv("BF_DISABLE_EDGE64_SHARED_ENDPOINTS") == nullptr;
+        spi::WideQueryTopologyBuilder64 context(component.node_count, share_input_endpoints);
         std::uint64_t source_memberships = 0u;
         for (const auto &block : forest.blocks)
         {
@@ -7991,16 +8154,25 @@ namespace spqr_index
         }
         context.reserve_source_population(source_memberships, component.edge_count,
                                           forest.blocks.size());
-        for (std::uint32_t v = 0; v < result->mapping.size(); ++v)
-            if (result->mapping[v] >= graph.trash_node_begin)
-                context.mark_trash(v);
+        if (graph.trash_node_begin < graph.node_count())
+        {
+            for (std::uint32_t v = 0; v < component.node_count; ++v)
+            {
+                const auto global = component.identity_mapping ? std::uint64_t{v}
+                                    : use_compact_mapping ? std::uint64_t{wide.compact_mapping[v]}
+                                                          : result->mapping[v];
+                if (global >= graph.trash_node_begin)
+                    context.mark_trash(v);
+            }
+        }
         wide.trees.reserve(forest.blocks.size());
         for (std::size_t b = 0; b < forest.blocks.size(); ++b)
         {
             auto &block = forest.blocks[b];
             auto &raw = block.graph;
-            LocalSpReductionHandle *reduced = compressed ? &reductions.at(b) : nullptr;
-            const bool has_reduction = reduced && bool(*reduced);
+            auto *reduced = compressed ? &reductions.at(b) : nullptr;
+            const bool has_reduction = reduced && bool(reduced->handle);
+            const bool compact_input = has_reduction && !reduced->sources.empty();
             const bool nontrivial = raw.source_node_count >= 3u && raw.source_edge_count >= 2u;
             if (compressed && nontrivial && !has_reduction &&
                 !skip_edge64_tiny_cycle_reduction(raw.source_node_count, raw.source_edge_count))
@@ -8008,7 +8180,7 @@ namespace spqr_index
             SpCompressTreeView64 view{};
             if (has_reduction)
             {
-                view = sp_compress_get_tree_u64(reduced->get());
+                view = sp_compress_get_tree_u64(reduced->handle.get());
                 if (view.stats.input_nodes != raw.source_node_count ||
                     view.stats.input_edges != raw.source_edge_count)
                     throw std::logic_error("64-bit-edge reduction/source population mismatch");
@@ -8062,16 +8234,31 @@ namespace spqr_index
                 block.spqr_graph.reset();
             const auto source_nodes = payload ? payload->source_node_count : raw.source_node_count;
             std::vector<std::uint32_t> vertices;
-            vertices.reserve(source_nodes);
-            for (std::uint64_t v = 0; v < source_nodes; ++v)
+            if (use_component_nodes)
             {
-                const auto global = block.identity_mapping ? v : block.local_to_global.at(v);
-                if (global >= graph.node_count())
-                    throw std::out_of_range("64-bit-edge block outside graph");
-                const auto local = component.identity_mapping ? global : inverse->get(global);
-                if (local >= component.node_count)
-                    throw std::invalid_argument("64-bit-edge block outside component");
-                vertices.push_back(q64::id32(local));
+                // The BC tree already gives local ids in block order, so use them directly
+                vertices = std::move(block_component_nodes[b]);
+                if (vertices.empty() && source_nodes == component.node_count)
+                {
+                    vertices.resize(source_nodes);
+                    std::iota(vertices.begin(), vertices.end(), std::uint32_t{0});
+                }
+                if (vertices.size() != source_nodes)
+                    throw std::logic_error("64-bit-edge block component membership count");
+            }
+            else
+            {
+                vertices.reserve(source_nodes);
+                for (std::uint64_t v = 0; v < source_nodes; ++v)
+                {
+                    const auto global = block.identity_mapping ? v : block.local_to_global.at(v);
+                    if (global >= graph.node_count())
+                        throw std::out_of_range("64-bit-edge block outside graph");
+                    const auto local = component.identity_mapping ? global : inverse->get(global);
+                    if (local >= component.node_count)
+                        throw std::invalid_argument("64-bit-edge block outside component");
+                    vertices.push_back(q64::id32(local));
+                }
             }
             const auto stage = [&](const char *phase)
             {
@@ -8087,7 +8274,9 @@ namespace spqr_index
             const auto id =
                 payload ? context.append(vertices, payload->sources, payload->targets,
                                          payload->orientations)
-                        : context.append(vertices, raw.sources, raw.targets, raw.orientations);
+                : compact_input
+                    ? context.append(vertices, reduced->sources, reduced->targets, raw.orientations)
+                    : context.append(vertices, raw.sources, raw.targets, raw.orientations);
             std::vector<std::uint32_t>().swap(vertices);
             std::vector<std::uint64_t>().swap(block.local_to_global);
             // only the context reads orientations, free them before the rebuild below
@@ -8101,16 +8290,31 @@ namespace spqr_index
             };
             if (has_reduction)
             {
-                // Attach the endpoints once, then free the input arrays
-                // The big core left after SP compression is never expanded
-                if (!sp_compress_handle_attach_endpoints_ffi_u64(reduced->get(), raw.sources.data(),
-                                                                 raw.targets.data(),
-                                                                 raw.source_edge_count))
-                    throw std::runtime_error("cannot develop 64-bit-edge compressed query tree");
+                // Big blocks share their endpoint list with the compressed tree instead of copying it
+                auto shared_endpoints =
+                    raw.source_edge_count > wide_developed_choice_edge_limit
+                        ? context.share_block_input_endpoints(id)
+                        : std::shared_ptr<const topov::TopologyEndpointRecord>{};
+                if (!shared_endpoints)
+                {
+                    const auto attached = compact_input
+                                              ? sp_compress_handle_attach_endpoints_ffi_u32(
+                                                    reduced->handle.get(), reduced->sources.data(),
+                                                    reduced->targets.data(), raw.source_edge_count)
+                                              : sp_compress_handle_attach_endpoints_ffi_u64(
+                                                    reduced->handle.get(), raw.sources.data(),
+                                                    raw.targets.data(), raw.source_edge_count);
+                    if (!attached)
+                        throw std::runtime_error(
+                            "cannot develop 64-bit-edge compressed query tree");
+                }
+                std::vector<std::uint32_t>().swap(reduced->sources);
+                std::vector<std::uint32_t>().swap(reduced->targets);
                 release_source();
                 stage("compact_begin_source_released");
                 auto compact_owner = q64::CompactTree::bind_handle(
-                    id, raw.source_node_count, raw.source_edge_count, reduced->release());
+                    id, raw.source_node_count, raw.source_edge_count, reduced->handle.release(),
+                    std::move(shared_endpoints));
                 auto small_developed = wide_retain_all_compact.load(std::memory_order_relaxed)
                                            ? std::optional<q64::Tree>{}
                                            : q64::develop_small_if_cheaper(
@@ -8147,12 +8351,13 @@ namespace spqr_index
         {
             auto consumed = std::move(forest);
         }
-        std::vector<LocalSpReductionHandle>().swap(reductions);
+        std::vector<std::vector<std::uint32_t>>().swap(block_component_nodes);
+        std::vector<Edge64SourceReduction>().swap(reductions);
         if (profile_large)
             bfcore::profile_query_memory("source_context_finish_begin", component.node_count,
                                          component.edge_count);
         wide.topology_data = context.finish(std::move(cuts));
-        if (wide.topology_data.block_input_endpoints.size() != component.edge_count)
+        if (wide.topology_data.owned_input_endpoints().size() != component.edge_count)
             throw std::invalid_argument("64-bit-edge live source edge coverage");
         if (profile_large)
             bfcore::profile_query_memory("source_context_finished", component.node_count,
@@ -8161,9 +8366,14 @@ namespace spqr_index
         binding.shard_index = logical_shard;
         binding.global_node_count = graph.node_count();
         binding.counts = {component.node_count, component.edge_count, 1u, wide.trees.size()};
-        binding.local_to_global = {result->mapping.data(), result->mapping.size()};
-        wide.topology.emplace(
-            topov::QueryMappedTopologyView64::bind_owned_once(wide.topology_data, binding));
+        if (!result->mapping.empty())
+            binding.local_to_global = {result->mapping.data(), result->mapping.size()};
+        const topov::QueryMappedGlobalNodeColumn compact_mapping{
+            reinterpret_cast<const std::uint8_t *>(wide.compact_mapping.data()),
+            wide.compact_mapping.size(), use_compact_mapping ? 4u : 0u};
+        wide.topology.emplace(topov::QueryMappedTopologyView64::bind_owned_once(
+            wide.topology_data, binding,
+            use_compact_mapping ? compact_mapping : topov::QueryMappedGlobalNodeColumn{}));
         return result;
     }
 
@@ -9920,6 +10130,19 @@ namespace spqr_index
                     "64-bit-edge query requires shared raw directed predictor");
             const auto &topology = *wide.topology;
             const auto lanes = std::max(1u, (workers - 1u) / 2u);
+            const bool compact_p_cuts = bf_private_minimality::query_enabled() &&
+                                        !bubblefinder::stats::query_expanded_pairs &&
+                                        !bubblefinder::stats::query_count_unique_pairs &&
+                                        bubblefinder::stats::query_factors_output.empty() &&
+                                        !std::getenv("BF_DISABLE_SOURCE_P_CUT_STORAGE");
+            std::uint64_t omitted_p_cuts = 0;
+            const bool compact_single_pair_s3 = bf_private_minimality::query_enabled() &&
+                                                names.canonical_names() == names.graph_nodes() &&
+                                                !bubblefinder::stats::query_expanded_pairs &&
+                                                !bubblefinder::stats::query_count_unique_pairs &&
+                                                bubblefinder::stats::query_factors_output.empty() &&
+                                                !std::getenv("BF_DISABLE_SOURCE_QUERY_SMALL_S3");
+            topvw::ScopedSinglePairS3Storage compact_s3_storage(names, compact_single_pair_s3);
             topvw::ShardWorkerBuffers facts(names, 1u, 1u + 2u * lanes);
             aq::QueryOwnedRawWorkspace workspace;
             if (topology.counts().edges >= (1u << 20u))
@@ -9953,23 +10176,58 @@ namespace spqr_index
                 std::optional<spqr_partition_index::query64::KernelTreeReader> compact;
                 if (owner && !developed)
                     compact.emplace(owner->reader());
+                std::optional<spqr_partition_index::query64::KernelTreeReader> minimum_reader;
+                if (owner && bf_private_minimality::query_enabled())
+                    minimum_reader.emplace(
+                        compact ? *compact
+                                : spqr_partition_index::query64::KernelTreeReader::bind_owned(
+                                      *developed));
+                bf_private_minimality::CanonicalPCutStorageSink<
+                    spqr_partition_index::query64::KernelTreeReader>
+                    factor_storage(facts.at(0u), minimum_reader ? &*minimum_reader : nullptr,
+                                   compact_p_cuts);
+                auto &factor_output =
+                    compact_p_cuts && minimum_reader
+                        ? static_cast<haplobubble::CanonicalTwoSepSink &>(factor_storage)
+                        : static_cast<haplobubble::CanonicalTwoSepSink &>(facts.at(0u));
                 const auto certificate = aq::run_owned_query64_raw_block(
                     developed, topology, record, names.graph_nodes(), global_block, workspace,
-                    facts.at(0u), owner ? snarl : facts.at(0u), owner ? ultra : facts.at(0u),
+                    factor_output, owner ? snarl : facts.at(0u), owner ? ultra : facts.at(0u),
                     owner ? &ultra : &facts.at(0u), intra ? &outputs : nullptr,
                     owner && workers > 1u && tree_nodes >= 100000u, nullptr,
                     compact ? &*compact : nullptr);
+                const bool profile_block =
+                    record.input_edge_end - record.input_edge_begin >= (1u << 20u);
+                if (profile_block)
+                    bfcore::profile_query_memory("topview_native_callbacks_completed",
+                                                 record.node_end - record.node_begin,
+                                                 record.input_edge_end - record.input_edge_begin);
                 if (owner && bf_private_minimality::query_enabled())
                 {
-                    const auto reader =
-                        compact ? compact->private_reader()
-                                : spqr_partition_index::query64::KernelTreeReader::bind_owned(
-                                      *developed);
-                    bf_private_minimality::append_completed_pairs(
-                        global_block, bf_private_minimality::collect_minimum_pairs64(
-                                          reader, topology, record, names.graph_nodes(),
-                                          global_block, certificate.two_sep));
+                    const auto &reader = *minimum_reader;
+                    const bool consume_rigid_cache =
+                        compact.has_value() &&
+                        !std::getenv("BF_DISABLE_SOURCE_RIGID_CACHE_RELEASE");
+                    if (names.graph_nodes() <= UINT32_MAX &&
+                        !std::getenv("BF_DISABLE_SOURCE_PACKED_RAW_MINIMUM"))
+                        bf_private_minimality::append_completed_pairs32(
+                            global_block,
+                            bf_private_minimality::collect_minimum_pairs32(
+                                reader, topology, record, names.graph_nodes(), global_block,
+                                certificate.two_sep, consume_rigid_cache));
+                    else
+                        bf_private_minimality::append_completed_pairs(
+                            global_block,
+                            bf_private_minimality::collect_minimum_pairs64(
+                                reader, topology, record, names.graph_nodes(), global_block,
+                                certificate.two_sep, consume_rigid_cache));
+                    if (profile_block)
+                        bfcore::profile_query_memory("topview_minimum_collection_completed",
+                                                     record.node_end - record.node_begin,
+                                                     record.input_edge_end -
+                                                         record.input_edge_begin);
                 }
+                omitted_p_cuts += factor_storage.omitted_pairs();
                 if (certificate.global_block != global_block ||
                     bool(certificate.tree_backed) != bool(owner))
                     throw std::logic_error("64-bit-edge top-view traversal certificate binding");
@@ -9977,7 +10235,18 @@ namespace spqr_index
             facts.prepare_directed_join();
             topvw::ShardBinding binding;
             binding.shard_index = shard_index;
-            binding.shard_node_count = component.mapping.size();
+            binding.shard_node_count = topology.counts().nodes;
+            // the query already has a name table, so keep its ranks instead of a second table
+            binding.query_rank_endpoints = bf_private_minimality::query_enabled() &&
+                                           names.canonical_names() == names.graph_nodes() &&
+                                           !bubblefinder::stats::query_expanded_pairs &&
+                                           !bubblefinder::stats::query_count_unique_pairs &&
+                                           bubblefinder::stats::query_factors_output.empty() &&
+                                           !std::getenv("BF_DISABLE_WIDE_QUERY_RANK_ENDPOINTS");
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+            if (binding.query_rank_endpoints)
+                std::cerr << "[diagnostic-memory] source_query_rank_endpoints=1\n";
+#endif
             if (topology.counts().edges >= (1u << 20u))
                 bfcore::profile_query_memory("topview_callbacks_joined", topology.counts().nodes,
                                              topology.counts().edges);
@@ -9988,7 +10257,25 @@ namespace spqr_index
             if (owner && counts.edges >= (1u << 20u))
                 bfcore::profile_query_memory("topview_source_owner_released", counts.nodes,
                                              counts.edges);
-            return topvw::finalize_shard(names, binding, std::move(facts).release());
+            auto result = topvw::finalize_shard(names, binding, std::move(facts).release());
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+            if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+                std::cerr << "[diagnostic-memory] source_small_s3_storage="
+                          << unsigned(compact_single_pair_s3)
+                          << " retained_s3=" << result.query_small_s3.size()
+                          << " omitted_p_cut_pairs=" << omitted_p_cuts << " s3_capacity_bytes="
+                          << result.query_small_s3.capacity() *
+                                 sizeof(spqr_partition_index::top_view::QuerySmallS3Factor)
+                          << " atom_capacity_bytes="
+                          << result.atoms.capacity() *
+                                 sizeof(spqr_partition_index::top_view::AtomRecord)
+                          << " atom_rank_capacity_bytes="
+                          << result.query_atom_ranks.capacity() * sizeof(std::uint32_t)
+                          << " rank_membership_capacity_bytes="
+                          << result.query_rank_membership.capacity() * sizeof(std::uint64_t)
+                          << '\n';
+#endif
+            return result;
         }
         if (!component.topology || component.topology->blocks().size != component.trees.size())
             throw std::invalid_argument("wide top-view component binding");
@@ -10235,8 +10522,21 @@ namespace spqr_index
                     auto query = build_wide_query_component(graph, partition, component, threads,
                                                             shard_index, true);
                     const auto counts = query->counts();
-                    writer.add_shard({counts.nodes, counts.edges, counts.components, counts.blocks},
-                                     query->mapping, [](std::ostream &) {});
+                    const auto empty_payload = [](std::ostream &) {};
+                    if (query->edge64 && !query->edge64->compact_mapping.empty())
+                    {
+                        writer.add_compact_mapping_shard(counts, query->edge64->compact_mapping,
+                                                         empty_payload);
+                    }
+                    else if (query->edge64 && query->mapping.empty() &&
+                             partition.components[component].identity_mapping)
+                    {
+                        writer.add_identity_shard(counts, empty_payload);
+                    }
+                    else
+                    {
+                        writer.add_shard(counts, query->mapping, empty_payload);
+                    }
                     // After the last 64 bit component, keep only the 32 bit id mappings that later builders need
                     if (component == last_wide_component)
                     {

@@ -136,6 +136,10 @@ namespace spqr_partition_index
         void add_shard(const ShardCounts &counts, const std::uint64_t *local_to_global,
                        std::uint64_t mapping_count,
                        const std::function<void(std::ostream &)> &write_payload);
+        // Converts the local 32 bit ids to 64 bit while writing, a bounded batch at a time
+        void add_compact_mapping_shard(const ShardCounts &counts,
+                                       const std::vector<std::uint32_t> &local_to_global,
+                                       const std::function<void(std::ostream &)> &write_payload);
         void add_identity_shard(const ShardCounts &counts,
                                 const std::function<void(std::ostream &)> &write_payload);
 
@@ -158,6 +162,9 @@ namespace spqr_partition_index
         const std::vector<ShardDescriptor> &shards() const noexcept;
 
       private:
+        template <class Node>
+        void add_mapped_shard(const ShardCounts &, const Node *, std::uint64_t,
+                              const std::function<void(std::ostream &)> &);
         void write_shard_prefix(const ShardCounts &counts,
                                 const std::vector<std::uint64_t> &local_to_global,
                                 std::uint64_t payload_size);
