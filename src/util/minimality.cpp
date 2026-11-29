@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <charconv>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -38,9 +40,11 @@ namespace bf_private_minimality
     namespace
     {
         std::atomic<bool> enabled{false};
+        std::atomic<bool> source_catalogue_elision{false};
         std::mutex mutex;
         std::set<std::uint64_t> completed;
         std::vector<Pair> raw_pairs;
+        std::vector<RawPair32> raw_pairs32;
         bool sealed = false;
         bool active = false;
         std::thread::id owner_thread;
@@ -50,6 +54,26 @@ namespace bf_private_minimality
     bool query_enabled() noexcept
     {
         return enabled.load(std::memory_order_relaxed);
+    }
+    bool source_minimum_catalogue_elision_enabled() noexcept
+    {
+        return source_catalogue_elision.load(std::memory_order_relaxed);
+    }
+    ScopedSourceMinimumCatalogue::ScopedSourceMinimumCatalogue(bool allowed)
+    {
+        const auto *option = std::getenv("BF_EXPERIMENTAL_SOURCE_MINIMUM_C0_ELISION");
+        enabled_ = allowed && query_enabled() && option && option[0] == '1';
+        if (!enabled_)
+            return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!active || source_catalogue_elision.load(std::memory_order_relaxed))
+            throw std::logic_error("source minimum catalogue scope binding");
+        source_catalogue_elision.store(true, std::memory_order_relaxed);
+    }
+    ScopedSourceMinimumCatalogue::~ScopedSourceMinimumCatalogue()
+    {
+        if (enabled_)
+            source_catalogue_elision.store(false, std::memory_order_relaxed);
     }
     void configure_query(bool value)
     {
@@ -72,7 +96,7 @@ namespace bf_private_minimality
             }
             throw std::logic_error("concurrent minimum queries are not supported");
         }
-        if (!completed.empty() || !raw_pairs.empty())
+        if (!completed.empty() || !raw_pairs.empty() || !raw_pairs32.empty())
             throw std::logic_error("minimum query state was not released");
         active = true;
         owner_thread = std::this_thread::get_id();
@@ -85,7 +109,9 @@ namespace bf_private_minimality
         std::lock_guard<std::mutex> lock(mutex);
         std::set<std::uint64_t>().swap(completed);
         std::vector<Pair>().swap(raw_pairs);
+        std::vector<RawPair32>().swap(raw_pairs32);
         active = false;
+        source_catalogue_elision.store(false, std::memory_order_relaxed);
         owner_thread = {};
         borrowed_authority.reset();
         sealed = false;
@@ -97,6 +123,8 @@ namespace bf_private_minimality
     {
         if (!enabled_)
             return;
+        // TSV readers scan names in rank order, so build the name tables now
+        authority.materialize();
         std::lock_guard<std::mutex> lock(mutex);
         if (!active || borrowed_authority)
             throw std::logic_error("minimum canonical authority lifetime");
@@ -124,6 +152,30 @@ namespace bf_private_minimality
             raw_pairs = std::move(retained);
         else
             raw_pairs.insert(raw_pairs.end(), retained.begin(), retained.end());
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+            std::fprintf(
+                stderr,
+                "[diagnostic-memory] minimum_raw_witness_bytes=16 occurrences=%zu capacity_bytes=%zu\n",
+                raw_pairs.size(), raw_pairs.capacity() * sizeof(Pair));
+#endif
+    }
+    void append_completed_pairs32(std::uint64_t global_block, std::vector<RawPair32> retained)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!active || sealed || !completed.insert(global_block).second)
+            throw std::logic_error("duplicate/late physical minimum block");
+        if (raw_pairs32.empty())
+            raw_pairs32 = std::move(retained);
+        else
+            raw_pairs32.insert(raw_pairs32.end(), retained.begin(), retained.end());
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+            std::fprintf(
+                stderr,
+                "[diagnostic-memory] minimum_raw_witness_bytes=8 occurrences=%zu capacity_bytes=%zu\n",
+                raw_pairs32.size(), raw_pairs32.capacity() * sizeof(RawPair32));
+#endif
     }
     void
     consume_completed_block(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
@@ -189,20 +241,56 @@ namespace bf_private_minimality
         sealed = true;
         // All producers are done and later calls fail, so free the big completed set now
         std::set<std::uint64_t>().swap(completed);
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        // Test only. Hash the pair order at the join, before any sort
+        if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+        {
+            std::uint64_t digest = 1469598103934665603ull;
+            const auto mix = [&](std::uint64_t value)
+            {
+                for (unsigned byte = 0; byte < 8u; ++byte)
+                {
+                    digest ^= (value >> (8u * byte)) & 0xffu;
+                    digest *= 1099511628211ull;
+                }
+            };
+            for (const auto &pair : raw_pairs)
+            {
+                mix(pair.first);
+                mix(pair.second);
+            }
+            mix(~std::uint64_t{0});
+            for (const auto &pair : raw_pairs32)
+            {
+                mix(pair.first);
+                mix(pair.second);
+            }
+            std::fprintf(
+                stderr,
+                "[diagnostic-memory] minimum_raw_sequence occurrences64=%zu occurrences32=%zu fnv1a64=%016llx\n",
+                raw_pairs.size(), raw_pairs32.size(), static_cast<unsigned long long>(digest));
+        }
+#endif
         const auto kind = has_rank_authority ? u32_pair_sort_kind(raw_pairs) : PairSortKind::Detect;
-        const bool deferred = has_rank_authority && kind == PairSortKind::Radix32;
+        const auto kind32 =
+            has_rank_authority ? u32_pair_sort_kind(raw_pairs32) : PairSortKind::Detect;
+        const bool defer_wide = has_rank_authority && kind == PairSortKind::Radix32;
+        const bool defer_compact = has_rank_authority && kind32 == PairSortKind::Radix32;
+        const bool deferred = defer_wide || defer_compact;
         // All pairs are known here, and dropping repeats before mapping gives the same result.
         // So delay it only when it needs extra memory
-        if (!deferred)
+        if (!defer_wide)
         {
             sort_u32_pairs(raw_pairs, kind);
             raw_pairs.erase(std::unique(raw_pairs.begin(), raw_pairs.end()), raw_pairs.end());
         }
-        return {std::move(raw_pairs), deferred};
-    }
-    std::vector<Pair> take_raw_pairs_after_join()
-    {
-        return take_raw_candidates_after_join(false).pairs;
+        if (!defer_compact)
+        {
+            sort_u32_pairs(raw_pairs32, kind32);
+            raw_pairs32.erase(std::unique(raw_pairs32.begin(), raw_pairs32.end()),
+                              raw_pairs32.end());
+        }
+        return {std::move(raw_pairs), deferred, std::move(raw_pairs32)};
     }
 }
 

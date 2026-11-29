@@ -2,12 +2,15 @@
 // metrics of each bubble and the two separations, the pairs of nodes whose removal splits a block.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -439,6 +442,20 @@ namespace haplobubble::spqr_topology
 
 }
 
+// Builds the TSV of the all command and frees the node lengths early to save memory.
+namespace spqr_index::private_detail
+{
+
+    // Only for the code that writes the `all` TSV. Other callers can't add hooks here
+    bool all_topology_tsv_can_release_source_node_lengths() noexcept;
+
+    std::uint64_t build_all_topology_tsv_with_released_source_node_lengths(
+        const std::string &gfa_path, const std::string &descriptor_path,
+        const std::string &output_path, std::uint32_t threads, std::uint32_t max_component_workers,
+        bool macro_tree_cache, bool include_trivial);
+
+}
+
 // Types and helpers for the 2 separation pairs of an SPQR tree, grouped into factors
 // (one clique row stands for many pairs).
 namespace spqr_rust
@@ -507,6 +524,21 @@ namespace haplobubble
     // All pointers are borrowed, so the tree and edge_state must outlive visit()
     GenericSpqrTreeView borrow_live_generic_spqr_tree(const spqr_rust::SpqrTreeFlatView &tree);
 
+    // What one block needs to give the signed sides of its separation pairs
+    // Only outputs that print sides use it
+    struct TwoSepSideState
+    {
+        spqr_topology::SideTableView table{};
+        const void *tree = nullptr;
+        std::uint8_t (*node_type)(const void *tree, std::uint32_t node) = nullptr;
+        // UINT32_MAX for the root
+        std::uint32_t (*parent)(const void *tree, std::uint32_t node) = nullptr;
+        bool valid() const noexcept
+        {
+            return table.valid() && node_type != nullptr && parent != nullptr;
+        }
+    };
+
     struct TwoSepNodeProjection
     {
         const void *state = nullptr;
@@ -514,6 +546,8 @@ namespace haplobubble
         std::uint64_t raw_nodes = 0;
         std::uint64_t (*to_raw_global)(const void *state, std::uint32_t block_local) = nullptr;
         bool (*invalid_raw)(const void *state, std::uint64_t raw_global) = nullptr;
+        // Optional side sign data, only read during the visit. Null when not needed
+        const TwoSepSideState *sides = nullptr;
     };
 
     struct CanonicalTwoSepOccurrence
@@ -524,6 +558,8 @@ namespace haplobubble
         std::uint32_t parent_tree_node = 0;
         std::uint32_t child_edge_index = 0;
         std::uint32_t parent_edge_index = 0;
+        // Bit set of the sign combinations seen for (lo, hi). 0 if no sides were given
+        std::uint8_t two_sep_combos = 0;
     };
 
     // All inner separation pairs of one S skeleton, stored as one clique with sorted unique endpoints.
@@ -536,6 +572,11 @@ namespace haplobubble
         std::uint64_t full_exclusion_count = 0;
         std::uint64_t block = 0;
         std::uint32_t tree_node = 0;
+        // Optional signed sides, one cycle port per endpoint (P, N or PN, the node side or sides on the cycle).
+        // Pairs next to a P node take their sides from the tree edge instead
+        const std::uint8_t *endpoint_ports = nullptr;
+        const spqr_topology::RawTopologyCliqueException *side_exclusions = nullptr;
+        std::uint64_t side_exclusion_count = 0;
     };
 
     struct CanonicalTwoSepCliqueFactor
@@ -552,6 +593,9 @@ namespace haplobubble
         virtual ~CanonicalTwoSepSink() = default;
         virtual void push(const CanonicalTwoSepOccurrence &occurrence) = 0;
         virtual void push_clique(const CanonicalTwoSepCliqueView &clique);
+        // True if the receiver wants the sides of each separation pair.
+        // Only the all command on a partitioned index does
+        virtual bool wants_signed_endpoints() const noexcept { return false; }
         // Optional fast path for a triangle S leaf, used only by the compression stats.
         // Returns false, with nothing changed, if not supported
         virtual bool supports_native_s3() const noexcept { return false; }
@@ -603,6 +647,11 @@ namespace haplobubble
         std::vector<std::uint64_t> endpoints_;
         std::vector<spqr_topology::RawTopologyCliqueException> exclusions_;
         std::vector<spqr_topology::RawTopologyCliqueException> exclusion_scratch_;
+        // Side sign data, only filled when the output needs sides
+        std::vector<std::uint32_t> side_incident_;
+        std::vector<std::uint8_t> side_edge_sides_;
+        std::vector<std::uint8_t> ports_;
+        std::vector<spqr_topology::RawTopologyCliqueException> side_exclusions_;
 
         friend TwoSepInternalFactorCertificate
         emit_internal_two_sep_factor(const GenericSpqrTreeView &, std::uint32_t,
@@ -1228,6 +1277,380 @@ namespace haplobubble
 
 }
 
+// Signed endpoints for the all, isobubbles and allobubbles TSV output
+// Each endpoint gets its node side as a sign, as in the `snarls` command
+namespace haplobubble::signed_endpoints
+{
+
+    // Zero means no sides. For a pair, the two low bits are the signs of the lower and higher
+    // endpoint, 1 for minus. Stored in RawTopologyPair::reserved[0]
+    inline constexpr std::uint8_t pair_code_flag = 0x80u;
+    // Clique whose endpoints are signed node ids (id << 1 | minus), in increasing order
+    inline constexpr std::uint8_t signed_raw_clique_flag = 0x40u;
+
+    inline constexpr std::uint8_t pair_code(bool lo_minus, bool hi_minus) noexcept
+    {
+        return static_cast<std::uint8_t>(pair_code_flag | (lo_minus ? 1u : 0u) |
+                                         (hi_minus ? 2u : 0u));
+    }
+
+    inline constexpr bool is_pair_code(std::uint8_t code) noexcept
+    {
+        return (code & 0xfcu) == pair_code_flag;
+    }
+
+    // q = 2 * first_minus + second_minus (++, +-, -+, --). A combo set is a 4 bit mask,
+    // a combos byte has the present set in the low 4 bits and the nontrivial set in the high 4 bits
+    inline constexpr std::uint8_t combo_bit(bool first_minus, bool second_minus) noexcept
+    {
+        return static_cast<std::uint8_t>(1u
+                                         << ((first_minus ? 2u : 0u) + (second_minus ? 1u : 0u)));
+    }
+
+    inline constexpr std::uint8_t pair_code_combo(std::uint8_t code) noexcept
+    {
+        return combo_bit((code & 1u) != 0u, (code & 2u) != 0u);
+    }
+
+    inline constexpr std::uint8_t transpose_combo_set(std::uint8_t set) noexcept
+    {
+        return static_cast<std::uint8_t>((set & 0x9u) | ((set & 0x2u) << 1u) |
+                                         ((set & 0x4u) >> 1u));
+    }
+
+    inline constexpr std::uint8_t transpose_combos(std::uint8_t combos) noexcept
+    {
+        return static_cast<std::uint8_t>(
+            transpose_combo_set(combos & 15u) |
+            (transpose_combo_set(static_cast<std::uint8_t>(combos >> 4u)) << 4u));
+    }
+
+    // Row sign byte. 0 prints '.' for both ends (should not happen), and 1 + q prints sign combination q
+    // Rows have first < second, except directed superbubble rows, which are (source, sink)
+    inline constexpr std::size_t row_slots = 5u; // codes 0..4
+
+    inline constexpr std::uint8_t row_code(bool first_minus, bool second_minus) noexcept
+    {
+        return static_cast<std::uint8_t>(1u + (first_minus ? 2u : 0u) + (second_minus ? 1u : 0u));
+    }
+
+    inline constexpr std::uint8_t row_sides(std::uint8_t code) noexcept
+    {
+        return code & 7u;
+    }
+    inline constexpr bool valid_row_signs(std::uint8_t code) noexcept
+    {
+        return code <= 4u;
+    }
+    inline constexpr bool row_first_minus(std::uint8_t code) noexcept
+    {
+        return ((row_sides(code) - 1u) & 2u) != 0u;
+    }
+    inline constexpr bool row_second_minus(std::uint8_t code) noexcept
+    {
+        return ((row_sides(code) - 1u) & 1u) != 0u;
+    }
+
+    // a 2 separation {u, v} splits a block's edges into parts, and each part meets u and v
+    // on some sides. Every (side of u, side of v) pair over the parts is one row
+    inline constexpr std::uint8_t side_plus = 1u;
+    inline constexpr std::uint8_t side_minus = 2u;
+
+    inline constexpr std::uint8_t cross_sides(std::uint8_t first, std::uint8_t second) noexcept
+    {
+        return static_cast<std::uint8_t>(
+            ((first & side_plus)
+                 ? (((second & side_plus) ? 1u : 0u) | ((second & side_minus) ? 2u : 0u))
+                 : 0u) |
+            ((first & side_minus)
+                 ? (((second & side_plus) ? 4u : 0u) | ((second & side_minus) ? 8u : 0u))
+                 : 0u));
+    }
+
+    inline constexpr std::uint8_t first_sides_of(std::uint8_t combos) noexcept
+    {
+        return static_cast<std::uint8_t>(((combos & 3u) ? side_plus : 0u) |
+                                         ((combos & 12u) ? side_minus : 0u));
+    }
+
+    inline constexpr std::uint8_t second_sides_of(std::uint8_t combos) noexcept
+    {
+        return static_cast<std::uint8_t>(((combos & 5u) ? side_plus : 0u) |
+                                         ((combos & 10u) ? side_minus : 0u));
+    }
+
+    // Port of x. Bits 0 and 1 hold its sides on the edge before x, bits 2 and 3 on the edge after
+    // For a pair {a, b} that is not adjacent, the two parts are the two paths around the cycle
+    inline constexpr std::uint8_t port(std::uint8_t previous, std::uint8_t next) noexcept
+    {
+        return static_cast<std::uint8_t>((previous & 3u) | ((next & 3u) << 2u));
+    }
+
+    inline constexpr std::uint8_t port_combos(std::uint8_t first_port,
+                                              std::uint8_t second_port) noexcept
+    {
+        return static_cast<std::uint8_t>(cross_sides(static_cast<std::uint8_t>(first_port >> 2u),
+                                                     static_cast<std::uint8_t>(second_port & 3u)) |
+                                         cross_sides(static_cast<std::uint8_t>(first_port & 3u),
+                                                     static_cast<std::uint8_t>(second_port >> 2u)));
+    }
+
+    // Side table, one byte per tree node. Poles are the ends of the parent virtual edge,
+    // and lo is the pole with the smaller local id.
+    //   bits 0-3  sides below the node (lo, hi), for a P node the combo set of its child edges
+    //   bits 4-7  sides outside the node (lo, hi), 0 for the root
+    inline constexpr std::uint8_t table_sides(std::uint8_t lo, std::uint8_t hi) noexcept
+    {
+        return static_cast<std::uint8_t>((lo & 3u) | ((hi & 3u) << 2u));
+    }
+
+    // Pair flag bits 0-3 are the sign combos present, 4-7 the nontrivial snarl ones,
+    // and 8-11 the separation pair ones
+    inline constexpr unsigned pair_two_sep_shift = 8u;
+    inline constexpr std::uint16_t pair_flags_mask = 0x0fffu;
+
+    // Separation pair results store their side combinations in the top bits
+    // of the id, so ids must be < 2^60
+    inline constexpr unsigned raw_side_shift = 60u;
+    inline constexpr std::uint64_t raw_value_mask = (std::uint64_t{1} << raw_side_shift) - 1u;
+
+    // Set by the pair exports, which want pairs without signs. The ALL TSV always has signs
+    inline std::atomic<unsigned> g_bare_fact_scopes{0u};
+
+    inline bool bare_facts_requested() noexcept
+    {
+        return g_bare_fact_scopes.load(std::memory_order_acquire) != 0u;
+    }
+
+    class BareFactScope
+    {
+      public:
+        BareFactScope() noexcept { g_bare_fact_scopes.fetch_add(1u, std::memory_order_acq_rel); }
+        ~BareFactScope() { g_bare_fact_scopes.fetch_sub(1u, std::memory_order_acq_rel); }
+        BareFactScope(const BareFactScope &) = delete;
+        BareFactScope &operator=(const BareFactScope &) = delete;
+    };
+
+    struct Counters
+    {
+        std::atomic<std::uint64_t> same_raw_pairs{
+            0}; // Pairs made of the two sides of the same node, which are dropped
+        std::atomic<std::uint64_t> clique_double_sided{
+            0}; // endpoints seen with both signs in one clique
+        std::atomic<std::uint64_t> unsigned_snarl_facts{
+            0}; // ultrabubble and superbubble pairs whose bits are stored in relations
+        std::atomic<std::uint64_t> sideless_two_sep_facts{0}; // separation pairs sent without sides
+        std::atomic<std::uint64_t> side_table_blocks{
+            0}; // blocks that read the side table for separation pairs
+        std::atomic<std::uint64_t> side_table_fallback_blocks{
+            0}; // tables computed by the sides only DP
+    };
+
+    inline Counters &counters() noexcept
+    {
+        static Counters value;
+        return value;
+    }
+
+    inline void reset_counters() noexcept
+    {
+        auto &c = counters();
+        c.same_raw_pairs.store(0u, std::memory_order_relaxed);
+        c.clique_double_sided.store(0u, std::memory_order_relaxed);
+        c.unsigned_snarl_facts.store(0u, std::memory_order_relaxed);
+        c.sideless_two_sep_facts.store(0u, std::memory_order_relaxed);
+        c.side_table_blocks.store(0u, std::memory_order_relaxed);
+        c.side_table_fallback_blocks.store(0u, std::memory_order_relaxed);
+    }
+
+}
+
+// Signed sides of 2 separations, shared by all code that finds them
+namespace haplobubble::two_sep_sides
+{
+
+    namespace se = haplobubble::signed_endpoints;
+    inline constexpr std::uint8_t node_type_p = 1u; // SPQR_NODE_TYPE_P
+    inline constexpr std::uint32_t no_parent = std::numeric_limits<std::uint32_t>::max();
+
+    inline const TwoSepSideState *active(const TwoSepNodeProjection &projection) noexcept
+    {
+        return projection.sides != nullptr && projection.sides->valid() ? projection.sides
+                                                                        : nullptr;
+    }
+
+    inline std::uint8_t table_byte(const TwoSepSideState &s, std::uint32_t node)
+    {
+        if (node >= s.table.tree_nodes)
+            throw std::out_of_range("signed 2sep side table node");
+        return s.table.bytes[node];
+    }
+
+    inline bool is_p(const TwoSepSideState &s, std::uint32_t node)
+    {
+        return s.node_type(s.tree, node) == node_type_p;
+    }
+
+    // sides at pole x of the part below a non root node (past its parent edge)
+    inline std::uint8_t down_sides(const TwoSepSideState &s, std::uint32_t node, std::uint32_t x,
+                                   std::uint32_t y)
+    {
+        const std::uint8_t byte = table_byte(s, node);
+        const bool lo = x < y;
+        if (is_p(s, node))
+        {
+            const std::uint8_t combos = byte & 15u;
+            return lo ? se::first_sides_of(combos) : se::second_sides_of(combos);
+        }
+        return lo ? static_cast<std::uint8_t>(byte & 3u)
+                  : static_cast<std::uint8_t>((byte >> 2u) & 3u);
+    }
+
+    // Sides at pole x of the graph part outside a non root node
+    inline std::uint8_t outside_sides(const TwoSepSideState &s, std::uint32_t node, std::uint32_t x,
+                                      std::uint32_t y)
+    {
+        const std::uint8_t byte = table_byte(s, node);
+        return x < y ? static_cast<std::uint8_t>((byte >> 4u) & 3u)
+                     : static_cast<std::uint8_t>(byte >> 6u);
+    }
+
+    // (x, y) combinations at the poles of a P node, one part per edge
+    inline std::uint8_t p_combos(const TwoSepSideState &s, std::uint32_t p, std::uint32_t x,
+                                 std::uint32_t y)
+    {
+        const std::uint8_t byte = table_byte(s, p);
+        const std::uint8_t combos = static_cast<std::uint8_t>(
+            (byte & 15u) | se::cross_sides((byte >> 4u) & 3u, byte >> 6u));
+        return x < y ? combos : se::transpose_combo_set(combos);
+    }
+
+    // Sign combinations (x, y) for the tree arc from child to parent
+    // At a P node it uses the P parts, else the part below the child and the rest
+    inline std::uint8_t arc_combos(const TwoSepSideState &s, std::uint32_t child,
+                                   std::uint32_t parent, std::uint32_t x, std::uint32_t y)
+    {
+        if (is_p(s, child))
+            return p_combos(s, child, x, y);
+        if (is_p(s, parent))
+            return p_combos(s, parent, x, y);
+        const std::uint8_t byte = table_byte(s, child);
+        const std::uint8_t combos =
+            static_cast<std::uint8_t>(se::cross_sides(byte & 3u, (byte >> 2u) & 3u) |
+                                      se::cross_sides((byte >> 4u) & 3u, byte >> 6u));
+        return x < y ? combos : se::transpose_combo_set(combos);
+    }
+
+    // Combinations in node id order (lo, hi)
+    inline std::uint8_t raw_order(std::uint8_t combos_xy, std::uint64_t raw_x,
+                                  std::uint64_t raw_y) noexcept
+    {
+        return raw_x < raw_y ? combos_xy : se::transpose_combo_set(combos_xy);
+    }
+
+    struct SideEdge
+    {
+        std::uint32_t source = 0; // skeleton local
+        std::uint32_t target = 0;
+        bool real = false;
+        std::uint64_t real_edge = 0; // block input edge
+        std::uint32_t twin = 0;      // tree node of a virtual edge
+    };
+
+    // Finds the entry points of one S cycle and the sides to skip next to P nodes
+    // Both are indexed by sorted endpoint
+    template <class EdgeAt, class BlockOf, class SortedOf>
+    void s_cycle_sides(const TwoSepSideState &s, std::uint32_t s_node, std::uint32_t count,
+                       const EdgeAt &edge_at, const BlockOf &block_of, const SortedOf &sorted_of,
+                       std::vector<std::uint32_t> &incident, std::vector<std::uint8_t> &edge_sides,
+                       std::vector<std::uint8_t> &ports,
+                       std::vector<spqr_topology::RawTopologyCliqueException> &exclusions)
+    {
+        constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
+        if (count < 3u)
+            throw std::runtime_error("signed sides: S cycle has fewer than three edges");
+        const std::uint32_t parent = s.parent(s.tree, s_node);
+        incident.assign(2u * static_cast<std::size_t>(count), none);
+        edge_sides.assign(2u * static_cast<std::size_t>(count), 0u);
+        ports.assign(count, 0u);
+        exclusions.clear();
+        for (std::uint32_t i = 0; i != count; ++i)
+        {
+            const SideEdge e = edge_at(i);
+            if (e.source >= count || e.target >= count || e.source == e.target)
+                throw std::runtime_error("signed sides: S cycle edge endpoint");
+            for (const std::uint32_t end : {e.source, e.target})
+            {
+                auto *slot = &incident[2u * static_cast<std::size_t>(end)];
+                if (slot[0] == none)
+                    slot[0] = i;
+                else if (slot[1] == none)
+                    slot[1] = i;
+                else
+                    throw std::runtime_error("signed sides: S skeleton is not a cycle");
+            }
+            const std::uint32_t x = block_of(e.source), y = block_of(e.target);
+            if (e.real)
+            {
+                edge_sides[2u * i] = s.table.real_side(s.table.state, e.real_edge, x);
+                edge_sides[2u * i + 1u] = s.table.real_side(s.table.state, e.real_edge, y);
+            }
+            else if (e.twin == parent)
+            {
+                edge_sides[2u * i] = outside_sides(s, s_node, x, y);
+                edge_sides[2u * i + 1u] = outside_sides(s, s_node, y, x);
+            }
+            else
+            {
+                edge_sides[2u * i] = down_sides(s, e.twin, x, y);
+                edge_sides[2u * i + 1u] = down_sides(s, e.twin, y, x);
+            }
+            if (!e.real && is_p(s, e.twin))
+            {
+                std::uint64_t a = sorted_of(e.source), b = sorted_of(e.target);
+                if (b < a)
+                    std::swap(a, b);
+                spqr_topology::RawTopologyCliqueException exclusion;
+                exclusion.first_index = a;
+                exclusion.second_index = b;
+                exclusion.topology_mask_override = 0u;
+                exclusions.push_back(exclusion);
+            }
+        }
+        // walk the cycle once in one direction to get prev/next
+        std::uint32_t vertex = 0u, previous = incident[0];
+        for (std::uint32_t step = 0; step != count; ++step)
+        {
+            const auto *slot = &incident[2u * static_cast<std::size_t>(vertex)];
+            if (slot[1] == none)
+                throw std::runtime_error("signed sides: S cycle vertex degree");
+            const std::uint32_t next = slot[0] == previous ? slot[1] : slot[0];
+            const SideEdge pe = edge_at(previous), ne = edge_at(next);
+            const std::uint8_t side_previous =
+                edge_sides[2u * previous + (pe.source == vertex ? 0u : 1u)];
+            const std::uint8_t side_next = edge_sides[2u * next + (ne.source == vertex ? 0u : 1u)];
+            ports[sorted_of(vertex)] = se::port(side_previous, side_next);
+            vertex = ne.source == vertex ? ne.target : ne.source;
+            previous = next;
+        }
+        if (vertex != 0u)
+            throw std::runtime_error("signed sides: S skeleton is not one cycle");
+        std::sort(exclusions.begin(), exclusions.end(),
+                  [](const auto &a, const auto &b)
+                  {
+                      return a.first_index < b.first_index ||
+                             (a.first_index == b.first_index && a.second_index < b.second_index);
+                  });
+        exclusions.erase(std::unique(exclusions.begin(), exclusions.end(),
+                                     [](const auto &a, const auto &b) {
+                                         return a.first_index == b.first_index &&
+                                                a.second_index == b.second_index;
+                                     }),
+                         exclusions.end());
+    }
+
+}
+
 // Used only by queries. Never include it in code that writes an index
 namespace haplobubble::query64
 {
@@ -1277,6 +1700,10 @@ namespace haplobubble::query64
         std::vector<std::uint32_t> local_to_sorted_;
         std::vector<std::uint64_t> endpoints_;
         std::vector<spqr_topology::RawTopologyCliqueException> exclusions_, exclusion_scratch_;
+        // Only used when the caller asks for the side of each end node
+        std::vector<std::uint32_t> side_incident_;
+        std::vector<std::uint8_t> side_edge_sides_, ports_;
+        std::vector<spqr_topology::RawTopologyCliqueException> side_exclusions_;
     };
 
     TwoSepInternalFactorCertificate

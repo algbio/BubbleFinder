@@ -12,9 +12,9 @@
 #include <vector>
 
 #include "util/spqr_partition_index.hpp"
+#include "util/all_topology.hpp"
 
 // Minimality check for one region, run serially for one query. Nothing is saved
-#include "util/all_topology.hpp"
 #include <vector>
 #include <utility>
 #include <optional>
@@ -23,6 +23,20 @@ namespace bf_private_minimality
 {
     bool query_enabled() noexcept;
     void configure_query(bool enabled);
+    // Optional, only for the all command on an input graph. Skips storing the temporary first list
+    // of factors, but the minimality check still runs
+    class ScopedSourceMinimumCatalogue
+    {
+      public:
+        explicit ScopedSourceMinimumCatalogue(bool allowed);
+        ~ScopedSourceMinimumCatalogue();
+        ScopedSourceMinimumCatalogue(const ScopedSourceMinimumCatalogue &) = delete;
+        ScopedSourceMinimumCatalogue &operator=(const ScopedSourceMinimumCatalogue &) = delete;
+
+      private:
+        bool enabled_ = false;
+    };
+    bool source_minimum_catalogue_elision_enabled() noexcept;
     // state shared by one query's workers only, and never kept between queries
     class ScopedQuery
     {
@@ -52,6 +66,9 @@ namespace bf_private_minimality
     canonical_authority();
     void append_completed_pairs(std::uint64_t global_block,
                                 std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs);
+    using RawPair32 = std::pair<std::uint32_t, std::uint32_t>;
+    static_assert(sizeof(RawPair32) == 8u, "compact RAW minimum pair layout");
+    void append_completed_pairs32(std::uint64_t global_block, std::vector<RawPair32> pairs);
     void consume_completed_block(const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
                                  const spqr_partition_index::topology_view::MappedTopologyView &,
                                  const spqr_partition_index::topology_view::TopologyBlockRecord &,
@@ -59,11 +76,15 @@ namespace bf_private_minimality
                                  const haplobubble::TwoSepBlockCertificate &,
                                  bool prepared_plan_only = false);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> take_raw_pairs_after_join();
-    // the union must be done before the join, and it is put off only to save memory
+    // The caller must merge the pairs before the join. Merging later is allowed only
+    // when the rank table is borrowed
     struct RawPairHandoff
     {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs;
         bool deferred_union = false;
+        // The same node pairs in 32 bit form, only when the graph fits.
+        // Node ids are replaced in place by their rank in the sorted name list
+        std::vector<RawPair32> pairs32;
     };
     RawPairHandoff take_raw_candidates_after_join(bool has_rank_authority);
 }
@@ -729,6 +750,50 @@ namespace bf_private_minimality
             throw std::invalid_argument(
                 "compact R family is disconnected or has a root articulation");
     }
+
+    // Drops 2 separation pairs on a tree edge next to a P node, because the P node
+    // already gives the same pair. Used by --minimality.
+
+    // Drops pairs on a tree edge next to a P node, because the P node gives the same pair.
+    // Pairs on R and S tree edges and pairs inside one node are kept
+    template <class Reader>
+    class CanonicalPCutStorageSink final : public haplobubble::CanonicalTwoSepSink
+    {
+      public:
+        CanonicalPCutStorageSink(haplobubble::CanonicalTwoSepSink &output, const Reader *reader,
+                                 bool enabled)
+            : output_(output), reader_(reader), enabled_(enabled && reader != nullptr)
+        {
+        }
+        void push(const haplobubble::CanonicalTwoSepOccurrence &value) override
+        {
+            if (enabled_ && value.child_tree_node != value.parent_tree_node &&
+                (reader_->node_type(value.child_tree_node) == 1u ||
+                 reader_->node_type(value.parent_tree_node) == 1u))
+            {
+                ++omitted_;
+                return;
+            }
+            output_.push(value);
+        }
+        void push_clique(const haplobubble::CanonicalTwoSepCliqueView &value) override
+        {
+            output_.push_clique(value);
+        }
+        // Dropped cuts have the same sides as the kept P node pair, so the output decides if sides are wanted
+        bool wants_signed_endpoints() const noexcept override
+        {
+            return output_.wants_signed_endpoints();
+        }
+        std::uint64_t omitted_pairs() const noexcept { return omitted_; }
+
+      private:
+        haplobubble::CanonicalTwoSepSink &output_;
+        const Reader *reader_;
+        bool enabled_;
+        std::uint64_t omitted_ = 0;
+    };
+
 }
 
 // Builds the first list of factors from the graph. No haplotype or class filter is applied here
@@ -1187,6 +1252,7 @@ namespace bf_private_minimality
         std::uint64_t raw_bound_ = 0, incidence_bound_ = 0;
         std::vector<std::pair<std::size_t, std::size_t>> delegated_;
         bool borrowed_storage_ = false, borrowed_delegations_ = false, resolved_ = false;
+        bool root_witness_claimed_ = false;
         std::size_t size() const { return nodes_; }
         std::size_t link_index(std::size_t child) const
         {
@@ -1335,6 +1401,22 @@ namespace bf_private_minimality
         }
         bool uses_compact_storage() const { return borrowed_storage_ || !compact_.empty(); }
         bool borrows_immutable_incidences() const { return borrowed_storage_; }
+        // Uses a spare flag bit in the node's parent link, so no extra bitmap. The root has no link
+        bool claim_node_witness(std::uint32_t node)
+        {
+            if (!borrowed_storage_ || node >= size())
+                throw std::invalid_argument("node witness needs immutable compact cut storage");
+            if (node == root_)
+            {
+                const bool first = !root_witness_claimed_;
+                root_witness_claimed_ = true;
+                return first;
+            }
+            auto &flags = borrowed_flags_.at(link_index(node));
+            const bool first = (flags & 16u) == 0u;
+            flags |= 16u;
+            return first;
+        }
         std::size_t retained_summary_bytes() const
         {
             return links_.capacity() * sizeof(Link) + compact_.capacity() * sizeof(CompactLink) +
@@ -1435,7 +1517,7 @@ namespace bf_private_minimality
                 throw std::logic_error("exact cut unresolved verdict");
             return value;
         }
-        template <class Sink> void visit_atomic_pairs(Sink &&sink) const
+        template <class Sink> void visit_atomic_cuts(Sink &&sink) const
         {
             if (!resolved_)
                 throw std::logic_error("exact cut table is not resolved");
@@ -1444,15 +1526,20 @@ namespace bf_private_minimality
                 for (std::size_t i = 0; i < borrowed_flags_.size(); ++i)
                     if (borrowed_flags_[i] & 5u)
                     {
+                        const auto child = static_cast<std::uint32_t>(i + (i >= root_));
                         const auto &pair = borrowed_poles_[i];
-                        sink(Pair{pair[0], pair[1]});
+                        sink(child, Pair{pair[0], pair[1]});
                     }
                 return;
             }
             for (std::size_t child = 0; child < size(); ++child)
                 if (child != root_)
                     if (atomic(child * 2) || atomic(child * 2 + 1))
-                        sink(poles(child));
+                        sink(static_cast<std::uint32_t>(child), poles(child));
+        }
+        template <class Sink> void visit_atomic_pairs(Sink &&sink) const
+        {
+            visit_atomic_cuts([&](std::uint32_t, Pair pair) { sink(pair); });
         }
     };
 }
@@ -2689,7 +2776,10 @@ namespace bf_private_minimality
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -2845,9 +2935,26 @@ namespace bf_private_minimality
         }
     };
 
+    // Each vertex must appear as new, not as a parent pole, in only one tree node
+    // One bit per vertex catches a second time. Visit order does not matter
+    template <class Mapping>
+    inline void minimum64_note_introductions(Minimum64Bitmap &introduced, std::uint32_t vertices,
+                                             const std::array<std::uint32_t, 2> &parent_poles,
+                                             const Mapping &original)
+    {
+        for (std::uint32_t i = 0; i < vertices; ++i)
+        {
+            if (i == parent_poles[0] || i == parent_poles[1])
+                continue;
+            if (!introduced.insert(original(i)))
+                throw std::invalid_argument("minimum64 RAW occurrences not pole-connected");
+        }
+    }
+
     // Checks that an R skeleton is simple, biconnected, with min degree three
     // It reads the existing adjacency arrays, no copy
-    template <class Skeleton> inline void verify_native_r_family_admission64(const Skeleton &sk)
+    template <class Skeleton>
+    inline void verify_native_r_family_admission64_incidences(const Skeleton &sk)
     {
         const auto n = sk.node_count(), m = sk.edge_count();
         const auto bad = std::numeric_limits<std::uint32_t>::max();
@@ -2879,17 +2986,21 @@ namespace bf_private_minimality
         }
         if (incidence_count != 2ull * m)
             throw std::invalid_argument("minimum64 R CSR coverage");
-        std::vector<std::uint32_t> parent(n, bad), entry(n, 0u), low(n, 0u);
+        // Iterative DFS, and v's parent is the frame just below it, so no parent array
+        std::vector<std::uint32_t> entry(n, 0u), low(n, 0u);
         struct Frame
         {
             std::uint32_t vertex, next;
         };
         std::vector<Frame> stack;
+        // Depth <= n, so reserve once. Doubling would copy up to 16 GiB on a giant R
+        stack.reserve(n);
         std::uint32_t clock = 1u, root_children = 0u;
         entry[0] = low[0] = 1u;
         stack.push_back({0u, 0u});
         while (!stack.empty())
         {
+            const auto depth = stack.size();
             auto &frame = stack.back();
             const auto v = frame.vertex;
             const auto incidences = sk.incidences(v);
@@ -2899,29 +3010,148 @@ namespace bf_private_minimality
                 const auto w = e.source == v ? e.target : e.source;
                 if (!entry[w])
                 {
-                    parent[w] = v;
                     if (!v)
                         ++root_children;
                     entry[w] = low[w] = ++clock;
                     stack.push_back({w, 0u});
                 }
-                else if (w != parent[v])
-                    low[v] = std::min(low[v], entry[w]);
+                else
+                {
+                    const auto parent_v = depth >= 2u ? stack[depth - 2u].vertex : bad;
+                    if (w != parent_v)
+                        low[v] = std::min(low[v], entry[w]);
+                }
             }
             else
             {
                 stack.pop_back();
-                if (parent[v] != bad)
+                if (!stack.empty())
                 {
-                    const auto p = parent[v];
+                    const auto p = stack.back().vertex;
                     low[p] = std::min(low[p], low[v]);
-                    if (parent[p] != bad && low[v] >= entry[p])
+                    if (stack.size() >= 2u && low[v] >= entry[p])
                         throw std::invalid_argument("minimum64 R family not biconnected");
                 }
             }
         }
         if (clock != n || root_children > 1u)
             throw std::invalid_argument("minimum64 R family not connected/biconnected");
+    }
+
+    // Same check with a neighbour list built here and freed on return, which uses less memory
+    template <class Skeleton>
+    inline void verify_native_r_family_admission64_neighbors(const Skeleton &sk)
+    {
+        const auto n = sk.node_count(), m = sk.edge_count();
+        const auto bad = std::numeric_limits<std::uint32_t>::max();
+        if (n < 4u || m < 4u)
+            throw std::invalid_argument("minimum64 R family shape");
+        std::vector<std::uint64_t> offsets(std::size_t(n) + 1u, 0u);
+        for (std::uint32_t i = 0; i < m; ++i)
+        {
+            const auto e = sk.edge(i);
+            if (e.source >= n || e.target >= n || e.source == e.target)
+                throw std::invalid_argument("minimum64 invalid R incidence");
+            ++offsets[std::size_t(e.source) + 1u];
+            ++offsets[std::size_t(e.target) + 1u];
+        }
+        for (std::size_t v = 1; v < offsets.size(); ++v)
+            offsets[v] += offsets[v - 1u];
+        if (offsets.back() != 2ull * m)
+            throw std::invalid_argument("minimum64 R CSR coverage");
+        std::vector<std::uint32_t> neighbors(static_cast<std::size_t>(offsets.back()));
+        // The prefix sums are used as write positions, so shift them back afterwards
+        for (std::uint32_t i = 0; i < m; ++i)
+        {
+            const auto e = sk.edge(i);
+            neighbors[offsets[e.source]++] = e.target;
+            neighbors[offsets[e.target]++] = e.source;
+        }
+        for (std::size_t v = n; v > 0; --v)
+            offsets[v] = offsets[v - 1u];
+        offsets[0] = 0u;
+        {
+            std::vector<std::uint32_t> seen(n, bad);
+            for (std::uint32_t v = 0; v < n; ++v)
+            {
+                const auto begin = offsets[v], end = offsets[std::size_t(v) + 1u];
+                if (end - begin < 3u)
+                    throw std::invalid_argument("minimum64 R degree below three");
+                for (auto at = begin; at < end; ++at)
+                {
+                    const auto other = neighbors[at];
+                    if (seen[other] == v)
+                        throw std::invalid_argument("minimum64 parallel R incidence");
+                    seen[other] = v;
+                }
+            }
+        }
+        std::vector<std::uint32_t> entry(n, 0u), low(n, 0u);
+        struct Frame
+        {
+            std::uint32_t vertex, next;
+        };
+        std::vector<Frame> stack;
+        stack.reserve(n);
+        std::uint32_t clock = 1u, root_children = 0u;
+        entry[0] = low[0] = 1u;
+        stack.push_back({0u, 0u});
+        while (!stack.empty())
+        {
+            const auto depth = stack.size();
+            auto &frame = stack.back();
+            const auto v = frame.vertex;
+            const auto begin = offsets[v];
+            if (frame.next < offsets[std::size_t(v) + 1u] - begin)
+            {
+                const auto w = neighbors[begin + frame.next++];
+                if (!entry[w])
+                {
+                    if (!v)
+                        ++root_children;
+                    entry[w] = low[w] = ++clock;
+                    stack.push_back({w, 0u});
+                }
+                else
+                {
+                    const auto parent_v = depth >= 2u ? stack[depth - 2u].vertex : bad;
+                    if (w != parent_v)
+                        low[v] = std::min(low[v], entry[w]);
+                }
+            }
+            else
+            {
+                stack.pop_back();
+                if (!stack.empty())
+                {
+                    const auto p = stack.back().vertex;
+                    low[p] = std::min(low[p], low[v]);
+                    if (stack.size() >= 2u && low[v] >= entry[p])
+                        throw std::invalid_argument("minimum64 R family not biconnected");
+                }
+            }
+        }
+        if (clock != n || root_children > 1u)
+            throw std::invalid_argument("minimum64 R family not connected/biconnected");
+    }
+
+    template <class Skeleton> inline bool minimum64_lazy_r_incidences(const Skeleton &)
+    {
+        return false;
+    }
+    inline bool minimum64_lazy_r_incidences(const spqr_partition_index::query64::SkeletonReader &sk)
+    {
+        return sk.lazy_incidence_csr();
+    }
+
+    // Use the neighbour list only when the skeleton would build its CSR just for this check
+    template <class Skeleton> inline void verify_native_r_family_admission64(const Skeleton &sk)
+    {
+        if (minimum64_lazy_r_incidences(sk) &&
+            !std::getenv("BF_DISABLE_MINIMUM_R_ADMISSION_NEIGHBOR_CSR"))
+            verify_native_r_family_admission64_neighbors(sk);
+        else
+            verify_native_r_family_admission64_incidences(sk);
     }
 
     struct Minimum64Cycle
@@ -2969,6 +3199,8 @@ namespace bf_private_minimality
     inline NativeCutSideAtomicity::ImmutableIncidences
     minimum64_immutable_cut_incidences(const spqr_partition_index::query64::KernelTreeReader &tree)
     {
+        if (tree.compact_backed() && std::getenv("BF_DISABLE_MINIMUM_LENT_TREE_COLUMNS"))
+            return {};
         const auto columns = tree.prepared_parent_columns();
         if (columns.edges.empty())
             return {};
@@ -2976,12 +3208,13 @@ namespace bf_private_minimality
                 minimum64_immutable_cut_delegation};
     }
 
-    inline std::vector<Pair> collect_minimum_pairs64(
+    template <class RetainedPair>
+    inline std::vector<RetainedPair> collect_minimum_pairs64_as(
         const spqr_partition_index::query64::KernelTreeReader &source,
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
         const spqr_partition_index::topology_view::TopologyBlockRecord &block,
         std::uint64_t raw_nodes, std::uint64_t global_block,
-        const haplobubble::TwoSepBlockCertificate &certificate)
+        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache)
     {
         namespace q64 = spqr_partition_index::query64;
         // Tree ids and per skeleton counts are u32. Global edge ids and offsets are u64.
@@ -2992,6 +3225,11 @@ namespace bf_private_minimality
         const auto bad = q64::no_id;
         const auto n = source.tree_node_count();
         const auto physical_count = block.input_edge_end - block.input_edge_begin;
+        if constexpr (sizeof(RetainedPair) == 8u)
+        {
+            if (raw_nodes > std::numeric_limits<std::uint32_t>::max())
+                throw std::invalid_argument("minimum32 RAW node domain exceeds u32");
+        }
         if (!source.valid() || !topology.valid() || !raw_nodes || !n || n == bad ||
             source.block() != block.block || block.node_end < block.node_begin ||
             block.input_edge_end < block.input_edge_begin ||
@@ -3007,6 +3245,7 @@ namespace bf_private_minimality
             certificate.s_clique_factors != certificate.s_nodes)
             throw std::invalid_argument(
                 "minimum64 native initial catalogue certificate/binding mismatch");
+        const auto input = topology.block_input_edges(block);
         auto tree = source.private_reader();
         haplobubble::query64::QueryOuterProjectionStorage projection_storage;
         const auto projection = haplobubble::query64::make_query64_outer_raw_projection(
@@ -3019,7 +3258,13 @@ namespace bf_private_minimality
         };
         minimum64_require_injective(projection.block_nodes, raw_nodes, project,
                                     "minimum64 noninjective block-to-RAW projection");
-        Minimum64RunningIntersection occurrences(projection.block_nodes, n);
+        const auto immutable_incidence = minimum64_immutable_cut_incidences(tree);
+        std::optional<Minimum64RunningIntersection> occurrences;
+        std::optional<Minimum64Bitmap> introduced;
+        if (immutable_incidence.context)
+            introduced.emplace(projection.block_nodes);
+        else
+            occurrences.emplace(projection.block_nodes, n);
         Minimum64Bitmap owned(physical_count);
         std::uint64_t owned_count = 0u;
         const auto parents = tree.node_parents();
@@ -3029,11 +3274,35 @@ namespace bf_private_minimality
                 ? physical_count + virtual_count
                 : 0u;
         NativeCutSideAtomicity cuts(n, tree.root(), parents.data(), raw_nodes, incidence_bound,
-                                    minimum64_immutable_cut_incidences(tree));
+                                    immutable_incidence);
+        const bool suppress_p_witnesses = cuts.borrows_immutable_incidences() &&
+                                          !std::getenv("BF_DISABLE_MINIMUM_P_WITNESS_SUPPRESSION");
+        // Read once per block, not per R node
+        const bool neighbor_r_admission =
+            !std::getenv("BF_DISABLE_MINIMUM_R_ADMISSION_NEIGHBOR_CSR");
+        std::uint64_t suppressed_p_cut_occurrences = 0u;
         std::vector<Minimum64Cycle> cycles;
-        std::vector<Pair> retained;
+        std::vector<RetainedPair> retained;
+        const auto retain = [&](Pair pair)
+        {
+            if constexpr (sizeof(RetainedPair) == 8u)
+            {
+                if (pair.second >= raw_nodes || pair.first >= pair.second)
+                    throw std::invalid_argument("minimum32 retained RAW pair bounds");
+                retained.emplace_back(static_cast<std::uint32_t>(pair.first),
+                                      static_cast<std::uint32_t>(pair.second));
+            }
+            else
+                retained.push_back(pair);
+        };
         std::array<std::uint64_t, 3> observed_types{};
         std::uint64_t observed_s_endpoints = 0u, observed_s_exclusions = 0u;
+        // Diagnostics only. Uses sizes the loop reads anyway
+        std::uint64_t rigid_nodes = 0u, rigid_vertices = 0u, rigid_edges = 0u;
+        std::uint64_t rigid_vertices_max = 0u, rigid_edges_max = 0u;
+        std::uint8_t root_type = 255u;
+        std::uint64_t delegated_p2_sides = 0u, neighbor_r_admissions = 0u;
+        std::uint32_t root_vertices = 0u, root_edges = 0u;
         const auto binding = std::string("minimum64-native-block-") + std::to_string(global_block);
         const CycleAdmission admission{true, true, true, true, binding};
         for (std::uint32_t node = 0; node < n; ++node)
@@ -3049,10 +3318,39 @@ namespace bf_private_minimality
                 vertices, projection.block_nodes,
                 [&](std::uint64_t i) { return sk.original(static_cast<std::uint32_t>(i)); },
                 "minimum64 noninjective skeleton mapping");
-            for (std::uint32_t i = 0; i < vertices; ++i)
-                occurrences.occurrence(sk.original(i));
+            if (introduced)
+            {
+                std::array<std::uint32_t, 2> poles{bad, bad};
+                if (node != tree.root())
+                {
+                    const auto parent_edge = immutable_incidence.parent_edges[node];
+                    if (parent_edge >= edges)
+                        throw std::invalid_argument("minimum64 parent incidence range");
+                    const auto parent = sk.edge(parent_edge);
+                    if (minimum64_is_real_edge(parent.real_edge) ||
+                        parent.twin_tree_node != parents.at(node) || parent.source >= vertices ||
+                        parent.target >= vertices || parent.source == parent.target)
+                        throw std::invalid_argument("minimum64 invalid introducing bag poles");
+                    poles = {parent.source, parent.target};
+                }
+                minimum64_note_introductions(*introduced, vertices, poles,
+                                             [&](std::uint32_t i) { return sk.original(i); });
+            }
+            else
+            {
+                for (std::uint32_t i = 0; i < vertices; ++i)
+                    occurrences->occurrence(sk.original(i));
+            }
             if (type == 2u)
-                verify_native_r_family_admission64(sk);
+            {
+                if (neighbor_r_admission && minimum64_lazy_r_incidences(sk))
+                {
+                    verify_native_r_family_admission64_neighbors(sk);
+                    ++neighbor_r_admissions;
+                }
+                else
+                    verify_native_r_family_admission64_incidences(sk);
+            }
             ++observed_types[type];
             if (type == 0u)
                 observed_s_endpoints += vertices;
@@ -3061,7 +3359,6 @@ namespace bf_private_minimality
                 const auto e = sk.edge(i);
                 if (e.source >= vertices || e.target >= vertices || e.source == e.target)
                     throw std::invalid_argument("minimum64 invalid physical skeleton incidence");
-                const auto a = sk.original(e.source), b = sk.original(e.target);
                 if (minimum64_is_real_edge(e.real_edge))
                 {
                     if (type == 0u)
@@ -3069,8 +3366,8 @@ namespace bf_private_minimality
                     if (e.real_edge >= physical_count || !owned.insert(e.real_edge))
                         throw std::invalid_argument(
                             "minimum64 missing/duplicate physical edge owner");
-                    const auto physical =
-                        topology.block_input_endpoints().at(block.input_edge_begin + e.real_edge);
+                    const auto physical = input.endpoint_at(e.real_edge);
+                    const auto a = sk.original(e.source), b = sk.original(e.target);
                     // The node mapping has no repeats (checked above), so this compares with the original edge
                     if (!((physical.source == a && physical.target == b) ||
                           (physical.source == b && physical.target == a)))
@@ -3085,10 +3382,10 @@ namespace bf_private_minimality
                         (parents.at(node) != other && parents.at(other) != node))
                         throw std::invalid_argument(
                             "minimum64 unnormalized/non-tree virtual incidence");
-                    if (node < other)
+                    if (occurrences && node < other)
                     {
-                        occurrences.twin(a);
-                        occurrences.twin(b);
+                        occurrences->twin(sk.original(e.source));
+                        occurrences->twin(sk.original(e.target));
                     }
                 }
             }
@@ -3180,10 +3477,12 @@ namespace bf_private_minimality
                 {
                     if (type == 1u && !real_parallel_branch)
                     {
-                        retained.emplace_back(std::min(project(sk.original(e.source)),
-                                                       project(sk.original(e.target))),
-                                              std::max(project(sk.original(e.source)),
-                                                       project(sk.original(e.target))));
+                        retain({std::min(project(sk.original(e.source)),
+                                         project(sk.original(e.target))),
+                                std::max(project(sk.original(e.source)),
+                                         project(sk.original(e.target)))});
+                        if (suppress_p_witnesses)
+                            cuts.claim_node_witness(node);
                         real_parallel_branch = true;
                     }
                     continue;
@@ -3211,12 +3510,49 @@ namespace bf_private_minimality
                     {
                         atomic = 2u;
                         delegated = cuts.slot(node, other.twin_tree_node) ^ 1u;
+                        ++delegated_p2_sides;
                     }
                 }
                 cuts.bind(cuts.slot(node, e.twin_tree_node), Pair{std::min(a, b), std::max(a, b)},
                           i, e.twin_edge_index, type, atomic, delegated);
             }
+            if (type == 2u)
+            {
+                ++rigid_nodes;
+                rigid_vertices += vertices;
+                rigid_edges += edges;
+                rigid_vertices_max = std::max<std::uint64_t>(rigid_vertices_max, vertices);
+                rigid_edges_max = std::max<std::uint64_t>(rigid_edges_max, edges);
+            }
+            if (node == tree.root())
+            {
+                root_type = type;
+                root_vertices = vertices;
+                root_edges = edges;
+            }
+            // Free every R skeleton now, not just giant ones, because this pass was its last user.
+            // A later reader can rebuild it if needed
+            if (consume_rigid_cache && type == 2u)
+                tree.release_cached_rigid(node);
         }
+        if (n >= 100000u && std::getenv("BF_PROFILE_QUERY_MEMORY"))
+            std::fprintf(
+                stderr,
+                "[query-memory-counters] stage=minimality block=%llu tree_nodes=%u r_nodes=%llu "
+                "r_vertices_sum=%llu r_edges_sum=%llu r_vertices_max=%llu r_edges_max=%llu "
+                "root_type=%u root_vertices=%u root_edges=%u consume_rigid_cache=%u "
+                "lent_tree_columns=%u cut_table_bytes=%llu p2_delegated_sides=%llu r_neighbor_admissions=%llu\n",
+                static_cast<unsigned long long>(global_block), n,
+                static_cast<unsigned long long>(rigid_nodes),
+                static_cast<unsigned long long>(rigid_vertices),
+                static_cast<unsigned long long>(rigid_edges),
+                static_cast<unsigned long long>(rigid_vertices_max),
+                static_cast<unsigned long long>(rigid_edges_max), unsigned(root_type),
+                root_vertices, root_edges, unsigned(consume_rigid_cache),
+                unsigned(cuts.borrows_immutable_incidences()),
+                static_cast<unsigned long long>(cuts.retained_summary_bytes()),
+                static_cast<unsigned long long>(delegated_p2_sides),
+                static_cast<unsigned long long>(neighbor_r_admissions));
         if (owned_count != physical_count || observed_types[0] != certificate.s_nodes ||
             observed_types[1] != certificate.p_nodes || observed_types[2] != certificate.r_nodes ||
             observed_s_endpoints != certificate.s_clique_endpoints ||
@@ -3224,9 +3560,29 @@ namespace bf_private_minimality
             observed_s_exclusions != certificate.s_clique_full_exclusion_count)
             throw std::invalid_argument(
                 "minimum64 native initial catalogue/physical coverage mismatch");
-        occurrences.validate();
+        if (occurrences)
+            occurrences->validate();
         cuts.resolve();
-        cuts.visit_atomic_pairs([&](Pair pair) { retained.push_back(pair); });
+        if (suppress_p_witnesses)
+        {
+            cuts.visit_atomic_cuts(
+                [&](std::uint32_t child, Pair pair)
+                {
+                    const auto parent = parents.at(child);
+                    const auto p = immutable_incidence.node_types[child] == 1u    ? child
+                                   : immutable_incidence.node_types[parent] == 1u ? parent
+                                                                                  : bad;
+                    // All entries of one P node have the same poles, so keep only the first
+                    if (p != bad && !cuts.claim_node_witness(p))
+                    {
+                        ++suppressed_p_cut_occurrences;
+                        return;
+                    }
+                    retain(pair);
+                });
+        }
+        else
+            cuts.visit_atomic_pairs(retain);
         for (auto &cycle : cycles)
         {
             std::vector<std::uint8_t> flags;
@@ -3234,10 +3590,40 @@ namespace bf_private_minimality
             for (const auto slot : cycle.branches)
                 flags.push_back(cuts.atomic(slot));
             cycle.kernel.bind_exact_branch_atomicity(std::move(flags), binding);
-            cycle.kernel.visit_candidates([&](Pair pair) { retained.push_back(pair); });
+            cycle.kernel.visit_candidates(retain);
         }
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+        if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+            std::fprintf(
+                stderr,
+                "[diagnostic-memory] minimum_p_witness_suppression=%u omitted_occurrences=%llu retained_occurrences=%zu\n",
+                unsigned(suppress_p_witnesses),
+                static_cast<unsigned long long>(suppressed_p_cut_occurrences), retained.size());
+#endif
         // The query collector removes duplicates later. No sort here
         return retained;
+    }
+
+    inline std::vector<Pair> collect_minimum_pairs64(
+        const spqr_partition_index::query64::KernelTreeReader &source,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        std::uint64_t raw_nodes, std::uint64_t global_block,
+        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache = false)
+    {
+        return collect_minimum_pairs64_as<Pair>(source, topology, block, raw_nodes, global_block,
+                                                certificate, consume_rigid_cache);
+    }
+
+    inline std::vector<std::pair<std::uint32_t, std::uint32_t>> collect_minimum_pairs32(
+        const spqr_partition_index::query64::KernelTreeReader &source,
+        const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+        std::uint64_t raw_nodes, std::uint64_t global_block,
+        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache = false)
+    {
+        return collect_minimum_pairs64_as<std::pair<std::uint32_t, std::uint32_t>>(
+            source, topology, block, raw_nodes, global_block, certificate, consume_rigid_cache);
     }
 }
 
@@ -3521,6 +3907,10 @@ namespace bf_private_minimality
                 {
                     const auto &factor = v.cliques().at(c);
                     const auto id = factors_.size();
+                    // skip signed cliques, their snarl rows come from the signed stream
+                    if (v.signed_endpoints() &&
+                        (factor.flags & native_tv::clique_signed_endpoints_flag))
+                        continue;
                     if (permit_single_pair_s3 && factor.endpoints_count == 3 &&
                         factor.exceptions_count <= 3)
                     {

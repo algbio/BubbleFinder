@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <iosfwd>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -77,8 +79,16 @@ namespace spqr_partition_index::top_view
     inline constexpr std::uint64_t packed_exception_blocks_capability = 1ull << 14;
     inline constexpr std::uint64_t physical_encoding_capabilities =
         implicit_singleton_aliases_capability | packed_exception_blocks_capability;
+    // Used by queries only, never saved. Bits 0-7 of flags are snarl sign combos,
+    // bits 8-11 separation pair combos. Signed cliques read one sign per endpoint from query_clique_endpoint_signs
+    inline constexpr std::uint64_t query_signed_endpoints_capability = 1ull << 15;
+    inline constexpr std::uint16_t clique_signed_endpoints_flag = 1u;
+    // Clique from an S cycle. Its sign column holds a port (P, N or PN) for each end.
+    // With exception_side_only_flag the classes stay, but the sides come from the tree edge
+    inline constexpr std::uint16_t clique_two_sep_ports_flag = 2u;
+    inline constexpr std::uint16_t exception_side_only_flag = 1u;
     inline constexpr std::uint64_t known_capabilities =
-        required_capabilities | physical_encoding_capabilities;
+        required_capabilities | physical_encoding_capabilities | query_signed_endpoints_capability;
 
     inline constexpr bool supported_capabilities(std::uint64_t capabilities) noexcept
     {
@@ -359,6 +369,12 @@ namespace spqr_partition_index::top_view
         // Used only while writing. Must be empty once all groups are moved to oriented_relations
         std::vector<PendingOrientedRelationGroup> pending_oriented_groups;
         std::vector<QuerySmallS3Factor> query_small_s3;
+        // Query only. Empty, or one sign per clique endpoint (0 '+', 1 '-')
+        std::vector<std::uint8_t> query_clique_endpoint_signs;
+        bool signed_endpoints() const noexcept
+        {
+            return (capabilities & query_signed_endpoints_capability) != 0;
+        }
 
         bool implicit_singleton_aliases() const noexcept
         {
@@ -637,6 +653,11 @@ namespace spqr_partition_index::top_view
             return atoms().at(endpoint).canonical_name_rank;
         }
         MappedColumn<QuerySmallS3Factor> query_small_s3() const { return query_small_s3_; }
+        bool signed_endpoints() const noexcept
+        {
+            return (header_.capabilities & query_signed_endpoints_capability) != 0;
+        }
+        MappedColumn<std::uint8_t> clique_endpoint_signs() const { return clique_endpoint_signs_; }
 
         bool valid() const noexcept { return valid_; }
         const TopViewHeaderDisk &header() const;
@@ -655,6 +676,7 @@ namespace spqr_partition_index::top_view
 
       private:
         MappedColumn<QuerySmallS3Factor> query_small_s3_{};
+        MappedColumn<std::uint8_t> clique_endpoint_signs_{};
         bool query_rank_endpoints_ = false;
         static TopViewRef borrow_owned(const TopViewData &data, bool logical_unbound);
         bool logical_unbound_ = false;
@@ -691,12 +713,41 @@ namespace spqr_partition_index::top_view::writer
         const std::uint64_t *data = nullptr;
         std::uint64_t size = 0;
         const std::uint8_t *packed_u32 = nullptr;
+        // Before the tables for numeric names are built there is no list of node ids per name,
+        // so the one node id of this name is stored here
+        std::uint64_t single_raw = invalid_u64;
         std::uint64_t at(std::uint64_t index) const;
     };
 
     // Section with the name order and its inverse
     inline constexpr std::array<char, 8> canonical_names_section_type = {
         {'N', 'A', 'M', 'E', 'S', 'I', 'D', 'X'}};
+
+    // Node ids per name are stored as u32 when N <= 0xffffffff, else as u64. The values are the same
+    bool owned_alias_raws_are_narrow(std::uint64_t global_node_count) noexcept;
+
+    // Names are consecutive numbers, so store only base and N,
+    // and build the u32 arrays after the memory peak
+    bool dense_namespace_deferral_enabled(std::uint64_t global_node_count) noexcept;
+
+    namespace testing
+    {
+        // Test only. Keeps 64 bit alias ids even when they fit in 32 bits. Returns the old setting
+        bool set_force_wide_owned_alias_raws(bool force) noexcept;
+        // Test only. Build the numeric name table right away instead of later.
+        // Returns the old setting
+        bool set_force_eager_dense_namespace(bool force) noexcept;
+    }
+
+    // Memory of the name columns, for diagnostics. Zero if mapped or not built yet
+    struct CanonicalNamespaceFootprint
+    {
+        std::uint64_t rank_bytes = 0;
+        std::uint64_t raw_bytes = 0;
+        std::uint64_t offset_bytes = 0;
+        std::uint32_t raw_width = 0; // bytes per stored node id, 0 when none
+        bool dense_deferred = false; // columns not built yet
+    };
 
     // Only one copy exists, and it outlives all workers and section writes
     class CanonicalNameNamespaceStorage
@@ -722,24 +773,46 @@ namespace spqr_partition_index::top_view::writer
 
         ValidatedCanonicalNameNamespaceView view() const noexcept;
         AtomRecord query_singleton_atom(std::uint32_t canonical_rank) const;
+        CanonicalNamespaceFootprint owned_footprint() const noexcept;
+
+        // True until the tables for numeric names are built. Readers compute values meanwhile
+        bool dense_deferred() const noexcept;
+        // Builds those tables once (thread safe). Call before scanning in name order or saving
+        void materialize() const;
+        // Hash of the node id lists per name. Zero for mapped or vector built data. Builds delayed tables first
+        const std::array<std::uint8_t, 32> &alias_certificate_digest() const;
 
       private:
         void validate_full() const;
+        void bind_owned_alias_raws() noexcept;
+        // Builds the tables for numeric names. Lives in haplotype_postings.cpp
+        void materialize_dense_columns() const;
         std::uint64_t global_node_count_ = 0;
         std::uint64_t canonical_name_count_ = 0;
         std::array<std::uint8_t, 32> node_namespace_fingerprint_{};
-        std::vector<std::uint32_t> canonical_rank_by_global_raw_;
+        // 32 bit columns. If deferred, they are filled once and then published with a release store
+        mutable std::vector<std::uint32_t> canonical_rank_by_global_raw_;
         std::vector<std::uint64_t> alias_offsets_;
+        // Only one id column is used, u32 if ids fit, else u64. The choice does not change later
         std::vector<std::uint64_t> alias_raws_;
+        mutable std::vector<std::uint32_t> alias_raws_u32_;
         const std::uint8_t *mapped_ranks_ = nullptr;
-        const std::uint8_t *mapped_raws_ = nullptr;
+        // u32 ranks, from the file or in memory. Null only while building them is put off
+        mutable std::atomic<const std::uint8_t *> rank_column_{nullptr};
+        // 32 bit node id array, mapped or in memory. Null for 64 bit data and before it is built
+        mutable std::atomic<const std::uint8_t *> packed_raws_{nullptr};
         const std::uint8_t *mapped_offsets_ = nullptr;
         bool mapped_singletons_ = false;
+        // Set only when built deferred, and it never changes
+        dense_decimal_names::DenseDecimalNamespace dense_;
+        mutable std::once_flag dense_materialized_;
+        mutable std::array<std::uint8_t, 32> alias_certificate_{};
 
         friend class ValidatedCanonicalNameNamespaceView;
     };
 
-    // small handle, cheap to copy, and notices if the name table changed under it
+    // A small handle. Copying it never copies the vectors
+    // It reads columns through the object that holds them, so it still works after a delayed build
     class ValidatedCanonicalNameNamespaceView
     {
       public:
@@ -752,6 +825,7 @@ namespace spqr_partition_index::top_view::writer
             require_bound();
             return storage_ == owner;
         }
+        void materialize() const;
 
       private:
         void require_bound() const;
@@ -759,16 +833,30 @@ namespace spqr_partition_index::top_view::writer
         std::uint64_t global_node_count = 0;
         std::uint64_t canonical_name_count = 0;
         std::array<std::uint8_t, 32> node_namespace_fingerprint{};
-        const std::uint32_t *canonical_rank_by_raw = nullptr;
         const std::uint64_t *alias_offsets = nullptr;
         const std::uint64_t *alias_raws = nullptr;
         std::uint64_t alias_raw_count = 0;
 
         friend class CanonicalNameNamespaceStorage;
         friend class ShardFactBuffer;
+        friend class ScopedSinglePairS3Storage;
         friend TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &,
                                           const ShardBinding &, std::vector<ShardFactBuffer> &&,
                                           std::uint32_t);
+    };
+
+    // Lets a factor walk store an S3 triangle with one pair in the 16 byte format. It only stores it.
+    // The caller must emit all tree cuts on this same thread
+    class ScopedSinglePairS3Storage
+    {
+      public:
+        ScopedSinglePairS3Storage(const ValidatedCanonicalNameNamespaceView &, bool enabled);
+        ~ScopedSinglePairS3Storage();
+        ScopedSinglePairS3Storage(const ScopedSinglePairS3Storage &) = delete;
+        ScopedSinglePairS3Storage &operator=(const ScopedSinglePairS3Storage &) = delete;
+
+      private:
+        const CanonicalNameNamespaceStorage *previous_ = nullptr;
     };
 
     struct ShardBinding
@@ -816,6 +904,12 @@ namespace spqr_partition_index::top_view::writer
         // Sizes are fixed once set up. Threads only OR into the masks (atomically),
         // and readers wait for all of them
         bool concurrent = false;
+        // Only for all with end sides. Per slot, the low 4 bits hold the side
+        // combinations seen and the high 4 bits the non trivial ones
+        std::vector<std::uint8_t> signed_combos;
+        // Signed `all` output only. One entry per slot, with the separation sign combinations of (lo, hi),
+        // taken from reserved[1]
+        std::vector<std::uint8_t> two_sep_combos;
         void add(std::uint32_t owner, const haplobubble::spqr_topology::RawTopologyPair &pair);
     };
 
@@ -881,6 +975,8 @@ namespace spqr_partition_index::top_view::writer
         void push_probe(const DirectedCandidateProbeFact &fact);
         void bind_known_p(QueryKnownPPairs *table) noexcept { known_p_ = table; }
         bool accepts_known_p() const noexcept override { return known_p_ != nullptr; }
+        // Results carry endpoint sides unless a BareFactScope is active
+        bool wants_signed_endpoints() const noexcept override { return sided_; }
         void push_known_p_pair(std::uint32_t owner,
                                const haplobubble::spqr_topology::RawTopologyPair &pair) override;
         void push_known_p_clique(
@@ -913,6 +1009,15 @@ namespace spqr_partition_index::top_view::writer
         std::vector<DirectedCandidateProbeFact> directed_candidate_probes_;
         std::unique_ptr<DirectedJoinState> directed_join_;
         CollectorCounts counts_{};
+        bool minimum_c0_elision_ = false;
+        bool sided_ = true;
+        std::vector<std::uint64_t> two_sep_scratch_;
+        std::vector<haplobubble::spqr_topology::RawTopologyCliqueException>
+            two_sep_exception_scratch_;
+        std::uint64_t elided_c0_pairs_ = 0;
+        std::uint64_t elided_c0_cliques_ = 0;
+        std::uint64_t elided_c0_endpoints_ = 0;
+        std::uint64_t elided_c0_exclusions_ = 0;
 
         friend class ShardWorkerBuffers;
         friend TopViewData finalize_shard(const ValidatedCanonicalNameNamespaceView &,

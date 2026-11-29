@@ -520,13 +520,13 @@ namespace bubblefinder::stats
                 << "Usage: BubbleFinder stats query --analysis all|isobubble|allobubble|snarls|superbubbles|ultrabubbles\n"
                    "       -g INPUT -o OUTPUT.tsv --report REPORT.json [-j N] [-T] [--sp-compress on|off|macro-direct]\n"
                    "       [--directed] [--spqr]\n"
-                   "       [--minimality on|off] (all/isobubbles/allobubbles; default: off)\n"
+                   "       [--minimality on|off] (all/isobubbles/allobubbles; default: on)\n"
                    "       [--expand-pairs] [--count-unique-pairs] (all/isobubbles/allobubbles only)\n"
                    "       [--factors-out FILE] (lossless transient factors for the external counter)\n"
                    "Exact counting preserves compact TSV output; its additional traversal is timed explicitly.\n"
                    "Explicit export uses the same predicates without a pair count limit.\n"
                    "Minimality keeps pairs with at least one admitted region lacking an exact series decomposition; it is independent of haplotype class and native snarl minimality.\n"
-                   "Minimality on supports --expand-pairs, but not --count-unique-pairs or --factors-out.\n"
+                   "Minimality on supports --expand-pairs; --count-unique-pairs and --factors-out need --minimality off.\n"
                    "Runs the normal command in this process, including preparation and real TSV output.\n"
                    "Writes no bubbles to the input index. Outputs must not exist. No retained-session claim.\n";
             return std::unique_ptr<QueryRequest>(new QueryRequest);
@@ -586,9 +586,18 @@ namespace bubblefinder::stats
             q->analysis_ != "allobubbles")
             throw std::runtime_error(
                 "stats query: --minimality on requires all/isobubbles/allobubbles");
+        // on by default for all/isobubbles/allobubbles, and passed on so the report shows it
+        if (q->minimality_mode_.empty() && (q->analysis_ == "all" || q->analysis_ == "isobubbles" ||
+                                            q->analysis_ == "allobubbles"))
+        {
+            q->minimality_mode_ = "on";
+            extra.insert(extra.end(), {"--minimality", "on"});
+        }
         if (q->minimality_mode_ == "on" && (q->count_unique_pairs_ || seen.count("--factors-out")))
             throw std::runtime_error(
-                "stats query: --minimality on does not support --count-unique-pairs or --factors-out");
+                std::string(
+                    "stats query: --count-unique-pairs and --factors-out read the full structural universe; pass --minimality off") +
+                (seen.count("--minimality") ? "" : " (minimality is on by default)"));
         if ((q->expanded_pairs_ || q->count_unique_pairs_ || !q->factors_output_.empty()) &&
             q->analysis_ != "all" && q->analysis_ != "isobubbles" && q->analysis_ != "allobubbles")
             throw std::runtime_error(

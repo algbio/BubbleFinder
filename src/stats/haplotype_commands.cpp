@@ -39,6 +39,7 @@
 #include "util/spqr_rust_all.hpp"
 #include "util/safe_files.hpp"
 #include "util/spqr_partition_index.hpp"
+#include "util/all_topology.hpp"
 #include "stats/provenance/provenance.hpp"
 #include "util/spqri_builder.hpp"
 #include "util/minimality.hpp"
@@ -1621,7 +1622,7 @@ namespace bubblefinder::stats
                     throw std::invalid_argument("query-factors: missing required option");
             const bool sites = opts.at("--records") == "query-sites";
             const auto minimality_mode =
-                opts.count("--minimality") ? opts.at("--minimality") : "off";
+                opts.count("--minimality") ? opts.at("--minimality") : "on";
             if (minimality_mode != "on" && minimality_mode != "off")
                 throw std::invalid_argument("query-factors: minimality must be on or off");
             const bool minimality = minimality_mode == "on";
@@ -1746,6 +1747,7 @@ namespace bubblefinder::stats
             bf_private_minimality::ScopedQuery minimum_query_lifetime;
             bool consumed = false;
             ::spqr_set_thread_count(threads);
+            haplobubble::signed_endpoints::BareFactScope bare_facts;
             spqr_index::build_transient_top_view_in_memory(
                 source.string(), scratch.child_path(descriptor.file.name), threads, 0u, "raw",
                 false, true,
@@ -1934,6 +1936,7 @@ namespace bubblefinder::stats
             CurrentAllSites result;
             bool consumed = false;
             ::spqr_set_thread_count(options.threads);
+            haplobubble::signed_endpoints::BareFactScope bare_facts;
             spqr_index::build_transient_top_view_in_memory(
                 options.source.string(), descriptor.path(), options.threads, 0u, "raw", false, true,
                 [&](const gfa_wide::Graph &graph,

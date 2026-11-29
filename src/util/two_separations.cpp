@@ -235,33 +235,6 @@ namespace haplobubble
                 std::string("invalid partitioned canonical two-separation view: ") + detail);
         }
 
-        void checked_add(std::uint64_t &total, std::uint64_t value, const char *detail)
-        {
-            if (value > std::numeric_limits<std::uint64_t>::max() - total)
-            {
-                throw std::overflow_error(detail);
-            }
-            total += value;
-        }
-
-        void validate_overlay_mask(std::uint8_t topology, std::uint8_t nontrivial)
-        {
-            if (topology == 0 || (topology & ~allowed_topology_mask) != 0 ||
-                (nontrivial & ~topology) != 0)
-            {
-                canonical_fail("topology overlay mask");
-            }
-        }
-
-        void validate_complete_mask(std::uint8_t topology, std::uint8_t nontrivial)
-        {
-            validate_overlay_mask(topology, nontrivial);
-            if ((topology & TopologyTwoSep) == 0 || (nontrivial & TopologyTwoSep) == 0)
-            {
-                canonical_fail("raw factor lost its two-separation topology");
-            }
-        }
-
         template <class Value, class KeyOf>
         void stable_radix_u64(std::vector<Value> &values, std::vector<Value> &scratch,
                               const KeyOf &key_of)
@@ -426,15 +399,6 @@ namespace haplobubble
         }
     };
 
-    std::uint64_t CanonicalRawOrdinalSpan::at(std::uint64_t index) const
-    {
-        if (data == nullptr || index >= size)
-        {
-            throw std::out_of_range("canonical raw ordinal span");
-        }
-        return data[static_cast<std::size_t>(index)];
-    }
-
     PartitionCanonicalTwoSepCollector::PartitionCanonicalTwoSepCollector() = default;
     PartitionCanonicalTwoSepCollector::~PartitionCanonicalTwoSepCollector() = default;
     PartitionCanonicalTwoSepCollector::PartitionCanonicalTwoSepCollector(
@@ -502,261 +466,6 @@ namespace haplobubble
         raw_universe_cliques_.push_back(std::move(owned));
     }
 
-    void PartitionCanonicalTwoSepCollector::build_raw_clique_index()
-    {
-        if (!raw_sealed_ || finished_ || raw_clique_index_ != nullptr)
-        {
-            throw std::logic_error("raw clique membership index build state");
-        }
-        std::uint64_t clique_endpoints = 0;
-        std::uint64_t clique_exclusions = 0;
-        for (const CanonicalTwoSepCliqueFactor &clique : raw_universe_cliques_)
-        {
-            checked_add(clique_endpoints, clique.endpoints.size(),
-                        "raw clique incidence count overflow");
-            checked_add(clique_exclusions, clique.full_exclusions.size(),
-                        "raw clique exclusion count overflow");
-        }
-        if (clique_endpoints > std::numeric_limits<std::size_t>::max() ||
-            clique_exclusions > std::numeric_limits<std::size_t>::max())
-        {
-            throw std::length_error("raw clique membership index is too large");
-        }
-
-        auto index = std::make_unique<RawCliqueIndex>();
-        std::unordered_map<std::uint64_t, std::uint64_t> endpoint_counts;
-        endpoint_counts.reserve(static_cast<std::size_t>(clique_endpoints));
-        index->endpoints.reserve(static_cast<std::size_t>(clique_endpoints));
-        for (const CanonicalTwoSepCliqueFactor &clique : raw_universe_cliques_)
-        {
-            for (std::uint64_t endpoint : clique.endpoints)
-            {
-                auto [position, inserted] = endpoint_counts.emplace(endpoint, 0u);
-                checked_add(position->second, 1u, "raw clique endpoint incidence overflow");
-                if (inserted)
-                    index->endpoints.push_back(endpoint);
-            }
-        }
-        if (index->endpoints.size() > 1u)
-        {
-            std::vector<std::uint64_t> scratch(index->endpoints.size());
-            stable_radix_u64(index->endpoints, scratch, [](std::uint64_t value) { return value; });
-        }
-        index->offsets.resize(index->endpoints.size() + 1u, 0u);
-        index->endpoint_to_group.reserve(index->endpoints.size());
-        for (std::size_t group = 0; group != index->endpoints.size(); ++group)
-        {
-            index->endpoint_to_group.emplace(index->endpoints[group], group);
-            const std::uint64_t count = endpoint_counts.at(index->endpoints[group]);
-            checked_add(index->offsets[group + 1u], index->offsets[group],
-                        "raw universe incidence prefix overflow");
-            checked_add(index->offsets[group + 1u], count,
-                        "raw universe incidence prefix overflow");
-        }
-        if (index->offsets.back() > std::numeric_limits<std::size_t>::max())
-        {
-            throw std::length_error("raw clique incidence payload is too large");
-        }
-        index->incidences.resize(static_cast<std::size_t>(index->offsets.back()));
-        std::vector<std::uint64_t> cursor = index->offsets;
-        for (std::size_t factor = 0; factor != raw_universe_cliques_.size(); ++factor)
-        {
-            const auto &clique = raw_universe_cliques_[factor];
-            for (std::size_t endpoint_index = 0; endpoint_index != clique.endpoints.size();
-                 ++endpoint_index)
-            {
-                const std::uint64_t group =
-                    index->endpoint_to_group.at(clique.endpoints[endpoint_index]);
-                index->incidences[cursor[group]++] = {factor, endpoint_index};
-            }
-        }
-        index->exclusions.reserve(static_cast<std::size_t>(clique_exclusions));
-        for (std::size_t factor = 0; factor != raw_universe_cliques_.size(); ++factor)
-        {
-            for (const auto &exception : raw_universe_cliques_[factor].full_exclusions)
-            {
-                index->exclusions.insert({factor, exception.first_index, exception.second_index});
-            }
-        }
-        raw_clique_index_ = std::move(index);
-    }
-
-    PartitionRawTopologyOverlayCertificate
-    PartitionCanonicalTwoSepCollector::merge_raw_overlay(ReducedPartitionTopologyOverlay &&overlay)
-    {
-        if (!raw_sealed_ || finished_ || raw_overlay_merged_)
-        {
-            throw std::logic_error("raw topology overlay merge requires one sealed universe");
-        }
-        const auto &reduced = overlay.certificate_;
-        if (reduced.reducer_version != 2u || reduced.raw_nodes != factor_certificate_.raw_nodes ||
-            reduced.reduced_pair_factor_count != overlay.pair_factors_.size() ||
-            reduced.reduced_clique_factor_count != overlay.clique_factors_.size() ||
-            reduced.duplicate_pair_factor_count > reduced.raw_pair_factor_count ||
-            reduced.reduced_pair_factor_count !=
-                reduced.raw_pair_factor_count - reduced.duplicate_pair_factor_count ||
-            reduced.duplicate_clique_factor_count > reduced.raw_clique_factor_count ||
-            reduced.reduced_clique_factor_count !=
-                reduced.raw_clique_factor_count - reduced.duplicate_clique_factor_count ||
-            reduced.duplicate_clique_endpoint_count > reduced.raw_clique_endpoint_count ||
-            reduced.reduced_clique_endpoint_count !=
-                reduced.raw_clique_endpoint_count - reduced.duplicate_clique_endpoint_count ||
-            reduced.duplicate_clique_exception_count > reduced.raw_clique_exception_count ||
-            reduced.reduced_clique_exception_count !=
-                reduced.raw_clique_exception_count - reduced.duplicate_clique_exception_count ||
-            reduced.duplicate_clique_full_exclusion_count >
-                reduced.raw_clique_full_exclusion_count ||
-            reduced.reduced_clique_full_exclusion_count !=
-                reduced.raw_clique_full_exclusion_count -
-                    reduced.duplicate_clique_full_exclusion_count)
-        {
-            canonical_fail("reduced raw overlay certificate");
-        }
-
-        std::uint64_t clique_endpoints = 0;
-        std::uint64_t clique_exceptions = 0;
-        std::uint64_t clique_full_exclusions = 0;
-        for (const ReducedRawTopologyClique &clique : overlay.clique_factors_)
-        {
-            const spqr_topology::RawTopologyCliqueView view{
-                clique.endpoints.data(),
-                static_cast<std::uint64_t>(clique.endpoints.size()),
-                clique.topology_mask,
-                clique.nontrivial_topology_mask,
-                clique.factor_id,
-                clique.exceptions.data(),
-                static_cast<std::uint64_t>(clique.exceptions.size())};
-            spqr_topology::require_valid(view);
-            validate_overlay_mask(clique.topology_mask, clique.nontrivial_topology_mask);
-            if (clique.endpoints.back() >= factor_certificate_.raw_nodes)
-            {
-                canonical_fail("raw topology clique endpoint");
-            }
-            if (clique.endpoints.size() >
-                    std::numeric_limits<std::uint64_t>::max() - clique_endpoints ||
-                clique.exceptions.size() >
-                    std::numeric_limits<std::uint64_t>::max() - clique_exceptions)
-            {
-                throw std::overflow_error("raw topology clique certificate overflow");
-            }
-            clique_endpoints += clique.endpoints.size();
-            clique_exceptions += clique.exceptions.size();
-            for (const auto &exception : clique.exceptions)
-            {
-                if (spqr_topology::effective_topology_mask(exception, clique.topology_mask) == 0u)
-                {
-                    if (clique_full_exclusions == std::numeric_limits<std::uint64_t>::max())
-                    {
-                        throw std::overflow_error("raw topology full exclusion overflow");
-                    }
-                    ++clique_full_exclusions;
-                }
-            }
-        }
-        if (clique_endpoints != reduced.reduced_clique_endpoint_count ||
-            clique_exceptions != reduced.reduced_clique_exception_count ||
-            clique_full_exclusions != reduced.reduced_clique_full_exclusion_count)
-        {
-            canonical_fail("reduced raw clique certificate");
-        }
-
-        PartitionRawTopologyOverlayCertificate certificate;
-        certificate.merge_version = 2u;
-        certificate.raw_pair_factor_count = reduced.raw_pair_factor_count;
-        certificate.reduced_pair_factor_count = reduced.reduced_pair_factor_count;
-        certificate.duplicate_pair_factor_count = reduced.duplicate_pair_factor_count;
-        certificate.raw_clique_factor_count = reduced.raw_clique_factor_count;
-        certificate.raw_clique_endpoint_count = reduced.raw_clique_endpoint_count;
-        certificate.raw_clique_exception_count = reduced.raw_clique_exception_count;
-        certificate.raw_clique_full_exclusion_count = reduced.raw_clique_full_exclusion_count;
-        certificate.reduced_clique_factor_count = reduced.reduced_clique_factor_count;
-        certificate.reduced_clique_endpoint_count = reduced.reduced_clique_endpoint_count;
-        certificate.reduced_clique_exception_count = reduced.reduced_clique_exception_count;
-        certificate.reduced_clique_full_exclusion_count =
-            reduced.reduced_clique_full_exclusion_count;
-        certificate.duplicate_clique_factor_count = reduced.duplicate_clique_factor_count;
-        certificate.duplicate_clique_endpoint_count = reduced.duplicate_clique_endpoint_count;
-        certificate.duplicate_clique_exception_count = reduced.duplicate_clique_exception_count;
-        certificate.duplicate_clique_full_exclusion_count =
-            reduced.duplicate_clique_full_exclusion_count;
-
-        if (!overlay.pair_factors_.empty())
-        {
-            build_raw_clique_index();
-        }
-
-        std::vector<RawFactor> merged;
-        if (overlay.pair_factors_.size() >
-            std::numeric_limits<std::size_t>::max() - factors_.size())
-        {
-            throw std::length_error("raw topology pair merge is too large");
-        }
-        merged.reserve(factors_.size() + overlay.pair_factors_.size());
-        std::size_t factor_index = 0;
-        CanonicalTwoSepKey previous_key{};
-        bool have_previous = false;
-        for (const spqr_topology::RawTopologyPair &pair : overlay.pair_factors_)
-        {
-            spqr_topology::require_valid(pair);
-            validate_overlay_mask(pair.topology_mask, pair.nontrivial_topology_mask);
-            if (pair.hi >= factor_certificate_.raw_nodes)
-            {
-                canonical_fail("raw topology pair endpoint");
-            }
-            const CanonicalTwoSepKey key{pair.lo, pair.hi};
-            if (have_previous && !(previous_key < key))
-            {
-                canonical_fail("reduced raw topology pair order");
-            }
-            while (factor_index != factors_.size() && factors_[factor_index].key < key)
-            {
-                merged.push_back(factors_[factor_index++]);
-            }
-            if (factor_index != factors_.size() && factors_[factor_index].key == key)
-            {
-                RawFactor factor = factors_[factor_index++];
-                factor.topology_mask =
-                    static_cast<std::uint8_t>(factor.topology_mask | pair.topology_mask);
-                factor.nontrivial_topology_mask = static_cast<std::uint8_t>(
-                    factor.nontrivial_topology_mask | pair.nontrivial_topology_mask);
-                validate_complete_mask(factor.topology_mask, factor.nontrivial_topology_mask);
-                merged.push_back(factor);
-                ++certificate.matched_pair_factor_count;
-            }
-            else if (raw_clique_index_ != nullptr && raw_clique_index_->contains(pair.lo, pair.hi))
-            {
-                RawFactor factor{
-                    key, static_cast<std::uint8_t>(TopologyTwoSep | pair.topology_mask),
-                    static_cast<std::uint8_t>(TopologyTwoSep | pair.nontrivial_topology_mask),
-                    false};
-                validate_complete_mask(factor.topology_mask, factor.nontrivial_topology_mask);
-                merged.push_back(factor);
-                ++certificate.matched_pair_factor_count;
-            }
-            else
-            {
-                ++certificate.outside_universe_pair_factor_count;
-            }
-            previous_key = key;
-            have_previous = true;
-        }
-        merged.insert(merged.end(), factors_.begin() + static_cast<std::ptrdiff_t>(factor_index),
-                      factors_.end());
-        factors_ = std::move(merged);
-        if (certificate.matched_pair_factor_count > certificate.reduced_pair_factor_count ||
-            certificate.outside_universe_pair_factor_count !=
-                certificate.reduced_pair_factor_count - certificate.matched_pair_factor_count)
-        {
-            throw std::logic_error("raw topology pair merge counts are inconsistent");
-        }
-
-        raw_overlay_cliques_ = std::move(overlay.clique_factors_);
-        overlay_certificate_ = certificate;
-        raw_overlay_merged_ = true;
-        raw_clique_index_.reset();
-        return certificate;
-    }
-
     // Finds the 2 separation pairs of SPQR trees, grouped into factors (one clique row stands
     // for many pairs), and checks them.
     namespace
@@ -766,32 +475,6 @@ namespace haplobubble
         {
             throw std::runtime_error(std::string("invalid generic SPQR two-separation view: ") +
                                      detail);
-        }
-
-        CanonicalTwoSepKey project_key(const TwoSepNodeProjection &projection,
-                                       const spqr_rust::SpqrTreeFlatView::TreeEdgeTwinPoles &pair)
-        {
-            if (pair.first_pole >= projection.block_nodes ||
-                pair.second_pole >= projection.block_nodes)
-            {
-                factor_fail("mapped pole is outside the block");
-            }
-            const std::uint64_t first = projection.to_raw_global(projection.state, pair.first_pole);
-            const std::uint64_t second =
-                projection.to_raw_global(projection.state, pair.second_pole);
-            if (first >= projection.raw_nodes || second >= projection.raw_nodes)
-            {
-                factor_fail("projected pole is outside the raw graph");
-            }
-            if (projection.invalid_raw(projection.state, first) ||
-                projection.invalid_raw(projection.state, second))
-            {
-                factor_fail("projected pole is generated or trash");
-            }
-            if (first == second)
-                factor_fail("projected poles are not distinct");
-            return first < second ? CanonicalTwoSepKey{first, second}
-                                  : CanonicalTwoSepKey{second, first};
         }
 
         template <class KeyOf>
@@ -856,32 +539,6 @@ namespace haplobubble
                 for (const T &value : values)
                     scratch[offsets[static_cast<std::uint8_t>(key_of(value) >> shift)]++] = value;
                 values.swap(scratch);
-            }
-        }
-
-        void validate_block_certificate(const TwoSepBlockCertificate &certificate)
-        {
-            const std::uint64_t expected =
-                certificate.tree_nodes == 0 ? 0 : certificate.tree_nodes - 1u;
-            bool type_counts_valid = certificate.s_nodes <= certificate.tree_nodes;
-            std::uint64_t remaining =
-                type_counts_valid ? certificate.tree_nodes - certificate.s_nodes : 0;
-            type_counts_valid = type_counts_valid && certificate.p_nodes <= remaining;
-            if (type_counts_valid)
-                remaining -= certificate.p_nodes;
-            type_counts_valid = type_counts_valid && certificate.r_nodes == remaining;
-            if (certificate.expected_tree_edges != expected ||
-                certificate.reciprocal_pairs != expected ||
-                certificate.emitted_occurrences != expected ||
-                expected > std::numeric_limits<std::uint64_t>::max() / 2u ||
-                certificate.virtual_incidences != expected * 2u || !type_counts_valid ||
-                certificate.p_pair_factors != certificate.p_nodes ||
-                certificate.s_clique_factors != certificate.s_nodes ||
-                certificate.s_clique_exception_count > certificate.s_clique_endpoints ||
-                certificate.s_clique_exception_count != certificate.s_clique_full_exclusion_count)
-            {
-                throw std::runtime_error(
-                    "inconsistent generic SPQR two-separation block certificate");
             }
         }
 
@@ -987,6 +644,7 @@ namespace haplobubble
             scratch.local_to_sorted_[scratch.projected_[i].local] = static_cast<std::uint32_t>(i);
         }
 
+        const TwoSepSideState *sides = two_sep_sides::active(projection);
         if (type == SPQR_NODE_TYPE_P)
         {
             ++result.p_nodes;
@@ -997,6 +655,10 @@ namespace haplobubble
             occurrence.block = block;
             occurrence.child_tree_node = tree_node;
             occurrence.parent_tree_node = tree_node;
+            if (sides)
+                occurrence.two_sep_combos = two_sep_sides::p_combos(
+                    *sides, tree_node, tree.mappings[mapping_begin + scratch.projected_[0].local],
+                    tree.mappings[mapping_begin + scratch.projected_[1].local]);
             sink.push(occurrence);
             ++result.p_pair_factors;
             return result;
@@ -1068,6 +730,25 @@ namespace haplobubble
         clique.full_exclusion_count = scratch.exclusions_.size();
         clique.block = block;
         clique.tree_node = tree_node;
+        if (sides)
+        {
+            two_sep_sides::s_cycle_sides(
+                *sides, tree_node, static_cast<std::uint32_t>(local_count),
+                [&](std::uint32_t i)
+                {
+                    const GenericSpqrEdge edge = tree.edge_at(tree.edge_state, edge_begin + i);
+                    return two_sep_sides::SideEdge{edge.source, edge.target,
+                                                   edge.real_edge != spqr_rust::INVALID_EDGE,
+                                                   edge.real_edge, edge.twin_tree_node};
+                },
+                [&](std::uint32_t local) { return tree.mappings[mapping_begin + local]; },
+                [&](std::uint32_t local) { return scratch.local_to_sorted_[local]; },
+                scratch.side_incident_, scratch.side_edge_sides_, scratch.ports_,
+                scratch.side_exclusions_);
+            clique.endpoint_ports = scratch.ports_.data();
+            clique.side_exclusions = scratch.side_exclusions_.data();
+            clique.side_exclusion_count = scratch.side_exclusions_.size();
+        }
         sink.push_clique(clique);
         ++result.s_clique_factors;
         result.s_clique_endpoints = clique.endpoint_count;
@@ -1146,12 +827,17 @@ namespace haplobubble
                 endpoints[i] = projected[i].first;
                 local_to_sorted[projected[i].second] = i;
             }
+            const TwoSepSideState *sides = two_sep_sides::active(projection);
             if (node_type == SPQR_NODE_TYPE_P)
             {
                 CanonicalTwoSepOccurrence occurrence;
                 occurrence.key = {endpoints[0], endpoints[1]};
                 occurrence.block = block;
                 occurrence.child_tree_node = occurrence.parent_tree_node = tree_node;
+                if (sides)
+                    occurrence.two_sep_combos = two_sep_sides::p_combos(
+                        *sides, tree_node, skeleton.original(projected[0].second),
+                        skeleton.original(projected[1].second));
                 sink.push(occurrence);
                 result.p_nodes = result.p_pair_factors = 1u;
                 return result;
@@ -1188,6 +874,25 @@ namespace haplobubble
             clique.full_exclusion_count = count;
             clique.block = block;
             clique.tree_node = tree_node;
+            if (sides)
+            {
+                two_sep_sides::s_cycle_sides(
+                    *sides, tree_node, 3u,
+                    [&](std::uint32_t i)
+                    {
+                        const auto edge = skeleton.edge(i);
+                        return two_sep_sides::SideEdge{edge.source, edge.target,
+                                                       edge.real_edge != invalid_id, edge.real_edge,
+                                                       edge.twin_tree_node};
+                    },
+                    [&](std::uint32_t local) { return skeleton.original(local); },
+                    [&](std::uint32_t local) { return local_to_sorted[local]; },
+                    scratch.side_incident_, scratch.side_edge_sides_, scratch.ports_,
+                    scratch.side_exclusions_);
+                clique.endpoint_ports = scratch.ports_.data();
+                clique.side_exclusions = scratch.side_exclusions_.data();
+                clique.side_exclusion_count = scratch.side_exclusions_.size();
+            }
             sink.push_clique(clique);
             result.s_nodes = result.s_clique_factors = 1u;
             result.s_clique_endpoints = 3u;
@@ -1226,6 +931,7 @@ namespace haplobubble
             scratch.local_to_sorted_[scratch.projected_[i].local] = static_cast<std::uint32_t>(i);
         }
 
+        const TwoSepSideState *sides = two_sep_sides::active(projection);
         if (node_type == SPQR_NODE_TYPE_P)
         {
             ++result.p_nodes;
@@ -1238,6 +944,10 @@ namespace haplobubble
             occurrence.block = block;
             occurrence.child_tree_node = tree_node;
             occurrence.parent_tree_node = tree_node;
+            if (sides)
+                occurrence.two_sep_combos = two_sep_sides::p_combos(
+                    *sides, tree_node, skeleton.mapping().at(scratch.projected_[0].local),
+                    skeleton.mapping().at(scratch.projected_[1].local));
             sink.push(occurrence);
             ++result.p_pair_factors;
             return result;
@@ -1300,100 +1010,30 @@ namespace haplobubble
         clique.full_exclusion_count = scratch.exclusions_.size();
         clique.block = block;
         clique.tree_node = tree_node;
+        if (sides)
+        {
+            two_sep_sides::s_cycle_sides(
+                *sides, tree_node, local_count,
+                [&](std::uint32_t i)
+                {
+                    const auto &edge = skeleton.edges().at(i);
+                    return two_sep_sides::SideEdge{edge.source, edge.target,
+                                                   edge.real_edge != invalid_id, edge.real_edge,
+                                                   edge.twin_tree_node};
+                },
+                [&](std::uint32_t local) { return skeleton.mapping().at(local); },
+                [&](std::uint32_t local) { return scratch.local_to_sorted_[local]; },
+                scratch.side_incident_, scratch.side_edge_sides_, scratch.ports_,
+                scratch.side_exclusions_);
+            clique.endpoint_ports = scratch.ports_.data();
+            clique.side_exclusions = scratch.side_exclusions_.data();
+            clique.side_exclusion_count = scratch.side_exclusions_.size();
+        }
         sink.push_clique(clique);
         ++result.s_clique_factors;
         result.s_clique_endpoints = clique.endpoint_count;
         result.s_clique_exception_count = clique.full_exclusion_count;
         result.s_clique_full_exclusion_count = clique.full_exclusion_count;
-        return result;
-    }
-
-    TwoSepBlockCertificate CanonicalTwoSepFactorView::visit(const TwoSepNodeProjection &projection,
-                                                            CanonicalTwoSepSink &sink) const
-    {
-        spqr_rust::TwinPoleValidationScratch twin_scratch;
-        TwoSepInternalFactorScratch internal_scratch;
-        return visit(projection, sink, twin_scratch, internal_scratch);
-    }
-
-    TwoSepBlockCertificate
-    CanonicalTwoSepFactorView::visit(const TwoSepNodeProjection &projection,
-                                     CanonicalTwoSepSink &sink,
-                                     spqr_rust::TwinPoleValidationScratch &twin_scratch) const
-    {
-        TwoSepInternalFactorScratch internal_scratch;
-        return visit(projection, sink, twin_scratch, internal_scratch);
-    }
-
-    TwoSepBlockCertificate
-    CanonicalTwoSepFactorView::visit(const TwoSepNodeProjection &projection,
-                                     CanonicalTwoSepSink &sink,
-                                     spqr_rust::TwinPoleValidationScratch &scratch,
-                                     TwoSepInternalFactorScratch &internal_scratch) const
-    {
-
-        if (projection.to_raw_global == nullptr || projection.invalid_raw == nullptr ||
-            projection.block_nodes == 0 || projection.raw_nodes == 0)
-        {
-            factor_fail("raw node projection is incomplete");
-        }
-
-        const std::uint32_t tree_nodes =
-            checked_u32(tree_.tree_nodes, "tree node count exceeds the live ABI");
-        spqr_rust::SpqrTreeFlatView flat(
-            tree_nodes, tree_.root, tree_.node_types, tree_.parents, nullptr, nullptr, 0,
-            tree_.skeleton_offsets, nullptr,
-            checked_u32(tree_.skeleton_edges, "skeleton edge count exceeds the live ABI"),
-            tree_.skeleton_node_counts, tree_.mapping_offsets, tree_.mappings,
-            checked_u32(tree_.mapping_values, "mapping value count exceeds the live ABI"), nullptr,
-            0);
-
-        const auto edge_at = [&](std::uint32_t index)
-        {
-            const GenericSpqrEdge edge = tree_.edge_at(tree_.edge_state, index);
-            return spqr_rust::SpqrTreeFlatView::TwinPoleEdge{
-                edge.source,     edge.target,         edge.real_edge,
-                edge.virtual_id, edge.twin_tree_node, edge.twin_edge_index};
-        };
-        const auto certificate = flat.forEachTreeEdgeTwinPolesFromAccessor(
-            scratch, edge_at, [&](const auto &pair) { (void)project_key(projection, pair); },
-            [&](const auto &pair)
-            {
-                CanonicalTwoSepOccurrence occurrence;
-                occurrence.key = project_key(projection, pair);
-                occurrence.block = block_;
-                occurrence.child_tree_node = pair.child_tree_node;
-                occurrence.parent_tree_node = pair.parent_tree_node;
-                occurrence.child_edge_index = pair.child_local_edge_index;
-                occurrence.parent_edge_index = pair.parent_local_edge_index;
-                sink.push(occurrence);
-            });
-
-        TwoSepBlockCertificate result;
-        result.block = block_;
-        result.tree_nodes = tree_nodes;
-        result.expected_tree_edges = static_cast<std::uint64_t>(tree_nodes) - 1u;
-        result.real_incidences = certificate.real_incidences;
-        result.virtual_incidences = certificate.virtual_incidences;
-        result.reciprocal_pairs = certificate.reciprocal_pairs;
-        result.emitted_occurrences = certificate.emitted_pairs;
-        for (std::uint32_t node = 0; node != tree_nodes; ++node)
-        {
-            const TwoSepInternalFactorCertificate internal = emit_internal_two_sep_factor(
-                tree_, node, projection, block_, sink, internal_scratch);
-            add(result.s_nodes, internal.s_nodes, "too many S nodes");
-            add(result.p_nodes, internal.p_nodes, "too many P nodes");
-            add(result.r_nodes, internal.r_nodes, "too many R nodes");
-            add(result.p_pair_factors, internal.p_pair_factors, "too many P pair factors");
-            add(result.s_clique_factors, internal.s_clique_factors, "too many S clique factors");
-            add(result.s_clique_endpoints, internal.s_clique_endpoints,
-                "too many S clique endpoints");
-            add(result.s_clique_exception_count, internal.s_clique_exception_count,
-                "too many S clique exceptions");
-            add(result.s_clique_full_exclusion_count, internal.s_clique_full_exclusion_count,
-                "too many S clique full exclusions");
-        }
-        validate_block_certificate(result);
         return result;
     }
 
@@ -1715,6 +1355,9 @@ namespace haplobubble::query64
             scratch.local_to_sorted_[scratch.projected_[i].local] = storage::id32(i);
         }
 
+        const TwoSepSideState *sides = two_sep_sides::active(projection);
+        const auto block_of = [&](std::uint32_t local) -> std::uint32_t
+        { return logical ? logical->mapping().at(local) : tree.mappings[mapping_begin + local]; };
         if (type == SPQR_NODE_TYPE_P)
         {
             ++result.p_nodes;
@@ -1725,6 +1368,10 @@ namespace haplobubble::query64
             occurrence.block = block;
             occurrence.child_tree_node = tree_node;
             occurrence.parent_tree_node = tree_node;
+            if (sides)
+                occurrence.two_sep_combos = two_sep_sides::p_combos(
+                    *sides, tree_node, block_of(scratch.projected_[0].local),
+                    block_of(scratch.projected_[1].local));
             sink.push(occurrence);
             ++result.p_pair_factors;
             return result;
@@ -1806,6 +1453,32 @@ namespace haplobubble::query64
         clique.full_exclusion_count = scratch.exclusions_.size();
         clique.block = block;
         clique.tree_node = tree_node;
+        if (sides)
+        {
+            two_sep_sides::s_cycle_sides(
+                *sides, tree_node, storage::count32(local_count),
+                [&](std::uint32_t i)
+                {
+                    GenericSpqrEdge edge;
+                    if (logical)
+                    {
+                        const auto e = logical->edge(i);
+                        edge = {e.source,     e.target,         e.real_edge,
+                                e.virtual_id, e.twin_tree_node, e.twin_edge_index};
+                    }
+                    else
+                        edge = tree.edge_at(tree.edge_state, edge_begin + i);
+                    return two_sep_sides::SideEdge{edge.source, edge.target,
+                                                   edge.real_edge != no_edge, edge.real_edge,
+                                                   edge.twin_tree_node};
+                },
+                block_of, [&](std::uint32_t local) { return scratch.local_to_sorted_[local]; },
+                scratch.side_incident_, scratch.side_edge_sides_, scratch.ports_,
+                scratch.side_exclusions_);
+            clique.endpoint_ports = scratch.ports_.data();
+            clique.side_exclusions = scratch.side_exclusions_.data();
+            clique.side_exclusion_count = scratch.side_exclusions_.size();
+        }
         sink.push_clique(clique);
         ++result.s_clique_factors;
         result.s_clique_endpoints = clique.endpoint_count;
@@ -1831,6 +1504,8 @@ namespace haplobubble::query64
             if (!nodes || reader.raw_parent(root) != no_id || !reader.has_transient_parent_edges())
                 fail("compact rooted schedule");
             scratch.reset(0);
+            std::uint32_t cached_parent = no_id;
+            storage::SkeletonReader parent_skeleton;
             const auto pair_at = [&](std::uint32_t child)
             {
                 const auto parent = reader.raw_parent(child);
@@ -1838,8 +1513,15 @@ namespace haplobubble::query64
                     fail("compact parent domain");
                 const auto local = reader.transient_parent_edge(child),
                            twin = reader.transient_parent_twin_edge(child);
+                // Siblings often share a big P skeleton, so keep it loaded between cuts
+                if (parent != cached_parent)
+                {
+                    parent_skeleton = {};
+                    parent_skeleton = reader.skeleton(parent);
+                    cached_parent = parent;
+                }
                 const auto a = reader.skeleton(child);
-                const auto b = reader.skeleton(parent);
+                const auto &b = parent_skeleton;
                 const auto e = a.edge(local), back = b.edge(twin);
                 if (e.real_edge != no_edge || back.real_edge != no_edge ||
                     e.twin_tree_node != parent || back.twin_tree_node != child ||
@@ -2203,6 +1885,15 @@ namespace haplobubble::query64
                 occurrence.parent_tree_node = pair.parent_tree_node;
                 occurrence.child_edge_index = pair.child_local_edge_index;
                 occurrence.parent_edge_index = pair.parent_local_edge_index;
+                if (const auto *sides = two_sep_sides::active(projection))
+                {
+                    const auto x = pair.first_pole, y = pair.second_pole;
+                    occurrence.two_sep_combos = two_sep_sides::raw_order(
+                        two_sep_sides::arc_combos(*sides, pair.child_tree_node,
+                                                  pair.parent_tree_node, x, y),
+                        projection.to_raw_global(projection.state, x),
+                        projection.to_raw_global(projection.state, y));
+                }
                 sink.push(occurrence);
             });
 

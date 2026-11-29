@@ -34,7 +34,11 @@ namespace haplobubble
         std::uint32_t second_profile = invalid_partition_profile_id;
         bool first_reverse = false;
         bool second_reverse = false;
+        // Used only for signed output. 0 prints '.' on both ends, and 1 + q prints the signs of combo q.
+        // Always 0 without --signed-endpoints
+        std::uint8_t signs = 0;
     };
+    static_assert(sizeof(PartitionAllRow) == 28u, "partition rows keep their layout");
 
     struct PartitionAllClassifierCertificate
     {
@@ -143,6 +147,9 @@ namespace haplobubble
     {
         std::uint32_t writer_version = 3;
         bool include_trivial = false;
+        // Set by --signed-endpoints. Rows written with the '.' placeholder are counted below
+        bool signed_endpoints = false;
+        std::uint64_t unsigned_placeholder_rows = 0;
         std::uint64_t canonical_names = 0;
         // Counts all pairs before the all, isobubble, allobubble or -T filters. A clique adds all its pairs
         std::uint64_t input_pairs = 0;
@@ -179,6 +186,9 @@ namespace haplobubble
         std::uint64_t represented_pairs = 0;
         bool left_reverse = false;
         bool right_reverse = false;
+        // Only filled in signed mode. 0 is '+', 1 is '-', 2 is '.'
+        std::vector<std::uint8_t> left_signs;
+        std::vector<std::uint8_t> right_signs;
     };
 
     class PartitionAllStreamWriter;

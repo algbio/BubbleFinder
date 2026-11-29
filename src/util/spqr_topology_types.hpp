@@ -163,12 +163,15 @@ namespace haplobubble::spqr_topology
         std::uint64_t endpoint_count = 0;
         std::uint8_t topology_mask = 0;
         std::uint8_t nontrivial_topology_mask = 0;
+        // 0 when there are no signs. Only the signed ALL query sets it
+        std::uint8_t endpoint_signs = 0;
         std::uint64_t factor_id = 0;
         const RawTopologyCliqueException *exceptions = nullptr;
         std::uint64_t exception_count = 0;
     };
 
-    static_assert(sizeof(RawTopologyCliqueView) == 48,
+    static_assert(sizeof(RawTopologyCliqueView) == 48 &&
+                      offsetof(RawTopologyCliqueView, factor_id) == 24,
                   "raw topology clique views must remain compact");
 
     inline bool is_valid(const RawTopologyCliqueView &clique) noexcept
@@ -212,8 +215,8 @@ namespace haplobubble::spqr_topology
         const RawTopologyCliqueException *exceptions = nullptr, std::uint64_t exception_count = 0)
     {
         RawTopologyCliqueView result{
-            endpoints, endpoint_count, topology_mask,  nontrivial_topology_mask,
-            factor_id, exceptions,     exception_count};
+            endpoints, endpoint_count, topology_mask, nontrivial_topology_mask,
+            0u,        factor_id,      exceptions,    exception_count};
         require_valid(result);
         return result;
     }
@@ -247,6 +250,17 @@ namespace haplobubble::spqr_topology
                                 std::uint32_t second_local) = 0; // 0=plus, 1=minus
     };
 
+    // Borrowed side bytes of one block, valid until the workspace moves to the next block
+    struct SideTableView
+    {
+        const std::uint8_t *bytes = nullptr;
+        std::uint64_t tree_nodes = 0;
+        const void *state = nullptr;
+        std::uint8_t (*real_side)(const void *state, std::uint64_t edge,
+                                  std::uint32_t block_local) = nullptr;
+        bool valid() const noexcept { return bytes != nullptr && real_side != nullptr; }
+    };
+
     class RawTopologySink
     {
       public:
@@ -254,6 +268,8 @@ namespace haplobubble::spqr_topology
         virtual void push_pair(const RawTopologyPair &pair) = 0;
         virtual void push_clique(const RawTopologyCliqueView &clique) = 0;
         virtual SignedRawSnarlSink *signed_snarl_sink() noexcept { return nullptr; }
+        // Only the ALL, isobubbles and allobubbles output asks for node sides with each pair
+        virtual bool wants_signed_endpoints() const noexcept { return false; }
         // Off by default. Sinks get every event. Only a collector that opts in gets fewer
         virtual bool accepts_known_p() const noexcept { return false; }
         virtual void push_known_p_pair(std::uint32_t, const RawTopologyPair &pair)
@@ -277,6 +293,10 @@ namespace haplobubble::spqr_topology
         SignedRawSnarlSink *signed_snarl_sink() noexcept override
         {
             return downstream_.signed_snarl_sink();
+        }
+        bool wants_signed_endpoints() const noexcept override
+        {
+            return downstream_.wants_signed_endpoints();
         }
 
         bool accepts_known_p() const noexcept override { return downstream_.accepts_known_p(); }

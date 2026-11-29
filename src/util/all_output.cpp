@@ -19,6 +19,7 @@
 #include "util/all_output.hpp"
 #include "util/haplobubble.hpp"
 #include "util/safe_files.hpp"
+#include "util/all_topology.hpp"
 
 // Sorts the bubble pairs of a split index into isobubbles and allobubbles and writes one row per pair.
 namespace haplobubble
@@ -621,8 +622,33 @@ namespace haplobubble
         constexpr std::uint8_t writer_allowed_topology_mask = static_cast<std::uint8_t>(
             TopologySnarl | TopologyTwoSep | TopologySuperbubble | TopologyUltrabubble);
         constexpr std::size_t output_buffer_size = 4u * 1024u * 1024u;
+        // Version 2 of the `all` TSV. Its endpoint column names make old readers reject the file
         constexpr char tsv_header[] =
-            "factor_type\tleft\tright\ttopology_class\thaplotype_class\trepresented_pairs\n";
+            "factor_type\tleft_signed\tright_signed\ttopology_class\thaplotype_class\trepresented_pairs\n";
+
+        const char *active_tsv_header() noexcept
+        {
+            return tsv_header;
+        }
+
+        std::size_t active_tsv_header_size() noexcept
+        {
+            return sizeof(tsv_header) - 1u;
+        }
+
+        char sign_char(std::uint8_t sign)
+        {
+            switch (sign)
+            {
+            case 0u:
+                return '+';
+            case 1u:
+                return '-';
+            case 2u:
+                return '.';
+            }
+            throw std::runtime_error("invalid partitioned all stream writer: endpoint sign");
+        }
 
         [[noreturn]] void writer_fail(const std::string &detail)
         {
@@ -1060,6 +1086,7 @@ namespace haplobubble
               batch_outputs(batch_outputs_in)
         {
             certificate.include_trivial = include_trivial;
+            certificate.signed_endpoints = true;
             certificate.canonical_names = canonical_names;
             certificate.sinks.reserve(sink_specs.size());
             for (const auto &sink : sink_specs)
@@ -1079,7 +1106,7 @@ namespace haplobubble
             return false;
         }
 
-        void append_endpoint(NameId id, bool reverse)
+        void append_endpoint(NameId id, char sign)
         {
             const std::size_t begin = row_buffer.size();
             append_name(id, row_buffer);
@@ -1087,8 +1114,10 @@ namespace haplobubble
             {
                 writer_fail("empty mapped endpoint name");
             }
-            row_buffer.push_back(reverse ? '-' : '+');
+            row_buffer.push_back(sign);
         }
+
+        void append_endpoint(NameId id, bool reverse) { append_endpoint(id, reverse ? '-' : '+'); }
 
         void append_rank(NameId id)
         {
@@ -1096,7 +1125,7 @@ namespace haplobubble
             row_buffer += std::to_string(id);
         }
 
-        void append_endpoint_range(NameId first, NameId last, bool reverse)
+        void append_endpoint_range(NameId first, NameId last, char reverse)
         {
             append_rank(first);
             row_buffer.push_back(':');
@@ -1119,7 +1148,7 @@ namespace haplobubble
             }
         }
 
-        bool append_numeric_endpoint_group(const std::vector<NameId> &ids, bool reverse)
+        bool append_numeric_endpoint_group(const std::vector<NameId> &ids, char reverse)
         {
             constexpr std::size_t maximum_numeric_sort = 1000000u;
             if (ids.size() > maximum_numeric_sort)
@@ -1168,7 +1197,7 @@ namespace haplobubble
             auto append_value = [&](std::uint64_t value)
             {
                 row_buffer += std::to_string(value);
-                row_buffer.push_back(reverse ? '-' : '+');
+                row_buffer.push_back(reverse);
             };
 
             std::size_t index = 0u;
@@ -1213,7 +1242,7 @@ namespace haplobubble
             return true;
         }
 
-        void append_endpoint_group_explicit(const std::vector<NameId> &ids, bool reverse)
+        void append_endpoint_group_explicit(const std::vector<NameId> &ids, char reverse)
         {
             constexpr std::size_t minimum_range = 4u;
             if (!canonical_endpoint_ranges_only && ids.size() >= minimum_range &&
@@ -1276,7 +1305,7 @@ namespace haplobubble
             if (!excluded.empty())
             {
                 row_buffer += "_except(";
-                append_endpoint_group_explicit(excluded, reverse);
+                append_endpoint_group_explicit(excluded, reverse ? '-' : '+');
                 row_buffer.push_back(')');
             }
         }
@@ -1285,7 +1314,47 @@ namespace haplobubble
         {
             if (ids.empty())
                 return;
-            append_endpoint_group_explicit(ids, reverse);
+            append_endpoint_group_explicit(ids, reverse ? '-' : '+');
+        }
+
+        // endpoints are grouped by sign, in order '.', '+', '-' (only for display)
+        void append_signed_endpoint_group(const std::vector<NameId> &ids,
+                                          const std::vector<std::uint8_t> &signs)
+        {
+            if (ids.empty())
+                return;
+            bool first_token = true;
+            for (const std::uint8_t sign : {std::uint8_t{2u}, std::uint8_t{0u}, std::uint8_t{1u}})
+            {
+                signed_group_scratch.clear();
+                for (std::size_t i = 0; i != ids.size(); ++i)
+                    if (signs[i] == sign)
+                        signed_group_scratch.push_back(ids[i]);
+                if (signed_group_scratch.empty())
+                    continue;
+                append_group_separator(first_token);
+                const std::vector<NameId> subset = signed_group_scratch;
+                append_endpoint_group_explicit(subset, sign_char(sign));
+            }
+        }
+
+        void validate_signed_group(const std::vector<NameId> &ids,
+                                   const std::vector<std::uint8_t> &signs,
+                                   bool allow_both_sides) const
+        {
+            if (signs.size() != ids.size())
+                writer_fail("signed factor endpoint signs");
+            for (std::size_t i = 0; i != ids.size(); ++i)
+            {
+                if (signs[i] > 2u)
+                    writer_fail("signed factor endpoint sign");
+                if (i == 0u)
+                    continue;
+                if (ids[i - 1u] > ids[i] ||
+                    (ids[i - 1u] == ids[i] &&
+                     (!allow_both_sides || signs[i - 1u] >= signs[i] || signs[i] == 2u)))
+                    writer_fail("signed factor endpoint order");
+            }
         }
 
         void add_strength_counts(StrengthClass strength, std::uint64_t amount)
@@ -1362,10 +1431,19 @@ namespace haplobubble
                 writer_fail("TSV row endpoints");
             }
             const PartitionAllOrientedKey key = partition_all_oriented_key(row);
-            if (have_previous && !(previous_key < key))
-            {
-                writer_fail("TSV oriented row order");
-            }
+            // rows are sorted by (first, second, sign byte) with first < second.
+            // Directed superbubble rows are (source, sink), so first may be bigger
+            if (row.first == row.second || row.first_reverse || row.second_reverse ||
+                !signed_endpoints::valid_row_signs(row.signs))
+                writer_fail("signed TSV row endpoints");
+            if (row.first > row.second && (row.topology_mask != TopologySuperbubble ||
+                                           (row.nontrivial_topology_mask &
+                                            static_cast<std::uint8_t>(~TopologySuperbubble)) != 0u))
+                writer_fail("signed TSV row with first > second is not a superbubble");
+            if (have_previous &&
+                !(previous_key < key || (previous_key == key && previous_signs < row.signs)))
+                writer_fail("signed TSV row order");
+            previous_signs = row.signs;
             if (row.topology_mask == 0u ||
                 (row.topology_mask & static_cast<std::uint8_t>(~writer_allowed_topology_mask)) !=
                     0u ||
@@ -1394,9 +1472,20 @@ namespace haplobubble
                 row_buffer.clear();
                 row_buffer += "pair";
                 row_buffer.push_back('	');
-                append_endpoint(row.first, row.first_reverse);
-                row_buffer.push_back('	');
-                append_endpoint(row.second, row.second_reverse);
+                {
+                    const bool dot = signed_endpoints::row_sides(row.signs) == 0u;
+                    if (dot)
+                        increment(certificate.unsigned_placeholder_rows, "placeholder row");
+                    const char first_sign = dot                                            ? '.'
+                                            : signed_endpoints::row_first_minus(row.signs) ? '-'
+                                                                                           : '+';
+                    const char second_sign = dot                                             ? '.'
+                                             : signed_endpoints::row_second_minus(row.signs) ? '-'
+                                                                                             : '+';
+                    append_endpoint(row.first, first_sign);
+                    row_buffer.push_back('	');
+                    append_endpoint(row.second, second_sign);
+                }
                 row_buffer.push_back('	');
                 append_topology(row_buffer, topology);
                 row_buffer.push_back('\t');
@@ -1439,6 +1528,11 @@ namespace haplobubble
             left_endpoints = row.left;
             right_endpoints = row.right;
             const bool excluded = row.kind == PartitionAllFactorKind::Exclude;
+            // a group may list both sides of one name. Factor rows never have a direction
+            validate_signed_group(left_endpoints, row.left_signs, true);
+            validate_signed_group(right_endpoints, row.right_signs, true);
+            if (row.left_reverse || row.right_reverse)
+                writer_fail("signed factor row orientation");
             if ((!excluded && row.represented_pairs == 0u) ||
                 (excluded && row.represented_pairs != 0u) ||
                 (!excluded && row.topology_mask == 0u) || (excluded && row.topology_mask != 0u) ||
@@ -1447,11 +1541,14 @@ namespace haplobubble
                 (row.nontrivial_topology_mask &
                  static_cast<std::uint8_t>(~writer_allowed_topology_mask)) != 0u ||
                 (row.nontrivial_topology_mask & static_cast<std::uint8_t>(~row.topology_mask)) !=
-                    0u ||
-                !sorted_unique_names(left_endpoints) || !sorted_unique_names(right_endpoints))
+                    0u)
             {
                 writer_fail("factor row");
             }
+            // both sides of one name in a clique are not a pair, so fewer than C(n, 2) pairs
+            std::uint64_t same_name_sides = 0u;
+            for (std::size_t i = 1u; i < left_endpoints.size(); ++i)
+                same_name_sides += left_endpoints[i] == left_endpoints[i - 1u];
             for (NameId id : left_endpoints)
             {
                 if (id >= canonical_names)
@@ -1465,21 +1562,63 @@ namespace haplobubble
             if (row.kind == PartitionAllFactorKind::Clique ||
                 row.kind == PartitionAllFactorKind::CliqueExcept)
             {
-                const std::uint64_t maximum = choose_two_checked(left_endpoints.size());
+                const std::uint64_t maximum =
+                    choose_two_checked(left_endpoints.size()) - same_name_sides;
                 if (!right_endpoints.empty() || left_endpoints.size() < 2u ||
                     (row.kind == PartitionAllFactorKind::Clique &&
                      row.represented_pairs != maximum) ||
                     (row.kind == PartitionAllFactorKind::CliqueExcept &&
                      (row.represented_pairs == 0u || row.represented_pairs > maximum)))
                 {
-                    writer_fail("clique factor row shape");
+                    writer_fail("clique factor row shape (kind " +
+                                std::to_string(static_cast<unsigned>(row.kind)) + ", endpoints " +
+                                std::to_string(left_endpoints.size()) + ", right " +
+                                std::to_string(right_endpoints.size()) + ", represented " +
+                                std::to_string(row.represented_pairs) + ", maximum " +
+                                std::to_string(maximum) + ")");
                 }
             }
             else if (row.kind == PartitionAllFactorKind::Bipartite ||
                      row.kind == PartitionAllFactorKind::BipartiteExcept)
             {
+                // a name may be on both sides with different signs, and those cross pairs don't count
+                std::uint64_t same_name_cross = 0u;
+                {
+                    std::size_t left = 0u, right = 0u;
+                    while (left != left_endpoints.size() && right != right_endpoints.size())
+                    {
+                        if (left_endpoints[left] < right_endpoints[right])
+                        {
+                            ++left;
+                            continue;
+                        }
+                        if (right_endpoints[right] < left_endpoints[left])
+                        {
+                            ++right;
+                            continue;
+                        }
+                        const NameId name = left_endpoints[left];
+                        std::size_t left_end = left, right_end = right;
+                        while (left_end != left_endpoints.size() &&
+                               left_endpoints[left_end] == name)
+                            ++left_end;
+                        while (right_end != right_endpoints.size() &&
+                               right_endpoints[right_end] == name)
+                            ++right_end;
+                        for (std::size_t i = left; i != left_end; ++i)
+                            for (std::size_t j = right; j != right_end; ++j)
+                                if (row.left_signs[i] == row.right_signs[j] ||
+                                    row.left_signs[i] == 2u)
+                                    writer_fail("overlapping bipartite endpoint groups");
+                        same_name_cross +=
+                            static_cast<std::uint64_t>(left_end - left) * (right_end - right);
+                        left = left_end;
+                        right = right_end;
+                    }
+                }
                 const std::uint64_t maximum =
-                    multiply_checked(left_endpoints.size(), right_endpoints.size());
+                    multiply_checked(left_endpoints.size(), right_endpoints.size()) -
+                    same_name_cross;
                 if (left_endpoints.empty() || right_endpoints.empty() ||
                     (row.kind == PartitionAllFactorKind::Bipartite &&
                      row.represented_pairs != maximum) ||
@@ -1488,29 +1627,12 @@ namespace haplobubble
                 {
                     writer_fail("bipartite factor row shape");
                 }
-                if (row.left_reverse == row.right_reverse)
-                {
-                    std::size_t left = 0u;
-                    std::size_t right = 0u;
-                    while (left != left_endpoints.size() && right != right_endpoints.size())
-                    {
-                        if (left_endpoints[left] == right_endpoints[right])
-                        {
-                            writer_fail("overlapping bipartite endpoint groups");
-                        }
-                        if (left_endpoints[left] < right_endpoints[right])
-                            ++left;
-                        else
-                            ++right;
-                    }
-                }
             }
             else if (row.kind == PartitionAllFactorKind::Exception ||
                      row.kind == PartitionAllFactorKind::Exclude)
             {
                 if (left_endpoints.size() != 1u || right_endpoints.size() != 1u ||
-                    (left_endpoints.front() == right_endpoints.front() &&
-                     row.left_reverse == row.right_reverse) ||
+                    left_endpoints.front() == right_endpoints.front() ||
                     (row.kind == PartitionAllFactorKind::Exception &&
                      row.represented_pairs != 1u) ||
                     (row.kind == PartitionAllFactorKind::Exclude && row.represented_pairs != 0u))
@@ -1540,9 +1662,14 @@ namespace haplobubble
                 row_buffer.clear();
                 row_buffer += factor_kind_name(row.kind);
                 row_buffer.push_back('\t');
-                append_endpoint_group(left_endpoints, row.left_reverse);
+                if (std::all_of(row.left_signs.begin(), row.left_signs.end(),
+                                [](auto v) { return v == 2u; }) &&
+                    std::all_of(row.right_signs.begin(), row.right_signs.end(),
+                                [](auto v) { return v == 2u; }))
+                    increment(certificate.unsigned_placeholder_rows, "placeholder row");
+                append_signed_endpoint_group(left_endpoints, row.left_signs);
                 row_buffer.push_back('\t');
-                append_endpoint_group(right_endpoints, row.right_reverse);
+                append_signed_endpoint_group(right_endpoints, row.right_signs);
                 row_buffer.push_back('\t');
                 if (excluded)
                     row_buffer += "excluded";
@@ -1611,6 +1738,8 @@ namespace haplobubble
         const PartitionAllNameAppender &append_name;
         bool include_trivial = false;
         bool canonical_endpoint_ranges_only = false;
+        std::uint8_t previous_signs = 0u;
+        std::vector<NameId> signed_group_scratch;
         const std::vector<PartitionAllStreamSinkSpec> &sink_specs;
         const std::vector<std::FILE *> &outputs;
         std::vector<std::string> *batch_outputs = nullptr;
@@ -1782,9 +1911,11 @@ namespace haplobubble
                     target.have_previous = true;
                 }
                 if (c.canonical_names != target.canonical_names ||
-                    c.include_trivial != target.include_trivial ||
+                    c.include_trivial != target.include_trivial || !c.signed_endpoints ||
                     c.sinks.size() != target.sink_specs.size())
                     writer_fail("factor batch certificate binding");
+                add_count(target.certificate.unsigned_placeholder_rows, c.unsigned_placeholder_rows,
+                          "factor batch");
                 for (auto field : {&PartitionAllStreamCertificate::input_pairs,
                                    &PartitionAllStreamCertificate::iso_pairs,
                                    &PartitionAllStreamCertificate::allo_pairs,
@@ -1827,8 +1958,9 @@ namespace haplobubble
         if (selection != CompactSelection::Iso && selection != CompactSelection::Allo)
             writer_fail("empty haplotype projection requires isobubble or allobubble");
         validate_sinks({{selection, output_path}});
-        atomic_output::write_file(output_path, output_description(selection), [](std::FILE *output)
-                                  { write_all(output, tsv_header, sizeof(tsv_header) - 1u); });
+        atomic_output::write_file(
+            output_path, output_description(selection), [](std::FILE *output)
+            { write_all(output, active_tsv_header(), active_tsv_header_size()); });
     }
 
     PartitionAllStreamCertificate write_partition_all_streams_atomic_mapped(
@@ -1862,7 +1994,7 @@ namespace haplobubble
             {
                 for (std::FILE *output : outputs)
                 {
-                    write_all(output, tsv_header, sizeof(tsv_header) - 1u);
+                    write_all(output, active_tsv_header(), active_tsv_header_size());
                 }
 
                 PartitionAllStreamWriter::Impl implementation(canonical_names, append_name,

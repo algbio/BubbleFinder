@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -31,6 +32,7 @@
 #include "util/spqr_partition_embedded_gbwt.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/top_view.hpp"
+#include "util/spqr_partition_index.hpp"
 
 // Builds and stores the haplotype postings, the lists that say which haplotypes visit each node.
 #ifndef MFD_CLOEXEC
@@ -834,8 +836,84 @@ namespace spqr_partition_index
                 Sha256Digest alias_certificate{};
                 std::vector<std::uint32_t> canonical_rank_by_raw;
                 std::vector<std::uint64_t> alias_offsets;
+                // Only one of these two columns is used, u32 when N fits, else u64. Both hash as u64
                 std::vector<std::uint64_t> alias_raws;
+                std::vector<std::uint32_t> alias_raws_u32;
+                // When deferred, node names are the numbers dense_base + 0..N-1,
+                // and the name tables and their hash are built later
+                bool dense_deferred = false;
+                std::uint64_t dense_base = 0;
+
+                std::uint64_t alias_raw_count() const noexcept
+                {
+                    return alias_raws_u32.empty() ? alias_raws.size()
+                           : alias_raws.empty()   ? alias_raws_u32.size()
+                                                  : std::numeric_limits<std::uint64_t>::max();
+                }
+
+                bool dense_deferred_consistent() const noexcept
+                {
+                    return dense_deferred && graph_nodes != 0u &&
+                           graph_nodes <= dense_decimal_names::max_nodes &&
+                           canonical_names == graph_nodes && aliased_ordinals == 0u &&
+                           dense_base <= 1u && canonical_rank_by_raw.empty() &&
+                           alias_offsets.empty() && alias_raws.empty() && alias_raws_u32.empty();
+                }
+
+                bool sealed() const noexcept
+                {
+                    return dense_deferred ? dense_deferred_consistent()
+                                          : !is_zero_digest(alias_certificate);
+                }
             };
+
+            // The hash reads a domain tag, the three counts, then each column big endian.
+            // Ranks take 4 bytes, offsets and ids 8 bytes, and 32 bit ids are widened first
+            template <std::size_t Width, class At>
+            void update_be_values(bfcore::Sha256 &certificate, std::uint64_t count, At &&at)
+            {
+                static_assert(Width == 4u || Width == 8u, "certificate column width");
+                static_assert(8192u % Width == 0u, "certificate buffer alignment");
+                std::array<std::uint8_t, 8192> encoded{};
+                std::size_t used = 0u;
+                for (std::uint64_t index = 0; index != count; ++index)
+                {
+                    const std::uint64_t value = static_cast<std::uint64_t>(at(index));
+                    for (std::size_t byte = 0; byte != Width; ++byte)
+                    {
+                        const unsigned shift = static_cast<unsigned>((Width - byte - 1u) * 8u);
+                        encoded[used++] = static_cast<std::uint8_t>((value >> shift) & 0xffu);
+                        if (used == encoded.size())
+                        {
+                            certificate.update(std::string_view(
+                                reinterpret_cast<const char *>(encoded.data()), used));
+                            used = 0u;
+                        }
+                    }
+                }
+                if (used != 0u)
+                {
+                    certificate.update(
+                        std::string_view(reinterpret_cast<const char *>(encoded.data()), used));
+                }
+            }
+
+            template <class RankAt, class OffsetAt, class RawAt>
+            Sha256Digest
+            canonical_namespace_certificate(std::uint64_t nodes, std::uint64_t canonical_names,
+                                            std::uint64_t aliased_ordinals, RankAt &&rank_by_raw,
+                                            OffsetAt &&alias_offset, RawAt &&alias_raw)
+            {
+                bfcore::Sha256 certificate;
+                certificate.update_framed("bubblefinder.happosts.canonical_name_namespace.v1");
+                certificate.update_u64_be(nodes);
+                certificate.update_u64_be(canonical_names);
+                certificate.update_u64_be(aliased_ordinals);
+                update_be_values<4u>(certificate, nodes, rank_by_raw);
+                update_be_values<8u>(certificate, canonical_names + 1u, alias_offset);
+                update_be_values<8u>(certificate, nodes, alias_raw);
+                return decode_sha256(certificate.finish_hex());
+            }
 
             class AliasLayout
             {
@@ -955,14 +1033,35 @@ namespace spqr_partition_index
                 result.graph_nodes = nodes;
                 result.canonical_names = canonical_names;
                 result.aliased_ordinals = aliases.aliased_ordinals();
-                std::vector<std::uint64_t> representatives;
-                representatives.reserve(static_cast<std::size_t>(canonical_names));
 
                 const bool dense_numeric_identity_namespace =
                     aliases.identity() && graph.has_dense_numeric_names() &&
                     canonical_names == nodes &&
                     (graph.node_name_mode == gfa_wide::NodeNameMode::dense_zero_based ||
                      graph.node_name_mode == gfa_wide::NodeNameMode::dense_one_based);
+
+                // Numeric names are checked before any big allocation, so delaying the name tables costs O(1) here
+                if (dense_numeric_identity_namespace &&
+                    top_view::writer::dense_namespace_deferral_enabled(nodes))
+                {
+                    // The name tables can be computed from (base, N), so build them later, after the memory peak
+                    const std::uint64_t base = graph.numeric_name_base();
+                    const dense_decimal_names::DenseDecimalNamespace dense(base, nodes);
+                    if (!dense.self_test())
+                    {
+                        fail("canonical namespace dense closed-form self-test");
+                    }
+                    result.dense_deferred = true;
+                    result.dense_base = base;
+                    if (!result.dense_deferred_consistent())
+                    {
+                        fail("canonical namespace dense-deferred descriptor");
+                    }
+                    return result;
+                }
+
+                std::vector<std::uint64_t> representatives;
+                representatives.reserve(static_cast<std::size_t>(canonical_names));
 
                 if (dense_numeric_identity_namespace)
                 {
@@ -1071,89 +1170,90 @@ namespace spqr_partition_index
                 {
                     fail("canonical namespace alias prefix");
                 }
-                result.alias_raws.resize(static_cast<std::size_t>(nodes));
                 // Reuse the representatives array as a write position per name group, to save 8 bytes per group
                 for (std::size_t rank = 0; rank != representatives.size(); ++rank)
                 {
                     representatives[rank] = result.alias_offsets[rank];
                 }
-                for (std::uint64_t raw = 0; raw != nodes; ++raw)
+                // Node ids are < N, so use u32 when N fits (half the bytes)
+                const auto fill_and_check_alias_raws = [&](auto &alias_raws)
                 {
-                    const std::uint32_t rank =
-                        result.canonical_rank_by_raw[static_cast<std::size_t>(raw)];
-                    result.alias_raws[static_cast<std::size_t>(
-                        representatives[static_cast<std::size_t>(rank)]++)] = raw;
-                }
-                for (std::uint64_t rank = 0; rank != canonical_names; ++rank)
-                {
-                    const std::uint64_t begin =
-                        result.alias_offsets[static_cast<std::size_t>(rank)];
-                    const std::uint64_t end =
-                        result.alias_offsets[static_cast<std::size_t>(rank + 1u)];
-                    if (begin >= end || end > result.alias_raws.size())
+                    using Raw = typename std::decay_t<decltype(alias_raws)>::value_type;
+                    alias_raws.resize(static_cast<std::size_t>(nodes));
+                    for (std::uint64_t raw = 0; raw != nodes; ++raw)
                     {
-                        fail("canonical namespace empty alias class");
+                        const std::uint32_t rank =
+                            result.canonical_rank_by_raw[static_cast<std::size_t>(raw)];
+                        alias_raws[static_cast<std::size_t>(
+                            representatives[static_cast<std::size_t>(rank)]++)] =
+                            static_cast<Raw>(raw);
                     }
-                    if (representatives[static_cast<std::size_t>(rank)] != end)
+                    for (std::uint64_t rank = 0; rank != canonical_names; ++rank)
                     {
-                        fail("canonical namespace alias cursor");
-                    }
-                    const std::uint64_t representative =
-                        result.alias_raws[static_cast<std::size_t>(begin)];
-                    if (aliases.representative(representative) != representative ||
-                        result.canonical_rank_by_raw[static_cast<std::size_t>(representative)] !=
-                            rank)
-                    {
-                        fail("canonical namespace representative order");
-                    }
-                    for (std::uint64_t index = begin + 1u; index != end; ++index)
-                    {
-                        if (result.alias_raws[static_cast<std::size_t>(index - 1u)] >=
-                            result.alias_raws[static_cast<std::size_t>(index)])
+                        const std::uint64_t begin =
+                            result.alias_offsets[static_cast<std::size_t>(rank)];
+                        const std::uint64_t end =
+                            result.alias_offsets[static_cast<std::size_t>(rank + 1u)];
+                        if (begin >= end || end > alias_raws.size())
                         {
-                            fail("canonical namespace alias order");
+                            fail("canonical namespace empty alias class");
                         }
-                    }
-                }
-
-                bfcore::Sha256 certificate;
-                certificate.update_framed("bubblefinder.happosts.canonical_name_namespace.v1");
-                certificate.update_u64_be(nodes);
-                certificate.update_u64_be(canonical_names);
-                certificate.update_u64_be(result.aliased_ordinals);
-                const auto update_values = [&](const auto &values)
-                {
-                    using Value = typename std::decay_t<decltype(values)>::value_type;
-                    using Unsigned = std::make_unsigned_t<Value>;
-                    std::array<std::uint8_t, 8192> encoded{};
-                    std::size_t used = 0u;
-                    for (const Value input : values)
-                    {
-                        const Unsigned value = static_cast<Unsigned>(input);
-                        for (std::size_t byte = 0; byte != sizeof(Value); ++byte)
+                        if (representatives[static_cast<std::size_t>(rank)] != end)
                         {
-                            const unsigned shift =
-                                static_cast<unsigned>((sizeof(Value) - byte - 1u) * 8u);
-                            encoded[used++] = static_cast<std::uint8_t>(
-                                (value >> shift) & static_cast<Unsigned>(0xffu));
-                            if (used == encoded.size())
+                            fail("canonical namespace alias cursor");
+                        }
+                        const std::uint64_t representative =
+                            alias_raws[static_cast<std::size_t>(begin)];
+                        if (aliases.representative(representative) != representative ||
+                            result.canonical_rank_by_raw[static_cast<std::size_t>(
+                                representative)] != rank)
+                        {
+                            fail("canonical namespace representative order");
+                        }
+                        for (std::uint64_t index = begin + 1u; index != end; ++index)
+                        {
+                            if (alias_raws[static_cast<std::size_t>(index - 1u)] >=
+                                alias_raws[static_cast<std::size_t>(index)])
                             {
-                                certificate.update(std::string_view(
-                                    reinterpret_cast<const char *>(encoded.data()), used));
-                                used = 0u;
+                                fail("canonical namespace alias order");
                             }
                         }
                     }
-                    if (used != 0u)
-                    {
-                        certificate.update(
-                            std::string_view(reinterpret_cast<const char *>(encoded.data()), used));
-                    }
                 };
-                update_values(result.canonical_rank_by_raw);
-                update_values(result.alias_offsets);
-                update_values(result.alias_raws);
-                result.alias_certificate = decode_sha256(certificate.finish_hex());
+                const bool narrow_alias_raws = top_view::writer::owned_alias_raws_are_narrow(nodes);
+                if (narrow_alias_raws)
+                {
+                    fill_and_check_alias_raws(result.alias_raws_u32);
+                }
+                else
+                {
+                    fill_and_check_alias_raws(result.alias_raws);
+                }
+
+                if (result.alias_offsets.size() != canonical_names + 1u ||
+                    result.canonical_rank_by_raw.size() != nodes ||
+                    result.alias_raw_count() != nodes)
+                {
+                    fail("canonical namespace certificate columns");
+                }
+                const auto rank_at = [&](std::uint64_t index)
+                { return result.canonical_rank_by_raw[static_cast<std::size_t>(index)]; };
+                const auto offset_at = [&](std::uint64_t index)
+                { return result.alias_offsets[static_cast<std::size_t>(index)]; };
+                if (narrow_alias_raws)
+                {
+                    result.alias_certificate = canonical_namespace_certificate(
+                        nodes, canonical_names, result.aliased_ordinals, rank_at, offset_at,
+                        [&](std::uint64_t index)
+                        { return result.alias_raws_u32[static_cast<std::size_t>(index)]; });
+                }
+                else
+                {
+                    result.alias_certificate = canonical_namespace_certificate(
+                        nodes, canonical_names, result.aliased_ordinals, rank_at, offset_at,
+                        [&](std::uint64_t index)
+                        { return result.alias_raws[static_cast<std::size_t>(index)]; });
+                }
                 return result;
             }
 
@@ -1820,6 +1920,9 @@ namespace spqr_partition_index
             Sha256Digest projection_digest{};
             bool globnam_bound = false;
             bool projection_bound = false;
+            // SHA256 built on first request, for tests only
+            Sha256Digest deferred_certificate{};
+            bool deferred_certificate_ready = false;
         };
 
         CanonicalNameNamespaceAuthority::CanonicalNameNamespaceAuthority() = default;
@@ -1836,11 +1939,17 @@ namespace spqr_partition_index
 
         bool CanonicalNameNamespaceAuthority::valid() const noexcept
         {
+            if (impl_ != nullptr && impl_->columns.dense_deferred)
+            {
+                return impl_->source_identity != nullptr && impl_->globnam_bound &&
+                       !is_zero_digest(impl_->globnam_digest) &&
+                       impl_->columns.dense_deferred_consistent();
+            }
             return impl_ != nullptr && impl_->source_identity != nullptr && impl_->globnam_bound &&
                    !is_zero_digest(impl_->globnam_digest) &&
                    !is_zero_digest(impl_->columns.alias_certificate) &&
                    impl_->columns.graph_nodes == impl_->columns.canonical_rank_by_raw.size() &&
-                   impl_->columns.alias_raws.size() == impl_->columns.graph_nodes &&
+                   impl_->columns.alias_raw_count() == impl_->columns.graph_nodes &&
                    impl_->columns.alias_offsets.size() == impl_->columns.canonical_names + 1u;
         }
 
@@ -1880,7 +1989,32 @@ namespace spqr_partition_index
         CanonicalNameNamespaceAuthority::alias_certificate_digest() const noexcept
         {
             static const Sha256Digest zero{};
-            return impl_ == nullptr ? zero : impl_->columns.alias_certificate;
+            if (impl_ == nullptr)
+                return zero;
+            const CanonicalNamespaceColumns &columns = impl_->columns;
+            if (!columns.dense_deferred)
+                return columns.alias_certificate;
+            if (!impl_->deferred_certificate_ready)
+            {
+                // Same hash input as the normal path, but streamed with O(1) memory
+                try
+                {
+                    if (!columns.dense_deferred_consistent())
+                        return zero;
+                    const dense_decimal_names::DenseDecimalNamespace dense(columns.dense_base,
+                                                                           columns.graph_nodes);
+                    impl_->deferred_certificate = canonical_namespace_certificate(
+                        columns.graph_nodes, columns.canonical_names, columns.aliased_ordinals,
+                        [&](std::uint64_t raw) { return dense.rank(raw); }, [](std::uint64_t rank)
+                        { return rank; }, [&](std::uint64_t rank) { return dense.unrank(rank); });
+                    impl_->deferred_certificate_ready = true;
+                }
+                catch (...)
+                {
+                    return zero;
+                }
+            }
+            return impl_->deferred_certificate;
         }
 
         void GlobalNodeNamesReceipt::require_source(const gfa_wide::Graph &graph) const
@@ -4202,7 +4336,7 @@ namespace spqr_partition_index
             if (authority.impl_ == nullptr || authority.impl_->source_identity != &graph ||
                 authority.impl_->globnam_bound ||
                 authority.impl_->columns.graph_nodes != graph.node_count() ||
-                is_zero_digest(authority.impl_->columns.alias_certificate))
+                !authority.impl_->columns.sealed())
             {
                 fail("standalone GLOBNAM namespace authority binding");
             }
@@ -4514,11 +4648,131 @@ namespace spqr_partition_index::top_view::writer
         global_node_count_ = source.columns.graph_nodes;
         canonical_name_count_ = source.columns.canonical_names;
         node_namespace_fingerprint_ = source.globnam_digest;
+        if (source.columns.dense_deferred)
+        {
+            // Keep only the base and N. Readers compute names from them until materialize() builds the full arrays
+            const std::uint64_t base = source.columns.dense_base;
+            authority.impl_.reset();
+            dense_ = dense_decimal_names::DenseDecimalNamespace(base, global_node_count_);
+            if (canonical_name_count_ != global_node_count_ ||
+                haplotype_postings::is_zero_digest(node_namespace_fingerprint_) ||
+                !dense_.self_test())
+            {
+                throw std::runtime_error(
+                    "cannot build TOPVIEW: dense-deferred namespace self-test");
+            }
+            mapped_singletons_ = true;
+            std::cerr << "[spqri-names] dense_deferred_namespace=1 nodes=" << global_node_count_
+                      << " base=" << base << " deferred_column_bytes=" << 8u * global_node_count_
+                      << '\n';
+            return;
+        }
+        alias_certificate_ = source.columns.alias_certificate;
         canonical_rank_by_global_raw_ = std::move(source.columns.canonical_rank_by_raw);
         alias_offsets_ = std::move(source.columns.alias_offsets);
         alias_raws_ = std::move(source.columns.alias_raws);
+        alias_raws_u32_ = std::move(source.columns.alias_raws_u32);
         authority.impl_.reset();
+        rank_column_.store(
+            reinterpret_cast<const std::uint8_t *>(canonical_rank_by_global_raw_.data()),
+            std::memory_order_relaxed);
+        bind_owned_alias_raws();
         validate_full();
+        // When there are as many names as nodes, each name has one node,
+        // so the offsets are just 0..N and can be freed
+        mapped_singletons_ = global_node_count_ == canonical_name_count_;
+        if (mapped_singletons_)
+            std::vector<std::uint64_t>().swap(alias_offsets_);
+    }
+
+    void CanonicalNameNamespaceStorage::materialize_dense_columns() const
+    {
+        // Runs once. Readers use the formulas until the tables are published
+        // with a release store
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        const auto seconds_since = [](Clock::time_point point)
+        { return std::chrono::duration<double>(Clock::now() - point).count(); };
+        const std::uint64_t nodes = global_node_count_;
+        if (!dense_.bound() || dense_.nodes() != nodes || canonical_name_count_ != nodes ||
+            !mapped_singletons_ || !canonical_rank_by_global_raw_.empty() ||
+            !alias_raws_u32_.empty() || !alias_raws_.empty() || !alias_offsets_.empty() ||
+            rank_column_.load(std::memory_order_relaxed) != nullptr ||
+            packed_raws_.load(std::memory_order_relaxed) != nullptr)
+        {
+            throw std::runtime_error("cannot build TOPVIEW: dense namespace materialization state");
+        }
+        const auto size = static_cast<std::size_t>(nodes);
+        // Fill node ids in the sort order of their decimal names, then build the inverse map
+        std::vector<std::uint32_t> raws(size);
+        std::size_t next = 0u;
+        bool overflow = false;
+        dense_.for_each_raw_in_rank_order(
+            [&](std::uint64_t raw)
+            {
+                if (next == size)
+                {
+                    overflow = true;
+                    return;
+                }
+                raws[next++] = static_cast<std::uint32_t>(raw);
+            });
+        if (overflow || next != size)
+        {
+            throw std::runtime_error("cannot build TOPVIEW: dense namespace preorder count");
+        }
+        std::vector<std::uint32_t> ranks(size, std::numeric_limits<std::uint32_t>::max());
+        for (std::size_t rank = 0u; rank != size; ++rank)
+        {
+            const std::uint32_t raw = raws[rank];
+            if (raw >= nodes)
+            {
+                throw std::runtime_error("cannot build TOPVIEW: dense namespace preorder raw");
+            }
+            ranks[raw] = static_cast<std::uint32_t>(rank);
+        }
+        const double tables_seconds = seconds_since(started);
+        const auto certificate_started = Clock::now();
+        const haplotype_postings::Sha256Digest certificate =
+            haplotype_postings::canonical_namespace_certificate(
+                nodes, nodes, 0u,
+                [&](std::uint64_t raw) { return ranks[static_cast<std::size_t>(raw)]; },
+                [](std::uint64_t rank) { return rank; },
+                [&](std::uint64_t rank) { return raws[static_cast<std::size_t>(rank)]; });
+        if (haplotype_postings::is_zero_digest(certificate))
+        {
+            throw std::runtime_error("cannot build TOPVIEW: zero dense namespace certificate");
+        }
+        const double certificate_seconds = seconds_since(certificate_started);
+        const auto validation_started = Clock::now();
+        canonical_rank_by_global_raw_ = std::move(ranks);
+        alias_raws_u32_ = std::move(raws);
+        alias_certificate_ = certificate;
+        validate_full();
+        // Spot check the built tables against the formulas
+        constexpr std::uint64_t samples = 65536u;
+        for (std::uint64_t i = 0u; i <= samples; ++i)
+        {
+            const std::uint64_t index = i == samples ? nodes - 1u : i * (nodes - 1u) / samples;
+            const std::uint64_t raw_at_rank = alias_raws_u32_[static_cast<std::size_t>(index)];
+            if (dense_.unrank(index) != raw_at_rank || dense_.rank(raw_at_rank) != index ||
+                canonical_rank_by_global_raw_[static_cast<std::size_t>(index)] !=
+                    dense_.rank(index))
+            {
+                throw std::runtime_error(
+                    "cannot build TOPVIEW: dense closed forms differ from tables");
+            }
+        }
+        const double validation_seconds = seconds_since(validation_started);
+        packed_raws_.store(reinterpret_cast<const std::uint8_t *>(alias_raws_u32_.data()),
+                           std::memory_order_release);
+        rank_column_.store(
+            reinterpret_cast<const std::uint8_t *>(canonical_rank_by_global_raw_.data()),
+            std::memory_order_release);
+        std::cerr << "[spqri-names] dense_deferred_namespace_materialized=1 nodes=" << nodes
+                  << " column_bytes=" << 8u * nodes << " in " << seconds_since(started)
+                  << " s (tables " << tables_seconds << " s, certificate " << certificate_seconds
+                  << " s, validation " << validation_seconds << " s)\n";
     }
 
 }

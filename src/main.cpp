@@ -101,6 +101,11 @@
 
 #include "util/clsd_interface.hpp"
 #include "io/gfa_parser.hpp"
+#include "io/partitioned_input.hpp"
+#include "util/spqri_builder.hpp"
+#include "util/all_topology.hpp"
+#include "util/spqr64_bubbles.hpp"
+#include "util/spqr64_index_reader.hpp"
 
 #include "io/gbz_parser.hpp"
 
@@ -335,7 +340,7 @@ static void usage(const char *prog, int exitCode)
         { "--sp-compress", "<mode>",
           "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
         { "--minimality", "<on|off>",
-          "Structural series minimality for all/isobubbles/allobubbles (default: off): keep a pair if at least one admitted region has no exact series decomposition. Independent of haplotype class and native snarl minimality." },
+          "Structural series minimality for all/isobubbles/allobubbles (default: on; --minimality off keeps the full structural universe): keep a pair if at least one admitted region has no exact series decomposition. Independent of haplotype class and native snarl minimality." },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -914,6 +919,14 @@ void readArgs(int argc, char **argv)
             usage(args[0].c_str(), 1);
         }
     }
+
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+        C.spqrWeakUltrabubbles && !sp_compress_explicit)
+        C.spCompressMode = Context::SpCompressMode::On;
+
+    // minimality is on by default for all/isobubbles/allobubbles, and turn off with --minimality off
+    if (!minimality_explicit && (cmd == "all"))
+        bf_private_minimality::configure_query(true);
 
     if (C.graphPath.empty())
     {
@@ -21173,7 +21186,12 @@ namespace solver
                 partition, component, options.threads);
             wide_bubbles::sort_oriented_edges(directed);
 
-            spqr_index::WideBlocks forest = directed.source.uses_u64()
+            spqr_index::WideBlocks forest = directed.source.uses_u32()
+                ? spqr_index::build_wide_ordered_blocks(
+                      directed.node_count,
+                      directed.source.u32_data(), directed.target.u32_data(),
+                      directed.edge_count())
+                : directed.source.uses_u64()
                 ? spqr_index::build_wide_ordered_blocks(
                       directed.node_count,
                       directed.source.u64_data(), directed.target.u64_data(),
@@ -26944,26 +26962,41 @@ static bool runWideGfaInput(int argc, char **argv)
                 consumed = true;
             };
         }
-        spqr_index::build_transient_top_view_in_memory(
-            C.graphPath, path, C.threads, max_component_workers,
-            C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
-            [&](const gfa_wide::Graph& graph,
-                const spqr_partition_index::haplotype_postings::
-                    PreparedProfileView& profiles,
-                const std::vector<
-                    spqr_partition_index::top_view::TopViewData>& top_views) {
-                if (consumed) {
-                    throw std::logic_error(
-                        "direct in-memory TOPVIEW consumer replay");
-                }
-                consumed = true;
-                const auto certificate =
-                    haplobubble::stream_prepared_top_view_to_tsv(
-                        top_views, graph, profiles, output_path,
-                        selection, C.includeTrivial, C.threads);
-                emitted = certificate.writer.sinks.empty()
-                    ? 0u : certificate.writer.sinks.front().emitted_pairs;
-            }, empty_haplotype_consumer);
+        bf_private_minimality::ScopedSourceMinimumCatalogue minimum_catalogue(
+            selection == haplobubble::CompactSelection::All &&
+            !bubblefinder::stats::query_count_unique_pairs &&
+            bubblefinder::stats::query_factors_output.empty() &&
+            !bubblefinder::stats::query_endpoint_hooks.read_ready &&
+            !bubblefinder::stats::query_endpoint_hooks.output_begin &&
+            !bubblefinder::stats::query_endpoint_hooks.output_end);
+        if (selection == haplobubble::CompactSelection::All && C.spqrTreeView == "raw" && C.spqrHaplotypes &&
+            spqr_index::private_detail::all_topology_tsv_can_release_source_node_lengths()) {
+            emitted = spqr_index::private_detail::build_all_topology_tsv_with_released_source_node_lengths(
+                C.graphPath, path, output_path, C.threads, max_component_workers,
+                C.spqriMacroTreeCache, C.includeTrivial);
+            consumed = true;
+        } else {
+            spqr_index::build_transient_top_view_in_memory(
+                C.graphPath, path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
+                [&](const gfa_wide::Graph& graph,
+                    const spqr_partition_index::haplotype_postings::
+                        PreparedProfileView& profiles,
+                    const std::vector<
+                        spqr_partition_index::top_view::TopViewData>& top_views) {
+                    if (consumed) {
+                        throw std::logic_error(
+                            "direct in-memory TOPVIEW consumer replay");
+                    }
+                    consumed = true;
+                    const auto certificate =
+                        haplobubble::stream_prepared_top_view_to_tsv(
+                            top_views, graph, profiles, output_path,
+                            selection, C.includeTrivial, C.threads);
+                    emitted = certificate.writer.sinks.empty()
+                        ? 0u : certificate.writer.sinks.front().emitted_pairs;
+                }, empty_haplotype_consumer);
+        }
         if (!consumed) {
             throw std::logic_error(
                 "direct in-memory TOPVIEW consumer was not called");
