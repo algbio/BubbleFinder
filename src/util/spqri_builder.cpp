@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "util/spqri_builder.hpp"
-#include "util/minimality.hpp"
+#include "util/all_topology.hpp"
 #include "util/run_reports.hpp"
 
 // Builds the .spqri index from a GFA or GBZ graph.
@@ -50,8 +50,6 @@ namespace
 }
 
 #include "io/gbz_parser.hpp"
-#include "util/index_haplotypes.hpp"
-#include "util/all_topology.hpp"
 #include "util/spqr_bubbles.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/top_view.hpp"
@@ -8271,6 +8269,9 @@ namespace spqr_index
                               << '\n';
             };
             stage("context_begin");
+            const std::uint64_t block_edges = payload         ? payload->sources.size()
+                                              : compact_input ? reduced->sources.size()
+                                                              : raw.sources.size();
             const auto id =
                 payload ? context.append(vertices, payload->sources, payload->targets,
                                          payload->orientations)
@@ -10152,6 +10153,82 @@ namespace spqr_index
                 aq::emit_owned_query64_cut_snarl_component(topology, topology.components().at(c),
                                                            shard_index + c, workspace,
                                                            facts.at(0u));
+            // Free the traversal CSR between the last block's solve step and its minimality step
+            const bool release_after_last_kernel =
+                owner != nullptr &&
+                std::getenv("BF_DISABLE_QUERY64_CSR_RELEASE_AFTER_LAST_KERNEL") == nullptr;
+            // By default only the big block's minimality step is delayed, if only loop blocks follow it
+            // If asked, all later minimality steps wait too, in block order
+            std::uint32_t deferred_minimum_from = UINT32_MAX;
+            if (release_after_last_kernel && bf_private_minimality::query_enabled() &&
+                std::getenv("BF_DISABLE_QUERY64_DEFERRED_DOMINANT_MINIMUM") == nullptr)
+            {
+                std::uint32_t dominant = UINT32_MAX;
+                if (wide.dominant_last_tree_block != UINT32_MAX &&
+                    wide.dominant_tail_blocks != 0u && wide.dominant_tail_one_vertex &&
+                    wide.dominant_tail_edges <= edge64_deferred_minimum_tail_edge_limit)
+                {
+                    dominant = wide.dominant_last_tree_block;
+                    if (std::uint64_t(dominant) + wide.dominant_tail_blocks !=
+                        wide.block_count() - 1u)
+                        throw std::logic_error(
+                            "64-bit-edge deferred dominant minimum tail binding");
+                }
+                else if (wide.dominant_tree_block != UINT32_MAX &&
+                         std::uint64_t(wide.dominant_tree_block) + 1u < wide.block_count() &&
+                         std::getenv("BF_EXPERIMENTAL_QUERY64_DEFER_DOMINANT_MINIMUM_ANY_TAIL") !=
+                             nullptr)
+                    dominant = wide.dominant_tree_block;
+                if (dominant != UINT32_MAX)
+                {
+                    const auto record = topology.blocks().at(dominant);
+                    if (!wide.tree(dominant) || record.input_edge_end - record.input_edge_begin <=
+                                                    topology.counts().edges / 2u)
+                        throw std::logic_error("64-bit-edge deferred dominant minimum binding");
+                    deferred_minimum_from = dominant;
+                }
+            }
+            if (release_after_last_kernel && std::getenv("BF_PROFILE_QUERY_MEMORY"))
+                std::fprintf(
+                    stderr,
+                    "[query-memory-column] name=query64_deferred_minimum admitted=%u deferred_from=%u"
+                    " dominant_tree_block=%u dominant_block=%u"
+                    " blocks=%llu tail_blocks=%llu tail_edges=%llu tail_one_vertex=%u\n",
+                    unsigned(deferred_minimum_from != UINT32_MAX), deferred_minimum_from,
+                    wide.dominant_tree_block, wide.dominant_last_tree_block,
+                    static_cast<unsigned long long>(wide.block_count()),
+                    static_cast<unsigned long long>(wide.dominant_tail_blocks),
+                    static_cast<unsigned long long>(wide.dominant_tail_edges),
+                    unsigned(wide.dominant_tail_one_vertex));
+            const auto collect_minimum =
+                [&](const spqr_partition_index::query64::KernelTreeReader &reader,
+                    const topov::TopologyBlockRecord &record, std::uint64_t global_block,
+                    const haplobubble::TwoSepBlockCertificate &two_sep, bool consume_rigid_cache)
+            {
+                if (names.graph_nodes() <= UINT32_MAX &&
+                    !std::getenv("BF_DISABLE_SOURCE_PACKED_RAW_MINIMUM"))
+                    bf_private_minimality::append_completed_pairs32(
+                        global_block, bf_private_minimality::collect_minimum_pairs32(
+                                          reader, topology, record, names.graph_nodes(),
+                                          global_block, two_sep, consume_rigid_cache));
+                else
+                    bf_private_minimality::append_completed_pairs(
+                        global_block, bf_private_minimality::collect_minimum_pairs64(
+                                          reader, topology, record, names.graph_nodes(),
+                                          global_block, two_sep, consume_rigid_cache));
+                if (record.input_edge_end - record.input_edge_begin >= (1u << 20u))
+                    bfcore::profile_query_memory("topview_minimum_collection_completed",
+                                                 record.node_end - record.node_begin,
+                                                 record.input_edge_end - record.input_edge_begin);
+            };
+            struct DeferredMinimum
+            {
+                spqr_partition_index::query64::KernelTreeReader reader;
+                std::uint32_t block;
+                haplobubble::TwoSepBlockCertificate two_sep;
+                bool consume_rigid_cache;
+            };
+            std::vector<DeferredMinimum> deferred_minima;
             for (std::uint32_t b = 0; b < wide.block_count(); ++b)
             {
                 const auto record = topology.blocks().at(b);
@@ -10195,43 +10272,77 @@ namespace spqr_index
                     factor_output, owner ? snarl : facts.at(0u), owner ? ultra : facts.at(0u),
                     owner ? &ultra : &facts.at(0u), intra ? &outputs : nullptr,
                     owner && workers > 1u && tree_nodes >= 100000u, nullptr,
-                    compact ? &*compact : nullptr);
+                    compact ? &*compact : nullptr,
+                    // With a tree, worker 0 handles the block list and workers 1 and up do the tree work
+                    owner != nullptr);
                 const bool profile_block =
                     record.input_edge_end - record.input_edge_begin >= (1u << 20u);
                 if (profile_block)
                     bfcore::profile_query_memory("topview_native_callbacks_completed",
                                                  record.node_end - record.node_begin,
                                                  record.input_edge_end - record.input_edge_begin);
-                if (owner && bf_private_minimality::query_enabled())
+                if (release_after_last_kernel && b + 1u == wide.block_count())
                 {
-                    const auto &reader = *minimum_reader;
-                    const bool consume_rigid_cache =
-                        compact.has_value() &&
-                        !std::getenv("BF_DISABLE_SOURCE_RIGID_CACHE_RELEASE");
-                    if (names.graph_nodes() <= UINT32_MAX &&
-                        !std::getenv("BF_DISABLE_SOURCE_PACKED_RAW_MINIMUM"))
-                        bf_private_minimality::append_completed_pairs32(
-                            global_block,
-                            bf_private_minimality::collect_minimum_pairs32(
-                                reader, topology, record, names.graph_nodes(), global_block,
-                                certificate.two_sep, consume_rigid_cache));
-                    else
-                        bf_private_minimality::append_completed_pairs(
-                            global_block,
-                            bf_private_minimality::collect_minimum_pairs64(
-                                reader, topology, record, names.graph_nodes(), global_block,
-                                certificate.two_sep, consume_rigid_cache));
-                    if (profile_block)
-                        bfcore::profile_query_memory("topview_minimum_collection_completed",
-                                                     record.node_end - record.node_begin,
-                                                     record.input_edge_end -
-                                                         record.input_edge_begin);
+                    // The last block is done, so free its workspace now. Nothing later uses it
+                    {
+                        auto retired = std::move(workspace);
+                    }
+                    const auto released =
+                        topov::release_query64_traversal_columns(component.edge64->topology_data);
+                    if (topology.counts().edges >= (1u << 20u))
+                        bfcore::profile_query_memory("topview_query_csr_released",
+                                                     topology.counts().nodes,
+                                                     topology.counts().edges);
+                    if (std::getenv("BF_PROFILE_QUERY_MEMORY"))
+                        std::fprintf(stderr,
+                                     "[query-memory-column] name=query64_csr after_block=%u"
+                                     " released_bytes=%llu degree_bytes=%llu\n",
+                                     b, static_cast<unsigned long long>(released.csr_bytes),
+                                     static_cast<unsigned long long>(released.degree_bytes));
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+                    if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+                        std::cerr << "[diagnostic-memory] query64_csr_released=1 after_block=" << b
+                                  << " released_bytes=" << released.csr_bytes
+                                  << " degree_bytes=" << released.degree_bytes << '\n';
+#endif
                 }
+                const auto consume_rigid_cache = [&] {
+                    return compact.has_value() &&
+                           !std::getenv("BF_DISABLE_SOURCE_RIGID_CACHE_RELEASE");
+                };
+                const bool defer_minimum =
+                    owner && deferred_minimum_from != UINT32_MAX && b >= deferred_minimum_from;
+                if (owner && bf_private_minimality::query_enabled() && !defer_minimum)
+                    collect_minimum(*minimum_reader, record, global_block, certificate.two_sep,
+                                    consume_rigid_cache());
                 omitted_p_cuts += factor_storage.omitted_pairs();
                 if (certificate.global_block != global_block ||
                     bool(certificate.tree_backed) != bool(owner))
                     throw std::logic_error("64-bit-edge top-view traversal certificate binding");
+                // move the existing reader, and never bind the tree again
+                if (defer_minimum)
+                    deferred_minima.push_back(DeferredMinimum{
+                        std::move(*minimum_reader), b, certificate.two_sep, consume_rigid_cache()});
             }
+            for (auto &item : deferred_minima)
+            {
+                collect_minimum(item.reader, topology.blocks().at(item.block),
+                                (shard_index << 32u) | item.block, item.two_sep,
+                                item.consume_rigid_cache);
+                item.reader = spqr_partition_index::query64::KernelTreeReader{};
+            }
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+            if (!deferred_minima.empty() && std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
+                std::cerr << "[diagnostic-memory] query64_deferred_minimum_blocks="
+                          << deferred_minima.size()
+                          << " first_deferred_block=" << deferred_minimum_from
+                          << " blocks=" << wide.block_count() << '\n';
+#endif
+            if (deferred_minimum_from != UINT32_MAX && std::getenv("BF_PROFILE_QUERY_MEMORY"))
+                std::fprintf(stderr,
+                             "[query-memory-column] name=query64_deferred_minima count=%zu\n",
+                             deferred_minima.size());
+            std::vector<DeferredMinimum>().swap(deferred_minima);
             facts.prepare_directed_join();
             topvw::ShardBinding binding;
             binding.shard_index = shard_index;
@@ -10257,6 +10368,8 @@ namespace spqr_index
             if (owner && counts.edges >= (1u << 20u))
                 bfcore::profile_query_memory("topview_source_owner_released", counts.nodes,
                                              counts.edges);
+            // all readers are done, build the u32 name tables now, before the final sort
+            names.materialize();
             auto result = topvw::finalize_shard(names, binding, std::move(facts).release());
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
             if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
@@ -10338,6 +10451,7 @@ namespace spqr_index
         if (counts.edges >= (1u << 20u))
             bfcore::profile_query_memory("topview_source_owner_released", counts.nodes,
                                          counts.edges);
+        names.materialize();
         return state.finalize();
     }
 
@@ -11828,7 +11942,7 @@ namespace spqr_index
         writer.finish();
     }
 
-    static void build_partitioned_spqri_from_live_gfa(
+    static void build_partitioned_spqri_from_graph(
         gfa_wide::Graph &graph, const std::string &output_path, std::uint32_t threads,
         std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
         bool build_dir_spqr, const DirSpqrSuperbubbleHook *dir_sb_hook,
@@ -11842,9 +11956,9 @@ namespace spqr_index
         write_graph_names(writer, graph);
         if (write_name_order && graph.node_count() != 0u && graph.node_count() <= UINT32_MAX)
         {
-            // the per node haplotype lists are written, so the node lengths in bp can be freed
-            std::vector<std::uint64_t>().swap(graph.node_bp_lengths);
-            std::vector<std::uint8_t>().swap(graph.node_bp_length_known);
+            const topvw::CanonicalNameNamespaceStorage names(graph);
+            writer.add_section(topvw::canonical_names_section_type, [&](std::ostream &out)
+                               { names.write_generic_index(out); });
         }
         std::vector<std::uint64_t>().swap(graph.node_bp_lengths);
         std::vector<std::uint8_t>().swap(graph.node_bp_length_known);
@@ -11900,7 +12014,6 @@ namespace spqr_index
         spqr_partition_index::GlobalCounts global{graph.node_count(), graph_edges, component_count,
                                                   0};
 
-        const auto body_started = Clock::now();
         append_partition_body(writer, graph, partition, global, graph_edges,
                               largest_component_edges, last_wide_component, threads,
                               max_component_workers, view, macro_tree_cache, build_dir_spqr,
@@ -11919,28 +12032,12 @@ namespace spqr_index
             build_dir_spqr, dir_sb_hook, nullptr, true);
     }
 
-    static void build_partitioned_spqri_gfa_path(
-        const std::string &gfa_path, const std::string &output_path, std::uint32_t threads,
-        std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
-        bool retain_source_metadata, bool build_dir_spqr, const DirSpqrSuperbubbleHook *dir_sb_hook,
-        bool build_top_view, PublicationMode publication_mode,
-        const TransientTopViewConsumer *in_memory_consumer, bool require_source_carriers = false,
-        bfcore::spqr_live::Writer *progress = nullptr,
-        const std::function<void()> *empty_haplotype_consumer = nullptr,
-        const TransientLogicalHaplotypeConsumer *logical_haplotype_consumer = nullptr)
+    void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
+                                 std::uint32_t threads, std::uint32_t max_component_workers,
+                                 std::string_view profile, bool macro_tree_cache, bool build_dir_spqr,
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook,
+                                 bfcore::spqr_live::Writer *progress)
     {
-        validate_top_view_configuration(canonical_graph_profile(profile), build_dir_spqr,
-                                        dir_sb_hook, build_top_view);
-        if (require_source_carriers && (canonical_graph_profile(profile) != "raw" ||
-                                        publication_mode != PublicationMode::FullIndex ||
-                                        in_memory_consumer != nullptr || !retain_source_metadata))
-            throw std::invalid_argument("CARRMETA requires full raw index and physical paths");
-        struct stat carrier_source_before
-        {
-        };
-        if (require_source_carriers && (::stat(gfa_path.c_str(), &carrier_source_before) != 0 ||
-                                        !S_ISREG(carrier_source_before.st_mode)))
-            throw std::runtime_error("CARRMETA source must be a regular GFA");
         using Clock = std::chrono::steady_clock;
         const auto started = Clock::now();
         auto seconds_since = [](Clock::time_point point)
@@ -12071,10 +12168,7 @@ namespace spqr_index
                   << " s\n";
         build_partitioned_spqri_from_graph(
             graph, output_path, threads, max_component_workers, profile, macro_tree_cache,
-            build_dir_spqr, dir_sb_hook, build_top_view, publication_mode, in_memory_consumer,
-            source_carriers ? &*source_carriers : nullptr, progress, logical_haplotype_consumer,
-            streamed_presence.get(), streamed_index.get(),
-            publication_mode == PublicationMode::FullIndex);
+            build_dir_spqr, dir_sb_hook, progress, true);
         std::cerr << "[spqri] metadata and shards written in " << seconds_since(phase)
                   << " s; total " << seconds_since(started) << " s\n";
     }
@@ -12140,6 +12234,56 @@ namespace spqr_index
             gfa_path, descriptor_path, threads, max_component_workers, profile, macro_tree_cache,
             retain_source_metadata, true, nullptr, true, PublicationMode::TransientTopView,
             &consumer, false, nullptr, &empty_haplotype_consumer, &logical_haplotype_consumer);
+    }
+
+    bool private_detail::all_topology_tsv_can_release_source_node_lengths() noexcept
+    {
+        // --report alone does not need the lengths. Other hooks and exports do
+        return !bfcore::native_metrics::active() &&
+               !bfcore::native_metrics::query_blocks_active() &&
+               !bubblefinder::stats::query_expanded_pairs &&
+               !bubblefinder::stats::query_count_unique_pairs &&
+               bubblefinder::stats::query_factors_output.empty() &&
+               !bubblefinder::stats::query_endpoint_hooks.read_ready &&
+               !bubblefinder::stats::query_endpoint_hooks.output_begin &&
+               !bubblefinder::stats::query_endpoint_hooks.output_end;
+    }
+
+    std::uint64_t private_detail::build_all_topology_tsv_with_released_source_node_lengths(
+        const std::string &gfa_path, const std::string &descriptor_path,
+        const std::string &output_path, std::uint32_t threads, std::uint32_t max_component_workers,
+        bool macro_tree_cache, bool include_trivial)
+    {
+        if (!all_topology_tsv_can_release_source_node_lengths())
+            throw std::logic_error(
+                "ALL TSV source-length handoff has an annotation/export consumer");
+        bool consumed = false;
+        std::uint64_t emitted = 0u;
+        const TransientTopViewConsumer consumer =
+            [&](const gfa_wide::Graph &graph, const happosts::PreparedProfileView &profiles,
+                const std::vector<spqr_partition_index::top_view::TopViewData> &top_views)
+        {
+            if (consumed)
+                throw std::logic_error("ALL TSV source-length consumer replay");
+            // This needs names and profiles, never node lengths
+            if (!graph.node_bp_lengths.empty() || !graph.node_bp_length_known.empty())
+                throw std::logic_error("ALL TSV source-length handoff retained annotations");
+            consumed = true;
+            const auto certificate = haplobubble::stream_prepared_top_view_to_tsv(
+                top_views, graph, profiles, output_path, haplobubble::CompactSelection::All,
+                include_trivial, threads);
+            emitted = certificate.writer.sinks.empty()
+                          ? 0u
+                          : certificate.writer.sinks.front().emitted_pairs;
+        };
+        // same as the normal run, but also frees the length columns after metadata
+        build_partitioned_spqri_gfa_path(gfa_path, descriptor_path, threads, max_component_workers,
+                                         "raw", macro_tree_cache, true, true, nullptr, true,
+                                         PublicationMode::TransientTopView, &consumer, false,
+                                         nullptr, nullptr, nullptr, true);
+        if (!consumed)
+            throw std::logic_error("ALL TSV source-length consumer was not called");
+        return emitted;
     }
 
     void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,

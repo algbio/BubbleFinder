@@ -57,7 +57,34 @@ namespace haplobubble::spqr_topology::query64
         return result;
     }
 
-    // the tree and topology must stay alive until all tasks finish
+    // Free a giant block's scratch after its walk. Keep small buffers for reuse
+    inline void release_giant_c0_scratch(QueryOwnedRawWorkspace &workspace)
+    {
+        constexpr std::size_t keep = std::size_t{1} << 20u;
+        if (workspace.twins.parentState.capacity() >= keep ||
+            workspace.twins.parentPath.capacity() >= keep ||
+            workspace.twins.seen.capacity() >= keep)
+            workspace.twins = spqr_rust::TwinPoleValidationScratch{};
+        auto &f = workspace.factors;
+        if (f.projected_.capacity() >= keep || f.projected_scratch_.capacity() >= keep ||
+            f.local_to_sorted_.capacity() >= keep || f.endpoints_.capacity() >= keep ||
+            f.exclusions_.capacity() >= keep || f.exclusion_scratch_.capacity() >= keep ||
+            f.side_incident_.capacity() >= keep || f.ports_.capacity() >= keep)
+            f = factor64::TwoSepInternalFactorScratch{};
+    }
+
+    // Helpers that read the SPQR tree when computing signed separation pair sides
+    inline std::uint8_t query64_side_node_type(const void *tree, std::uint32_t node)
+    {
+        return static_cast<const storage64::KernelTreeReader *>(tree)->node_type(node);
+    }
+    inline std::uint32_t query64_side_parent(const void *tree, std::uint32_t node)
+    {
+        return static_cast<const storage64::KernelTreeReader *>(tree)->raw_parent(node);
+    }
+
+    // The tree and topology must stay alive and unchanged until all tasks finish.
+    // With c0_after_kernels, factor_output must not be shared with a snarl or ultrabubble output
     inline OwnedRawBlockCertificate run_owned_query64_raw_block(
         const storage64::Tree *owner, const topology64::QueryMappedTopologyView64 &topology,
         const topology64::TopologyBlockRecord &block, std::uint64_t raw_nodes,
@@ -66,7 +93,7 @@ namespace haplobubble::spqr_topology::query64
         RawTopologySink &ub_topology_output, SignedRawUltrabubbleSink *ub_output,
         const IntraRawOutputs *intra = nullptr, bool concurrent_policies = false,
         const spqr_partition_index::spqr_view::BorrowedSpqrTree *borrowed = nullptr,
-        const storage64::KernelTreeReader *compact = nullptr)
+        const storage64::KernelTreeReader *compact = nullptr, bool c0_after_kernels = false)
     {
         if (!topology.valid() || !raw_nodes || block.node_end < block.node_begin ||
             block.input_edge_end < block.input_edge_begin)
@@ -102,7 +129,9 @@ namespace haplobubble::spqr_topology::query64
             reader.input_edge_count() != block.input_edge_end - block.input_edge_begin)
             throw std::invalid_argument("64-bit query owned tree/topology binding");
         result.tree_backed = 1;
-        const auto plan = storage64::build_kernel_traversal_plan(reader);
+        std::optional<SpqrTraversalPlan> plan;
+        plan.emplace(storage64::build_kernel_traversal_plan(reader));
+        const auto plan_nodes = plan->tree_node_count(), plan_arcs = plan->tree_arc_count();
         std::optional<SpqrSubtreeSchedule> schedule;
         if (intra)
         {
@@ -111,37 +140,74 @@ namespace haplobubble::spqr_topology::query64
                 intra->signed_ultrabubbles.size() != intra->snarls.size())
                 throw std::invalid_argument("64-bit query owned lane counts");
             schedule.emplace(storage64::make_kernel_subtree_schedule(
-                reader, plan, static_cast<std::uint32_t>(intra->snarls.size())));
+                reader, *plan, static_cast<std::uint32_t>(intra->snarls.size())));
         }
         const auto snarl_task = [&]
         {
             if (intra)
-                return run_parallel_spqr_snarl_kernel(reader, topology, block, plan, *schedule,
+                return run_parallel_spqr_snarl_kernel(reader, topology, block, *plan, *schedule,
                                                       workspace.snarl, intra->snarls);
-            return run_spqr_snarl_kernel(reader, topology, block, plan, workspace.snarl,
+            return run_spqr_snarl_kernel(reader, topology, block, *plan, workspace.snarl,
                                          snarl_output);
         };
         const auto ub_task = [&]
         {
             if (intra)
                 return run_parallel_spqr_ultrabubble_kernel(
-                    reader, topology, block, plan, *schedule, workspace.ultrabubble,
+                    reader, topology, block, *plan, *schedule, workspace.ultrabubble,
                     intra->ultrabubbles, intra->signed_ultrabubbles);
-            return run_spqr_ultrabubble_kernel(reader, topology, block, plan, workspace.ultrabubble,
-                                               ub_topology_output, ub_output);
+            return run_spqr_ultrabubble_kernel(reader, topology, block, *plan,
+                                               workspace.ultrabubble, ub_topology_output,
+                                               ub_output);
         };
         const bool concurrent = concurrent_policies && !(intra && intra->snarls.size() == 1);
+        // When sides are needed the snarl pass runs first, because the walk needs its side table
+        const bool sided =
+            factor_output.wants_signed_endpoints() ||
+            (intra && intra->two_sep_factors && intra->two_sep_factors->wants_signed_endpoints());
+        workspace.snarl.request_side_table(sided);
+        const bool kernels_first =
+            (c0_after_kernels || sided) && !concurrent &&
+            (sided || std::getenv("BF_DISABLE_QUERY64_C0_AFTER_KERNELS") == nullptr);
         // Declared after the shared state, so on an exception the tasks finish before that state goes away
         std::future<SpqrTopologyCertificate> snarl_future, ub_future;
+        SpqrTopologyCertificate snarl{}, ub{};
+        bool snarl_joined = false;
         if (concurrent)
         {
             snarl_future = std::async(std::launch::async, snarl_task);
             ub_future = std::async(std::launch::async, ub_task);
+            if (sided)
+            {
+                snarl = snarl_future.get();
+                snarl_joined = true;
+            }
+        }
+        else if (kernels_first)
+        {
+            snarl = snarl_task();
+            ub = ub_task();
+            // Only the solvers use the traversal plan and schedule. Free them before the next walk allocates
+            schedule.reset();
+            plan.reset();
         }
         ::haplobubble::query64::QueryOuterProjectionStorage projection_storage;
-        const auto projection = ::haplobubble::query64::make_query64_outer_raw_projection(
+        auto projection = ::haplobubble::query64::make_query64_outer_raw_projection(
             topology, block, raw_nodes, projection_storage);
         auto &factors = intra && intra->two_sep_factors ? *intra->two_sep_factors : factor_output;
+        ::haplobubble::TwoSepSideState sides;
+        if (sided)
+        {
+            sides.table = workspace.snarl.side_table(block.block, plan_nodes);
+            if (!sides.table.valid())
+                throw std::logic_error(
+                    "64-bit query signed 2sep sides: snarl side table incomplete");
+            sides.tree = &reader;
+            sides.node_type = &query64_side_node_type;
+            sides.parent = &query64_side_parent;
+            projection.sides = &sides;
+            signed_endpoints::counters().side_table_blocks.fetch_add(1u, std::memory_order_relaxed);
+        }
         // 32 bit values are read as 64 bit without a copy.
         // The tree must stay alive until visit() returns
         ::haplobubble::GenericSpqrTreeView narrow_factors{};
@@ -153,17 +219,26 @@ namespace haplobubble::spqr_topology::query64
                                      : factor64::borrow_narrow_generic_spqr_tree(narrow_factors);
         result.two_sep = factor64::CanonicalTwoSepFactorView::bind(factor_view, global_block)
                              .visit(projection, factors, workspace.twins, workspace.factors);
-        const auto snarl = concurrent ? snarl_future.get() : snarl_task();
-        const auto ub = concurrent ? ub_future.get() : ub_task();
+        release_giant_c0_scratch(workspace);
+        if (sided)
+            workspace.snarl.release_side_table();
+        if (concurrent)
+        {
+            if (!snarl_joined)
+                snarl = snarl_future.get();
+            ub = ub_future.get();
+        }
+        else if (!kernels_first)
+        {
+            snarl = snarl_task();
+            ub = ub_task();
+        }
         if (!query64_same_coverage(snarl, ub) || snarl.trees != 1 ||
-            snarl.tree_nodes != plan.tree_node_count() ||
-            snarl.tree_arcs != plan.tree_arc_count() ||
-            snarl.postorder_visits != plan.tree_node_count() ||
-            snarl.preorder_visits != plan.tree_node_count() ||
-            snarl.reroot_edges != plan.tree_arc_count() ||
-            result.two_sep.tree_nodes != plan.tree_node_count() ||
-            result.two_sep.expected_tree_edges != plan.tree_arc_count() ||
-            result.two_sep.emitted_occurrences != plan.tree_arc_count() || ub.clique_factors ||
+            snarl.tree_nodes != plan_nodes || snarl.tree_arcs != plan_arcs ||
+            snarl.postorder_visits != plan_nodes || snarl.preorder_visits != plan_nodes ||
+            snarl.reroot_edges != plan_arcs || result.two_sep.tree_nodes != plan_nodes ||
+            result.two_sep.expected_tree_edges != plan_arcs ||
+            result.two_sep.emitted_occurrences != plan_arcs || ub.clique_factors ||
             ub.clique_endpoints || ub.clique_exceptions)
             throw std::logic_error("64-bit query owned traversal/factor coverage");
         result.traversal = snarl;

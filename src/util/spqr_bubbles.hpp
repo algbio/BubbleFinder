@@ -296,6 +296,20 @@ namespace haplobubble::spqr_topology
         bool native_verify_small_component(std::uint32_t first, bool first_minus,
                                            std::uint32_t second, bool second_minus);
 
+        // if on, the next block also fills its side table (one byte per tree node)
+        // side_table() is valid after that block's run, until the next block is prepared
+        void request_side_table(bool enabled) noexcept;
+        SideTableView side_table(std::uint64_t block, std::uint64_t tree_nodes) const noexcept;
+        // Only computes the side table, for blocks whose snarls another solver wrote
+        void
+        compute_side_table(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
+                           const spqr_partition_index::topology_view::MappedTopologyView &topology,
+                           const spqr_partition_index::topology_view::TopologyBlockRecord &block,
+                           const SpqrTraversalPlan &plan);
+        // Free a big block's side table once the separation pair step no longer needs it
+        void release_side_table() noexcept;
+        std::uint64_t side_table_bytes() const noexcept;
+
       private:
         struct Impl;
         std::unique_ptr<Impl> impl_;

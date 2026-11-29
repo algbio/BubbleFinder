@@ -110,6 +110,7 @@
 #include "io/gfa_parser.hpp"
 #include "io/partitioned_input.hpp"
 #include "util/spqri_builder.hpp"
+#include "util/all_topology.hpp"
 #include "util/spqr64_bubbles.hpp"
 #include "util/spqr64_index_reader.hpp"
 

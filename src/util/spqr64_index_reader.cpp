@@ -2044,6 +2044,24 @@ namespace spqr_partition_index::topology_view
                 return {&previous, 0u};
             return {nullptr, index - previous.preceding_borrowed - (previous.end - previous.begin)};
         }
+        // A mismatch here means the traversal columns were already freed
+        void require_traversal_csr(const QueryTopologyData64 &data,
+                                   const QueryTopologyLogicalHeader64 &header)
+        {
+            if (data.csr_offsets.size() != header.node_count + 1u ||
+                data.csr_neighbors.size() != header.arc_count ||
+                data.csr_signs.size() != header.arc_count)
+                fail("64-bit query traversal CSR was released after the last kernel");
+        }
+        void require_degree_columns(const QueryTopologyData64 &data,
+                                    const QueryTopologyLogicalHeader64 &header)
+        {
+            if (((header.flags & has_block_node_degree_codes_flag) != 0u &&
+                 data.block_node_degree_codes.size() != data.block_nodes.size()) ||
+                (!data.exact_degree_counts.empty() &&
+                 data.exact_degree_counts.size() != 2u * data.block_nodes.size()))
+                fail("64-bit query block degree columns were released after the last kernel");
+        }
         void validate_topology_view_structure(const QueryTopologyData64 &data)
         {
             if (!is_little_endian())
@@ -2429,6 +2447,7 @@ namespace spqr_partition_index::topology_view
         if (!valid())
             fail("64-bit query owner is not bound");
         const auto &data = *std::get<OwnedBinding>(backing_).data;
+        require_degree_columns(data, header_);
         if (!data.exact_degree_counts.empty())
         {
             result.packed = data.exact_degree_counts.data();
@@ -2472,10 +2491,20 @@ namespace spqr_partition_index::topology_view
     QUERY64_COLUMN(components, TopologyComponentRecord, components)
     QUERY64_COLUMN(blocks, TopologyBlockRecord, blocks)
     QUERY64_COLUMN(block_nodes, std::uint32_t, block_nodes)
-    QUERY64_COLUMN(block_node_degree_codes, std::uint8_t, block_node_degree_codes)
     QUERY64_COLUMN(cuts, TopologyCutRecord, cuts)
     QUERY64_COLUMN(cut_incidences, TopologyCutIncidenceRecord, cut_incidences)
 #undef QUERY64_COLUMN
+    MappedColumn<std::uint8_t> QueryMappedTopologyView64::block_node_degree_codes() const
+    {
+        if (const auto *narrow = std::get_if<MappedTopologyView>(&backing_))
+            return narrow->block_node_degree_codes();
+        if (!valid())
+            fail("64-bit query owner is not bound");
+        const auto &data = *std::get<OwnedBinding>(backing_).data;
+        require_degree_columns(data, header_);
+        const auto &v = data.block_node_degree_codes;
+        return {v.empty() ? nullptr : v.data(), static_cast<std::uint64_t>(v.size())};
+    }
     QueryBlockInputEdges query_block_input_edges(const QueryTopologyData64 &data,
                                                  const TopologyBlockRecord &block)
     {
@@ -2591,7 +2620,9 @@ namespace spqr_partition_index::topology_view
             return narrow->csr_offsets();
         if (!valid())
             fail("64-bit query owner is not bound");
-        const auto &v = std::get<OwnedBinding>(backing_).data->csr_offsets;
+        const auto &data = *std::get<OwnedBinding>(backing_).data;
+        require_traversal_csr(data, header_);
+        const auto &v = data.csr_offsets;
         return {v.empty() ? nullptr : v.data(), nullptr, static_cast<std::uint64_t>(v.size())};
     }
     QuerySignedArcColumn QueryMappedTopologyView64::query_signed_arcs() const
@@ -2604,6 +2635,7 @@ namespace spqr_partition_index::topology_view
         if (!valid())
             fail("64-bit query owner is not bound");
         const auto &data = *std::get<OwnedBinding>(backing_).data;
+        require_traversal_csr(data, header_);
         return {
             {}, {}, data.csr_neighbors.data(), data.csr_signs.data(), data.csr_neighbors.size()};
     }
@@ -2614,6 +2646,38 @@ namespace spqr_partition_index::topology_view
             fail("64-bit query owned loop catalogue");
         const auto &loops = std::get<OwnedBinding>(backing_).data->loops;
         return {loops.data(), loops.size()};
+    }
+
+    QueryTraversalRelease release_query64_traversal_columns(QueryTopologyData64 &data)
+    {
+        const auto bytes = [](const auto &v)
+        {
+            return static_cast<std::uint64_t>(v.capacity()) *
+                   sizeof(typename std::decay_t<decltype(v)>::value_type);
+        };
+        // Node based maps use one pointer per bucket plus one node per entry
+        const auto map_bytes = [](const auto &m)
+        {
+            return static_cast<std::uint64_t>(m.bucket_count()) * sizeof(void *) +
+                   static_cast<std::uint64_t>(m.size()) *
+                       (sizeof(typename std::decay_t<decltype(m)>::value_type) + sizeof(void *));
+        };
+        QueryTraversalRelease result;
+        result.csr_bytes =
+            bytes(data.csr_offsets) + bytes(data.csr_neighbors) + bytes(data.csr_signs);
+        result.degree_bytes = bytes(data.exact_degree_counts) +
+                              bytes(data.block_node_degree_codes) + bytes(data.snarl_loop_bits) +
+                              map_bytes(data.exact_degree_overflow) +
+                              map_bytes(data.snarl_loop_adjustments);
+        std::vector<std::uint64_t>().swap(data.csr_offsets);
+        std::vector<std::uint32_t>().swap(data.csr_neighbors);
+        std::vector<std::uint8_t>().swap(data.csr_signs);
+        std::vector<std::uint8_t>().swap(data.exact_degree_counts);
+        std::unordered_map<std::uint64_t, std::uint64_t>().swap(data.exact_degree_overflow);
+        std::vector<std::uint64_t>().swap(data.snarl_loop_bits);
+        std::unordered_map<std::uint64_t, std::int64_t>().swap(data.snarl_loop_adjustments);
+        std::vector<std::uint8_t>().swap(data.block_node_degree_codes);
+        return result;
     }
 
     QuerySignedArc QuerySignedArcColumn::narrow_at(std::uint64_t index, std::uint32_t from) const
