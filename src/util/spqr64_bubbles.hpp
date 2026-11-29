@@ -314,6 +314,12 @@ namespace haplobubble::spqr_topology::query64
         bool native_verify_small_component(std::uint32_t first, bool first_minus,
                                            std::uint32_t second, bool second_minus);
 
+        // If on, the next block also fills its side table while the snarl search runs
+        void request_side_table(bool enabled) noexcept;
+        SideTableView side_table(std::uint64_t block, std::uint64_t tree_nodes) const noexcept;
+        void release_side_table() noexcept;
+        std::uint64_t side_table_bytes() const noexcept;
+
       private:
         struct Impl;
         std::unique_ptr<Impl> impl_;

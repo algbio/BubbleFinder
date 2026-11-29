@@ -998,3 +998,302 @@ namespace haplobubble::detail
                 std::rethrow_exception(failure);
     }
 }
+
+// Fast rank/unrank for decimal names base..base+N-1 (base 0 or 1) in byte order, like
+// "1" < "10" < "100" < ... < "2". O(digits) per call, no big memory
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace spqr_partition_index::dense_decimal_names
+{
+
+    inline constexpr std::uint64_t max_nodes = 0xffffffffull;
+    inline constexpr std::uint64_t invalid_raw = std::numeric_limits<std::uint64_t>::max();
+
+    class DenseDecimalNamespace
+    {
+      public:
+        DenseDecimalNamespace() = default;
+
+        DenseDecimalNamespace(std::uint64_t base, std::uint64_t nodes)
+        {
+            if (base > 1u || nodes == 0u || nodes > max_nodes)
+            {
+                throw std::invalid_argument(
+                    "dense decimal namespace outside its closed-form domain");
+            }
+            base_ = base;
+            nodes_ = nodes;
+            last_ = base + nodes - 1u;
+            digits_ = digits(std::max<std::uint64_t>(last_, 1u));
+            const unsigned D = digits_;
+            // rank(v) for 1 <= v <= last, d = digits(v) (see rank_of_value):
+            //   sum_{j>=0} floor(v / 10^j) - R(d) + (d - 1)
+            //   + [d < D] (v * 10 R(D-d-1) - 10^d R(D-1-d))
+            //   + max(0, min(v * 10^(D-d) - 1, last) - (10^(D-1) - 1))   [d < D]
+            //   + (1 - base)
+            // where R(k) = (10^k - 1) / 9. Every intermediate is < 10^11.
+            for (unsigned d = 1u; d <= D; ++d)
+            {
+                const bool shorter = d < D;
+                constant_[d] =
+                    -static_cast<std::int64_t>(repunit(d)) + static_cast<std::int64_t>(d - 1u) +
+                    static_cast<std::int64_t>(1u - base) -
+                    (shorter ? static_cast<std::int64_t>(power10(d) * repunit(D - 1u - d)) : 0);
+                multiplier_[d] = shorter ? static_cast<std::int64_t>(10u * repunit(D - d - 1u)) : 0;
+                scale_[d] = shorter ? static_cast<std::int64_t>(power10(D - d)) : 0;
+            }
+            top_floor_ = static_cast<std::int64_t>(power10(D - 1u)) - 1;
+        }
+
+        bool bound() const noexcept { return nodes_ != 0u; }
+        std::uint64_t base() const noexcept { return base_; }
+        std::uint64_t nodes() const noexcept { return nodes_; }
+
+        // Rank of the node id `raw`, which must be below nodes()
+        std::uint32_t rank(std::uint64_t raw) const noexcept
+        {
+            const std::uint64_t value = raw + base_;
+            if (value == 0u)
+                return 0u;
+            return static_cast<std::uint32_t>(rank_of_value(value));
+        }
+
+        std::uint64_t unrank(std::uint64_t rank) const noexcept
+        {
+            if (rank >= nodes_)
+                return invalid_raw;
+            std::uint64_t k = rank;
+            if (base_ == 0u)
+            {
+                if (k == 0u)
+                    return 0u;
+                --k;
+            }
+            // Walk the decimal trie. A full child holds repunit(m+1) values, the others repunit(m)
+            // At most one child is partial
+            const std::uint64_t limit = last_ + 1u;
+            std::uint64_t prefix = 0u;
+            std::uint64_t first_digit = 1u;
+            for (unsigned level = 1u; level <= digits_; ++level)
+            {
+                const unsigned m = digits_ - level;
+                const std::uint64_t full = repunit(m + 1u);
+                const std::uint64_t below = repunit(m);
+                const std::uint64_t first_child = prefix * 10u + first_digit;
+                const std::uint64_t full_children_end = limit / power10(m);
+                const std::uint64_t full_children =
+                    full_children_end <= first_child
+                        ? 0u
+                        : std::min<std::uint64_t>(full_children_end - first_child,
+                                                  10u - first_digit);
+                std::uint64_t x = first_digit;
+                if (k < full_children * full)
+                {
+                    x += k / full;
+                    k %= full;
+                }
+                else
+                {
+                    k -= full_children * full;
+                    x += full_children;
+                    if (x > 9u)
+                        return invalid_raw;
+                    const std::uint64_t child = prefix * 10u + x;
+                    const std::uint64_t child_low = child * power10(m);
+                    const std::uint64_t partial =
+                        below + (limit > child_low ? limit - child_low : 0u);
+                    if (k >= partial)
+                    {
+                        if (below == 0u)
+                            return invalid_raw;
+                        k -= partial;
+                        x += 1u + k / below;
+                        k %= below;
+                        if (x > 9u)
+                            return invalid_raw;
+                    }
+                }
+                const std::uint64_t value = prefix * 10u + x;
+                if (k == 0u)
+                    return value > last_ ? invalid_raw : value - base_;
+                --k;
+                prefix = value;
+                first_digit = 0u;
+            }
+            return invalid_raw;
+        }
+
+        template <class Emit> void for_each_raw_in_rank_order(Emit &&emit) const
+        {
+            if (nodes_ == 0u)
+                return;
+            if (base_ == 0u)
+                emit(std::uint64_t{0u});
+            if (last_ == 0u)
+                return;
+            const std::uint64_t descend_limit = last_ / 10u;
+            std::uint64_t value = 1u;
+            for (;;)
+            {
+                emit(value - base_);
+                if (value <= descend_limit)
+                {
+                    value *= 10u;
+                    continue;
+                }
+                while (value % 10u == 9u || value == last_)
+                {
+                    value /= 10u;
+                    if (value == 0u)
+                        return;
+                }
+                ++value;
+            }
+        }
+
+        bool self_test() const
+        {
+            if (!bound())
+                return false;
+            std::vector<std::uint64_t> raws;
+            raws.reserve(4096u + 64u);
+            const auto add_value = [&](std::uint64_t value)
+            {
+                if (value >= base_ && value <= last_)
+                    raws.push_back(value - base_);
+            };
+            for (unsigned k = 0u; k <= digits_; ++k)
+            {
+                const std::uint64_t p = power10(k);
+                for (const std::uint64_t value : {p - 1u, p, p + 1u, 2u * p, 9u * p})
+                    add_value(value);
+                add_value(repunit(k) * 9u);
+            }
+            for (std::uint64_t back = 0u; back != 3u && back <= last_; ++back)
+                add_value(last_ - back);
+            add_value(lexicographic_max());
+            constexpr std::uint64_t strides = 2048u;
+            for (std::uint64_t i = 0u; i != strides; ++i)
+                raws.push_back(nodes_ == 1u ? 0u : i * (nodes_ - 1u) / (strides - 1u));
+            for (std::uint64_t i = 0u; i != strides; ++i)
+            {
+                const std::uint64_t k = nodes_ == 1u ? 0u : i * (nodes_ - 1u) / (strides - 1u);
+                const std::uint64_t raw = unrank(k);
+                if (raw >= nodes_ || rank(raw) != k)
+                    return false;
+                raws.push_back(raw);
+                if (k + 1u < nodes_)
+                {
+                    const std::uint64_t next = unrank(k + 1u);
+                    if (next >= nodes_ || !(name_less(raw, next)))
+                        return false;
+                }
+            }
+            for (const std::uint64_t raw : raws)
+            {
+                if (raw >= nodes_)
+                    return false;
+                const std::uint64_t k = rank(raw);
+                if (k >= nodes_ || unrank(k) != raw)
+                    return false;
+            }
+            if (unrank(0u) != 0u || unrank(nodes_ - 1u) != lexicographic_max() - base_ ||
+                rank(lexicographic_max() - base_) != nodes_ - 1u)
+            {
+                return false;
+            }
+            std::sort(raws.begin(), raws.end());
+            raws.erase(std::unique(raws.begin(), raws.end()), raws.end());
+            std::sort(raws.begin(), raws.end(),
+                      [&](std::uint64_t a, std::uint64_t b) { return rank(a) < rank(b); });
+            for (std::size_t i = 1u; i < raws.size(); ++i)
+            {
+                if (rank(raws[i - 1u]) >= rank(raws[i]) || !name_less(raws[i - 1u], raws[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Numeric value (not the id) of the largest name in text order
+        std::uint64_t lexicographic_max() const noexcept
+        {
+            if (last_ == 0u)
+                return 0u;
+            std::uint64_t value = std::min<std::uint64_t>(9u, last_);
+            while (value <= last_ / 10u)
+                value = std::min<std::uint64_t>(value * 10u + 9u, last_);
+            return value;
+        }
+
+        static constexpr std::uint64_t power10(unsigned k) noexcept
+        {
+            std::uint64_t result = 1u;
+            for (unsigned i = 0u; i != k; ++i)
+                result *= 10u;
+            return result;
+        }
+
+        static constexpr std::uint64_t repunit(unsigned k) noexcept
+        {
+            return (power10(k) - 1u) / 9u;
+        }
+
+      private:
+        static unsigned digits(std::uint64_t value) noexcept
+        {
+            // value < 10^10, since names are <= 2^32
+            return 1u + (value >= 10u) + (value >= 100u) + (value >= 1000u) + (value >= 10000u) +
+                   (value >= 100000u) + (value >= 1000000u) + (value >= 10000000u) +
+                   (value >= 100000000u) + (value >= 1000000000u);
+        }
+
+        std::uint64_t rank_of_value(std::uint64_t value) const noexcept
+        {
+            // Values fit in u32, so the divisions are cheap. The sum needs u64
+            const auto narrow = static_cast<std::uint32_t>(value);
+            const std::uint64_t prefix_sum = std::uint64_t{narrow} + narrow / 10u + narrow / 100u +
+                                             narrow / 1000u + narrow / 10000u + narrow / 100000u +
+                                             narrow / 1000000u + narrow / 10000000u +
+                                             narrow / 100000000u + narrow / 1000000000u;
+            const unsigned d = digits(narrow);
+            const auto v = static_cast<std::int64_t>(narrow);
+            std::int64_t deepest = v * scale_[d] - 1;
+            deepest = std::min(deepest, static_cast<std::int64_t>(last_)) - top_floor_;
+            deepest = std::max<std::int64_t>(deepest, 0);
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(prefix_sum) + constant_[d] +
+                                              v * multiplier_[d] + deepest);
+        }
+
+        bool name_less(std::uint64_t left_raw, std::uint64_t right_raw) const noexcept
+        {
+            std::array<char, 24> left{};
+            std::array<char, 24> right{};
+            const auto l = std::to_chars(left.data(), left.data() + left.size(), left_raw + base_);
+            const auto r =
+                std::to_chars(right.data(), right.data() + right.size(), right_raw + base_);
+            return std::string_view(left.data(), static_cast<std::size_t>(l.ptr - left.data())) <
+                   std::string_view(right.data(), static_cast<std::size_t>(r.ptr - right.data()));
+        }
+
+        std::uint64_t base_ = 0u;
+        std::uint64_t nodes_ = 0u;
+        std::uint64_t last_ = 0u; // largest name value, base + N - 1
+        unsigned digits_ = 0u;    // decimal digits of max(last, 1)
+        std::array<std::int64_t, 11> constant_{};
+        std::array<std::int64_t, 11> multiplier_{};
+        std::array<std::int64_t, 11> scale_{};
+        std::int64_t top_floor_ = 0; // 10^(D-1) - 1
+    };
+
+}

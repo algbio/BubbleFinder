@@ -115,6 +115,7 @@ namespace haplobubble
                 static_cast<std::uint64_t>(clique.endpoints.size()),
                 clique.topology_mask,
                 clique.nontrivial_topology_mask,
+                0u,
                 clique.factor_id,
                 clique.exceptions.data(),
                 static_cast<std::uint64_t>(clique.exceptions.size())};

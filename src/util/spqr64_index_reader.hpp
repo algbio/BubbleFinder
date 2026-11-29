@@ -1296,6 +1296,15 @@ namespace spqr_partition_index::topology_view
         std::vector<TopologyCutRecord> cuts;
         std::vector<TopologyCutIncidenceRecord> cut_incidences;
     };
+
+    // Call only after the last snarl or ultrabubble worker has finished and freed its workspace.
+    // Frees the CSR and degree arrays. Older views then fail instead of reading freed memory
+    struct QueryTraversalRelease
+    {
+        std::uint64_t csr_bytes = 0, degree_bytes = 0;
+    };
+    QueryTraversalRelease release_query64_traversal_columns(QueryTopologyData64 &);
+
     template <class EdgeWord> struct QueryTopologyStorage;
     template <> struct QueryTopologyStorage<std::uint32_t>
     {
@@ -2547,6 +2556,11 @@ namespace spqr_partition_index::query64
                 fail("compact64 node type");
             return view_.node_types_ptr[n];
         }
+        auto node_types() const
+        {
+            return spqr_view::BorrowedSpqrSpan<std::uint8_t>{view_.node_types_ptr,
+                                                             view_.node_types_len};
+        }
         auto node_parents() const
         {
             return spqr_view::BorrowedSpqrSpan<std::uint32_t>{view_.node_parents_ptr,
@@ -3126,9 +3140,20 @@ namespace spqr_partition_index::query64
             spqr_view::BorrowedSpqrSpan<std::uint32_t> edges{}, twins{};
             spqr_view::BorrowedSpqrSpan<std::uint8_t> types{};
         };
+        // Points to the existing columns. Builds and copies nothing
         PreparedParentColumns prepared_parent_columns() const
         {
             require();
+            if (compact_)
+            {
+                const auto n = std::uint64_t(compact_->tree_node_count());
+                const auto edges = compact_->parent_edges(), twins = compact_->parent_twin_edges();
+                const auto types = compact_->node_types();
+                if (edges.size() != n || twins.size() != n || types.size() != n || !edges.data() ||
+                    !twins.data() || !types.data())
+                    fail("compact64 prepared parent columns");
+                return {edges, twins, types};
+            }
             if (!data_ || !has_transient_parent_edges())
                 return {};
             return {span(data_->transient_parent_edge), span(data_->transient_parent_twin_edge),
@@ -3357,6 +3382,12 @@ namespace spqr_partition_index::query64
             return compact_          ? compact_->cyclic_order()
                    : narrow_.valid() ? narrow_.has_cyclic_order()
                                      : data_->node_types.at(node_) == 0u;
+        }
+        // True for a compressed R node whose adjacency list is built on first use, by one thread
+        bool lazy_incidence_csr() const
+        {
+            require();
+            return compact_ && compact_->kind == 2u && compact_->offsets.empty();
         }
         const std::uint32_t *leaf_series_recipe() const noexcept { return nullptr; }
         spqr_view::SpqrIncidenceView incidences(std::uint32_t vertex) const
@@ -4151,6 +4182,20 @@ namespace spqr_partition_index
             return append_impl(vertices, sources, targets, orientations, nullptr);
         }
 
+        // Like append(), but frees the vertex column as soon as it is read (less memory)
+        // The edge columns must not point into the vertex column
+        template <class Sources, class Targets, class Orientations>
+        std::uint32_t append_consuming_vertices(std::vector<std::uint32_t> &vertices,
+                                                const Sources &sources, const Targets &targets,
+                                                const Orientations &orientations)
+        {
+            const auto *vertex_column = static_cast<const void *>(std::addressof(vertices));
+            if (vertex_column == static_cast<const void *>(std::addressof(sources)) ||
+                vertex_column == static_cast<const void *>(std::addressof(targets)))
+                throw std::invalid_argument("wide query edge column aliases consumed vertices");
+            return append_impl(vertices, sources, targets, orientations, nullptr, &vertices);
+        }
+
         // The mapped source must outlive this object and its workers
         template <class Vertices>
         std::uint32_t append_mapped(const Vertices &vertices,
@@ -4176,12 +4221,16 @@ namespace spqr_partition_index
         template <class Vertices, class Sources, class Targets, class Orientations>
         std::uint32_t append_impl(const Vertices &vertices, const Sources &sources,
                                   const Targets &targets, const Orientations &orientations,
-                                  const topology_view::QueryBorrowedBlockInput *borrowed)
+                                  const topology_view::QueryBorrowedBlockInput *borrowed,
+                                  std::vector<std::uint32_t> *consumed_vertices = nullptr)
         {
             namespace tv = topology_view;
             using wide_query_detail::id32;
             if (finished_)
                 throw std::logic_error("wide query context already finalized");
+            if (consumed_vertices && static_cast<const void *>(consumed_vertices) !=
+                                         static_cast<const void *>(&vertices))
+                throw std::logic_error("wide query context consumes a different vertex column");
             if (sources.size() != targets.size() || sources.size() != orientations.size())
                 throw std::invalid_argument("wide query context edge columns differ");
             auto &endpoints = owned_endpoints();
@@ -4243,6 +4292,10 @@ namespace spqr_partition_index
                 }
             }
             record.node_end = data_.block_nodes.size();
+            // Only the count is read below, so free the caller's column now
+            const auto vertex_count = vertices.size();
+            if (consumed_vertices)
+                std::vector<std::uint32_t>().swap(*consumed_vertices);
             const auto increment = [&](std::uint32_t local, std::uint8_t sign)
             {
                 const auto position = record.node_begin + local;
@@ -4278,7 +4331,7 @@ namespace spqr_partition_index
                         ? borrowed->sources.joint_row(i, borrowed->targets, borrowed->orientations)
                         : std::array<std::uint64_t, 3>{sources[i], targets[i], orientations[i]};
                 const auto x = id32(row[0]), y = id32(row[1]);
-                if (x >= vertices.size() || y >= vertices.size() || row[2] > 3u)
+                if (x >= vertex_count || y >= vertex_count || row[2] > 3u)
                     throw std::invalid_argument("wide query block edge outside domain");
                 const auto orientation = static_cast<std::uint8_t>(row[2]);
                 const auto source_sign = static_cast<std::uint8_t>(orientation & 1u);
