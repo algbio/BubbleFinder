@@ -1067,22 +1067,49 @@ namespace spqr_partition_index
                            std::uint64_t mapping_count,
                            const std::function<void(std::ostream &)> &write_payload)
     {
+        add_mapped_shard(counts, local_to_global, mapping_count, write_payload);
+    }
+
+    void Writer::add_compact_mapping_shard(const ShardCounts &counts,
+                                           const std::vector<std::uint32_t> &local_to_global,
+                                           const std::function<void(std::ostream &)> &write_payload)
+    {
+        add_mapped_shard(counts, local_to_global.data(), local_to_global.size(), write_payload);
+    }
+
+    template <class Node>
+    void Writer::add_mapped_shard(const ShardCounts &counts, const Node *local_to_global,
+                                  std::uint64_t mapping_count,
+                                  const std::function<void(std::ostream &)> &write_payload)
+    {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
         if (mapping_count != counts.nodes || (mapping_count != 0 && local_to_global == nullptr))
         {
             throw error(path_, "local-to-global mapping does not match shard node count");
         }
-        for (std::uint64_t i = 0; i < mapping_count; ++i)
+        if constexpr (sizeof(Node) == sizeof(std::uint64_t))
         {
-            if (local_to_global[i] >= global_counts_.nodes)
+            for (std::uint64_t i = 0; i < mapping_count; ++i)
+                if (local_to_global[i] >= global_counts_.nodes)
+                    throw error(path_, "local-to-global mapping is outside global node range");
+            detail::require_injective_mapping(local_to_global, mapping_count,
+                                              "duplicate local-to-global mapping",
+                                              global_counts_.nodes);
+        }
+        else
+        {
+            detail::MappingUniquenessWorkspace seen;
+            seen.reset(mapping_count, global_counts_.nodes);
+            for (std::uint64_t i = 0; i < mapping_count; ++i)
             {
-                throw error(path_, "local-to-global mapping is outside global node range");
+                const auto global = local_to_global[i];
+                if (global >= global_counts_.nodes)
+                    throw error(path_, "local-to-global mapping is outside global node range");
+                if (!seen.insert(global))
+                    throw std::runtime_error("duplicate local-to-global mapping");
             }
         }
-        detail::require_injective_mapping(local_to_global, mapping_count,
-                                          "duplicate local-to-global mapping",
-                                          global_counts_.nodes);
 
         ShardDescriptor descriptor;
         descriptor.offset = tellp(output_, path_);
@@ -1090,7 +1117,21 @@ namespace spqr_partition_index
         write_u64(output_, counts.nodes, path_);
         const std::uint64_t size_field = tellp(output_, path_);
         write_u64(output_, 0, path_);
-        write_u64_array(output_, local_to_global, mapping_count, path_);
+        if constexpr (sizeof(Node) == sizeof(std::uint64_t))
+        {
+            write_u64_array(output_, local_to_global, mapping_count, path_);
+        }
+        else
+        {
+            std::array<std::uint64_t, 8192> words;
+            for (std::uint64_t begin = 0; begin < mapping_count;)
+            {
+                const auto count = std::min<std::uint64_t>(words.size(), mapping_count - begin);
+                std::copy_n(local_to_global + begin, count, words.begin());
+                write_u64_array(output_, words.data(), count, path_);
+                begin += count;
+            }
+        }
         const std::uint64_t payload_begin = tellp(output_, path_);
         write_payload(output_);
         if (!output_)

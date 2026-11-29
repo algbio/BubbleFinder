@@ -3695,6 +3695,7 @@ namespace haplobubble::spqr_topology
         friend SpqrTraversalPlan
         build_spqr_traversal_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &);
         friend SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &);
+        friend SpqrTraversalPlan build_borrowed_spqr_traversal_plan(const SpqrTraversalColumns &);
         friend SpqrTraversalPlan borrow_validated_spqr_traversal_plan(const SpqrTraversalColumns &,
                                                                       NodeSpan, NodeSpan);
 
@@ -3718,6 +3719,10 @@ namespace haplobubble::spqr_topology
     SpqrTraversalPlan
     build_spqr_traversal_plan(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree);
     SpqrTraversalPlan build_spqr_traversal_plan(const SpqrTraversalColumns &columns);
+
+    // Checks the tree and builds its own DFS arrays, but borrows the parent and child arrays.
+    // Those arrays must stay alive while the traversal plan is used
+    SpqrTraversalPlan build_borrowed_spqr_traversal_plan(const SpqrTraversalColumns &columns);
 
     // The caller already checked the tree and built these DFS arrays. Keep them all alive.
     // Use the full builder above for unchecked trees

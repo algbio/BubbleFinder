@@ -127,6 +127,11 @@ namespace spqr_partition_index
     void finish_wide_spqr_payload_from_graph(std::ostream &out, const SpqrPayloadTree64 *tree,
                                              std::streampos root_position);
 
+    // Takes over result even if writing throws. Do not use or free it after the call
+    void finish_wide_spqr_payload_from_graph_consuming(std::ostream &out,
+                                                       SpqrPayloadResult64 *result,
+                                                       std::streampos root_position);
+
     // Reads the tree built by Rust and its packed arrays in place, without making u64 copies
     void validate_wide_spqr_payload_tree(const SpqrPayloadTree64 *tree,
                                          std::uint64_t source_node_count,
@@ -205,6 +210,35 @@ namespace spqr_partition_index
     };
 
     // Reads edge rows straight from the mapped file. Only rows of subdivided edges are replaced
+    struct WideDirectQuerySourceRows
+    {
+        const std::uint8_t *sources = nullptr;
+        const std::uint8_t *targets = nullptr;
+        const std::uint8_t *orientations = nullptr;
+        std::uint64_t chunk_mask = 0u;
+        bool packed = false;
+        explicit operator bool() const noexcept { return sources != nullptr; }
+        std::array<std::uint32_t, 2> endpoints_at(std::uint64_t edge) const noexcept
+        {
+            // endpoints were already checked to fit u32, so read just the low words
+            const auto low = [](const std::uint8_t *bytes)
+            {
+                std::uint32_t value;
+                std::memcpy(&value, bytes, sizeof(value));
+                return value;
+            };
+            if (!packed)
+                return {low(sources + 8u * edge), low(targets + 8u * edge)};
+            const auto half = 2u * edge;
+            const auto target = 4u * half + (half & chunk_mask);
+            return {low(sources + target + 4u), low(targets + target)};
+        }
+        std::array<std::uint32_t, 3> at(std::uint64_t edge) const noexcept
+        {
+            const auto endpoints = endpoints_at(edge);
+            return {endpoints[0], endpoints[1], orientations[edge]};
+        }
+    };
     template <class Value> class WideSourceGraphColumnView
     {
       public:
@@ -227,22 +261,7 @@ namespace spqr_partition_index
                 }
                 index = location.expanded;
             }
-            if constexpr (sizeof(Value) == 1)
-                return rows_[index];
-            else
-            {
-                if (!chunk_)
-                    return word<std::uint64_t>(rows_ + 8 * index);
-                const auto half = 2 * index + source_;
-                const auto first = (chunk_ & (chunk_ - 1)) == 0 ? half & ~std::uint64_t(chunk_ - 1)
-                                                                : (half / chunk_) * chunk_;
-                const auto length = std::min<std::uint64_t>(chunk_, half_edges_ - first);
-                const auto *batch = rows_ + 5 * first;
-                const auto local = half - first;
-                const auto value = word<std::uint32_t>(batch + 4 * local) |
-                                   (std::uint64_t(batch[4 * length + local]) << 32);
-                return value == mask40 ? UINT64_MAX : value;
-            }
+            return unprojected(index);
         }
 
         Value at(std::uint64_t index) const
@@ -250,6 +269,45 @@ namespace spqr_partition_index
             if (index >= size_)
                 throw std::out_of_range("mapped wide SPQR graph column");
             return (*this)[index];
+        }
+
+        bool
+        jointly_readable(const WideSourceGraphColumnView<std::uint64_t> &targets,
+                         const WideSourceGraphColumnView<std::uint8_t> &orientations) const noexcept
+        {
+            return size_ == targets.size_ && size_ == orientations.size_ &&
+                   projection_.get() == targets.projection_.get() &&
+                   projection_.get() == orientations.projection_.get();
+        }
+        WideDirectQuerySourceRows direct_query_rows(
+            const WideSourceGraphColumnView<std::uint64_t> &targets,
+            const WideSourceGraphColumnView<std::uint8_t> &orientations) const noexcept
+        {
+            if (!jointly_readable(targets, orientations) || projection_ ||
+                chunk_ != targets.chunk_ ||
+                (chunk_ && (chunk_ < 2u || (chunk_ & (chunk_ - 1u)) != 0u ||
+                            rows_ != targets.rows_ || !source_ || targets.source_)))
+                return {};
+            return {rows_, targets.rows_, orientations.rows_,
+                    chunk_ ? ~std::uint64_t(chunk_ - 1u) : 0u, chunk_ != 0u};
+        }
+        // look up the subdivision rank once for the whole edge row
+        std::array<std::uint64_t, 3>
+        joint_row(std::uint64_t index, const WideSourceGraphColumnView<std::uint64_t> &targets,
+                  const WideSourceGraphColumnView<std::uint8_t> &orientations) const noexcept
+        {
+            if (projection_)
+            {
+                const auto location = projection_->at(index);
+                if (location.subdivision)
+                {
+                    const auto &row = *location.subdivision;
+                    return {row.source, row.target, row.orientation};
+                }
+                index = location.expanded;
+            }
+            return {unprojected(index), targets.unprojected(index),
+                    orientations.unprojected(index)};
         }
 
         void swap(WideSourceGraphColumnView &other) noexcept
@@ -274,7 +332,27 @@ namespace spqr_partition_index
         }
 
       private:
+        template <class> friend class WideSourceGraphColumnView;
         template <class> friend struct MappedWideSpqrPayloadFor;
+        Value unprojected(std::uint64_t index) const noexcept
+        {
+            if constexpr (sizeof(Value) == 1)
+                return rows_[index];
+            else
+            {
+                if (!chunk_)
+                    return word<std::uint64_t>(rows_ + 8 * index);
+                const auto half = 2 * index + source_;
+                const auto first = (chunk_ & (chunk_ - 1)) == 0 ? half & ~std::uint64_t(chunk_ - 1)
+                                                                : (half / chunk_) * chunk_;
+                const auto length = std::min<std::uint64_t>(chunk_, half_edges_ - first);
+                const auto *batch = rows_ + 5 * first;
+                const auto local = half - first;
+                const auto value = word<std::uint32_t>(batch + 4 * local) |
+                                   (std::uint64_t(batch[4 * length + local]) << 32);
+                return value == mask40 ? UINT64_MAX : value;
+            }
+        }
         template <class Word> static Word word(const std::uint8_t *bytes) noexcept
         {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -869,7 +947,172 @@ namespace spqr_partition_index::topology_view
         std::uint8_t orientation;
     };
 
+    // Points into the mapped index, maybe unaligned. The index must stay mapped while this is used
+    struct QueryMappedGlobalNodeColumn
+    {
+        const std::uint8_t *data = nullptr;
+        std::uint64_t size = 0;
+        std::uint32_t word_bytes = 0;
+
+        bool empty() const noexcept { return size == 0; }
+        std::uint64_t at(std::uint64_t index) const
+        {
+            if (index >= size || !data)
+                throw std::out_of_range("query TOPOLOGY mapped global node index");
+            if (word_bytes == 4u)
+                return word<std::uint32_t>(data + 4u * index);
+            if (word_bytes == 8u)
+                return word<std::uint64_t>(data + 8u * index);
+            throw std::logic_error("query TOPOLOGY mapped global node width");
+        }
+
+      private:
+        template <class Word> static Word word(const std::uint8_t *bytes) noexcept
+        {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            Word value;
+            std::memcpy(&value, bytes, sizeof(value));
+            return value;
+#else
+            Word value = 0;
+            for (unsigned i = 0; i < sizeof(value); ++i)
+                value |= static_cast<Word>(bytes[i]) << (8u * i);
+            return value;
+#endif
+        }
+    };
+
     struct QueryTopologyData64;
+
+    // Node data column. Built in memory, it has one flag byte per node and one word per cut node.
+    // Read from a file, it keeps the file layout
+    struct QueryTopologyNodeColumn
+    {
+        const void *data = nullptr;
+        std::uint64_t size = 0;
+        MappedColumn<TopologyCutRecord> cuts{};
+        const std::uint32_t *cut_metadata = nullptr;
+        std::uint32_t default_metadata = 0u;
+        bool compact = false;
+
+        bool empty() const noexcept { return size == 0; }
+        std::uint32_t flags(std::uint64_t index) const
+        {
+            if (index >= size)
+                throw std::out_of_range("query TOPOLOGY node index");
+            return compact ? static_cast<const std::uint8_t *>(data)[index]
+                           : static_cast<const TopologyNodeRecord *>(data)[index].flags;
+        }
+        TopologyNodeRecord at(std::uint64_t index) const
+        {
+            const auto node_flags = flags(index);
+            if (!compact)
+                return static_cast<const TopologyNodeRecord *>(data)[index];
+            auto metadata = default_metadata;
+            if ((node_flags & node_cut_flag) != 0u && default_metadata != 0u)
+            {
+                std::uint64_t first = 0u, last = cuts.size;
+                while (first < last)
+                {
+                    const auto middle = first + (last - first) / 2u;
+                    if (cuts.data[middle].node < index)
+                        first = middle + 1u;
+                    else
+                        last = middle;
+                }
+                if (first == cuts.size || cuts.data[first].node != index || !cut_metadata)
+                    throw std::runtime_error("query TOPOLOGY cut metadata missing");
+                metadata = cut_metadata[first];
+            }
+            return {node_flags, metadata};
+        }
+    };
+
+    // Input edges of one large block, read in place from the index. Only large blocks have one,
+    // and the mapped index must outlive all workers
+    struct QueryBorrowedBlockInput
+    {
+        std::uint32_t block = UINT32_MAX;
+        std::uint64_t begin = 0, end = 0, preceding_borrowed = 0;
+        WideSourceGraphColumnView<std::uint64_t> sources, targets;
+        WideSourceGraphColumnView<std::uint8_t> orientations;
+    };
+
+    struct QueryBlockInputEdges
+    {
+        struct Row
+        {
+            TopologyEndpointRecord endpoints;
+            std::uint8_t orientation;
+        };
+        MappedColumn<TopologyEndpointRecord> endpoints{};
+        MappedColumn<std::uint8_t> orientations{};
+        const QueryBorrowedBlockInput *borrowed = nullptr;
+        std::uint64_t size = 0;
+        WideDirectQuerySourceRows direct{};
+
+        Row at(std::uint64_t local) const
+        {
+            if (local >= size)
+                throw std::out_of_range("query block input edge");
+            if (direct)
+            {
+                const auto row = direct.at(local);
+                return {{row[0], row[1]}, static_cast<std::uint8_t>(row[2])};
+            }
+            if (!borrowed)
+                return {endpoints.at(local), orientations.at(local)};
+            const auto row =
+                borrowed->sources.joint_row(local, borrowed->targets, borrowed->orientations);
+            if (row[0] >= UINT32_MAX || row[1] >= UINT32_MAX)
+                throw std::overflow_error("query block endpoint exceeds u32");
+            return {{static_cast<std::uint32_t>(row[0]), static_cast<std::uint32_t>(row[1])},
+                    static_cast<std::uint8_t>(row[2])};
+        }
+
+        TopologyEndpointRecord endpoint_at(std::uint64_t local) const
+        {
+            if (local >= size)
+                throw std::out_of_range("query block input edge");
+            if (direct)
+            {
+                const auto endpoints = direct.endpoints_at(local);
+                return {endpoints[0], endpoints[1]};
+            }
+            if (!borrowed)
+                return endpoints.at(local);
+            const auto row =
+                borrowed->sources.joint_row(local, borrowed->targets, borrowed->orientations);
+            if (row[0] >= UINT32_MAX || row[1] >= UINT32_MAX)
+                throw std::overflow_error("query block endpoint exceeds u32");
+            return {static_cast<std::uint32_t>(row[0]), static_cast<std::uint32_t>(row[1])};
+        }
+        std::uint8_t orientation_at(std::uint64_t local) const
+        {
+            if (local >= size)
+                throw std::out_of_range("query block input orientation");
+            return borrowed ? borrowed->orientations.at(local) : orientations.at(local);
+        }
+    };
+
+    QueryBlockInputEdges query_block_input_edges(const QueryTopologyData64 &,
+                                                 const TopologyBlockRecord &);
+
+    // Slow lookup by global index. Hot code should pick QueryBlockInputEdges once per block instead
+    struct QueryInputEndpointColumn
+    {
+        MappedColumn<TopologyEndpointRecord> owning{};
+        const QueryTopologyData64 *owner = nullptr;
+        std::uint64_t size = 0;
+        TopologyEndpointRecord at(std::uint64_t index) const;
+    };
+    struct QueryInputOrientationColumn
+    {
+        MappedColumn<std::uint8_t> owning{};
+        const QueryTopologyData64 *owner = nullptr;
+        std::uint64_t size = 0;
+        std::uint8_t at(std::uint64_t index) const;
+    };
 
     struct QueryExactBlockDegrees
     {
@@ -937,6 +1180,9 @@ namespace spqr_partition_index::topology_view
         static QueryMappedTopologyView64 bind_borrowed(const MappedTopologyView &);
         static QueryMappedTopologyView64 bind_owned_once(const QueryTopologyData64 &,
                                                          const LiveTopologyLogicalBinding &);
+        static QueryMappedTopologyView64 bind_owned_once(const QueryTopologyData64 &,
+                                                         const LiveTopologyLogicalBinding &,
+                                                         const QueryMappedGlobalNodeColumn &);
         bool valid() const noexcept;
         // Copies of a view keep its id. A view built in memory gets a new id
         std::uint64_t binding_id() const noexcept
@@ -952,13 +1198,14 @@ namespace spqr_partition_index::topology_view
         std::uint64_t global_node(std::uint64_t local_node) const;
         QueryExactBlockDegrees exact_block_degrees() const;
         MappedColumn<TopologyComponentRecord> components() const;
-        MappedColumn<TopologyNodeRecord> nodes() const;
+        QueryTopologyNodeColumn nodes() const;
         MappedTopologyCsrOffsetColumn csr_offsets() const;
         MappedColumn<TopologyBlockRecord> blocks() const;
         MappedColumn<std::uint32_t> block_nodes() const;
         MappedColumn<std::uint8_t> block_node_degree_codes() const;
-        MappedColumn<std::uint8_t> block_input_orientations() const;
-        MappedColumn<TopologyEndpointRecord> block_input_endpoints() const;
+        QueryInputOrientationColumn block_input_orientations() const;
+        QueryInputEndpointColumn block_input_endpoints() const;
+        QueryBlockInputEdges block_input_edges(const TopologyBlockRecord &) const;
         MappedColumn<TopologyCutRecord> cuts() const;
         MappedColumn<TopologyCutIncidenceRecord> cut_incidences() const;
         QuerySignedArcColumn query_signed_arcs() const;
@@ -995,6 +1242,7 @@ namespace spqr_partition_index::topology_view
             const QueryTopologyData64 *data = nullptr;
             LiveTopologyLogicalBinding logical{};
             std::uint64_t binding_id = 0u;
+            QueryMappedGlobalNodeColumn mapped_global_nodes{};
         };
         std::variant<std::monostate, MappedTopologyView, OwnedBinding> backing_{};
         ShardCounts counts_{};
@@ -1012,7 +1260,9 @@ namespace spqr_partition_index::topology_view
     {
         std::uint64_t shard_index = UINT64_MAX, shard_offset = 0, shard_size = 0, flags = 0;
         std::vector<TopologyComponentRecord> components;
-        std::vector<TopologyNodeRecord> nodes;
+        // Three flag bits per node. Snarl data is stored once per cut, in cut order
+        std::vector<std::uint8_t> nodes;
+        std::vector<std::uint32_t> cut_node_metadata;
         std::vector<std::uint64_t> csr_offsets;
         std::vector<std::uint32_t> csr_neighbors;
         std::vector<std::uint8_t> csr_signs;
@@ -1027,6 +1277,22 @@ namespace spqr_partition_index::topology_view
         std::unordered_map<std::uint64_t, std::int64_t> snarl_loop_adjustments;
         std::vector<std::uint8_t> block_input_orientations;
         std::vector<TopologyEndpointRecord> block_input_endpoints;
+        // Can be shared with the Rust code, and read only once built
+        std::shared_ptr<const std::vector<TopologyEndpointRecord>> shared_input_endpoints;
+        std::vector<QueryBorrowedBlockInput> borrowed_input_edges;
+        const std::vector<TopologyEndpointRecord> &owned_input_endpoints() const noexcept
+        {
+            return shared_input_endpoints ? *shared_input_endpoints : block_input_endpoints;
+        }
+        std::uint64_t input_edge_count() const noexcept
+        {
+            const auto borrowed = borrowed_input_edges.empty()
+                                      ? 0u
+                                      : borrowed_input_edges.back().preceding_borrowed +
+                                            borrowed_input_edges.back().end -
+                                            borrowed_input_edges.back().begin;
+            return owned_input_endpoints().size() + borrowed;
+        }
         std::vector<TopologyCutRecord> cuts;
         std::vector<TopologyCutIncidenceRecord> cut_incidences;
     };
@@ -1096,6 +1362,24 @@ namespace spqr_partition_index::query64
         std::vector<std::uint32_t> transient_parent_edge, transient_parent_twin_edge;
         std::vector<std::uint64_t> s_membership_offsets;
         std::vector<std::uint32_t> s_membership_nodes;
+        // 2 bits per real edge, meaning absent, present, or present with both ends in an S skeleton
+        std::vector<std::uint64_t> packed_edge_s;
+        static std::uint64_t packed_edge_words(std::uint64_t count) noexcept
+        {
+            return count / 32u + (count % 32u != 0u);
+        }
+        bool has_packed_edge_s() const noexcept { return !packed_edge_s.empty(); }
+        std::uint64_t packed_edge_state(std::uint64_t edge) const
+        {
+            return (packed_edge_s.at(edge / 32u) >> (2u * (edge % 32u))) & 3u;
+        }
+        bool valid_edge_owner_columns() const noexcept
+        {
+            if (has_packed_edge_s())
+                return mapped_edges.has_value() && edge_to_tree_node.empty() &&
+                       packed_edge_s.size() == packed_edge_words(input_edge_count);
+            return edge_to_tree_node.size() == input_edge_count;
+        }
         std::vector<std::uint32_t> microtree_slots, microtree_preorder, microtree_postorder;
         std::vector<std::uint8_t> microtree_roots;
     };
@@ -1285,7 +1569,7 @@ namespace spqr_partition_index::query64
         if (d.block == no_id || !n || d.root >= n || d.node_parents.size() != n ||
             d.skeleton_node_counts.size() != n || d.child_offsets.size() != n + 1u ||
             d.skeleton_offsets.size() != n + 1u || d.mapping_offsets.size() != n + 1u ||
-            d.edge_to_tree_node.size() != d.input_edge_count)
+            !d.valid_edge_owner_columns())
             fail("tree shape");
         prefix(d.child_offsets, d.children.size());
         prefix(d.skeleton_offsets, d.skeleton_edge_count());
@@ -1324,8 +1608,10 @@ namespace spqr_partition_index::query64
                 if (e.real_edge != no_edge)
                 {
                     if (e.real_edge >= d.input_edge_count ||
-                        d.edge_to_tree_node.at(e.real_edge) != node || e.virtual_id != no_edge ||
-                        e.twin_tree_node != no_id || e.twin_edge_index != no_id)
+                        (d.has_packed_edge_s() ? d.packed_edge_state(e.real_edge) == 0u
+                                               : d.edge_to_tree_node.at(e.real_edge) != node) ||
+                        e.virtual_id != no_edge || e.twin_tree_node != no_id ||
+                        e.twin_edge_index != no_id)
                         fail("real edge identity/owner");
                     continue;
                 }
@@ -1571,6 +1857,34 @@ namespace spqr_partition_index::query64
         d.s_membership_offsets[0] = 0u;
     }
 
+    inline std::vector<bool> owners_sharing_s(const Tree &tree)
+    {
+        const auto count = tree.node_types.size();
+        if (tree.node_parents.size() != count)
+            fail("owner S parent column");
+        std::vector<bool> shares(count, false);
+        // an R with a real edge never shares both poles with a neighbor S,
+        // and a P shares its poles with an S only through a neighbor S
+        for (std::uint32_t node = 0; node < count; ++node)
+        {
+            const auto parent = tree.node_parents[node];
+            if (parent != no_id && parent >= count)
+                fail("owner S parent range");
+            const auto type = tree.node_types[node];
+            if (type == 0u)
+            {
+                shares[node] = true;
+                if (parent != no_id && tree.node_types[parent] == 1u)
+                    shares[parent] = true;
+            }
+            else if (type == 1u && parent != no_id && tree.node_types[parent] == 0u)
+            {
+                shares[node] = true;
+            }
+        }
+        return shares;
+    }
+
     inline void prepare_navigation(Tree &d, bool memberships = true, bool microtrees = true)
     {
         d.navigation_validated = false;
@@ -1798,27 +2112,66 @@ namespace spqr_partition_index::query64
             to = from;
         }
     }
-    inline void finish_tree(Tree &d, bool memberships, bool microtrees)
+    inline void finish_tree(Tree &d, bool memberships, bool microtrees, bool packed_edge_s = false)
     {
-        d.edge_to_tree_node.assign(allocation_count(d.input_edge_count, d.edge_to_tree_node),
-                                   no_id);
+        if (packed_edge_s && !d.mapped_edges)
+            fail("owner S requires a mapped tree");
         // check prefixes before any loop that uses bounds read from the file
         if (d.skeleton_offsets.size() != d.node_types.size() + 1u)
             fail("skeleton prefix shape");
         prefix(d.skeleton_offsets, d.skeleton_edge_count());
-        for (std::uint32_t node = 0; node < d.node_types.size(); ++node)
-            for (auto i = d.skeleton_offsets[node]; i < d.skeleton_offsets[node + 1u]; ++i)
+        const auto collect_real_owners = [&](auto bind_owner)
+        {
+            for (std::uint32_t node = 0; node < d.node_types.size(); ++node)
             {
-                const auto real = d.mapped_edges && d.mapped_edges->projected_nodes.empty()
-                                      ? d.mapped_edges->rows.real_edge(i)
-                                      : d.edge_at(node, i - d.skeleton_offsets[node]).real_edge;
-                if (real == no_edge)
-                    continue;
-                auto &owner = d.edge_to_tree_node.at(real);
-                if (owner != no_id)
-                    fail("duplicate real owner");
-                owner = node;
+                const auto register_edge = bind_owner(node);
+                for (auto i = d.skeleton_offsets[node]; i < d.skeleton_offsets[node + 1u]; ++i)
+                {
+                    const auto real = d.mapped_edges && d.mapped_edges->projected_nodes.empty()
+                                          ? d.mapped_edges->rows.real_edge(i)
+                                          : d.edge_at(node, i - d.skeleton_offsets[node]).real_edge;
+                    if (real != no_edge)
+                        register_edge(real);
+                }
             }
+        };
+        if (packed_edge_s && d.input_edge_count)
+        {
+            const auto shares = owners_sharing_s(d);
+            d.packed_edge_s.assign(
+                allocation_count(Tree::packed_edge_words(d.input_edge_count), d.packed_edge_s), 0u);
+            collect_real_owners(
+                [&](std::uint32_t node)
+                {
+                    const std::uint64_t state = shares[node] ? 2u : 1u;
+                    return [&, state](std::uint64_t real)
+                    {
+                        if (real >= d.input_edge_count)
+                            fail("real edge owner range");
+                        auto &word = d.packed_edge_s[real / 32u];
+                        const auto shift = 2u * (real % 32u);
+                        if ((word >> shift) & 3u)
+                            fail("duplicate real owner");
+                        word |= state << shift;
+                    };
+                });
+        }
+        else
+        {
+            d.edge_to_tree_node.assign(allocation_count(d.input_edge_count, d.edge_to_tree_node),
+                                       no_id);
+            collect_real_owners(
+                [&](std::uint32_t node)
+                {
+                    return [&, node](std::uint64_t real)
+                    {
+                        auto &owner = d.edge_to_tree_node.at(real);
+                        if (owner != no_id)
+                            fail("duplicate real owner");
+                        owner = node;
+                    };
+                });
+        }
         // mapped trees were already checked by validate_payload
         if (!d.mapped_edges)
             validate_structure(d);
@@ -2121,15 +2474,35 @@ namespace spqr_partition_index::query64
 
       public:
         CompactTree() = default;
-        static CompactTree bind_handle(std::uint32_t block, std::uint64_t nodes,
-                                       std::uint64_t edges, SpCompressHandle *handle)
+        static CompactTree bind_handle(
+            std::uint32_t block, std::uint64_t nodes, std::uint64_t edges, SpCompressHandle *handle,
+            std::shared_ptr<const topology_view::TopologyEndpointRecord> shared_endpoints = {})
         {
             CompactTree result;
             result.block_ = block;
             result.nodes_ = nodes;
             result.edges_ = edges;
-            result.plan_ = Plan(sp_compress_handle_into_logical_plan_ffi_u64(handle),
-                                sp_compress_logical_plan_free_u64);
+            if (shared_endpoints)
+            {
+                using Record = topology_view::TopologyEndpointRecord;
+                using FfiRecord = SpCompressInputEndpoint64;
+                static_assert(std::is_standard_layout_v<Record> &&
+                              sizeof(Record) == sizeof(FfiRecord) &&
+                              alignof(Record) == alignof(FfiRecord) &&
+                              offsetof(Record, source) == offsetof(FfiRecord, source) &&
+                              offsetof(Record, target) == offsetof(FfiRecord, target));
+                const auto *rows = reinterpret_cast<const FfiRecord *>(shared_endpoints.get());
+                auto *plan =
+                    sp_compress_handle_into_borrowed_logical_plan_ffi_u64(handle, rows, edges);
+                result.plan_ =
+                    Plan(plan, [owner = std::move(shared_endpoints)](SpCompressLogicalPlan64 *value)
+                         { sp_compress_logical_plan_free_u64(value); });
+            }
+            else
+            {
+                result.plan_ = Plan(sp_compress_handle_into_logical_plan_ffi_u64(handle),
+                                    sp_compress_logical_plan_free_u64);
+            }
             if (!result.plan_ || block == no_id)
                 fail("compact64 plan binding");
             std::uint64_t actual_nodes = 0, actual_edges = 0;
@@ -2255,6 +2628,12 @@ namespace spqr_partition_index::query64
                 fail("compact64 P poles");
             return out;
         }
+        // R skeletons already handed out stay valid until they are destroyed
+        void release_cached_rigid(std::uint32_t node) const
+        {
+            std::lock_guard<std::mutex> lock(cache_->mutex);
+            cache_->rigid.erase(node);
+        }
         std::shared_ptr<Storage> skeleton(std::uint32_t node) const
         {
             const auto type = node_type(node);
@@ -2313,7 +2692,7 @@ namespace spqr_partition_index::query64
                bytes(d.edge_to_tree_node) + bytes(d.traversal_preorder) +
                bytes(d.traversal_postorder) + bytes(d.transient_parent_edge) +
                bytes(d.transient_parent_twin_edge) + bytes(d.s_membership_offsets) +
-               bytes(d.s_membership_nodes) + bytes(d.microtree_slots) +
+               bytes(d.s_membership_nodes) + bytes(d.packed_edge_s) + bytes(d.microtree_slots) +
                bytes(d.microtree_preorder) + bytes(d.microtree_postorder) +
                bytes(d.microtree_roots);
     }
@@ -2524,7 +2903,7 @@ namespace spqr_partition_index::query64
                 d.skeleton_offsets.size() != d.node_types.size() + 1u ||
                 d.mapping_offsets.size() != d.node_types.size() + 1u ||
                 d.skeleton_csr_ranges.size() != d.node_types.size() + 1u ||
-                d.edge_to_tree_node.size() != d.input_edge_count || !d.implicit_sp_csr)
+                !d.valid_edge_owner_columns() || !d.implicit_sp_csr)
                 fail("reader binding shape");
             if (d.node_parents[d.root] != no_id || d.child_offsets.front() != 0u ||
                 d.child_offsets.back() != d.children.size() || d.skeleton_offsets.front() != 0u ||
@@ -2776,6 +3155,20 @@ namespace spqr_partition_index::query64
                    : narrow_ ? narrow_->has_s_memberships()
                              : !data_->s_membership_offsets.empty();
         }
+        bool has_owner_s_memberships() const
+        {
+            require();
+            return data_ && data_->has_packed_edge_s();
+        }
+        bool real_edge_shares_s_from_owner(std::uint64_t edge) const
+        {
+            if (!has_owner_s_memberships() || edge >= data_->input_edge_count)
+                fail("reader owner S memberships absent");
+            const auto state = data_->packed_edge_state(edge);
+            if (state != 1u && state != 2u)
+                fail("reader edge owner outside S membership domain");
+            return state == 2u;
+        }
         spqr_view::BorrowedSpqrSpan<std::uint8_t> real_edge_s_memberships() const
         {
             require();
@@ -2815,6 +3208,11 @@ namespace spqr_partition_index::query64
             return {};
         }
         SkeletonReader skeleton(std::uint32_t node) const;
+        void release_cached_rigid(std::uint32_t node) const
+        {
+            if (compact_)
+                compact_->release_cached_rigid(node);
+        }
         TreeArc arc_for_virtual(std::uint32_t node, std::uint32_t edge) const;
         std::array<std::uint32_t, 2> parallel_poles(std::uint32_t node) const;
         bool leaf_triangle(std::uint32_t node, std::array<std::uint64_t, 7> &out) const
@@ -3137,6 +3535,11 @@ namespace spqr_partition_index::query64
         if (tree.has_validated_navigation())
             return haplobubble::spqr_topology::borrow_validated_spqr_traversal_plan(
                 tree.traversal_columns(), tree.traversal_preorder(), tree.traversal_postorder());
+        // Compact trees are already stored by the Rust code. Borrow their arrays and only build the DFS order
+        if (tree.compact_backed() &&
+            std::getenv("BF_DISABLE_COMPACT_SPQR_BORROWED_LINKS") == nullptr)
+            return haplobubble::spqr_topology::build_borrowed_spqr_traversal_plan(
+                tree.traversal_columns());
         return haplobubble::spqr_topology::build_spqr_traversal_plan(tree.traversal_columns());
     }
     inline void
@@ -3257,11 +3660,12 @@ namespace spqr_partition_index::query64
     template <class Mapping>
     inline Tree make_mapped_query_tree(MappedWideSpqrPayloadFor<Mapping> &&payload,
                                        MappedTreeEdges &&rows, std::uint32_t block,
-                                       bool memberships = true, bool microtrees = true)
+                                       bool memberships = true, bool microtrees = true,
+                                       bool owner_s_memberships = false)
     {
         auto tree = take_tree_columns(payload, block);
         tree.mapped_edges.emplace(std::move(rows));
-        finish_tree(tree, memberships, microtrees);
+        finish_tree(tree, memberships && !owner_s_memberships, microtrees, owner_s_memberships);
         return tree;
     }
 
@@ -3619,14 +4023,56 @@ namespace spqr_partition_index
         using Data = typename topology_view::QueryTopologyStorage<EdgeWord>::Data;
         static constexpr bool wide = std::is_same_v<EdgeWord, std::uint64_t>;
         Data data_;
+        std::shared_ptr<std::vector<topology_view::TopologyEndpointRecord>> shared_endpoints_;
         std::vector<std::uint32_t> first_block_;
         std::vector<std::uint8_t> signs_;
         std::vector<std::uint8_t> shared_;
         bool finished_ = false;
+        std::uint64_t planned_owned_edges_ = 0u, planned_borrowed_edges_ = 0u;
+        auto &owned_endpoints()
+        {
+            if constexpr (wide)
+            {
+                if (shared_endpoints_)
+                    return *shared_endpoints_;
+            }
+            return data_.block_input_endpoints;
+        }
+        std::uint64_t input_edge_count() const noexcept
+        {
+            if constexpr (wide)
+                return data_.input_edge_count();
+            else
+                return data_.block_input_endpoints.size();
+        }
+        auto &node_flags(std::uint32_t node)
+        {
+            if constexpr (wide)
+                return data_.nodes.at(node);
+            else
+                return data_.nodes.at(node).flags;
+        }
+        std::uint32_t &cut_node_metadata(std::uint32_t node)
+        {
+            if constexpr (wide)
+                return data_.cut_node_metadata[first_block_[node]];
+            else
+                return data_.nodes[node].reserved;
+        }
 
       public:
-        explicit WideQueryTopologyBuilderT(std::uint64_t component_nodes)
+        explicit WideQueryTopologyBuilderT(std::uint64_t component_nodes,
+                                           bool share_input_endpoints = false)
         {
+            if constexpr (wide)
+            {
+                if (share_input_endpoints)
+                {
+                    shared_endpoints_ =
+                        std::make_shared<std::vector<topology_view::TopologyEndpointRecord>>();
+                    data_.shared_input_endpoints = shared_endpoints_;
+                }
+            }
             wide_query_detail::id32(component_nodes);
             data_.nodes.resize(component_nodes);
             signs_.resize(component_nodes);
@@ -3638,9 +4084,9 @@ namespace spqr_partition_index
         }
 
         void reserve_source_population(std::uint64_t memberships, std::uint64_t edges,
-                                       std::uint64_t blocks)
+                                       std::uint64_t blocks, std::uint64_t owned_edges = UINT64_MAX)
         {
-            if (finished_ || !data_.blocks.empty() || !data_.block_input_endpoints.empty() ||
+            if (finished_ || !data_.blocks.empty() || !owned_endpoints().empty() ||
                 !data_.block_nodes.empty())
                 throw std::logic_error("wide source reservation must precede every append");
             wide_query_detail::check_edge_append<EdgeWord>(0u, edges);
@@ -3663,18 +4109,38 @@ namespace spqr_partition_index
                 reserve(data_.edges, edges);
                 reserve(data_.block_input_edge_ids, edges);
             }
-            reserve(data_.block_input_orientations, edges);
-            reserve(data_.block_input_endpoints, edges);
+            const auto retained_edges = wide && owned_edges != UINT64_MAX ? owned_edges : edges;
+            if (retained_edges > edges)
+                throw std::invalid_argument("wide source owned edge reservation");
+            if (shared_endpoints_ && retained_edges != edges)
+                throw std::invalid_argument("shared source endpoints require owned input rows");
+            planned_owned_edges_ = retained_edges;
+            planned_borrowed_edges_ = edges - retained_edges;
+            reserve(data_.block_input_orientations, retained_edges);
+            reserve(owned_endpoints(), retained_edges);
             reserve(data_.block_nodes, memberships);
             reserve(data_.block_node_degree_codes, memberships);
             reserve(data_.blocks, blocks);
+        }
+
+        // Appends never reallocate the shared buffer, and the pointer keeps it alive
+        std::shared_ptr<const topology_view::TopologyEndpointRecord>
+        share_block_input_endpoints(std::uint32_t block) const
+        {
+            if (!shared_endpoints_)
+                return {};
+            const auto &record = data_.blocks.at(block);
+            if (record.input_edge_begin == record.input_edge_end ||
+                record.input_edge_end > shared_endpoints_->size())
+                throw std::logic_error("shared endpoint range outside topology");
+            return {shared_endpoints_, shared_endpoints_->data() + record.input_edge_begin};
         }
 
         void mark_trash(std::uint32_t component_node)
         {
             if (finished_)
                 throw std::logic_error("wide query context already finalized");
-            data_.nodes.at(component_node).flags |= topology_view::node_trash_flag;
+            node_flags(component_node) |= topology_view::node_trash_flag;
         }
 
         // Edges use block local ids, mapped by vertices. Blocks share only cut vertices
@@ -3682,15 +4148,67 @@ namespace spqr_partition_index
         std::uint32_t append(const Vertices &vertices, const Sources &sources,
                              const Targets &targets, const Orientations &orientations)
         {
+            return append_impl(vertices, sources, targets, orientations, nullptr);
+        }
+
+        // The mapped source must outlive this object and its workers
+        template <class Vertices>
+        std::uint32_t append_mapped(const Vertices &vertices,
+                                    const WideSourceGraphColumnView<std::uint64_t> &sources,
+                                    const WideSourceGraphColumnView<std::uint64_t> &targets,
+                                    const WideSourceGraphColumnView<std::uint8_t> &orientations)
+        {
+            static_assert(wide, "mapped source columns require 64-bit query");
+            // Borrow the input rows only when the env var is set and the rows are big and can be read directly
+            if (std::getenv("BF_QUERY64_BORROW_INPUT_EDGES") == nullptr)
+                return append(vertices, sources, targets, orientations);
+            const auto direct = sources.direct_query_rows(targets, orientations);
+            if (sources.size() < 100000u || !direct)
+                return append(vertices, sources, targets, orientations);
+            topology_view::QueryBorrowedBlockInput input;
+            input.sources = sources;
+            input.targets = targets;
+            input.orientations = orientations;
+            return append_impl(vertices, sources, targets, orientations, &input);
+        }
+
+      private:
+        template <class Vertices, class Sources, class Targets, class Orientations>
+        std::uint32_t append_impl(const Vertices &vertices, const Sources &sources,
+                                  const Targets &targets, const Orientations &orientations,
+                                  const topology_view::QueryBorrowedBlockInput *borrowed)
+        {
             namespace tv = topology_view;
             using wide_query_detail::id32;
             if (finished_)
                 throw std::logic_error("wide query context already finalized");
             if (sources.size() != targets.size() || sources.size() != orientations.size())
                 throw std::invalid_argument("wide query context edge columns differ");
+            auto &endpoints = owned_endpoints();
+            if (shared_endpoints_ &&
+                (borrowed || sources.size() > endpoints.capacity() - endpoints.size()))
+                throw std::logic_error("shared input endpoint reservation exhausted");
+            if constexpr (wide && std::is_same_v<std::decay_t<decltype(sources[std::size_t{0}])>,
+                                                 std::uint64_t>)
+            {
+                // Reserve the rows a fallback may need once, before adding any edge
+                if (sources.size() >= 100000u && sources.size() <= planned_borrowed_edges_)
+                {
+                    planned_borrowed_edges_ -= sources.size();
+                    if (!borrowed)
+                    {
+                        planned_owned_edges_ += sources.size();
+                        if (planned_owned_edges_ > endpoints.max_size() ||
+                            planned_owned_edges_ > data_.block_input_orientations.max_size())
+                            throw std::overflow_error("wide source fallback edge reservation");
+                        endpoints.reserve(static_cast<std::size_t>(planned_owned_edges_));
+                        data_.block_input_orientations.reserve(
+                            static_cast<std::size_t>(planned_owned_edges_));
+                    }
+                }
+            }
             id32(vertices.size());
-            wide_query_detail::check_edge_append<EdgeWord>(data_.block_input_endpoints.size(),
-                                                           sources.size());
+            wide_query_detail::check_edge_append<EdgeWord>(input_edge_count(), sources.size());
             const auto block = id32(data_.blocks.size());
             if (block > tv::node_snarl_ready_last_bad_mask)
                 throw std::overflow_error("wide query block exceeds snarl metadata domain");
@@ -3698,7 +4216,7 @@ namespace spqr_partition_index
             record.block = block;
             record.component = 0u;
             record.node_begin = data_.block_nodes.size();
-            record.input_edge_begin = data_.block_input_endpoints.size();
+            record.input_edge_begin = input_edge_count();
             // A block with only loops does not make its vertex a cut vertex
             bool connecting = false;
             for (std::size_t i = 0; i < sources.size() && !connecting; ++i)
@@ -3755,10 +4273,14 @@ namespace spqr_partition_index
             };
             for (std::size_t i = 0; i < sources.size(); ++i)
             {
-                const auto x = id32(sources[i]), y = id32(targets[i]);
-                const auto orientation = orientations[i];
-                if (x >= vertices.size() || y >= vertices.size() || orientation > 3u)
+                const auto row =
+                    borrowed
+                        ? borrowed->sources.joint_row(i, borrowed->targets, borrowed->orientations)
+                        : std::array<std::uint64_t, 3>{sources[i], targets[i], orientations[i]};
+                const auto x = id32(row[0]), y = id32(row[1]);
+                if (x >= vertices.size() || y >= vertices.size() || row[2] > 3u)
                     throw std::invalid_argument("wide query block edge outside domain");
+                const auto orientation = static_cast<std::uint8_t>(row[2]);
                 const auto source_sign = static_cast<std::uint8_t>(orientation & 1u);
                 const auto target_sign = static_cast<std::uint8_t>(1u - ((orientation >> 1u) & 1u));
                 if constexpr (wide)
@@ -3786,16 +4308,30 @@ namespace spqr_partition_index
                                            orientation, 0u, 0u, 0u});
                     data_.block_input_edge_ids.push_back(edge);
                 }
-                data_.block_input_orientations.push_back(orientation);
-                data_.block_input_endpoints.push_back({x, y});
+                if (!borrowed)
+                {
+                    data_.block_input_orientations.push_back(orientation);
+                    endpoints.push_back({x, y});
+                }
                 increment(x, source_sign);
                 increment(y, target_sign);
             }
-            record.input_edge_end = data_.block_input_endpoints.size();
+            record.input_edge_end = record.input_edge_begin + sources.size();
+            if constexpr (wide)
+                if (borrowed)
+                {
+                    auto input = *borrowed;
+                    input.block = block;
+                    input.begin = record.input_edge_begin;
+                    input.end = record.input_edge_end;
+                    input.preceding_borrowed = record.input_edge_begin - endpoints.size();
+                    data_.borrowed_input_edges.push_back(std::move(input));
+                }
             data_.blocks.push_back(record);
             return block;
         }
 
+      public:
         // Stored trees cover only cyclic blocks. Add the bridges from the component section
         template <class EdgeReader>
         void append_missing_bridges(std::uint64_t count, EdgeReader edge_at)
@@ -3810,7 +4346,7 @@ namespace spqr_partition_index
                 }
             std::sort(memberships.begin(), memberships.end());
             const auto stored_blocks = data_.blocks.size();
-            const auto stored_edges = data_.block_input_endpoints.size();
+            const auto stored_edges = input_edge_count();
             if (stored_edges > count)
                 throw std::invalid_argument("wide cyclic edge coverage exceeds complete source");
             const auto bridges = count - stored_edges;
@@ -3881,7 +4417,7 @@ namespace spqr_partition_index
             for (const auto &edge : pending)
                 append_bridge(edge[0], edge[1], static_cast<std::uint8_t>(edge[2]));
             const auto added = data_.blocks.size() - stored_blocks;
-            if (covered + added != count || data_.block_input_endpoints.size() != count)
+            if (covered + added != count || input_edge_count() != count)
                 throw std::invalid_argument("wide complete source/block edge coverage mismatch");
         }
 
@@ -3898,7 +4434,7 @@ namespace spqr_partition_index
             std::size_t cut_index = 0u;
             if constexpr (wide)
             {
-                if (data_.block_input_endpoints.size() > UINT64_MAX / 2u)
+                if (input_edge_count() > UINT64_MAX / 2u)
                     throw std::overflow_error("wide query incidence count");
                 data_.csr_offsets.resize(data_.nodes.size() + 1u, 0u);
                 const auto exact = [&](std::uint64_t i)
@@ -3934,15 +4470,18 @@ namespace spqr_partition_index
                         std::to_string(v) + " expected=" + std::to_string(expected) +
                         " shared=" + std::to_string(shared_[v]) +
                         " first_block=" + std::to_string(first_block_[v]));
-                const bool trash = (data_.nodes[v].flags & tv::node_trash_flag) != 0;
-                data_.nodes[v].flags |= (!trash && signs_[v] != 3u ? tv::node_tip_flag : 0u) |
-                                        (expected ? tv::node_cut_flag : 0u);
-                data_.nodes[v].reserved = tv::node_snarl_ready_valid_mask;
+                const bool trash = (node_flags(v) & tv::node_trash_flag) != 0;
+                node_flags(v) |= (!trash && signs_[v] != 3u ? tv::node_tip_flag : 0u) |
+                                 (expected ? tv::node_cut_flag : 0u);
+                if constexpr (!wide)
+                    data_.nodes[v].reserved = tv::node_snarl_ready_valid_mask;
                 first_block_[v] = UINT32_MAX;
                 if (expected)
                 {
                     first_block_[v] = static_cast<std::uint32_t>(cut_index++);
                     data_.cuts.push_back({v, 0u, 0u, 0u});
+                    if constexpr (wide)
+                        data_.cut_node_metadata.push_back(tv::node_snarl_ready_valid_mask);
                 }
             }
             if (cut_index != expected_cuts.size())
@@ -3975,7 +4514,7 @@ namespace spqr_partition_index
                     if (tv::decode_block_node_degree_plus(code) &&
                         tv::decode_block_node_degree_minus(code))
                     {
-                        auto &meta = data_.nodes[v].reserved;
+                        auto &meta = cut_node_metadata(v);
                         const auto count = (meta >> tv::node_snarl_ready_bad_class_shift) & 3u;
                         meta = tv::node_snarl_ready_valid_mask |
                                (std::min(2u, count + 1u) << tv::node_snarl_ready_bad_class_shift) |
@@ -3993,13 +4532,17 @@ namespace spqr_partition_index
                 const auto visit_edges = [&](auto &&visit)
                 {
                     for (const auto &block : data_.blocks)
-                        for (auto i = block.input_edge_begin; i < block.input_edge_end; ++i)
+                    {
+                        const auto input = topology_view::query_block_input_edges(data_, block);
+                        for (std::uint64_t i = 0; i < input.size; ++i)
                         {
-                            const auto edge = data_.block_input_endpoints[i];
+                            const auto row = input.at(i);
+                            const auto edge = row.endpoints;
                             visit(data_.block_nodes[block.node_begin + edge.source],
                                   data_.block_nodes[block.node_begin + edge.target],
-                                  data_.block_input_orientations[i]);
+                                  row.orientation);
                         }
+                    }
                 };
                 const auto arc_count = data_.csr_offsets.back();
                 data_.csr_neighbors.resize(arc_count);
@@ -4055,9 +4598,8 @@ namespace spqr_partition_index
                         static_cast<std::uint8_t>(loop ? tv::arc_self_loop_second_flag : 0u));
                 }
             }
-            data_.components.push_back({0u, data_.nodes.size(), 0u,
-                                        data_.block_input_endpoints.size(), 0u, data_.blocks.size(),
-                                        0u, data_.cuts.size()});
+            data_.components.push_back({0u, data_.nodes.size(), 0u, input_edge_count(), 0u,
+                                        data_.blocks.size(), 0u, data_.cuts.size()});
             // Not linked to a file yet. bind_owned_once() checks it later against the caller's mapped file
             return std::move(data_);
         }
@@ -4595,6 +5137,7 @@ namespace spqr_partition_index
     {
         const MappedPartitionViews &mapped_;
         std::uint64_t trash_begin_;
+        bool validate_minimum_before_publication_;
         BlockCutManifest manifest_;
         std::vector<wide_query64_detail::CompleteComponentView> complete_;
         std::vector<std::size_t> full_for_component_;
@@ -4611,6 +5154,8 @@ namespace spqr_partition_index
         struct Owner
         {
             topology_view::QueryTopologyData64 data;
+            // Local node numbering. Built here when the file has no component section,
+            // otherwise full components reuse the one stored there
             std::vector<std::uint64_t> mapping;
             std::vector<std::unique_ptr<query64::Tree>> owned_trees;
             // One slot per stored cyclic block, and bridges get none, saving ~0.5 KiB each
@@ -4675,8 +5220,10 @@ namespace spqr_partition_index
         };
 
         explicit WidePartitionQuerySource64(const MappedPartitionViews &mapped,
-                                            std::uint64_t trash_begin)
-            : mapped_(mapped), trash_begin_(trash_begin)
+                                            std::uint64_t trash_begin,
+                                            bool validate_minimum_before_publication = false)
+            : mapped_(mapped), trash_begin_(trash_begin),
+              validate_minimum_before_publication_(validate_minimum_before_publication)
         {
             const auto &index = mapped_.index();
             const auto *section = index.find_unique_section(block_cut_section_type);
@@ -4770,12 +5317,18 @@ namespace spqr_partition_index
                         index.shard(manifest_.blocks.at(b).shard).descriptor.counts.nodes;
             wide_query64_detail::ComponentInverse inverse(index.global_counts().nodes,
                                                           component_bound, full && full->identity);
+            // Reuse the local numbering stored in the component section. Only files without it build one below
+            tv::QueryMappedGlobalNodeColumn full_mapping;
+            if (full && !full->identity)
+                full_mapping = {full->bytes.data + wide_component_format::header_bytes, full->nodes,
+                                full->mapping_bytes};
             if (full)
             {
-                owner->mapping.reserve(full->nodes);
                 for (std::uint64_t v = 0; v < full->nodes; ++v)
                 {
-                    const auto g = full->global(v);
+                    const auto g = full->identity ? v : full_mapping.at(v);
+                    if (g >= index.global_counts().nodes)
+                        throw std::out_of_range("wide component query global vertex");
                     const auto local = id32(v);
                     if (!inverse.identity())
                     {
@@ -4783,7 +5336,6 @@ namespace spqr_partition_index
                             throw std::invalid_argument("wide query complete mapping duplicate");
                         inverse.set(g, local);
                     }
-                    owner->mapping.push_back(g);
                 }
                 if (inverse.get(full->root) == UINT32_MAX)
                     throw std::invalid_argument("wide complete component root is not mapped");
@@ -4813,7 +5365,8 @@ namespace spqr_partition_index
                     }
                 }
             }
-            WideQueryTopologyBuilder64 context(owner->mapping.size());
+            const auto component_nodes = full ? full->nodes : owner->mapping.size();
+            WideQueryTopologyBuilder64 context(component_nodes);
             // Reserve the full size first, so billions of edges are never copied while growing
             bool component_has_wide_block = false;
             for (auto b = component.first_block; b < component.first_block + component.block_count;
@@ -4822,7 +5375,7 @@ namespace spqr_partition_index
                     (manifest_.blocks.at(b).flags & block_cut_wide_spqr_flag) != 0u;
             if (component_has_wide_block || full)
             {
-                std::uint64_t memberships = 0, edges = 0, blocks = 0;
+                std::uint64_t memberships = 0, edges = 0, blocks = 0, borrowable_edges = 0;
                 for (auto b = component.first_block;
                      b < component.first_block + component.block_count; ++b)
                 {
@@ -4833,6 +5386,9 @@ namespace spqr_partition_index
                         memberships += shard.descriptor.counts.nodes;
                         edges += shard.descriptor.counts.edges;
                         ++blocks;
+                        if (shard.descriptor.counts.edges >= 100000u &&
+                            std::getenv("BF_QUERY64_BORROW_INPUT_EDGES") != nullptr)
+                            borrowable_edges += shard.descriptor.counts.edges;
                     }
                     else
                     {
@@ -4860,13 +5416,18 @@ namespace spqr_partition_index
                     blocks += bridges;
                     edges = full->edges;
                 }
-                context.reserve_source_population(memberships, edges, blocks);
+                context.reserve_source_population(memberships, edges, blocks,
+                                                  edges - borrowable_edges);
                 owner->trees.reserve(static_cast<std::size_t>(cyclic_blocks));
                 owner->owned_tree_by_query_block.reserve(static_cast<std::size_t>(cyclic_blocks));
             }
-            for (std::uint32_t v = 0; v < owner->mapping.size(); ++v)
-                if (owner->mapping[v] >= trash_begin_)
+            for (std::uint32_t v = 0; v < component_nodes; ++v)
+            {
+                const auto raw =
+                    full ? (full->identity ? v : full_mapping.at(v)) : owner->mapping[v];
+                if (raw >= trash_begin_)
                     context.mark_trash(v);
+            }
             std::vector<std::uint32_t> expected_cuts;
             for (const auto &cut : manifest_.cuts)
             {
@@ -4906,8 +5467,13 @@ namespace spqr_partition_index
                             vertices.reserve(graph.source_node_count);
                             for (std::uint64_t v = 0; v < graph.source_node_count; ++v)
                                 vertices.push_back(inverse.get(global(record.shard, v)));
-                            return context.append(vertices, graph.sources, graph.targets,
-                                                  graph.orientations);
+                            if constexpr (std::is_same_v<std::decay_t<decltype(graph.sources)>,
+                                                         WideSourceGraphColumnView<std::uint64_t>>)
+                                return context.append_mapped(vertices, graph.sources, graph.targets,
+                                                             graph.orientations);
+                            else
+                                return context.append(vertices, graph.sources, graph.targets,
+                                                      graph.orientations);
                         };
                         auto tree = std::make_unique<query64::Tree>();
                         // Handles the two edge cycle. It can also bring a tree back to 32 bit ids after dropping its leaves
@@ -4928,8 +5494,9 @@ namespace spqr_partition_index
                         {
                             auto rows = query64::project_mapped_query_tree(payload);
                             const auto block = append(payload);
-                            *tree = query64::make_mapped_query_tree(std::move(payload),
-                                                                    std::move(rows), block);
+                            *tree = query64::make_mapped_query_tree(
+                                std::move(payload), std::move(rows), block, true, true,
+                                validate_minimum_before_publication_);
                         }
                         return tree;
                     };
@@ -5013,11 +5580,15 @@ namespace spqr_partition_index
             tv::LiveTopologyLogicalBinding binding;
             binding.shard_index = ordinal;
             binding.global_node_count = index.global_counts().nodes;
-            binding.counts = {owner->data.nodes.size(), owner->data.block_input_endpoints.size(),
-                              1u, owner->data.blocks.size()};
-            binding.local_to_global = {owner->mapping.data(), owner->mapping.size()};
+            binding.counts = {owner->data.nodes.size(), owner->data.input_edge_count(), 1u,
+                              owner->data.blocks.size()};
+            if (!full)
+                binding.local_to_global = {owner->mapping.data(), owner->mapping.size()};
             const auto topology =
-                tv::QueryMappedTopologyView64::bind_owned_once(owner->data, binding);
+                full && !full->identity
+                    ? tv::QueryMappedTopologyView64::bind_owned_once(owner->data, binding,
+                                                                     full_mapping)
+                    : tv::QueryMappedTopologyView64::bind_owned_once(owner->data, binding);
             return {
                 {}, owner, topology, {0u, 0u, binding.counts}, owner->query_blocks - cyclic_blocks};
         }
