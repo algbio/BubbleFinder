@@ -14,6 +14,7 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <limits>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -438,10 +439,69 @@ inline const char* next_tab(const char* p, const char* end) {
     while (p < end && *p != '\t' && *p != '\n' && *p != '\r') ++p;
     return p;
 }
+// Release scanned file pages to limit memory use.
+struct MappedScanWindow;
+inline thread_local MappedScanWindow* active_mapped_scan = nullptr;
+
+struct MappedScanWindow {
+    static constexpr size_t batch_bytes = 16u << 20;
+    MappedScanWindow* previous;
+    uintptr_t released;
+    uintptr_t limit;
+    size_t page_bytes;
+    bool enabled;
+
+    MappedScanWindow(const char* data, size_t size, bool mapped)
+        : previous(active_mapped_scan), released(reinterpret_cast<uintptr_t>(data)),
+          limit(released + size), page_bytes(system_page_bytes()), enabled(mapped) {
+        // Release only whole pages inside this thread range.
+        released += (page_bytes - released % page_bytes) % page_bytes;
+        if (enabled) active_mapped_scan = this;
+    }
+
+    ~MappedScanWindow() {
+        if (enabled) active_mapped_scan = previous;
+    }
+
+    MappedScanWindow(const MappedScanWindow&) = delete;
+    MappedScanWindow& operator=(const MappedScanWindow&) = delete;
+
+    static size_t system_page_bytes() {
+        static const size_t value = [] {
+            const long n = sysconf(_SC_PAGESIZE);
+            return n > 0 ? static_cast<size_t>(n) : size_t(4096);
+        }();
+        return value;
+    }
+
+    void advance(const char* consumed) noexcept {
+        if (!enabled) return;
+        uintptr_t end = std::min(reinterpret_cast<uintptr_t>(consumed), limit);
+        if (end <= released || end - released < batch_bytes) return;
+        end -= end % page_bytes;
+        const int saved_errno = errno;
+        (void)madvise(reinterpret_cast<void*>(released), end - released, MADV_DONTNEED);
+        errno = saved_errno;
+        released = end;
+    }
+};
+
 inline const char* skip_line(const char* p, const char* end) {
-    while (p < end && *p != '\n')
-        ++p;
-    return (p < end) ? p + 1 : p;
+    if (p >= end) return p;
+
+    if (!active_mapped_scan) {
+        const void* newline = std::memchr(p, '\n', static_cast<size_t>(end - p));
+        return newline ? static_cast<const char*>(newline) + 1 : end;
+    }
+    // Release pages while skipping long records.
+    while (p < end) {
+        const size_t n = std::min(static_cast<size_t>(end - p), MappedScanWindow::batch_bytes);
+        const void* newline = std::memchr(p, '\n', n);
+        p = newline ? static_cast<const char*>(newline) + 1 : p + n;
+        active_mapped_scan->advance(p);
+        if (newline) break;
+    }
+    return p;
 }
 
 inline bool parse_u32_token(const char*& p, const char* end, uint32_t& out) {
@@ -893,6 +953,7 @@ public:
 
 private:
     static BiGraph parse_buffer_serial(const char* data, size_t size) {
+        gfa_detail::MappedScanWindow window(data, size, gfa_detail::active_mapped_scan != nullptr);
         gfa_detail::ParseState state;
         state.feed(data, size);
         return state.finish();
@@ -947,15 +1008,13 @@ private:
         madvise(m, sz, MADV_SEQUENTIAL);
 
         const char* data = (const char*)m;
-        try
-        {
-            BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
-            munmap(m, sz);
-            close(fd);
-            return bg;
-        }
-        catch (...)
-        {
+        gfa_detail::MappedScanWindow window(data, sz, true);
+        try {
+        BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
+        munmap(m, sz);
+        close(fd);
+        return bg;
+        } catch (...) {
             munmap(m, sz);
             close(fd);
             throw;

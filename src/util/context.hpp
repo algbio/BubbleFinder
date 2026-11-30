@@ -34,28 +34,13 @@ struct UBEdge
     uint8_t type_neigh;
 };
 
-struct InputHaplotypeStep
+// Store the two signs of each link.
+struct DomLink
 {
-    std::uint32_t node = 0;
-    std::uint8_t is_reverse = 0;
-};
-
-struct InputHaplotypePath
-{
-    char kind = 'P';
-    std::uint64_t input_ordinal = 0;
-    std::string name;
-    std::string sample;
-    std::string locus;
-    std::string metadata;
-    std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
-    std::uint8_t sense = 0;
-    std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t step_begin = 0;
-    std::uint64_t step_end = 0;
-    bool eligible = true;
+    uint32_t u;
+    uint32_t v;
+    uint8_t su;
+    uint8_t sv;
 };
 
 struct Context
@@ -74,7 +59,8 @@ struct Context
         SNARL,
         ULTRABUBBLE,
         SPQR_TREE_ONLY,
-        SPQR_INDEX
+        SPQR_INDEX,
+        D_BUBBLES
     };
 
     enum class InputFormat
@@ -159,6 +145,7 @@ struct Context
     bool gfaInput = false; // legacy flag
     bool doubleGraph = false;
     bool doubledUltrabubbles = false;
+    bool dominatorUltrabubbles = false;
 
     LogLevel logLevel = LOG_INFO;
     bool timingEnabled = true;
@@ -268,6 +255,10 @@ struct Context
     std::vector<uint32_t> ubOffset;
     std::vector<UBEdge> ubEdges;
     std::vector<std::string> ubClsdText;
+
+    // Links used to find dominator bubbles.
+    std::vector<DomLink> domLinks;
+    bool domBubbles = false;
 
     inline const UBEdge* adjBegin(uint32_t v) const { return ubEdges.data() + ubOffset[v]; }
     inline const UBEdge* adjEnd(uint32_t v) const { return ubEdges.data() + ubOffset[v + 1]; }
