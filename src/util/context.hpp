@@ -21,8 +21,7 @@ enum class EdgePartType : uint8_t
     NONE
 };
 
-static_assert(sizeof(EdgePartType) == sizeof(uint8_t),
-              "EdgePartType must stay byte-sized");
+static_assert(sizeof(EdgePartType) == sizeof(uint8_t), "EdgePartType must stay byte-sized");
 static_assert(sizeof(std::pair<EdgePartType, EdgePartType>) == 2 * sizeof(uint8_t),
               "edge type pairs must stay compact");
 
@@ -56,7 +55,6 @@ struct InputHaplotypePath
     std::uint64_t step_end = 0;
     bool eligible = true;
 };
-
 
 struct Context
 {
@@ -200,8 +198,7 @@ struct Context
     std::unordered_map<std::string, std::uint64_t> segmentBpLengthsByName;
     std::vector<std::uint64_t> nodeNumericNamesByIndex;
     std::vector<std::uint8_t> nodeNumericNameValidByIndex;
-    static constexpr std::uint32_t noSparseNodeName =
-        std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::uint32_t noSparseNodeName = std::numeric_limits<std::uint32_t>::max();
     std::vector<std::uint32_t> sparseNodeNameOrdinalByIndex;
     std::vector<std::string> sparseNodeNames;
     std::vector<std::uint8_t> isTrashNodeByIndex;
@@ -212,14 +209,15 @@ struct Context
     std::vector<std::uint8_t> mixedSelfLoopByNodeIndex;
     std::once_flag mixedSelfLoopAdjacencyOnce;
     std::vector<std::size_t> mixedSelfLoopAdjacencyOffsets;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>>
-        mixedSelfLoopAdjacency;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> mixedSelfLoopAdjacency;
 
-    const std::string* sparseNodeNameAt(std::uint32_t idx) const noexcept
+    const std::string *sparseNodeNameAt(std::uint32_t idx) const noexcept
     {
-        if (idx >= sparseNodeNameOrdinalByIndex.size()) return nullptr;
+        if (idx >= sparseNodeNameOrdinalByIndex.size())
+            return nullptr;
         const std::uint32_t ordinal = sparseNodeNameOrdinalByIndex[idx];
-        if (ordinal == noSparseNodeName || ordinal >= sparseNodeNames.size()) {
+        if (ordinal == noSparseNodeName || ordinal >= sparseNodeNames.size())
+        {
             return nullptr;
         }
         return &sparseNodeNames[ordinal];
@@ -290,36 +288,35 @@ struct Context
     {
         return std::move(spqrIndex);
     }
-
 };
 
 inline EdgePartType storedEndpointTypeToPart(std::uint8_t value)
 {
-    if (value == 1u) return EdgePartType::PLUS;
-    if (value == 2u) return EdgePartType::MINUS;
+    if (value == 1u)
+        return EdgePartType::PLUS;
+    if (value == 2u)
+        return EdgePartType::MINUS;
     return EdgePartType::NONE;
 }
 
 inline std::uint8_t edgePartTypeToStoredEndpointType(EdgePartType type)
 {
-    if (type == EdgePartType::PLUS) return 1u;
-    if (type == EdgePartType::MINUS) return 2u;
+    if (type == EdgePartType::PLUS)
+        return 1u;
+    if (type == EdgePartType::MINUS)
+        return 2u;
     return 0u;
 }
 
 inline std::uint8_t packEdgePartTypes(EdgePartType a, EdgePartType b)
 {
-    return (static_cast<std::uint8_t>(a) << 2u) |
-           static_cast<std::uint8_t>(b);
+    return (static_cast<std::uint8_t>(a) << 2u) | static_cast<std::uint8_t>(b);
 }
 
-inline std::pair<EdgePartType, EdgePartType>
-storedEndpointTypesToParts(std::uint8_t packed)
+inline std::pair<EdgePartType, EdgePartType> storedEndpointTypesToParts(std::uint8_t packed)
 {
-    return {
-        storedEndpointTypeToPart(static_cast<std::uint8_t>((packed >> 4u) & 0x0fu)),
-        storedEndpointTypeToPart(static_cast<std::uint8_t>(packed & 0x0fu))
-    };
+    return {storedEndpointTypeToPart(static_cast<std::uint8_t>((packed >> 4u) & 0x0fu)),
+            storedEndpointTypeToPart(static_cast<std::uint8_t>(packed & 0x0fu))};
 }
 
 inline std::uint64_t directSpqrGraphEdgeRecordCount(const Context &C)
@@ -329,10 +326,12 @@ inline std::uint64_t directSpqrGraphEdgeRecordCount(const Context &C)
 
 inline std::uint64_t directSpqrGraphEdgeTypePairCount(const Context &C)
 {
-    if (!C.directSpqrGraphEdgeTypePairs.empty()) {
+    if (!C.directSpqrGraphEdgeTypePairs.empty())
+    {
         return C.directSpqrGraphEdgeTypePairs.size();
     }
-    if (C.spqrIndex) {
+    if (C.spqrIndex)
+    {
         return C.spqrIndex->graph_edge_type_pair_count();
     }
     return 0;
@@ -340,50 +339,50 @@ inline std::uint64_t directSpqrGraphEdgeTypePairCount(const Context &C)
 
 inline bool hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(const Context &C)
 {
-    if (C.directSpqrInputGraphEdgesMaterialized || !C.spqrIndex) return false;
+    if (C.directSpqrInputGraphEdgesMaterialized || !C.spqrIndex)
+        return false;
     const std::uint64_t edge_count = C.spqrIndex->graph_edge_count();
     return C.spqrIndex->graph_edge_record_count() == edge_count &&
            directSpqrGraphEdgeTypePairCount(C) == edge_count;
 }
 
-inline spqr_index::GraphEdgeRecord directSpqrGraphEdgeRecordAt(
-    const Context &C,
-    std::uint64_t i)
+inline spqr_index::GraphEdgeRecord directSpqrGraphEdgeRecordAt(const Context &C, std::uint64_t i)
 {
-    if (!C.spqrIndex) {
+    if (!C.spqrIndex)
+    {
         throw std::out_of_range("direct SPQR graph edge requested without an index");
     }
     return C.spqrIndex->graph_edge_record_at(i);
 }
 
-inline std::uint8_t directSpqrGraphEdgeTypePairAt(
-    const Context &C,
-    std::uint64_t i)
+inline std::uint8_t directSpqrGraphEdgeTypePairAt(const Context &C, std::uint64_t i)
 {
-    if (!C.directSpqrGraphEdgeTypePairs.empty()) {
-        if (i >= C.directSpqrGraphEdgeTypePairs.size()) {
+    if (!C.directSpqrGraphEdgeTypePairs.empty())
+    {
+        if (i >= C.directSpqrGraphEdgeTypePairs.size())
+        {
             throw std::out_of_range("direct SPQR graph edge type id out of range");
         }
         return C.directSpqrGraphEdgeTypePairs[static_cast<std::size_t>(i)];
     }
-    if (!C.spqrIndex) {
+    if (!C.spqrIndex)
+    {
         throw std::out_of_range("direct SPQR graph edge type requested without an index");
     }
     return C.spqrIndex->graph_edge_type_pair_at(i);
 }
 
-inline std::pair<EdgePartType, EdgePartType>
-directSpqrGraphEdgeTypesAt(const Context &C, std::uint64_t i)
+inline std::pair<EdgePartType, EdgePartType> directSpqrGraphEdgeTypesAt(const Context &C,
+                                                                        std::uint64_t i)
 {
     return storedEndpointTypesToParts(directSpqrGraphEdgeTypePairAt(C, i));
 }
 
-inline std::pair<EdgePartType, EdgePartType>
-edgePartTypes(const Context &C, spqr_compat::edge e)
+inline std::pair<EdgePartType, EdgePartType> edgePartTypes(const Context &C, spqr_compat::edge e)
 {
-    if (!C.directSpqrInputGraphEdgesMaterialized &&
-        C.spqrIndex &&
-        static_cast<std::uint64_t>(e.idx) < directSpqrGraphEdgeTypePairCount(C)) {
+    if (!C.directSpqrInputGraphEdgesMaterialized && C.spqrIndex &&
+        static_cast<std::uint64_t>(e.idx) < directSpqrGraphEdgeTypePairCount(C))
+    {
         return directSpqrGraphEdgeTypesAt(C, static_cast<std::uint64_t>(e.idx));
     }
     return C._edge2types(e);
@@ -393,26 +392,26 @@ Context &ctx();
 
 class ContextOverride
 {
-public:
+  public:
     explicit ContextOverride(Context &context);
     ~ContextOverride();
 
     ContextOverride(const ContextOverride &) = delete;
     ContextOverride &operator=(const ContextOverride &) = delete;
 
-private:
+  private:
     Context *previous;
 };
 
 class ThreadContextOverride
 {
-public:
+  public:
     explicit ThreadContextOverride(Context &context);
     ~ThreadContextOverride();
 
     ThreadContextOverride(const ThreadContextOverride &) = delete;
     ThreadContextOverride &operator=(const ThreadContextOverride &) = delete;
 
-private:
+  private:
     Context *previous;
 };
