@@ -493,60 +493,6 @@ namespace haplobubble
             std::uint32_t union_index = uninitialized;
         };
 
-        // Writes the little endian file read by the counting tool, buffered. Normal queries do not use it
-        class FactorExportOutput
-        {
-          public:
-            explicit FactorExportOutput(std::ostream &out) : out_(out) {}
-            void byte(std::uint8_t value)
-            {
-                if (used_ == data_.size())
-                    flush();
-                data_[used_++] = static_cast<char>(value);
-            }
-            void u16(std::uint16_t value)
-            {
-                for (unsigned i = 0; i < 2; ++i)
-                    byte(value >> (8 * i));
-            }
-            void u32(std::uint32_t value)
-            {
-                for (unsigned i = 0; i < 4; ++i)
-                    byte(value >> (8 * i));
-            }
-            void u64(std::uint64_t value)
-            {
-                for (unsigned i = 0; i < 8; ++i)
-                    byte(value >> (8 * i));
-            }
-            void magic(const char *value)
-            {
-                for (unsigned i = 0; i < 8; ++i)
-                    byte(value[i]);
-            }
-            void flush()
-            {
-                out_.write(data_.data(), static_cast<std::streamsize>(used_));
-                if (!out_)
-                    fail("factor export write");
-                used_ = 0;
-            }
-            void header(std::uint64_t vertices, std::uint64_t profiles, std::uint64_t words,
-                        std::uint64_t cliques, std::uint64_t pairs, std::uint64_t oriented)
-            {
-                magic("BFUCF001");
-                u32(1);
-                u32(0);
-                for (auto value : {vertices, profiles, words, cliques, pairs, oriented})
-                    u64(value);
-            }
-
-          private:
-            std::ostream &out_;
-            std::array<char, 65536> data_{};
-            std::size_t used_ = 0;
-        };
-
         class TopViewNamespace
         {
           public:
@@ -582,8 +528,7 @@ namespace haplobubble
                 if (!minimum_names_ && authority &&
                     authority->canonical_names() == names_.count() &&
                     authority->canonical_names() == canonical_names_ &&
-                    !explicit_final_rows_requested() &&
-                    bubblefinder::stats::query_factors_output.empty())
+                    !explicit_final_rows_requested())
                 {
                     std::uint64_t occurrences = 0u;
                     bool singleton = true;
@@ -865,71 +810,6 @@ namespace haplobubble
                     }
                     std::array<char, 20> storage{};
                     consume(e.rank, name(e.rank, storage), group);
-                }
-            }
-
-            void export_factor_namespace(FactorExportOutput &out, std::uint64_t cliques,
-                                         std::uint64_t pairs, std::uint64_t oriented)
-            {
-                const auto width = postings_.counts().words_per_profile;
-                std::vector<std::uint64_t> dictionary(width, 0u), scratch(width);
-                std::unordered_map<std::uint64_t, std::uint32_t> remap;
-                std::unordered_multimap<std::uint64_t, std::uint32_t> hashes;
-                const auto hash_words = [&](const std::uint64_t *words)
-                {
-                    std::uint64_t h = 1469598103934665603ull;
-                    for (std::uint64_t i = 0; i < width; ++i)
-                    {
-                        h ^= words[i];
-                        h *= 1099511628211ull;
-                    }
-                    return h;
-                };
-                hashes.emplace(hash_words(dictionary.data()), 0u);
-                const auto profile_key = [](CachedProfile p)
-                {
-                    return p.union_index != CachedProfile::uninitialized
-                               ? (std::uint64_t(p.union_index) << 1) | 1u
-                               : std::uint64_t(p.direct_id) << 1;
-                };
-                std::uint64_t count = 1;
-                for (const auto &entry : entries_)
-                {
-                    const auto p = profile(entry.rank);
-                    const auto key = profile_key(p);
-                    if (remap.find(key) != remap.end())
-                        continue;
-                    for (std::uint64_t i = 0; i < width; ++i)
-                        scratch[i] = word(p, i);
-                    const auto h = hash_words(scratch.data());
-                    const auto range = hashes.equal_range(h);
-                    auto id = CachedProfile::uninitialized;
-                    for (auto it = range.first; it != range.second; ++it)
-                    {
-                        if (std::equal(scratch.begin(), scratch.end(),
-                                       dictionary.begin() + it->second * width))
-                        {
-                            id = it->second;
-                            break;
-                        }
-                    }
-                    if (id == CachedProfile::uninitialized)
-                    {
-                        if (count >= CachedProfile::uninitialized)
-                            fail("factor profile ID overflow");
-                        id = static_cast<std::uint32_t>(count++);
-                        dictionary.insert(dictionary.end(), scratch.begin(), scratch.end());
-                        hashes.emplace(h, id);
-                    }
-                    remap.emplace(key, id);
-                }
-                out.header(entries_.size(), count, width, cliques, pairs, oriented);
-                for (auto value : dictionary)
-                    out.u64(value);
-                for (const auto &entry : entries_)
-                {
-                    out.u32(entry.rank);
-                    out.u32(remap.at(profile_key(profile(entry.rank))));
                 }
             }
 
@@ -1541,9 +1421,6 @@ namespace haplobubble
         }
 
         using InputRange = std::pair<std::uint64_t, std::uint64_t>;
-
-        // true during the first build of a --factors-out query
-        bool g_bare_factor_export_only = false;
 
         void require_bare_facts(const std::vector<tv::TopViewRef> &views, const char *consumer)
         {
@@ -5205,118 +5082,6 @@ namespace haplobubble
             std::vector<std::uint8_t> combos;
         };
 
-        void export_count_factors(const std::vector<tv::TopViewRef> &views, TopViewNamespace *names)
-        {
-            using namespace bubblefinder::stats;
-            if (query_factors_output.empty())
-                return;
-            if (query_factors_completed)
-                fail("factor exporter invoked twice");
-            require_bare_facts(views, "--factors-out");
-            const auto begin = std::chrono::steady_clock::now();
-            std::uint64_t cliques = 0, pairs = 0, oriented = 0;
-            for (const auto &view : views)
-            {
-                add(cliques, view.cliques().size, "factor export clique count");
-                add(cliques, view.query_small_s3().size, "factor export S3 count");
-                add(pairs, view.pair_factors().size, "factor export pair count");
-                add(oriented, view.oriented_relations().size, "factor export relation count");
-            }
-            atomic_output::write_stream(
-                query_factors_output, "transient count factors",
-                [&](std::ostream &stream)
-                {
-                    FactorExportOutput out(stream);
-                    if (names)
-                        names->export_factor_namespace(out, cliques, pairs, oriented);
-                    else
-                        out.header(0, 1, 0, 0, 0, 0);
-                    const auto rank = [](const tv::TopViewRef &view, std::uint32_t atom)
-                    { return view.endpoint_rank(atom); };
-                    const auto exception = [&](const tv::CliqueExceptionRecord &ex)
-                    {
-                        out.u32(ex.first_index);
-                        out.u32(ex.second_index);
-                        out.byte(ex.topology_override);
-                        out.byte(ex.nontrivial_mask);
-                        out.u16(0);
-                    };
-                    for (const auto &view : views)
-                    {
-                        for (std::uint64_t i = 0; i < view.cliques().size; ++i)
-                        {
-                            const auto c = view.cliques().at(i);
-                            out.u32(c.endpoints_count);
-                            out.byte(c.topology_mask);
-                            out.byte(c.nontrivial_mask);
-                            out.u16(0);
-                            out.u64(c.exceptions_count);
-                            for (std::uint32_t j = 0; j < c.endpoints_count; ++j)
-                                out.u32(
-                                    rank(view, view.clique_endpoints().at(c.endpoints_begin + j)));
-                            for (std::uint64_t j = 0; j < c.exceptions_count; ++j)
-                                exception(view.clique_exceptions().at(c.exceptions_begin + j));
-                        }
-                        for (std::uint64_t i = 0; i < view.query_small_s3().size; ++i)
-                        {
-                            const auto s = view.query_small_s3().at(i);
-                            out.u32(3);
-                            out.byte(s.mask(0) & 15u);
-                            out.byte(s.mask(0) >> 4u);
-                            out.u16(0);
-                            out.u64(s.exception_count());
-                            for (auto r : s.ranks)
-                                out.u32(r);
-                            for (unsigned j = 0; j < 3; ++j)
-                                if (s.mask(j + 1) != s.mask(0))
-                                {
-                                    out.u32(j == 2 ? 1 : 0);
-                                    out.u32(j == 0 ? 1 : 2);
-                                    out.byte(s.mask(j + 1) & 15u);
-                                    out.byte(s.mask(j + 1) >> 4u);
-                                    out.u16(0);
-                                }
-                        }
-                    }
-                    for (const auto &view : views)
-                        for (std::uint64_t i = 0; i < view.pair_factors().size; ++i)
-                        {
-                            const auto p = view.pair_factors().at(i);
-                            out.u32(rank(view, p.first_atom));
-                            out.u32(rank(view, p.second_atom));
-                            out.byte(p.topology_mask);
-                            out.byte(p.nontrivial_mask);
-                            out.u16(0);
-                        }
-                    for (const auto &view : views)
-                        for (std::uint64_t i = 0; i < view.oriented_relations().size; ++i)
-                        {
-                            const auto r = view.oriented_relations().at(i);
-                            out.u32(rank(view, r.first_atom));
-                            out.u32(rank(view, r.second_atom));
-                            out.byte(r.first_reverse);
-                            out.byte(r.second_reverse);
-                            out.byte(r.topology_mask);
-                            out.byte(r.nontrivial_mask);
-                            if (r.kind == tv::OrientedRelationKind::directed_superbubble)
-                                out.byte(1);
-                            else if (r.kind == tv::OrientedRelationKind::signed_ultrabubble)
-                                out.byte(2);
-                            else
-                                fail("factor export relation kind");
-                            out.byte(0);
-                            out.u16(0);
-                        }
-                    out.magic("BFUCFEND");
-                    out.flush();
-                });
-            query_factors_export_ns =
-                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                               std::chrono::steady_clock::now() - begin)
-                                               .count());
-            query_factors_completed = true;
-        }
-
         PartitionTopViewStreamResult capture_presence_pairs(
             const std::vector<tv::TopViewRef> &views, GlobalNamesRef names, ProfileRef postings,
             const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView
@@ -5453,7 +5218,8 @@ namespace haplobubble
             return {std::move(selected), handoff.deferred_union, std::move(combos)};
         }
 
-        // expands factors into pairs, unlike the TSV and factor files
+        // Exports sites for the all results. It expands groups into pairs on purpose,
+        // while the TSV keeps them grouped
         template <class Consumer>
         void visit_all_minimum_rows(const std::vector<tv::TopViewRef> &views,
                                     GlobalNamesRef graph_names, TopViewNamespace &names,
@@ -5487,23 +5253,6 @@ namespace haplobubble
             validate_selection(selection);
             if (output_path.empty())
                 fail("empty output path");
-            if (g_bare_factor_export_only)
-            {
-                // First pass with --factors-out, so export only the plain cliques and pairs, with no TSV
-                if (bubblefinder::stats::query_factors_output.empty())
-                    fail("bare factor export pass without --factors-out");
-                require_bare_facts(views, "bare factor export");
-                PartitionTopViewStreamResult exported;
-                if (views.empty())
-                {
-                    export_count_factors(views, nullptr);
-                    return exported;
-                }
-                exported.merge.shards = views.size();
-                TopViewNamespace namespace_view(views, names, postings, exported.merge, authority);
-                export_count_factors(views, &namespace_view);
-                return exported;
-            }
             if (names.count() == 0u || postings.counts().graph_nodes != names.count())
             {
                 fail("in-memory TOPVIEW owner binding");
@@ -5513,13 +5262,12 @@ namespace haplobubble
                  minimum_authority->canonical_names() != names.count() ||
                  !bf_private_minimality::query_enabled() || selection != CompactSelection::All ||
                  bubblefinder::stats::query_count_unique_pairs ||
-                 !bubblefinder::stats::query_factors_output.empty() ||
                  g_presence_capture.consumer != nullptr))
                 fail("certified physical minimum renderer requires injective ALL alone");
             if (certified_minimum && !certified_physical_minimum)
                 fail("certified minimum renderer requires injective ALL alone");
 
-            // The TSV needs the sides of each endpoint, which the saved bubble table does not have
+            // The ALL TSV needs endpoint sides. Capture and counting use the data without signs
             for (const auto &view : views)
                 if (!view.signed_endpoints())
                     fail(
@@ -5590,7 +5338,6 @@ namespace haplobubble
                     bubblefinder::stats::query_expanded_pair_output_completed = true;
                 if (bubblefinder::stats::query_count_unique_pairs)
                     bubblefinder::stats::query_unique_pairs_completed = true;
-                export_count_factors(views, nullptr);
                 return result;
             }
             result.merge.shards = views.size();
@@ -5821,7 +5568,6 @@ namespace haplobubble
                           << " side_only_exclusions="
                           << counters.side_only_exclusions.load(std::memory_order_relaxed) << '\n';
             }
-            // the pair count and factor export need plain pairs, so drop the signs
             signed_binding.release();
             if (bubblefinder::stats::query_count_unique_pairs)
             {
@@ -5838,7 +5584,6 @@ namespace haplobubble
                                                    .count());
                 bubblefinder::stats::query_unique_pairs_completed = true;
             }
-            export_count_factors(views, &namespace_view);
             return result;
         }
 
@@ -6281,7 +6026,6 @@ namespace haplobubble
                 query_edge64_source<Source> && injective_names && minimum_enabled &&
                 selection == CompactSelection::All &&
                 !bubblefinder::stats::query_count_unique_pairs &&
-                bubblefinder::stats::query_factors_output.empty() &&
                 g_presence_capture.consumer == nullptr &&
                 !std::getenv("BF_DISABLE_CERTIFIED_MINIMUM_PHYSICAL_CURSOR");
             const bool certified_minimum = certified_physical_minimum &&
@@ -6290,8 +6034,7 @@ namespace haplobubble
             const bool rank_endpoints = (!query_logical_source(mapped) ||
                                          (query_edge64_source<Source> &&
                                           !std::getenv("BF_DISABLE_WIDE_QUERY_RANK_ENDPOINTS"))) &&
-                                        injective_names && !explicit_final_rows_requested() &&
-                                        bubblefinder::stats::query_factors_output.empty();
+                                        injective_names && !explicit_final_rows_requested();
             std::vector<tv::TopViewData> products;
             std::vector<spi::ShardDescriptor> descriptors;
             products.reserve(mapped.shard_count());
@@ -9342,35 +9085,6 @@ namespace haplobubble
         return g_presence_capture.completed;
     }
 
-    BareFactorExportPass::BareFactorExportPass()
-    {
-        if (g_bare_factor_export_only)
-            fail("nested bare factor export pass");
-        if (bubblefinder::stats::query_factors_output.empty())
-            fail("bare factor export pass without --factors-out");
-        signed_endpoints::g_bare_fact_scopes.fetch_add(1u, std::memory_order_acq_rel);
-        bare_scope_token_ = 1u;
-        g_bare_factor_export_only = true;
-    }
-
-    BareFactorExportPass::~BareFactorExportPass()
-    {
-        g_bare_factor_export_only = false;
-        if (bare_scope_token_)
-            signed_endpoints::g_bare_fact_scopes.fetch_sub(1u, std::memory_order_acq_rel);
-    }
-
-    FactorExportSuppressed::FactorExportSuppressed()
-        : saved_(bubblefinder::stats::query_factors_output)
-    {
-        bubblefinder::stats::query_factors_output.clear();
-    }
-
-    FactorExportSuppressed::~FactorExportSuppressed()
-    {
-        bubblefinder::stats::query_factors_output = saved_;
-    }
-
     // Runs the all, isobubbles and allobubbles queries straight from one mapped partitioned index.
     namespace
     {
@@ -10162,20 +9876,7 @@ namespace haplobubble
         if (workers == 0u)
             strict_fail("zero workers");
 
-        // bubbles are always computed and never read from the index,
-        // and with --factors-out, a first build writes plain factors, then the signed build runs
-        std::optional<FactorExportSuppressed> factors_exported;
-        if (!bubblefinder::stats::query_factors_output.empty())
-        {
-            {
-                BareFactorExportPass bare_pass;
-                (void)compute_partition_spqr_to_tsv(outer_v4_path, output_path, selection,
-                                                    include_trivial, workers);
-            }
-            if (!bubblefinder::stats::query_factors_completed)
-                strict_fail("bare factor export pass did not export");
-            factors_exported.emplace();
-        }
+        // Bubbles are never read from the index. Recompute them from the mapped trees
         PartitionTopViewStreamResult streamed = compute_partition_spqr_to_tsv(
             outer_v4_path, output_path, selection, include_trivial, workers);
 

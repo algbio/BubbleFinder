@@ -64,11 +64,7 @@ namespace bubblefinder::stats
     inline bool query_unique_pairs_completed = false;
     inline std::uint64_t query_unique_pairs = 0;
     inline std::uint64_t query_unique_count_ns = 0;
-    // optional temp file for the standalone counter, never part of the index
-    inline std::string query_factors_output;
-    inline bool query_factors_completed = false;
-    inline std::uint64_t query_factors_export_ns = 0;
-    // temp path for endpoint_haplotypes.tsv. An existing file is never replaced
+    // temp path for endpoint_haplotypes.tsv. Empty when not asked for
     inline std::string query_endpoint_haplotypes_output;
 
     inline void query_endpoint_read_ready(const char *scope)
@@ -120,11 +116,11 @@ namespace bubblefinder::stats
         std::string input_, output_, report_, analysis_, result_tmp_, report_tmp_;
         std::string compression_mode_;
         std::string minimality_mode_;
-        std::string factors_output_, factors_tmp_;
         std::string endpoint_haplotypes_output_, endpoint_haplotypes_tmp_;
         bool compression_collection_ = false;
         bool expanded_pairs_ = false;
         bool count_unique_pairs_ = false;
+        bool endpoint_haplotypes_requested_ = false;
         std::vector<std::string> locks_, arguments_;
         std::vector<char *> argv_;
         std::uint32_t threads_ = 1;

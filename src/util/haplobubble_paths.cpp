@@ -1136,11 +1136,65 @@ namespace haplobubble
 #include <iostream>
 #include <memory>
 #include <vector>
+#include <stdexcept>
 
 namespace haplobubble
 {
     namespace
     {
+
+        // Like record.LF() for each sorted offset, but scans the record's runs only once
+        template <class Iterator>
+        void lf_sorted_loop(const gbwt::CompressedRecord &record,
+                            const std::vector<gbwt::size_type> &offsets,
+                            std::vector<gbwt::edge_type> &results,
+                            std::vector<gbwt::range_type> &runs)
+        {
+            results.resize(offsets.size());
+            runs.resize(offsets.size());
+            if (offsets.empty())
+                return;
+            Iterator iter(record);
+            gbwt::size_type previous = 0;
+            bool have_previous = false;
+            for (std::size_t k = 0; k < offsets.size(); ++k)
+            {
+                const gbwt::size_type i = offsets[k];
+                if (have_previous && i < previous)
+                    throw std::invalid_argument("LF over a record requires sorted offsets");
+                previous = i;
+                have_previous = true;
+                const gbwt::edge_type result = iter.edgeAt(i);
+                gbwt::range_type run(1, 0);
+                if (result.first == gbwt::ENDMARKER)
+                {
+                    run.first = run.second = i;
+                }
+                else if (result != gbwt::invalid_edge())
+                {
+                    run.first = iter.offset() - iter->second;
+                    run.second = iter.offset() - 1;
+                }
+                results[k] = result;
+                runs[k] = run;
+            }
+        }
+
+        void lf_sorted(const gbwt::CompressedRecord &record,
+                       const std::vector<gbwt::size_type> &offsets,
+                       std::vector<gbwt::edge_type> &results, std::vector<gbwt::range_type> &runs)
+        {
+            if (record.outdegree() == 0)
+            {
+                results.assign(offsets.size(), gbwt::invalid_edge());
+                runs.assign(offsets.size(), gbwt::range_type(1, 0));
+                return;
+            }
+            if (record.outdegree() <= gbwt::MAX_OUTDEGREE_FOR_ARRAY)
+                lf_sorted_loop<gbwt::CompressedRecordArrayIterator>(record, offsets, results, runs);
+            else
+                lf_sorted_loop<gbwt::CompressedRecordFullIterator>(record, offsets, results, runs);
+        }
 
         struct CompactNodeInfo
         {
@@ -6044,8 +6098,8 @@ namespace haplobubble
                                 pair_batch_offsets.push_back(pair_batch_entries[i].offset);
                             }
                             gbwt::CompressedRecord decoded = index.record(node);
-                            decoded.LFSorted(pair_batch_offsets, pair_batch_results,
-                                             pair_batch_runs);
+                            lf_sorted(decoded, pair_batch_offsets, pair_batch_results,
+                                      pair_batch_runs);
                             for (std::size_t i = begin; i < end; ++i)
                             {
                                 const std::size_t local = i - begin;
@@ -8384,8 +8438,8 @@ namespace haplobubble
                                     }
                                     sorted_lf_offsets[k] = current.second;
                                 }
-                                decoded.LFSorted(sorted_lf_offsets, sorted_lf_results,
-                                                 sorted_lf_runs);
+                                lf_sorted(decoded, sorted_lf_offsets, sorted_lf_results,
+                                          sorted_lf_runs);
                                 for (std::size_t k = 0u; k < node_group_size; ++k)
                                 {
                                     ActivePresencePath &state =

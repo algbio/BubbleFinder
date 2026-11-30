@@ -167,6 +167,8 @@ struct Context
     std::string clsdTreesPath;
 
     bool includeTrivial = false;
+    // all/isobubbles/allobubbles also write endpoint_haplotypes.tsv (off by default)
+    bool endpointHaplotypes = false;
     bool compactOutputChains = false;
     bool spqrWeakUltrabubbles = false;
     bool weakSuperbubbles = false;

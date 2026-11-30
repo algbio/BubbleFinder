@@ -31,7 +31,6 @@ FetchContent_MakeAvailable(spdlog)
 # Private headers of the minimality code, found through -I.
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src/util/minimality_private")
 
-
 # Auto-fetch external submodules if missing (GBZ + spqr-rust)
 set(_needs_fetch FALSE)
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/gbz/gbwtgraph/include")
@@ -261,11 +260,6 @@ include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/external/clsd)
 
-# Standalone postprocessing of transient factors. No solver, graph loader or
-add_executable(bf_unique_factor_count
-    src/tools/unique_factor_count/unique_factor_count.cpp
-    src/tools/unique_factor_count/main.cpp)
-target_compile_features(bf_unique_factor_count PRIVATE cxx_std_17)
 add_executable(BubbleFinder
     src/main.cpp
     src/stats/haplotype_commands.cpp

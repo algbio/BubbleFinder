@@ -229,8 +229,8 @@ namespace haplobubble
     // called once after the last row, before publishing
     using PartitionAllRowsFinished = std::function<void(const PartitionAllEndpointSet &)>;
 
-// every all/isobubbles/allobubbles TSV comes with endpoint_haplotypes.tsv
-// written next to the TSV, and only if the TSV itself is written
+// endpoint_haplotypes.tsv is written next to the TSV only with --endpoint-haplotypes,
+// and only if the TSV itself is written
 #define BF_ENDPOINT_HAPLOTYPES_SIDE_FILE 1
     class EndpointHaplotypesRequest
     {

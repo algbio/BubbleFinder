@@ -339,6 +339,8 @@ static void usage(const char *prog, int exitCode)
 
         { "--sp-compress", "<mode>",
           "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
+        { "--endpoint-haplotypes", nullptr,
+          "all/isobubbles/allobubbles: also write the endpoint_haplotypes.tsv side file (haplotype support of every TSV endpoint segment; default: not written, not computed)" },
         { "--minimality", "<on|off>",
           "Structural series minimality for all/isobubbles/allobubbles (default: on; --minimality off keeps the full structural universe): keep a pair if at least one admitted region has no exact series decomposition. Independent of haplotype class and native snarl minimality." },
         { "--no-canonicalize-root", nullptr,
@@ -738,6 +740,21 @@ void readArgs(int argc, char **argv)
                 std::exit(1);
             }
             C.includeTrivial = true;
+        }
+        else if (s == "--endpoint-haplotypes")
+        {
+            if (cmd != "all" && cmd != "isobubbles" && cmd != "allobubbles")
+            {
+                std::cerr << "Error: option '--endpoint-haplotypes' is only supported with the "
+                             "'all', 'isobubble' or 'allobubble' command.\n";
+                std::exit(1);
+            }
+            C.endpointHaplotypes = true;
+        }
+        else if (s == "--include-superbubbles" ||
+                 s == "--include-ultrabubbles")
+        {
+            // Accepted but ignored. The all command always computes every bubble type
         }
         else if (s == "--compact-output-chains")
         {
@@ -25192,11 +25209,13 @@ static void runPartitionedSpqrInput(int argc,
             if (!separator) output_path.push_back('/');
             output_path += default_name;
         }
-        // endpoint_haplotypes.tsv is always written next to the TSV
-        haplobubble::EndpointHaplotypesRequest endpoint_haplotypes(
-            !bubblefinder::stats::query_endpoint_haplotypes_output.empty()
-                ? bubblefinder::stats::query_endpoint_haplotypes_output
-                : haplobubble::endpoint_haplotypes_path(output_path, separator || directory));
+        std::optional<haplobubble::EndpointHaplotypesRequest> endpoint_haplotypes;
+        if (C.endpointHaplotypes ||
+            !bubblefinder::stats::query_endpoint_haplotypes_output.empty())
+            endpoint_haplotypes.emplace(
+                !bubblefinder::stats::query_endpoint_haplotypes_output.empty()
+                    ? bubblefinder::stats::query_endpoint_haplotypes_output
+                    : haplobubble::endpoint_haplotypes_path(output_path, separator || directory));
 
         const std::uint32_t workers =
             C.partitionedSpqriWorkers == 0u
@@ -25207,7 +25226,6 @@ static void runPartitionedSpqrInput(int argc,
              selection == haplobubble::CompactSelection::Allo) &&
             !bubblefinder::stats::query_expanded_pairs &&
             !bubblefinder::stats::query_count_unique_pairs &&
-            bubblefinder::stats::query_factors_output.empty() &&
             !bubblefinder::stats::query_endpoint_hooks.read_ready &&
             !bubblefinder::stats::query_endpoint_hooks.output_begin &&
             !bubblefinder::stats::query_endpoint_hooks.output_end &&
@@ -26947,11 +26965,13 @@ static bool runWideGfaInput(int argc, char **argv)
             if (!separator) output_path.push_back('/');
             output_path += default_name;
         }
-        // endpoint_haplotypes.tsv is always written next to the TSV
-        haplobubble::EndpointHaplotypesRequest endpoint_haplotypes(
-            !bubblefinder::stats::query_endpoint_haplotypes_output.empty()
-                ? bubblefinder::stats::query_endpoint_haplotypes_output
-                : haplobubble::endpoint_haplotypes_path(output_path, separator || directory));
+        std::optional<haplobubble::EndpointHaplotypesRequest> endpoint_haplotypes;
+        if (C.endpointHaplotypes ||
+            !bubblefinder::stats::query_endpoint_haplotypes_output.empty())
+            endpoint_haplotypes.emplace(
+                !bubblefinder::stats::query_endpoint_haplotypes_output.empty()
+                    ? bubblefinder::stats::query_endpoint_haplotypes_output
+                    : haplobubble::endpoint_haplotypes_path(output_path, separator || directory));
 
         bool consumed = false;
         std::uint64_t emitted = 0u;
@@ -26960,7 +26980,6 @@ static bool runWideGfaInput(int argc, char **argv)
              selection == haplobubble::CompactSelection::Allo) &&
             !bubblefinder::stats::query_expanded_pairs &&
             !bubblefinder::stats::query_count_unique_pairs &&
-            bubblefinder::stats::query_factors_output.empty() &&
             !bubblefinder::stats::query_endpoint_hooks.read_ready &&
             !bubblefinder::stats::query_endpoint_hooks.output_begin &&
             !bubblefinder::stats::query_endpoint_hooks.output_end &&
@@ -26975,7 +26994,6 @@ static bool runWideGfaInput(int argc, char **argv)
         bf_private_minimality::ScopedSourceMinimumCatalogue minimum_catalogue(
             selection == haplobubble::CompactSelection::All &&
             !bubblefinder::stats::query_count_unique_pairs &&
-            bubblefinder::stats::query_factors_output.empty() &&
             !bubblefinder::stats::query_endpoint_hooks.read_ready &&
             !bubblefinder::stats::query_endpoint_hooks.output_begin &&
             !bubblefinder::stats::query_endpoint_hooks.output_end);
@@ -26986,35 +27004,6 @@ static bool runWideGfaInput(int argc, char **argv)
                 C.spqriMacroTreeCache, C.includeTrivial);
             consumed = true;
         } else {
-            std::optional<haplobubble::FactorExportSuppressed> factors_exported;
-            if (!bubblefinder::stats::query_factors_output.empty()) {
-                // with --factors-out, a first build writes plain factors, then the signed build runs
-                {
-                    haplobubble::BareFactorExportPass bare_pass;
-                    bool exported = false;
-                    spqr_index::build_transient_top_view_in_memory(
-                        C.graphPath, path, C.threads, max_component_workers,
-                        C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
-                        [&](const gfa_wide::Graph& graph,
-                            const spqr_partition_index::haplotype_postings::
-                                PreparedProfileView& profiles,
-                            const std::vector<
-                                spqr_partition_index::top_view::TopViewData>& top_views) {
-                            if (exported) throw std::logic_error("bare factor export replay");
-                            exported = true;
-                            (void)haplobubble::stream_prepared_top_view_to_tsv(
-                                top_views, graph, profiles, output_path,
-                                selection, C.includeTrivial, C.threads);
-                        });
-                    if (!exported || !bubblefinder::stats::query_factors_completed)
-                        throw std::logic_error("bare factor export pass did not export");
-                }
-                {
-                    std::ofstream truncate(path, std::ios::binary | std::ios::trunc);
-                    if (!truncate) throw std::runtime_error("cannot reset temporary wide .spqri");
-                }
-                factors_exported.emplace();
-            }
             spqr_index::build_transient_top_view_in_memory(
                 C.graphPath, path, C.threads, max_component_workers,
                 C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
