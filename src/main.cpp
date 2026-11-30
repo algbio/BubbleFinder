@@ -1058,11 +1058,7 @@ void readArgs(int argc, char **argv)
             }
             C.includeTrivial = true;
         }
-        else if (s == "--include-superbubbles" ||
-                 s == "--include-ultrabubbles")
-        {
-            // Accepted but ignored. The all command always computes every bubble type
-        }
+
         else if (s == "--compact-output-chains")
         {
 
