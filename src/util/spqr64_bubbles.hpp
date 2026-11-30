@@ -318,6 +318,8 @@ namespace haplobubble::spqr_topology::query64
         void request_side_table(bool enabled) noexcept;
         SideTableView side_table(std::uint64_t block, std::uint64_t tree_nodes) const noexcept;
         void release_side_table() noexcept;
+        // Moves the finished table out, for the later minimality pass on signed output
+        std::vector<std::uint8_t> take_side_table() noexcept;
         std::uint64_t side_table_bytes() const noexcept;
 
       private:

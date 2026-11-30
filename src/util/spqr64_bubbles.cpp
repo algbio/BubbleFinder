@@ -3231,6 +3231,13 @@ namespace haplobubble::spqr_topology::query64
             std::vector<std::uint8_t>().swap(shared.side_table);
     }
 
+    std::vector<std::uint8_t> SnarlWorkspace::take_side_table() noexcept
+    {
+        auto &shared = *impl_->shared;
+        shared.side_table_complete = false;
+        return std::move(shared.side_table);
+    }
+
     std::uint64_t SnarlWorkspace::scratch_bytes() const noexcept
     {
         return impl_ == nullptr ? 0u : impl_->scratch_bytes();

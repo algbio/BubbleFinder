@@ -161,11 +161,15 @@ namespace haplobubble::spqr_topology::query64
                                                ub_output);
         };
         const bool concurrent = concurrent_policies && !(intra && intra->snarls.size() == 1);
-        // When sides are needed the snarl pass runs first, because the walk needs its side table
+        // The first pass needs the snarl side table, so blocks that print sides run snarls first
         const bool sided =
-            factor_output.wants_signed_endpoints() ||
-            (intra && intra->two_sep_factors && intra->two_sep_factors->wants_signed_endpoints());
-        workspace.snarl.request_side_table(sided);
+            !signed_endpoints::query64_minimum_sides() &&
+            (factor_output.wants_signed_endpoints() ||
+             (intra && intra->two_sep_factors && intra->two_sep_factors->wants_signed_endpoints()));
+        // With minimality on and signed endpoints, the side table is read after this block, so keep it
+        const bool keep_sides = signed_endpoints::query64_minimum_sides();
+        const bool side_table = sided || keep_sides;
+        workspace.snarl.request_side_table(side_table);
         const bool kernels_first =
             (c0_after_kernels || sided) && !concurrent &&
             (sided || std::getenv("BF_DISABLE_QUERY64_C0_AFTER_KERNELS") == nullptr);
@@ -220,7 +224,7 @@ namespace haplobubble::spqr_topology::query64
         result.two_sep = factor64::CanonicalTwoSepFactorView::bind(factor_view, global_block)
                              .visit(projection, factors, workspace.twins, workspace.factors);
         release_giant_c0_scratch(workspace);
-        if (sided)
+        if (sided && !keep_sides)
             workspace.snarl.release_side_table();
         if (concurrent)
         {
