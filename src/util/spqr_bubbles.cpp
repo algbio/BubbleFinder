@@ -3202,7 +3202,16 @@ namespace haplobubble::spqr_topology
         s.known_p_signatures.clear();
         s.cached_p_owner = invalid32;
         s.cached_p_signatures = 0u;
-        s.unique_neighbors.clear();
+        // clear() zeroes every bucket, so if an earlier block grew the map, free it instead
+        const auto neighbor_budget = std::max<std::uint64_t>(
+            64u, 4u * static_cast<std::uint64_t>(block.node_end - block.node_begin));
+        if (s.unique_neighbors.bucket_count() > neighbor_budget)
+        {
+            decltype(s.unique_neighbors) empty;
+            s.unique_neighbors.swap(empty);
+        }
+        else if (!s.unique_neighbors.empty())
+            s.unique_neighbors.clear();
         // clear marks left by an interrupted check
         for (const auto node : s.touched_nodes)
             s.side_masks[node] = 0u;

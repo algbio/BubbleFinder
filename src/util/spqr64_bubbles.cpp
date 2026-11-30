@@ -3101,7 +3101,16 @@ namespace haplobubble::spqr_topology::query64
         s.bind_loop_records(topology);
         s.known_p_enabled = false;
         s.known_p_owner = invalid32;
-        s.unique_neighbors.clear();
+        // clear() would zero the whole bucket array. Free a big grown table instead
+        const auto neighbor_budget = std::max<std::uint64_t>(
+            64u, 4u * static_cast<std::uint64_t>(block.node_end - block.node_begin));
+        if (s.unique_neighbors.bucket_count() > neighbor_budget)
+        {
+            decltype(s.unique_neighbors) empty;
+            s.unique_neighbors.swap(empty);
+        }
+        else if (!s.unique_neighbors.empty())
+            s.unique_neighbors.clear();
         if (dense_cache && block.node_end - block.node_begin >= 100000u &&
             s.nodes.size <= std::uint64_t{invalid32} - 1u &&
             s.nodes.size <= 2u * (block.node_end - block.node_begin))
