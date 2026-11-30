@@ -11338,14 +11338,12 @@ namespace spqr_index
             const bool compact_p_cuts = bf_private_minimality::query_enabled() &&
                                         !bubblefinder::stats::query_expanded_pairs &&
                                         !bubblefinder::stats::query_count_unique_pairs &&
-                                        bubblefinder::stats::query_factors_output.empty() &&
                                         !std::getenv("BF_DISABLE_SOURCE_P_CUT_STORAGE");
             std::uint64_t omitted_p_cuts = 0;
             const bool compact_single_pair_s3 = bf_private_minimality::query_enabled() &&
                                                 names.canonical_names() == names.graph_nodes() &&
                                                 !bubblefinder::stats::query_expanded_pairs &&
                                                 !bubblefinder::stats::query_count_unique_pairs &&
-                                                bubblefinder::stats::query_factors_output.empty() &&
                                                 !std::getenv("BF_DISABLE_SOURCE_QUERY_SMALL_S3");
             topvw::ScopedSinglePairS3Storage compact_s3_storage(names, compact_single_pair_s3);
             topvw::ShardWorkerBuffers facts(names, 1u, 1u + 2u * lanes);
@@ -11604,7 +11602,6 @@ namespace spqr_index
                                            names.canonical_names() == names.graph_nodes() &&
                                            !bubblefinder::stats::query_expanded_pairs &&
                                            !bubblefinder::stats::query_count_unique_pairs &&
-                                           bubblefinder::stats::query_factors_output.empty() &&
                                            !std::getenv("BF_DISABLE_WIDE_QUERY_RANK_ENDPOINTS");
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
             if (binding.query_rank_endpoints)
@@ -14031,12 +14028,11 @@ namespace spqr_index
 
     bool private_detail::all_topology_tsv_can_release_source_node_lengths() noexcept
     {
-        // --report alone does not need the lengths. Other hooks and exports do
+        // --report for ALL only needs time, RSS and output size, not the lengths
         return !bfcore::native_metrics::active() &&
                !bfcore::native_metrics::query_blocks_active() &&
                !bubblefinder::stats::query_expanded_pairs &&
                !bubblefinder::stats::query_count_unique_pairs &&
-               bubblefinder::stats::query_factors_output.empty() &&
                !bubblefinder::stats::query_endpoint_hooks.read_ready &&
                !bubblefinder::stats::query_endpoint_hooks.output_begin &&
                !bubblefinder::stats::query_endpoint_hooks.output_end;
