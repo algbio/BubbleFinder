@@ -38071,7 +38071,7 @@ static int maybeRunSpqriCertificateCli(int argc, char **argv)
     return 0;
 }
 
-
+#ifndef BUBBLEFINDER_NO_CLI_MAIN
 int main(int argc, char **argv)
 {
     // Free the progress writer before atexit cleanup, because it uses OpenSSL
@@ -38479,3 +38479,4 @@ int main(int argc, char **argv)
         return 1;
     }
 }
+#endif // BUBBLEFINDER_NO_CLI_MAIN

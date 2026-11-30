@@ -10074,9 +10074,20 @@ namespace spqr_index
                     command_macro_snarl.load(std::memory_order_relaxed));
             }();
             if (tree && bf_private_minimality::query_enabled())
+            {
+                // For the signed minimality step, use the side table kept for this block. It is freed right after
+                auto &workspace = raw_workspaces_.at(worker_index);
+                const bool signed_minimum = haplobubble::signed_endpoints::narrow_minimum_sides();
+                const auto side_table =
+                    signed_minimum ? workspace.minimum_side_table(block, tree->tree_node_count())
+                                   : haplobubble::spqr_topology::SideTableView{};
                 bf_private_minimality::consume_completed_block(
                     *tree, topology, topology.blocks().at(block), names_.graph_nodes(),
-                    global_block, certificate.two_sep, tree->compact_backed());
+                    global_block, certificate.two_sep, tree->compact_backed(),
+                    signed_minimum ? &side_table : nullptr);
+                if (signed_minimum)
+                    workspace.release_minimum_side_table();
+            }
             if (known_p)
                 sink.finish_known_p(*known_p);
             if (certificate.global_block != global_block ||
@@ -10200,22 +10211,34 @@ namespace spqr_index
                     static_cast<unsigned long long>(wide.dominant_tail_blocks),
                     static_cast<unsigned long long>(wide.dominant_tail_edges),
                     unsigned(wide.dominant_tail_one_vertex));
+            const bool signed_minimum = haplobubble::signed_endpoints::query64_minimum_sides();
             const auto collect_minimum =
                 [&](const spqr_partition_index::query64::KernelTreeReader &reader,
                     const topov::TopologyBlockRecord &record, std::uint64_t global_block,
-                    const haplobubble::TwoSepBlockCertificate &two_sep, bool consume_rigid_cache)
+                    const haplobubble::TwoSepBlockCertificate &two_sep, bool consume_rigid_cache,
+                    const bf_private_minimality::MinimumSideTable *side_table)
             {
+                if (signed_minimum && !side_table)
+                    throw std::logic_error("signed minimum: 64-bit-edge block side table missing");
+                std::vector<std::uint8_t> combos;
+                auto *combo_output = signed_minimum ? &combos : nullptr;
                 if (names.graph_nodes() <= UINT32_MAX &&
                     !std::getenv("BF_DISABLE_SOURCE_PACKED_RAW_MINIMUM"))
-                    bf_private_minimality::append_completed_pairs32(
-                        global_block, bf_private_minimality::collect_minimum_pairs32(
-                                          reader, topology, record, names.graph_nodes(),
-                                          global_block, two_sep, consume_rigid_cache));
+                {
+                    auto pairs = bf_private_minimality::collect_minimum_pairs32(
+                        reader, topology, record, names.graph_nodes(), global_block, two_sep,
+                        consume_rigid_cache, side_table, combo_output);
+                    bf_private_minimality::append_completed_pairs32(global_block, std::move(pairs),
+                                                                    std::move(combos));
+                }
                 else
-                    bf_private_minimality::append_completed_pairs(
-                        global_block, bf_private_minimality::collect_minimum_pairs64(
-                                          reader, topology, record, names.graph_nodes(),
-                                          global_block, two_sep, consume_rigid_cache));
+                {
+                    auto pairs = bf_private_minimality::collect_minimum_pairs64(
+                        reader, topology, record, names.graph_nodes(), global_block, two_sep,
+                        consume_rigid_cache, side_table, combo_output);
+                    bf_private_minimality::append_completed_pairs(global_block, std::move(pairs),
+                                                                  std::move(combos));
+                }
                 if (record.input_edge_end - record.input_edge_begin >= (1u << 20u))
                     bfcore::profile_query_memory("topview_minimum_collection_completed",
                                                  record.node_end - record.node_begin,
@@ -10227,6 +10250,8 @@ namespace spqr_index
                 std::uint32_t block;
                 haplobubble::TwoSepBlockCertificate two_sep;
                 bool consume_rigid_cache;
+                // 1 byte per tree node, kept until the collector runs
+                std::vector<std::uint8_t> side_table;
             };
             std::vector<DeferredMinimum> deferred_minima;
             for (std::uint32_t b = 0; b < wide.block_count(); ++b)
@@ -10281,6 +10306,29 @@ namespace spqr_index
                     bfcore::profile_query_memory("topview_native_callbacks_completed",
                                                  record.node_end - record.node_begin,
                                                  record.input_edge_end - record.input_edge_begin);
+                const bool defer_minimum =
+                    owner && deferred_minimum_from != UINT32_MAX && b >= deferred_minimum_from;
+                // borrow the side table, or move it out if it must outlive the workspace
+                std::vector<std::uint8_t> moved_side_table;
+                bf_private_minimality::MinimumSideTable block_sides{};
+                const bool signed_block =
+                    owner && bf_private_minimality::query_enabled() && signed_minimum;
+                if (signed_block)
+                {
+                    const auto table =
+                        workspace.snarl.side_table(record.block, minimum_reader->tree_node_count());
+                    if (!table.valid())
+                        throw std::logic_error(
+                            "signed minimum: 64-bit-edge block side table missing");
+                    if (defer_minimum ||
+                        (release_after_last_kernel && b + 1u == wide.block_count()))
+                    {
+                        moved_side_table = workspace.snarl.take_side_table();
+                        block_sides = {moved_side_table.data(), moved_side_table.size()};
+                    }
+                    else
+                        block_sides = {table.bytes, table.tree_nodes};
+                }
                 if (release_after_last_kernel && b + 1u == wide.block_count())
                 {
                     // The last block is done, so free its workspace now. Nothing later uses it
@@ -10310,25 +10358,36 @@ namespace spqr_index
                     return compact.has_value() &&
                            !std::getenv("BF_DISABLE_SOURCE_RIGID_CACHE_RELEASE");
                 };
-                const bool defer_minimum =
-                    owner && deferred_minimum_from != UINT32_MAX && b >= deferred_minimum_from;
                 if (owner && bf_private_minimality::query_enabled() && !defer_minimum)
+                {
                     collect_minimum(*minimum_reader, record, global_block, certificate.two_sep,
-                                    consume_rigid_cache());
+                                    consume_rigid_cache(), signed_block ? &block_sides : nullptr);
+                    if (signed_block)
+                    {
+                        if (moved_side_table.empty())
+                            workspace.snarl.release_side_table();
+                        else
+                            std::vector<std::uint8_t>().swap(moved_side_table);
+                    }
+                }
                 omitted_p_cuts += factor_storage.omitted_pairs();
                 if (certificate.global_block != global_block ||
                     bool(certificate.tree_backed) != bool(owner))
                     throw std::logic_error("64-bit-edge top-view traversal certificate binding");
                 // move the existing reader, and never bind the tree again
                 if (defer_minimum)
-                    deferred_minima.push_back(DeferredMinimum{
-                        std::move(*minimum_reader), b, certificate.two_sep, consume_rigid_cache()});
+                    deferred_minima.push_back(
+                        DeferredMinimum{std::move(*minimum_reader), b, certificate.two_sep,
+                                        consume_rigid_cache(), std::move(moved_side_table)});
             }
             for (auto &item : deferred_minima)
             {
+                const bf_private_minimality::MinimumSideTable side{item.side_table.data(),
+                                                                   item.side_table.size()};
                 collect_minimum(item.reader, topology.blocks().at(item.block),
                                 (shard_index << 32u) | item.block, item.two_sep,
-                                item.consume_rigid_cache);
+                                item.consume_rigid_cache, signed_minimum ? &side : nullptr);
+                std::vector<std::uint8_t>().swap(item.side_table);
                 item.reader = spqr_partition_index::query64::KernelTreeReader{};
             }
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
