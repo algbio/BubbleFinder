@@ -835,6 +835,33 @@ namespace spqr_partition_index::logical_haplotypes
         bool strict_group_eligible(std::size_t group) const;
     };
 
+    // group name in endpoint_haplotypes.tsv, "sample#haplotype" for a keyed group,
+    // else the name of its only record (P path name, or "sample:locus" for a W walk)
+    inline std::string logical_group_name(const gfa_wide::HaplotypePath &first_record, bool keyed)
+    {
+        if (keyed)
+            return first_record.sample + "#" + std::to_string(first_record.haplotype);
+        return first_record.name;
+    }
+
+    // Names of the groups that count as haplotypes, in the same order as the bits
+    // of each node's haplotype set
+    inline std::vector<std::string>
+    eligible_logical_group_names(const std::vector<gfa_wide::HaplotypePath> &paths,
+                                 const LogicalHaplotypePartition &logical)
+    {
+        std::vector<std::string> names;
+        for (const auto &group : logical.groups)
+        {
+            if (!group.eligible)
+                continue;
+            if (group.first_record >= paths.size())
+                throw std::out_of_range("logical haplotype group record is out of range");
+            names.push_back(logical_group_name(paths[group.first_record], group.keyed));
+        }
+        return names;
+    }
+
     // Takes no plain path list on purpose, because the input must say
     // where its paths come from
     LogicalHaplotypePartition group_logical_haplotypes(const GlobalHaplotypes &source);
@@ -1324,7 +1351,12 @@ namespace spqr_partition_index
             std::uint64_t at(std::uint64_t index) const;
         };
 
-        // read only, stays valid after Prepared is gone, since it keeps the files mapped
+        // Haplotype names of a global haplotype section, in bit order. Empty if it has none
+        // The view below is move only and stays valid after its producer is gone
+        std::vector<std::string> globhaps_carrier_names(const std::uint8_t *data,
+                                                        std::uint64_t size,
+                                                        std::uint32_t grouping_policy);
+
         class PreparedProfileView
         {
           public:
@@ -1340,6 +1372,8 @@ namespace spqr_partition_index
             const Counts &counts() const noexcept;
             std::uint32_t profile_id(std::uint64_t graph_node) const;
             PreparedProfileWords profile_words(std::uint32_t profile_id) const;
+            // Name of each profile bit, or nullptr if they were not recorded
+            const std::vector<std::string> *haplotype_names() const noexcept;
 
           private:
             struct Impl;

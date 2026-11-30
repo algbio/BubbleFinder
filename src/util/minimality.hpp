@@ -64,17 +64,22 @@ namespace bf_private_minimality
     };
     std::optional<spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView>
     canonical_authority();
+    // With signed endpoints, combos holds the side choices of each 2 separation pair, in pair order.
+    // It is empty when the block keeps these sides with its own factors
     void append_completed_pairs(std::uint64_t global_block,
-                                std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs);
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs,
+                                std::vector<std::uint8_t> combos = {});
     using RawPair32 = std::pair<std::uint32_t, std::uint32_t>;
     static_assert(sizeof(RawPair32) == 8u, "compact RAW minimum pair layout");
-    void append_completed_pairs32(std::uint64_t global_block, std::vector<RawPair32> pairs);
-    void consume_completed_block(const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
-                                 const spqr_partition_index::topology_view::MappedTopologyView &,
-                                 const spqr_partition_index::topology_view::TopologyBlockRecord &,
-                                 std::uint64_t, std::uint64_t,
-                                 const haplobubble::TwoSepBlockCertificate &,
-                                 bool prepared_plan_only = false);
+    void append_completed_pairs32(std::uint64_t global_block, std::vector<RawPair32> pairs,
+                                  std::vector<std::uint8_t> combos = {});
+    void consume_completed_block(
+        const spqr_partition_index::spqr_view::BorrowedSpqrTree &,
+        const spqr_partition_index::topology_view::MappedTopologyView &,
+        const spqr_partition_index::topology_view::TopologyBlockRecord &, std::uint64_t,
+        std::uint64_t, const haplobubble::TwoSepBlockCertificate &, bool prepared_plan_only = false,
+        // Table of endpoint sides for this block. Needed when narrow_minimum_sides() is on
+        const haplobubble::spqr_topology::SideTableView *side_table = nullptr);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> take_raw_pairs_after_join();
     // The caller must merge the pairs before the join. Merging later is allowed only
     // when the rank table is borrowed
@@ -85,6 +90,8 @@ namespace bf_private_minimality
         // The same node pairs in 32 bit form, only when the graph fits.
         // Node ids are replaced in place by their rank in the sorted name list
         std::vector<RawPair32> pairs32;
+        // With signed endpoints, the side choices for pairs and pairs32. 0 for blocks without sides
+        std::vector<std::uint8_t> combos, combos32;
     };
     RawPairHandoff take_raw_candidates_after_join(bool has_rank_authority);
 }
@@ -122,6 +129,8 @@ namespace bfcore::spqri_projection
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 namespace bf_private_minimality
 {
@@ -192,6 +201,95 @@ namespace bf_private_minimality
         }
         if (source != data.data())
             std::copy(source, source + data.size(), data.begin());
+    }
+    // Same sort, but moves one extra byte with each pair (its sign combinations)
+    template <class T>
+    void sort_u32_pairs_with_payload(std::vector<T> &data, std::vector<std::uint8_t> &payload,
+                                     PairSortKind kind = PairSortKind::Detect)
+    {
+        if (payload.size() != data.size())
+            throw std::invalid_argument("pair payload size");
+        const auto first = [](const T &x) { return x.first; };
+        const auto second = [](const T &x) { return x.second; };
+        if (kind == PairSortKind::Detect)
+            kind = u32_pair_sort_kind(data, first, second);
+        if (kind == PairSortKind::AlreadySorted)
+            return;
+        if (kind == PairSortKind::Comparison)
+        {
+            std::vector<std::pair<T, std::uint8_t>> zipped;
+            zipped.reserve(data.size());
+            for (std::size_t i = 0; i < data.size(); ++i)
+                zipped.emplace_back(data[i], payload[i]);
+            std::stable_sort(zipped.begin(), zipped.end(),
+                             [](const auto &a, const auto &b)
+                             {
+                                 return a.first.first < b.first.first ||
+                                        (a.first.first == b.first.first &&
+                                         a.first.second < b.first.second);
+                             });
+            for (std::size_t i = 0; i < data.size(); ++i)
+            {
+                data[i] = zipped[i].first;
+                payload[i] = zipped[i].second;
+            }
+            return;
+        }
+        const auto key = [&](const T &value)
+        { return (std::uint64_t(first(value)) << 32) | std::uint64_t(second(value)); };
+        std::vector<T> scratch(data.size());
+        std::vector<std::uint8_t> payload_scratch(data.size());
+        T *source = data.data();
+        T *target = scratch.data();
+        std::uint8_t *psource = payload.data();
+        std::uint8_t *ptarget = payload_scratch.data();
+        for (unsigned shift = 0; shift < 64; shift += 11)
+        {
+            std::array<std::size_t, 2048> counts{};
+            for (std::size_t i = 0; i < data.size(); ++i)
+                ++counts[(key(source[i]) >> shift) & 2047u];
+            std::size_t prefix = 0;
+            for (auto &count : counts)
+            {
+                const auto n = count;
+                count = prefix;
+                prefix += n;
+            }
+            for (std::size_t i = 0; i < data.size(); ++i)
+            {
+                const auto slot = counts[(key(source[i]) >> shift) & 2047u]++;
+                target[slot] = source[i];
+                ptarget[slot] = psource[i];
+            }
+            std::swap(source, target);
+            std::swap(psource, ptarget);
+        }
+        if (source != data.data())
+        {
+            std::copy(source, source + data.size(), data.begin());
+            std::copy(psource, psource + data.size(), payload.begin());
+        }
+    }
+    // Input must be sorted. Merge equal pairs and OR their extra bytes
+    template <class T>
+    void unique_pairs_with_payload(std::vector<T> &data, std::vector<std::uint8_t> &payload)
+    {
+        if (payload.size() != data.size())
+            throw std::invalid_argument("pair payload size");
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < data.size(); ++i)
+        {
+            if (out && data[out - 1] == data[i])
+            {
+                payload[out - 1] |= payload[i];
+                continue;
+            }
+            data[out] = data[i];
+            payload[out] = payload[i];
+            ++out;
+        }
+        data.resize(out);
+        payload.resize(out);
     }
     template <class T> PairSortKind u32_pair_sort_kind(const std::vector<T> &data)
     {
@@ -1083,16 +1181,23 @@ namespace bf_private_minimality
         template <class Sink> void visit_candidates(Sink &&sink) const
         {
             // At most 3k tests and no k^2 list. Duplicates are merged later by the union step
+            visit_candidate_positions([&](std::size_t a, std::size_t b)
+                                      { sink(std::minmax(vertices_[a], vertices_[b])); });
+        }
+        // Same candidates, given as positions (a, b) with b from a+1 to a+3. Signed mode reads both node sides
+        template <class Sink> void visit_candidate_positions(Sink &&sink) const
+        {
             for (std::size_t a = 0; a < size(); ++a)
             {
                 for (std::size_t distance = 1; distance <= 3 && distance < size(); ++distance)
                 {
                     const auto b = advance(a, distance);
                     if (initial_contains(a, b) && minimality_exists(a, b))
-                        sink(std::minmax(vertices_[a], vertices_[b]));
+                        sink(a, b);
                 }
             }
         }
+        std::uint64_t vertex(std::size_t position) const { return vertices_.at(position); }
         template <class Sink> void visit_minimal_arcs(Sink &&sink) const
         {
             // order follows the cycle and is not sorted, and each region spans at most three S edges
@@ -1544,6 +1649,160 @@ namespace bf_private_minimality
     };
 }
 
+// In signed output each pair kept by the minimality filter gets two sign bits, q = 2*first_minus + second_minus.
+// They come from the side table while the skeleton is loaded. first is the smaller node id
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace bf_private_minimality
+{
+
+    // Table of node sides for one block, one byte per tree node. The bytes may belong to the caller
+    struct MinimumSideTable
+    {
+        const std::uint8_t *bytes = nullptr;
+        std::uint64_t nodes = 0u;
+    };
+
+    // Gives the side of an input edge end from its orientation, the same way the snarl code does
+    inline std::uint8_t topology_real_side(std::uint8_t orientation, std::uint32_t source,
+                                           std::uint32_t target, std::uint32_t local)
+    {
+        if ((orientation & ~std::uint8_t{3u}) != 0u)
+            throw std::invalid_argument("minimum 2sep sides: edge orientation");
+        namespace se = haplobubble::signed_endpoints;
+        if (source == local)
+            return (orientation & 1u) ? se::side_minus : se::side_plus;
+        if (target == local)
+            return (orientation & 2u) ? se::side_plus : se::side_minus;
+        return 0u;
+    }
+
+    // The tree node ids here are the side table's own node ids
+    struct NarrowMinimumSides
+    {
+        MinimumSideTable table;
+        const void *state = nullptr;
+        std::uint8_t (*real_side)(const void *state, std::uint64_t edge,
+                                  std::uint32_t block_local) = nullptr;
+    };
+
+    // Tree shape for the side state, as plain node type and parent arrays. The root has no parent
+    struct NarrowSideTree
+    {
+        const std::uint8_t *types;
+        const std::uint32_t *parents;
+        std::uint32_t root;
+    };
+    inline haplobubble::TwoSepSideState narrow_side_state(const NarrowMinimumSides &sides,
+                                                          const NarrowSideTree &tree)
+    {
+        haplobubble::TwoSepSideState state;
+        state.table.bytes = sides.table.bytes;
+        state.table.tree_nodes = sides.table.nodes;
+        state.table.state = sides.state;
+        state.table.real_side = sides.real_side;
+        state.tree = &tree;
+        state.node_type = [](const void *t, std::uint32_t node) -> std::uint8_t
+        { return static_cast<const NarrowSideTree *>(t)->types[node]; };
+        state.parent = [](const void *t, std::uint32_t node) -> std::uint32_t
+        {
+            const auto &self = *static_cast<const NarrowSideTree *>(t);
+            return node == self.root ? haplobubble::two_sep_sides::no_parent : self.parents[node];
+        };
+        return state;
+    }
+
+    // Finds the side combinations of each edge of one cycle, in graph order.
+    // Position p walks cyclic_local_edges from vertex 0, and edge p goes to p + 1
+    template <class Skeleton, class RawOfLocal>
+    void narrow_cycle_sides(const haplobubble::TwoSepSideState &state, const Skeleton &sk,
+                            const std::vector<std::uint32_t> &cyclic_local_edges,
+                            std::uint32_t node, std::uint32_t parent,
+                            const RawOfLocal &raw_of_local, std::vector<std::uint8_t> &ports,
+                            std::vector<std::uint8_t> &edge_combos)
+    {
+        namespace sides = haplobubble::two_sep_sides;
+        constexpr auto bad = std::numeric_limits<std::uint32_t>::max();
+        const auto k = cyclic_local_edges.size();
+        const auto side_at = [&](std::uint32_t edge, std::uint32_t vertex) -> std::uint8_t
+        {
+            const auto e = sk.edge(edge);
+            const auto x = sk.original(vertex),
+                       y = sk.original(e.source == vertex ? e.target : e.source);
+            if (e.real_edge != bad)
+                return state.table.real_side(state.table.state, e.real_edge, x);
+            return e.twin_tree_node == parent ? sides::outside_sides(state, node, x, y)
+                                              : sides::down_sides(state, e.twin_tree_node, x, y);
+        };
+        std::vector<std::uint32_t> vertex_at(k);
+        std::uint32_t vertex = 0;
+        for (std::size_t p = 0; p < k; ++p)
+        {
+            vertex_at[p] = vertex;
+            const auto e = sk.edge(cyclic_local_edges[p]);
+            vertex = e.source == vertex ? e.target : e.source;
+        }
+        ports.resize(k);
+        edge_combos.assign(k, 0u);
+        for (std::size_t p = 0; p < k; ++p)
+        {
+            ports[p] = haplobubble::signed_endpoints::port(
+                side_at(cyclic_local_edges[(p + k - 1u) % k], vertex_at[p]),
+                side_at(cyclic_local_edges[p], vertex_at[p]));
+            const auto e = sk.edge(cyclic_local_edges[p]);
+            if (e.real_edge != bad)
+                continue;
+            const auto x = sk.original(e.source), y = sk.original(e.target);
+            const auto twin = e.twin_tree_node;
+            const auto combos_xy = twin == parent ? sides::arc_combos(state, node, twin, x, y)
+                                                  : sides::arc_combos(state, twin, node, x, y);
+            edge_combos[p] = sides::raw_order(combos_xy, raw_of_local(x), raw_of_local(y));
+        }
+    }
+
+    // Sign combinations for the separation pair between child and its parent.
+    // Flipped when the block node order and the graph node order differ
+    inline std::uint8_t narrow_cut_combos(const haplobubble::TwoSepSideState &state,
+                                          std::uint32_t child, std::uint32_t parent, bool raw_order)
+    {
+        // 0 and 1 follow the table's (lo, hi) order
+        const auto lo_hi = haplobubble::two_sep_sides::arc_combos(state, child, parent, 0u, 1u);
+        return static_cast<std::uint8_t>(
+            (raw_order ? lo_hi : haplobubble::signed_endpoints::transpose_combo_set(lo_hi)) |
+            haplobubble::signed_endpoints::minimum_combos_present);
+    }
+
+    template <class Kernel, class PairOut>
+    void narrow_cycle_candidates(const Kernel &kernel, const std::vector<std::uint8_t> &ports,
+                                 const std::vector<std::uint8_t> &edge_combos, PairOut &&out)
+    {
+        const auto k = kernel.size();
+        kernel.visit_candidate_positions(
+            [&](std::size_t a, std::size_t b)
+            {
+                const auto ra = kernel.vertex(a), rb = kernel.vertex(b);
+                std::uint8_t value;
+                if ((a + 1u) % k == b)
+                    value = edge_combos[a];
+                else if ((b + 1u) % k == a)
+                    value = edge_combos[b];
+                else
+                    value = haplobubble::two_sep_sides::raw_order(
+                        haplobubble::signed_endpoints::port_combos(ports[a], ports[b]), ra, rb);
+                out(std::min(ra, rb), std::max(ra, rb),
+                    static_cast<std::uint8_t>(
+                        value | haplobubble::signed_endpoints::minimum_combos_present));
+            });
+    }
+
+}
+
 // Only a one way test. A wheel is 3 connected, and adding a vertex with at least 3 earlier
 // neighbours keeps it so. A fail only means it was not shown. Parallel edges are rejected
 #include <algorithm>
@@ -1749,6 +2008,9 @@ namespace bf_private_minimality
         bool dense_raw_occurrence_validation = false;
         std::uint64_t small_mapping_arrays_elided = 0;
         bool raw_projection_cache_used = false;
+        // Filled only for signed queries, as in CompactMinimum
+        std::vector<std::uint8_t> explicit_combos;
+        std::vector<std::vector<std::uint8_t>> cycle_ports, cycle_edge_combos;
         std::vector<Pair> retained_pairs() const
         {
             auto output = explicit_pairs;
@@ -1775,6 +2037,23 @@ namespace bf_private_minimality
             output.erase(std::unique(output.begin(), output.end()), output.end());
             return output;
         }
+        // Same as above but with signs. The sign combo of each pair goes into combos at the same index
+        std::vector<Pair> take_unordered_retained_pairs(std::vector<std::uint8_t> &combos)
+        {
+            if (explicit_combos.size() != explicit_pairs.size() ||
+                cycle_ports.size() != cycles.size() || cycle_edge_combos.size() != cycles.size())
+                throw std::logic_error("normalized minimum signed sides were not bound");
+            auto output = std::move(explicit_pairs);
+            combos = std::move(explicit_combos);
+            for (std::size_t c = 0; c < cycles.size(); ++c)
+                narrow_cycle_candidates(cycles[c].kernel, cycle_ports[c], cycle_edge_combos[c],
+                                        [&](std::uint64_t a, std::uint64_t b, std::uint8_t value)
+                                        {
+                                            output.emplace_back(a, b);
+                                            combos.push_back(value);
+                                        });
+            return output;
+        }
     };
     // Call after the caller's own first pass, with the real counts from it
     inline BoundNormalizedSp finish_normalized_raw_sp_initial_pass(
@@ -1786,7 +2065,7 @@ namespace bf_private_minimality
         const std::vector<RigidAtomicConstruction> &rigid_proofs, RigidAdmissionPolicy rigid_policy,
         bool retain_qualification_catalogue, bool derive_initial_explicit = false,
         bool exact_small_virtual_p = false, bool permit_raw_projection_cache = true,
-        bool permit_compact_cut_storage = true)
+        bool permit_compact_cut_storage = true, const NarrowMinimumSides *signed_sides = nullptr)
     {
         if (binding.empty() || complete_physical_input_edges.empty())
             throw std::invalid_argument("complete immutable physical block binding required");
@@ -1844,6 +2123,25 @@ namespace bf_private_minimality
         }
         std::vector<std::vector<std::size_t>> cycle_branch_slots;
         std::vector<Pair> real_p_pairs;
+        // For signed queries, read the sides of each 2 separation pair from the side table
+        // while its skeleton is loaded
+        if (signed_sides &&
+            (!cut_sides || !signed_sides->table.bytes ||
+             signed_sides->table.nodes != tree.tree_nodes || !signed_sides->real_side))
+            throw std::invalid_argument(
+                "normalized minimum signed sides need exact cuts and the block table");
+        const NarrowSideTree side_tree{tree.node_types, tree.parents, tree.root};
+        haplobubble::TwoSepSideState side_state;
+        // One bit per tree node, set when its parent poles have the same order in the skeleton and the graph
+        std::vector<bool> arc_raw_order;
+        std::vector<std::uint8_t> real_p_combos;
+        if (signed_sides)
+        {
+            side_state = narrow_side_state(*signed_sides, side_tree);
+            arc_raw_order.assign(tree.tree_nodes, false);
+        }
+        const auto tree_parent = [&](std::uint32_t node)
+        { return node == tree.root ? haplobubble::two_sep_sides::no_parent : tree.parents[node]; };
         // Cache only the map from local to global node id. Sparse or 64 bit id ranges use callbacks
         const auto uncached = std::numeric_limits<std::uint64_t>::max();
         std::vector<std::uint64_t> projected;
@@ -1999,6 +2297,7 @@ namespace bf_private_minimality
                 ++result.terminal_s3_cycles_elided;
             }
             if (type == 0 && !cut_covered_s3)
+            {
                 result.cycles.push_back(bind_skeleton_cycle(
                     sk, raw,
                     [&](std::uint32_t edge, auto a, auto b)
@@ -2009,6 +2308,15 @@ namespace bf_private_minimality
                                          std::numeric_limits<std::uint32_t>::max();
                     },
                     admission, block, node));
+                if (signed_sides)
+                {
+                    std::vector<std::uint8_t> ports, edge_combos;
+                    narrow_cycle_sides(side_state, sk, result.cycles.back().cyclic_local_edges,
+                                       node, tree_parent(node), raw, ports, edge_combos);
+                    result.cycle_ports.push_back(std::move(ports));
+                    result.cycle_edge_combos.push_back(std::move(edge_combos));
+                }
+            }
             if (cut_sides)
             {
                 const auto bad = std::numeric_limits<std::uint32_t>::max();
@@ -2038,8 +2346,28 @@ namespace bf_private_minimality
                     if (edge.real_edge != bad)
                     {
                         if (type == 1)
+                        {
                             real_p_pairs.push_back(pair);
+                            if (signed_sides)
+                            {
+                                const auto x = sk.original(0), y = sk.original(1);
+                                real_p_combos.push_back(static_cast<std::uint8_t>(
+                                    haplobubble::two_sep_sides::raw_order(
+                                        haplobubble::two_sep_sides::p_combos(side_state, node, x,
+                                                                             y),
+                                        vertices[0], vertices[1]) |
+                                    haplobubble::signed_endpoints::minimum_combos_present));
+                            }
+                        }
                         continue;
+                    }
+                    if (signed_sides)
+                    {
+                        const auto x = sk.original(edge.source), y = sk.original(edge.target);
+                        const auto twin = edge.twin_tree_node;
+                        const auto child = tree_parent(node) == twin ? node : twin;
+                        arc_raw_order[child] =
+                            (x < y) == (vertices[edge.source] < vertices[edge.target]);
                     }
                     std::uint8_t atomic = 1;
                     auto delegated = NativeCutSideAtomicity::real_slot;
@@ -2123,8 +2451,20 @@ namespace bf_private_minimality
         {
             cut_sides->resolve();
             result.explicit_pairs = std::move(real_p_pairs);
-            cut_sides->visit_atomic_pairs([&](Pair pair)
-                                          { result.explicit_pairs.push_back(pair); });
+            if (signed_sides)
+            {
+                result.explicit_combos = std::move(real_p_combos);
+                cut_sides->visit_atomic_cuts(
+                    [&](std::uint32_t child, Pair pair)
+                    {
+                        result.explicit_pairs.push_back(pair);
+                        result.explicit_combos.push_back(narrow_cut_combos(
+                            side_state, child, tree_parent(child), arc_raw_order[child]));
+                    });
+            }
+            else
+                cut_sides->visit_atomic_pairs([&](Pair pair)
+                                              { result.explicit_pairs.push_back(pair); });
             if (cycle_branch_slots.size() != result.cycles.size())
                 throw std::logic_error("missing raw cycle cut bindings");
             for (std::size_t c = 0; c < result.cycles.size(); ++c)
@@ -2147,14 +2487,14 @@ namespace bf_private_minimality
         const std::vector<RigidAtomicConstruction> &rigid_proofs = {},
         RigidAdmissionPolicy rigid_policy = RigidAdmissionPolicy::NativeFamilyRelative,
         bool exact_small_virtual_p = false, bool permit_raw_projection_cache = true,
-        bool permit_compact_cut_storage = true)
+        bool permit_compact_cut_storage = true, const NarrowMinimumSides *signed_sides = nullptr)
     {
         BoundNormalizedSp result{InitialFactorCatalogue(projection.raw_nodes), {}, {}, binding};
         result.initial.mark_not_retained();
         return finish_normalized_raw_sp_initial_pass(
             tree, projection, physical, block, binding, std::move(result), certificate,
             rigid_proofs, rigid_policy, false, true, exact_small_virtual_p,
-            permit_raw_projection_cache, permit_compact_cut_storage);
+            permit_raw_projection_cache, permit_compact_cut_storage, signed_sides);
     }
     inline BoundNormalizedSp bind_normalized_raw_sp(
         const haplobubble::GenericSpqrTreeView &tree,
@@ -2242,6 +2582,8 @@ namespace bf_private_minimality
             return borrowed->incidences(v);
         }
     };
+    // For signed queries, keeps one side byte per tree node
+    using CompactMinimumSides = NarrowMinimumSides;
     struct CompactMinimum
     {
         // Holds the SP compression result that was already built. It is not rebuilt or copied
@@ -2253,6 +2595,10 @@ namespace bf_private_minimality
         std::uint64_t leaf_s3_materializations_elided = 0;
         std::uint64_t discarded_initial_pair_writes_elided = 0;
         std::uint64_t parallel_three_materializations_elided = 0;
+        // Only filled when the query asks for end sides, else empty.
+        // Stores the side combinations of each kept pair and of each cycle edge
+        std::vector<std::uint8_t> explicit_combos;
+        std::vector<std::vector<std::uint8_t>> cycle_ports, cycle_edge_combos;
         std::vector<Pair> retained_pairs() const
         {
             auto result = explicit_pairs;
@@ -2275,6 +2621,23 @@ namespace bf_private_minimality
             auto result = take_unordered_retained_pairs();
             sort_u32_pairs(result);
             result.erase(std::unique(result.begin(), result.end()), result.end());
+            return result;
+        }
+        // This version also returns the sign combinations of each pair, in the same order
+        std::vector<Pair> take_unordered_retained_pairs(std::vector<std::uint8_t> &combos)
+        {
+            if (explicit_combos.size() != explicit_pairs.size() ||
+                cycle_ports.size() != cycles.size() || cycle_edge_combos.size() != cycles.size())
+                throw std::logic_error("compact minimum signed sides were not bound");
+            auto result = std::move(explicit_pairs);
+            combos = std::move(explicit_combos);
+            for (std::size_t c = 0; c < cycles.size(); ++c)
+                narrow_cycle_candidates(cycles[c].kernel, cycle_ports[c], cycle_edge_combos[c],
+                                        [&](std::uint64_t a, std::uint64_t b, std::uint8_t value)
+                                        {
+                                            result.push_back({a, b});
+                                            combos.push_back(value);
+                                        });
             return result;
         }
     };
@@ -2319,9 +2682,11 @@ namespace bf_private_minimality
         bool permit_packed_occurrences = true, bool canonicalize_explicit_pairs = true,
         const BlockLocalPhysicalInputEdgeView *local_physical = nullptr,
         bool permit_ri_balance = true,
-        const spqr_partition_index::spqr_view::CompactSpqrTree *native_r_owner = nullptr)
+        const spqr_partition_index::spqr_view::CompactSpqrTree *native_r_owner = nullptr,
+        const CompactMinimumSides *signed_sides = nullptr)
     {
         const auto bad = std::numeric_limits<std::uint32_t>::max();
+        namespace sides = haplobubble::two_sep_sides;
         if (!owner || binding.empty() || physical.empty() || !projection.to_raw_global ||
             !projection.invalid_raw)
             throw std::invalid_argument("complete compact minimum physical binding required");
@@ -2440,6 +2805,32 @@ namespace bf_private_minimality
                 permit_compact_cut_storage ? projection.raw_nodes : 0,
                 permit_compact_cut_storage ? bound : 0);
         }
+        // For signed output, read pair sides from the side table at each P branch, cut and cycle
+        if (signed_sides &&
+            (!cut_sides || !signed_sides->table.bytes || signed_sides->table.nodes != n ||
+             !signed_sides->real_side || canonicalize_explicit_pairs))
+            throw std::invalid_argument(
+                "compact minimum signed sides need exact cuts and the block table");
+        const NarrowSideTree side_tree{tree.node_types_ptr, tree.node_parents_ptr, tree.root};
+        haplobubble::TwoSepSideState side_state;
+        // For each tree node, true when its parent poles are in the same order locally as in the graph
+        std::vector<bool> arc_raw_order;
+        std::vector<std::uint8_t> real_p_combos;
+        if (signed_sides)
+        {
+            side_state = narrow_side_state(*signed_sides, side_tree);
+            arc_raw_order.assign(n, false);
+        }
+        const auto arc_child = [&](std::uint32_t node, std::uint32_t twin)
+        { return tree.node_parents_ptr[node] == twin ? node : twin; };
+        const auto note_arc =
+            [&](std::uint32_t node, std::uint32_t twin, std::uint32_t x, std::uint32_t y)
+        {
+            if (!signed_sides)
+                return;
+            const auto lo = std::min(x, y), hi = std::max(x, y);
+            arc_raw_order[arc_child(node, twin)] = raw[lo] < raw[hi];
+        };
         const bool admit_ri_balance =
             permit_ri_balance && permit_packed_occurrences &&
             n <= std::uint32_t(std::numeric_limits<std::int32_t>::max()) &&
@@ -2487,6 +2878,7 @@ namespace bf_private_minimality
                 // The other path is two real edges in a row, so it cannot be split in series
                 cut_sides->bind(cut_sides->slot(node, other), {poles.first, poles.second}, 2,
                                 leaf[6], 0, 1);
+                note_arc(node, other, a, b);
                 ++result.terminal_s3_cycles_elided;
                 ++result.leaf_s3_materializations_elided;
                 continue;
@@ -2645,6 +3037,16 @@ namespace bf_private_minimality
                     sk, [&](auto local) { return raw.at(local); },
                     [&](std::uint32_t edge, std::uint64_t, std::uint64_t)
                     { return sk.edge(edge).real_edge == bad; }, admission, block, node));
+                if (signed_sides)
+                {
+                    std::vector<std::uint8_t> ports, edge_combos;
+                    narrow_cycle_sides(
+                        side_state, sk, result.cycles.back().cyclic_local_edges, node,
+                        tree.node_parents_ptr[node],
+                        [&](std::uint32_t local) { return raw[local]; }, ports, edge_combos);
+                    result.cycle_ports.push_back(std::move(ports));
+                    result.cycle_edge_combos.push_back(std::move(edge_combos));
+                }
             }
             if (cut_sides)
             {
@@ -2676,9 +3078,21 @@ namespace bf_private_minimality
                     if (edge.real_edge != bad)
                     {
                         if (type == 1)
+                        {
                             real_p_pairs.push_back(pair);
+                            if (signed_sides)
+                            {
+                                const auto x = sk.original(0), y = sk.original(1);
+                                real_p_combos.push_back(static_cast<std::uint8_t>(
+                                    sides::raw_order(sides::p_combos(side_state, node, x, y),
+                                                     raw[x], raw[y]) |
+                                    haplobubble::signed_endpoints::minimum_combos_present));
+                            }
+                        }
                         continue;
                     }
+                    note_arc(node, edge.twin_tree_node, sk.original(edge.source),
+                             sk.original(edge.target));
                     std::uint8_t atomic = 1;
                     auto delegated = NativeCutSideAtomicity::real_slot;
                     if (cut_covered_s3)
@@ -2745,8 +3159,20 @@ namespace bf_private_minimality
         {
             cut_sides->resolve();
             result.explicit_pairs = std::move(real_p_pairs);
-            cut_sides->visit_atomic_pairs([&](Pair pair)
-                                          { result.explicit_pairs.push_back(pair); });
+            if (signed_sides)
+            {
+                result.explicit_combos = std::move(real_p_combos);
+                cut_sides->visit_atomic_cuts(
+                    [&](std::uint32_t child, Pair pair)
+                    {
+                        result.explicit_pairs.push_back(pair);
+                        result.explicit_combos.push_back(narrow_cut_combos(
+                            side_state, child, tree.node_parents_ptr[child], arc_raw_order[child]));
+                    });
+            }
+            else
+                cut_sides->visit_atomic_pairs([&](Pair pair)
+                                              { result.explicit_pairs.push_back(pair); });
             if (cycle_branch_slots.size() != result.cycles.size())
                 throw std::logic_error("missing exact compact cycle branch bindings");
             for (std::size_t c = 0; c < result.cycles.size(); ++c)
@@ -3158,6 +3584,9 @@ namespace bf_private_minimality
     {
         SerialCycleKernel kernel;
         std::vector<std::size_t> branches;
+        // Signed mode only. ports[i] is the port of cycle position i
+        // edge_combos[i] holds the sign choices of the edge (i, i+1)
+        std::vector<std::uint8_t> ports, edge_combos;
     };
 
     inline NativeCutSideAtomicity::ImmutableSide minimum64_immutable_cut_side(const void *context,
@@ -3214,9 +3643,11 @@ namespace bf_private_minimality
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
         const spqr_partition_index::topology_view::TopologyBlockRecord &block,
         std::uint64_t raw_nodes, std::uint64_t global_block,
-        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache)
+        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache,
+        const MinimumSideTable *side_table = nullptr, std::vector<std::uint8_t> *combos = nullptr)
     {
         namespace q64 = spqr_partition_index::query64;
+        namespace sides = haplobubble::two_sep_sides;
         // Tree ids and per skeleton counts are u32. Global edge ids and offsets are u64.
         // The loops below only rely on the local u32 range
         static_assert(std::is_same_v<decltype(source.tree_node_count()), std::uint32_t>);
@@ -3258,6 +3689,42 @@ namespace bf_private_minimality
         };
         minimum64_require_injective(projection.block_nodes, raw_nodes, project,
                                     "minimum64 noninjective block-to-RAW projection");
+        // For the signed minimum, each kept pair also gets its side combinations from the side table
+        const bool signed_minimum = side_table != nullptr;
+        if (signed_minimum && (!combos || !side_table->bytes || side_table->nodes != n))
+            throw std::invalid_argument("minimum64 signed side table binding");
+        if (combos)
+            combos->clear();
+        using InputEdges = std::remove_cv_t<decltype(input)>;
+        struct SideBinding
+        {
+            const q64::KernelTreeReader *tree;
+            const InputEdges *edges;
+        } side_binding{&source, &input};
+        haplobubble::TwoSepSideState side_state;
+        // One bit per tree node, set when its local pole order matches the original node order. n/8 bytes
+        std::optional<Minimum64Bitmap> arc_raw_order;
+        if (signed_minimum)
+        {
+            side_state.table.bytes = side_table->bytes;
+            side_state.table.tree_nodes = side_table->nodes;
+            side_state.table.state = &side_binding;
+            side_state.table.real_side = [](const void *state, std::uint64_t edge,
+                                            std::uint32_t local) -> std::uint8_t
+            {
+                const auto row = static_cast<const SideBinding *>(state)->edges->at(edge);
+                return topology_real_side(row.orientation, row.endpoints.source,
+                                          row.endpoints.target, local);
+            };
+            side_state.tree = &side_binding;
+            side_state.node_type = [](const void *state, std::uint32_t node) -> std::uint8_t
+            { return static_cast<const SideBinding *>(state)->tree->node_type(node); };
+            side_state.parent = [](const void *state, std::uint32_t node) -> std::uint32_t
+            { return static_cast<const SideBinding *>(state)->tree->raw_parent(node); };
+            arc_raw_order.emplace(n);
+        }
+        const auto raw_ordered = [&](std::uint8_t combos_xy, std::uint32_t x, std::uint32_t y)
+        { return sides::raw_order(combos_xy, project(x), project(y)); };
         const auto immutable_incidence = minimum64_immutable_cut_incidences(tree);
         std::optional<Minimum64RunningIntersection> occurrences;
         std::optional<Minimum64Bitmap> introduced;
@@ -3268,6 +3735,14 @@ namespace bf_private_minimality
         Minimum64Bitmap owned(physical_count);
         std::uint64_t owned_count = 0u;
         const auto parents = tree.node_parents();
+        const auto cut_combos = [&](std::uint32_t child) -> std::uint8_t
+        {
+            // 0 and 1 follow the table's lo, hi order
+            const auto lo_hi = sides::arc_combos(side_state, child, parents.at(child), 0u, 1u);
+            return arc_raw_order->contains(child)
+                       ? lo_hi
+                       : haplobubble::signed_endpoints::transpose_combo_set(lo_hi);
+        };
         const auto virtual_count = 2ull * (n - 1u);
         const auto incidence_bound =
             physical_count <= std::numeric_limits<std::uint64_t>::max() - virtual_count
@@ -3283,7 +3758,7 @@ namespace bf_private_minimality
         std::uint64_t suppressed_p_cut_occurrences = 0u;
         std::vector<Minimum64Cycle> cycles;
         std::vector<RetainedPair> retained;
-        const auto retain = [&](Pair pair)
+        const auto retain = [&](Pair pair, std::uint8_t pair_combos = 0u)
         {
             if constexpr (sizeof(RetainedPair) == 8u)
             {
@@ -3294,6 +3769,9 @@ namespace bf_private_minimality
             }
             else
                 retained.push_back(pair);
+            if (signed_minimum)
+                combos->push_back(static_cast<std::uint8_t>(
+                    pair_combos | haplobubble::signed_endpoints::minimum_combos_present));
         };
         std::array<std::uint64_t, 3> observed_types{};
         std::uint64_t observed_s_endpoints = 0u, observed_s_exclusions = 0u;
@@ -3387,6 +3865,12 @@ namespace bf_private_minimality
                         occurrences->twin(sk.original(e.source));
                         occurrences->twin(sk.original(e.target));
                     }
+                    if (signed_minimum && parents.at(node) == other)
+                    {
+                        const auto x = sk.original(e.source), y = sk.original(e.target);
+                        if ((x < y) == (project(x) < project(y)))
+                            arc_raw_order->insert(node);
+                    }
                 }
             }
             const bool small_cycle = type == 0u && vertices == 3u;
@@ -3397,12 +3881,24 @@ namespace bf_private_minimality
                 std::vector<std::uint64_t> raw;
                 std::vector<std::uint8_t> adjacency;
                 std::vector<std::size_t> branches;
+                std::vector<std::uint8_t> ports, edge_combos;
+                std::vector<std::uint32_t> walk_vertices, walk_edges;
                 raw.reserve(vertices);
                 adjacency.reserve(vertices);
                 branches.reserve(vertices);
+                if (signed_minimum)
+                {
+                    walk_vertices.reserve(vertices);
+                    walk_edges.reserve(vertices);
+                }
                 const auto append = [&](std::uint32_t vertex, std::uint32_t edge)
                 {
                     const auto e = sk.edge(edge);
+                    if (signed_minimum)
+                    {
+                        walk_vertices.push_back(vertex);
+                        walk_edges.push_back(edge);
+                    }
                     positions[edge] = static_cast<std::uint32_t>(raw.size());
                     raw.push_back(project(sk.original(vertex)));
                     const bool virtual_edge = !minimum64_is_real_edge(e.real_edge);
@@ -3452,10 +3948,47 @@ namespace bf_private_minimality
                     if (vertex)
                         throw std::invalid_argument("minimum64 S walk does not close");
                 }
+                if (signed_minimum)
+                {
+                    // Position i holds vertex i and the edge from i to i + 1
+                    const auto parent = parents.at(node);
+                    const auto side_at = [&](std::uint32_t edge,
+                                             std::uint32_t vertex) -> std::uint8_t
+                    {
+                        const auto e = sk.edge(edge);
+                        const auto x = sk.original(vertex);
+                        const auto y = sk.original(e.source == vertex ? e.target : e.source);
+                        if (minimum64_is_real_edge(e.real_edge))
+                            return side_state.table.real_side(side_state.table.state, e.real_edge,
+                                                              x);
+                        return e.twin_tree_node == parent
+                                   ? sides::outside_sides(side_state, node, x, y)
+                                   : sides::down_sides(side_state, e.twin_tree_node, x, y);
+                    };
+                    const auto k = walk_vertices.size();
+                    ports.resize(k);
+                    edge_combos.assign(k, 0u);
+                    for (std::size_t i = 0; i < k; ++i)
+                    {
+                        const auto previous = walk_edges[(i + k - 1u) % k];
+                        ports[i] = haplobubble::signed_endpoints::port(
+                            side_at(previous, walk_vertices[i]),
+                            side_at(walk_edges[i], walk_vertices[i]));
+                        const auto e = sk.edge(walk_edges[i]);
+                        if (minimum64_is_real_edge(e.real_edge))
+                            continue;
+                        const auto x = sk.original(e.source), y = sk.original(e.target);
+                        const auto twin = e.twin_tree_node;
+                        edge_combos[i] = raw_ordered(
+                            twin == parent ? sides::arc_combos(side_state, node, twin, x, y)
+                                           : sides::arc_combos(side_state, twin, node, x, y),
+                            x, y);
+                    }
+                }
                 // The checks above already rule out repeats here
                 cycles.push_back(
                     {SerialCycleKernel(std::move(raw), std::move(adjacency), admission, true),
-                     std::move(branches)});
+                     std::move(branches), std::move(ports), std::move(edge_combos)});
             }
             else if (small_cycle)
             {
@@ -3480,7 +4013,12 @@ namespace bf_private_minimality
                         retain({std::min(project(sk.original(e.source)),
                                          project(sk.original(e.target))),
                                 std::max(project(sk.original(e.source)),
-                                         project(sk.original(e.target)))});
+                                         project(sk.original(e.target)))},
+                               signed_minimum
+                                   ? raw_ordered(sides::p_combos(side_state, node, sk.original(0u),
+                                                                 sk.original(1u)),
+                                                 sk.original(0u), sk.original(1u))
+                                   : 0u);
                         if (suppress_p_witnesses)
                             cuts.claim_node_witness(node);
                         real_parallel_branch = true;
@@ -3578,11 +4116,12 @@ namespace bf_private_minimality
                         ++suppressed_p_cut_occurrences;
                         return;
                     }
-                    retain(pair);
+                    retain(pair, signed_minimum ? cut_combos(child) : 0u);
                 });
         }
         else
-            cuts.visit_atomic_pairs(retain);
+            cuts.visit_atomic_cuts([&](std::uint32_t child, Pair pair)
+                                   { retain(pair, signed_minimum ? cut_combos(child) : 0u); });
         for (auto &cycle : cycles)
         {
             std::vector<std::uint8_t> flags;
@@ -3590,7 +4129,27 @@ namespace bf_private_minimality
             for (const auto slot : cycle.branches)
                 flags.push_back(cuts.atomic(slot));
             cycle.kernel.bind_exact_branch_atomicity(std::move(flags), binding);
-            cycle.kernel.visit_candidates(retain);
+            if (!signed_minimum)
+            {
+                cycle.kernel.visit_candidates(retain);
+                continue;
+            }
+            const auto k = cycle.kernel.size();
+            cycle.kernel.visit_candidate_positions(
+                [&](std::size_t a, std::size_t b)
+                {
+                    const auto ra = cycle.kernel.vertex(a), rb = cycle.kernel.vertex(b);
+                    std::uint8_t pair_combos;
+                    if ((a + 1u) % k == b)
+                        pair_combos = cycle.edge_combos[a];
+                    else if ((b + 1u) % k == a)
+                        pair_combos = cycle.edge_combos[b];
+                    else
+                        pair_combos = sides::raw_order(haplobubble::signed_endpoints::port_combos(
+                                                           cycle.ports[a], cycle.ports[b]),
+                                                       ra, rb);
+                    retain({std::min(ra, rb), std::max(ra, rb)}, pair_combos);
+                });
         }
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
         if (std::getenv("BF_DIAGNOSTIC_QUERY_NAMESPACE"))
@@ -3609,10 +4168,12 @@ namespace bf_private_minimality
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
         const spqr_partition_index::topology_view::TopologyBlockRecord &block,
         std::uint64_t raw_nodes, std::uint64_t global_block,
-        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache = false)
+        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache = false,
+        const MinimumSideTable *side_table = nullptr, std::vector<std::uint8_t> *combos = nullptr)
     {
         return collect_minimum_pairs64_as<Pair>(source, topology, block, raw_nodes, global_block,
-                                                certificate, consume_rigid_cache);
+                                                certificate, consume_rigid_cache, side_table,
+                                                combos);
     }
 
     inline std::vector<std::pair<std::uint32_t, std::uint32_t>> collect_minimum_pairs32(
@@ -3620,10 +4181,12 @@ namespace bf_private_minimality
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
         const spqr_partition_index::topology_view::TopologyBlockRecord &block,
         std::uint64_t raw_nodes, std::uint64_t global_block,
-        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache = false)
+        const haplobubble::TwoSepBlockCertificate &certificate, bool consume_rigid_cache = false,
+        const MinimumSideTable *side_table = nullptr, std::vector<std::uint8_t> *combos = nullptr)
     {
         return collect_minimum_pairs64_as<std::pair<std::uint32_t, std::uint32_t>>(
-            source, topology, block, raw_nodes, global_block, certificate, consume_rigid_cache);
+            source, topology, block, raw_nodes, global_block, certificate, consume_rigid_cache,
+            side_table, combos);
     }
 }
 
@@ -3648,6 +4211,12 @@ namespace bf_private_minimality
             std::uint64_t ordinal;
             bool small;
         };
+        // One lookup per pair gives its masks and, for signed output, all its sign flags ORed together
+        struct PairMasks
+        {
+            std::uint8_t topology = 0, nontrivial = 0;
+            std::uint16_t flags = 0;
+        };
         // Fields are ordered so there is no padding (16 bytes, not 24). Sorting is still by name, factor, index
         struct Membership
         {
@@ -3667,6 +4236,8 @@ namespace bf_private_minimality
         };
         static_assert(sizeof(Membership) == 16, "minimum membership compact layout");
         const std::vector<native_tv::TopViewRef> &views_;
+        // If set, also resolve signed snarl cliques for the isobubbles and allobubbles rows
+        bool resolve_snarls_ = false;
         std::vector<Factor> factors_;
         std::vector<Membership> memberships_;
         std::vector<std::uint32_t> member_offsets_;
@@ -3763,9 +4334,9 @@ namespace bf_private_minimality
                     }
                 }
             }
-            std::pair<std::uint8_t, std::uint8_t> take(Pair wanted)
+            PairMasks take(Pair wanted)
             {
-                std::uint8_t topology = 0, nontrivial = 0;
+                PairMasks masks;
                 while (!heap.empty() && heap.top().key <= wanted)
                 {
                     const auto e = heap.top();
@@ -3774,7 +4345,12 @@ namespace bf_private_minimality
                     const auto pairs = v.pair_factors();
                     const auto &p = pairs.at(e.pos);
                     if (e.key == wanted)
-                        combine(topology, nontrivial, p.topology_mask, p.nontrivial_mask);
+                    {
+                        combine(masks.topology, masks.nontrivial, p.topology_mask,
+                                p.nontrivial_mask);
+                        if (v.signed_endpoints())
+                            masks.flags = static_cast<std::uint16_t>(masks.flags | p.flags);
+                    }
                     auto next = e.pos + 1;
                     // If a key repeats inside one part of the index, use only its first record
                     while (next < pairs.size)
@@ -3789,11 +4365,19 @@ namespace bf_private_minimality
                         ++next;
                     }
                 }
-                return {topology, nontrivial};
+                return masks;
             }
         };
 
       public:
+        // Sign combos of one pair (a, b) as bit sets. One for separation pairs,
+        // and the snarl ones once they are known
+        struct Sides
+        {
+            std::uint8_t two_sep_combos = 0;
+            std::uint8_t snarl_present = 0;
+            std::uint8_t snarl_nontrivial = 0;
+        };
         // Walks the pairs kept by minimality for `all`. Directed events are handled elsewhere.
         // A kept separation pair is not always nontrivial for every bubble type
         class PhysicalCursor
@@ -3821,6 +4405,12 @@ namespace bf_private_minimality
                     throw std::out_of_range("physical minimum cursor at end");
                 return current_;
             }
+            const Sides &sides() const
+            {
+                if (empty())
+                    throw std::out_of_range("physical minimum cursor at end");
+                return sides_;
+            }
             void advance()
             {
                 if (empty())
@@ -3835,11 +4425,15 @@ namespace bf_private_minimality
             {
                 const auto pair = selected_[position_];
                 const auto masks = pairs_->take(pair);
+                sides_ = {};
                 current_ = owner_.resolve_base(
                     pair.first, pair.second, [](haplobubble::NameId, haplobubble::NameId)
-                    { return haplobubble::StrengthClass::Unknown; }, nullptr, &masks);
-                current_.topology_mask &= native_tv::predicate_two_sep;
-                current_.nontrivial_topology_mask &= native_tv::predicate_two_sep;
+                    { return haplobubble::StrengthClass::Unknown; }, nullptr, &masks, &sides_);
+                if (!owner_.resolve_snarls_)
+                {
+                    current_.topology_mask &= native_tv::predicate_two_sep;
+                    current_.nontrivial_topology_mask &= native_tv::predicate_two_sep;
+                }
             }
             const SparseNativeMinimumJoin &owner_;
             const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected_;
@@ -3847,6 +4441,7 @@ namespace bf_private_minimality
             std::size_t position_ = 0;
             std::size_t end_ = 0;
             haplobubble::PartitionAllRow current_{};
+            Sides sides_{};
         };
         SparseNativeMinimumJoin(std::vector<native_tv::TopViewRef> &&) = delete;
         explicit SparseNativeMinimumJoin(
@@ -3855,8 +4450,8 @@ namespace bf_private_minimality
             const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> *selected =
                 nullptr,
             bool permit_stable_inverse = true,
-            std::size_t stable_scratch_limit = std::size_t{512} << 20)
-            : views_(views)
+            std::size_t stable_scratch_limit = std::size_t{512} << 20, bool resolve_snarls = false)
+            : views_(views), resolve_snarls_(resolve_snarls)
         {
             if (views.empty())
                 throw std::invalid_argument("minimum join has no native views");
@@ -3907,11 +4502,14 @@ namespace bf_private_minimality
                 {
                     const auto &factor = v.cliques().at(c);
                     const auto id = factors_.size();
-                    // skip signed cliques, their snarl rows come from the signed stream
-                    if (v.signed_endpoints() &&
-                        (factor.flags & native_tv::clique_signed_endpoints_flag))
+                    // Snarl cliques with signed endpoints. The `all` mode reads them directly,
+                    // isobubbles and allobubbles are resolved here
+                    const bool signed_snarls =
+                        v.signed_endpoints() &&
+                        (factor.flags & native_tv::clique_signed_endpoints_flag);
+                    if (signed_snarls && !resolve_snarls_)
                         continue;
-                    if (permit_single_pair_s3 && factor.endpoints_count == 3 &&
+                    if (!signed_snarls && permit_single_pair_s3 && factor.endpoints_count == 3 &&
                         factor.exceptions_count <= 3)
                     {
                         std::array<haplobubble::NameId, 3> ranks{};
@@ -3967,7 +4565,7 @@ namespace bf_private_minimality
                             v.endpoint_rank(v.clique_endpoints().at(factor.endpoints_begin + j));
                         if (rank >= names)
                             throw std::invalid_argument("minimum membership rank domain");
-                        if (j && rank <= previous)
+                        if (j && (signed_snarls ? rank < previous : rank <= previous))
                             throw std::invalid_argument("minimum join unsorted canonical clique");
                         if (endpoint_requested(rank))
                             memberships_.emplace_back(rank, id, j);
@@ -4254,8 +4852,8 @@ namespace bf_private_minimality
         template <class NativeH>
         haplobubble::PartitionAllRow
         resolve_base(haplobubble::NameId a, haplobubble::NameId b, NativeH &&classify,
-                     std::uint64_t *positions = nullptr,
-                     const std::pair<std::uint8_t, std::uint8_t> *pair_masks = nullptr) const
+                     std::uint64_t *positions = nullptr, const PairMasks *pair_masks = nullptr,
+                     Sides *sides = nullptr) const
         {
             if (a >= b || b >= views_[0].header().canonical_name_count)
                 throw std::invalid_argument("minimum join physical canonical pair");
@@ -4277,8 +4875,19 @@ namespace bf_private_minimality
                                          SmallPair{a, b, 0, 0});
             if (small != small_pairs_.end() && small->first == a && small->second == b)
                 combine(topology, nontrivial, small->topology, small->nontrivial);
+            const auto pair_sides = [&](std::uint16_t flags)
+            {
+                if (!sides)
+                    return;
+                sides->two_sep_combos |= static_cast<std::uint8_t>((flags >> 8u) & 15u);
+                sides->snarl_present |= static_cast<std::uint8_t>(flags & 15u);
+                sides->snarl_nontrivial |= static_cast<std::uint8_t>((flags >> 4u) & 15u);
+            };
             if (pair_masks)
-                combine(topology, nontrivial, pair_masks->first, pair_masks->second);
+            {
+                combine(topology, nontrivial, pair_masks->topology, pair_masks->nontrivial);
+                pair_sides(pair_masks->flags);
+            }
             else
                 for (std::size_t shard = 0; shard < views_.size(); ++shard)
                 {
@@ -4316,7 +4925,11 @@ namespace bf_private_minimality
                         const auto &p = pairs.at(lo);
                         if (v.endpoint_rank(p.first_atom) == a &&
                             v.endpoint_rank(p.second_atom) == b)
+                        {
                             combine(topology, nontrivial, p.topology_mask, p.nontrivial_mask);
+                            if (v.signed_endpoints())
+                                pair_sides(p.flags);
+                        }
                     }
                 }
             const auto left = members(a), right = members(b);
@@ -4325,48 +4938,81 @@ namespace bf_private_minimality
             for (auto m = sparse.first; m != sparse.second; ++m)
             {
                 const auto id = m->factor;
-                const auto found = std::lower_bound(other.first, other.second,
-                                                    Membership{use_left ? b : a, id, 0});
-                if (found == other.second || found->factor != id)
-                    continue;
-                const auto i = use_left ? m->index : found->index;
-                const auto j = use_left ? found->index : m->index;
-                const auto &f = factors_[id];
-                const auto &v = views_[f.shard];
-                if (f.small)
+                // A clique can hold both sides of the same node, so every match of the other name gives a pair
+                for (auto found = std::lower_bound(other.first, other.second,
+                                                   Membership{use_left ? b : a, id, 0});
+                     found != other.second && found->factor == id; ++found)
                 {
-                    const auto &small = v.query_small_s3().at(f.ordinal);
-                    const auto q = i == 0 ? (j == 1 ? 1u : 2u) : 3u;
-                    const auto packed = small.mask(q);
-                    combine(topology, nontrivial, packed & 15u, packed >> 4u);
-                }
-                else
-                {
-                    const auto &clique = v.cliques().at(f.ordinal);
-                    auto t = clique.topology_mask, n = clique.nontrivial_mask;
-                    std::uint64_t lo = 0, hi = clique.exceptions_count;
-                    while (lo < hi)
+                    const auto i = use_left ? m->index : found->index;
+                    const auto j = use_left ? found->index : m->index;
+                    const auto &f = factors_[id];
+                    const auto &v = views_[f.shard];
+                    if (f.small)
                     {
-                        const auto mid = lo + (hi - lo) / 2;
-                        const auto &e = v.clique_exceptions().at(clique.exceptions_begin + mid);
-                        if (std::pair{e.first_index, e.second_index} < std::pair{i, j})
-                            lo = mid + 1;
-                        else
-                            hi = mid;
+                        const auto &small = v.query_small_s3().at(f.ordinal);
+                        const auto q = i == 0 ? (j == 1 ? 1u : 2u) : 3u;
+                        const auto packed = small.mask(q);
+                        combine(topology, nontrivial, packed & 15u, packed >> 4u);
                     }
-                    if (lo < clique.exceptions_count)
+                    else
                     {
-                        const auto &e = v.clique_exceptions().at(clique.exceptions_begin + lo);
-                        if (e.first_index == i && e.second_index == j)
+                        const auto &clique = v.cliques().at(f.ordinal);
+                        auto t = clique.topology_mask, n = clique.nontrivial_mask;
+                        std::uint64_t lo = 0, hi = clique.exceptions_count;
+                        while (lo < hi)
                         {
-                            t = e.topology_override == native_tv::topology_mask_inherit
-                                    ? t
-                                    : e.topology_override;
-                            n = e.nontrivial_mask;
+                            const auto mid = lo + (hi - lo) / 2;
+                            const auto &e = v.clique_exceptions().at(clique.exceptions_begin + mid);
+                            if (std::pair{e.first_index, e.second_index} < std::pair{i, j})
+                                lo = mid + 1;
+                            else
+                                hi = mid;
+                        }
+                        if (lo < clique.exceptions_count)
+                        {
+                            const auto &e = v.clique_exceptions().at(clique.exceptions_begin + lo);
+                            if (e.first_index == i && e.second_index == j)
+                            {
+                                t = e.topology_override == native_tv::topology_mask_inherit
+                                        ? t
+                                        : e.topology_override;
+                                n = e.nontrivial_mask;
+                            }
+                        }
+                        // a full exclusion drops only this occurrence, another factor may still keep the pair
+                        combine(topology, nontrivial, t, n);
+                        // With signed output, the clique's endpoint signs give the sides of the pair
+                        if (sides && t && v.signed_endpoints())
+                        {
+                            const auto signs = v.clique_endpoint_signs();
+                            if (clique.flags & native_tv::clique_two_sep_ports_flag)
+                            {
+                                bool side_only = false;
+                                if (lo < clique.exceptions_count)
+                                {
+                                    const auto &e =
+                                        v.clique_exceptions().at(clique.exceptions_begin + lo);
+                                    side_only = e.first_index == i && e.second_index == j &&
+                                                e.flags == native_tv::exception_side_only_flag;
+                                }
+                                if (!side_only)
+                                    sides->two_sep_combos |=
+                                        haplobubble::signed_endpoints::port_combos(
+                                            signs.at(clique.endpoints_begin + i),
+                                            signs.at(clique.endpoints_begin + j));
+                            }
+                            else if (clique.flags & native_tv::clique_signed_endpoints_flag)
+                            {
+                                const auto bit = haplobubble::signed_endpoints::combo_bit(
+                                    signs.at(clique.endpoints_begin + i) != 0u,
+                                    signs.at(clique.endpoints_begin + j) != 0u);
+                                if (t & native_tv::predicate_snarl)
+                                    sides->snarl_present |= bit;
+                                if (n & native_tv::predicate_snarl)
+                                    sides->snarl_nontrivial |= bit;
+                            }
                         }
                     }
-                    // a full exclusion drops only this occurrence, another factor may still keep the pair
-                    combine(topology, nontrivial, t, n);
                 }
             }
             if (!(topology & native_tv::predicate_two_sep))

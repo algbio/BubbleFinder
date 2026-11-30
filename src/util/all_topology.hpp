@@ -968,6 +968,12 @@ namespace haplobubble::spqr_topology
 
         std::uint64_t scratch_bytes() const noexcept;
 
+        // Table of endpoint sides kept from the last block, for the minimality step with signed endpoints.
+        // Invalid if this block has none. The minimality step frees it
+        SideTableView minimum_side_table(std::uint64_t block,
+                                         std::uint64_t tree_nodes) const noexcept;
+        void release_minimum_side_table() noexcept;
+
         void share_shard_cache_from(
             OwnedRawTopologyWorkspace &owner,
             const spqr_partition_index::topology_view::MappedTopologyView &topology);
@@ -1431,6 +1437,23 @@ namespace haplobubble::signed_endpoints
         BareFactScope &operator=(const BareFactScope &) = delete;
     };
 
+    // For signed queries, sides are read only for the chosen minimum pairs, from the block side table
+    inline std::atomic<unsigned> g_query64_minimum_side_scopes{0u};
+    inline std::atomic<unsigned> g_narrow_minimum_side_scopes{0u};
+
+    inline bool query64_minimum_sides() noexcept
+    {
+        return g_query64_minimum_side_scopes.load(std::memory_order_acquire) != 0u;
+    }
+
+    inline bool narrow_minimum_sides() noexcept
+    {
+        return g_narrow_minimum_side_scopes.load(std::memory_order_acquire) != 0u;
+    }
+
+    // Set when a collector gave the sign choices stored in the low 4 bits
+    inline constexpr std::uint8_t minimum_combos_present = 0x10u;
+
     struct Counters
     {
         std::atomic<std::uint64_t> same_raw_pairs{
@@ -1444,6 +1467,9 @@ namespace haplobubble::signed_endpoints
             0}; // blocks that read the side table for separation pairs
         std::atomic<std::uint64_t> side_table_fallback_blocks{
             0}; // tables computed by the sides only DP
+        // S node cycles of 4 or more vertices. Counts pairs next to a P node and pairs kept only for sides
+        std::atomic<std::uint64_t> p_adjacent_cycle_pairs{0};
+        std::atomic<std::uint64_t> side_only_exclusions{0};
     };
 
     inline Counters &counters() noexcept
@@ -1461,6 +1487,8 @@ namespace haplobubble::signed_endpoints
         c.sideless_two_sep_facts.store(0u, std::memory_order_relaxed);
         c.side_table_blocks.store(0u, std::memory_order_relaxed);
         c.side_table_fallback_blocks.store(0u, std::memory_order_relaxed);
+        c.p_adjacent_cycle_pairs.store(0u, std::memory_order_relaxed);
+        c.side_only_exclusions.store(0u, std::memory_order_relaxed);
     }
 
 }
@@ -1557,8 +1585,8 @@ namespace haplobubble::two_sep_sides
         std::uint32_t twin = 0;      // tree node of a virtual edge
     };
 
-    // Finds the entry points of one S cycle and the sides to skip next to P nodes
-    // Both are indexed by sorted endpoint
+    // Sides each vertex uses on one S cycle, by sorted endpoint, and the pairs next to a P node
+    // whose sides come only from the tree edge (always the case in a triangle)
     template <class EdgeAt, class BlockOf, class SortedOf>
     void s_cycle_sides(const TwoSepSideState &s, std::uint32_t s_node, std::uint32_t count,
                        const EdgeAt &edge_at, const BlockOf &block_of, const SortedOf &sorted_of,
@@ -1570,7 +1598,9 @@ namespace haplobubble::two_sep_sides
         if (count < 3u)
             throw std::runtime_error("signed sides: S cycle has fewer than three edges");
         const std::uint32_t parent = s.parent(s.tree, s_node);
-        incident.assign(2u * static_cast<std::size_t>(count), none);
+        // incident has [0,2n) two edges per vertex, then [2n,4n) two ends per edge
+        incident.assign(4u * static_cast<std::size_t>(count), none);
+        std::uint32_t *const ends = incident.data() + 2u * static_cast<std::size_t>(count);
         edge_sides.assign(2u * static_cast<std::size_t>(count), 0u);
         ports.assign(count, 0u);
         exclusions.clear();
@@ -1589,6 +1619,8 @@ namespace haplobubble::two_sep_sides
                 else
                     throw std::runtime_error("signed sides: S skeleton is not a cycle");
             }
+            ends[2u * i] = e.source;
+            ends[2u * i + 1u] = e.target;
             const std::uint32_t x = block_of(e.source), y = block_of(e.target);
             if (e.real)
             {
@@ -1605,16 +1637,13 @@ namespace haplobubble::two_sep_sides
                 edge_sides[2u * i] = down_sides(s, e.twin, x, y);
                 edge_sides[2u * i + 1u] = down_sides(s, e.twin, y, x);
             }
-            if (!e.real && is_p(s, e.twin))
+            if (!e.real && (count == 3u || is_p(s, e.twin)))
             {
-                std::uint64_t a = sorted_of(e.source), b = sorted_of(e.target);
-                if (b < a)
-                    std::swap(a, b);
-                spqr_topology::RawTopologyCliqueException exclusion;
-                exclusion.first_index = a;
-                exclusion.second_index = b;
-                exclusion.topology_mask_override = 0u;
-                exclusions.push_back(exclusion);
+                // for now, first_index is the edge id and second_index its twin node
+                spqr_topology::RawTopologyCliqueException candidate;
+                candidate.first_index = i;
+                candidate.second_index = e.twin;
+                exclusions.push_back(candidate);
             }
         }
         // walk the cycle once in one direction to get prev/next
@@ -1625,16 +1654,48 @@ namespace haplobubble::two_sep_sides
             if (slot[1] == none)
                 throw std::runtime_error("signed sides: S cycle vertex degree");
             const std::uint32_t next = slot[0] == previous ? slot[1] : slot[0];
-            const SideEdge pe = edge_at(previous), ne = edge_at(next);
+            const std::uint32_t previous_source = ends[2u * previous],
+                                next_source = ends[2u * next];
             const std::uint8_t side_previous =
-                edge_sides[2u * previous + (pe.source == vertex ? 0u : 1u)];
-            const std::uint8_t side_next = edge_sides[2u * next + (ne.source == vertex ? 0u : 1u)];
+                edge_sides[2u * previous + (previous_source == vertex ? 0u : 1u)];
+            const std::uint8_t side_next =
+                edge_sides[2u * next + (next_source == vertex ? 0u : 1u)];
             ports[sorted_of(vertex)] = se::port(side_previous, side_next);
-            vertex = ne.source == vertex ? ne.target : ne.source;
+            vertex = next_source == vertex ? ends[2u * next + 1u] : next_source;
             previous = next;
         }
         if (vertex != 0u)
             throw std::runtime_error("signed sides: S skeleton is not one cycle");
+        std::size_t kept = 0u;
+        for (const auto &candidate : exclusions)
+        {
+            const auto edge = static_cast<std::size_t>(candidate.first_index);
+            const std::uint32_t source = ends[2u * edge], target = ends[2u * edge + 1u];
+            const auto a = sorted_of(source), b = sorted_of(target);
+            if (count != 3u)
+            {
+                const std::uint8_t lumped = se::port_combos(ports[a], ports[b]);
+                const std::uint8_t exact =
+                    p_combos(s, static_cast<std::uint32_t>(candidate.second_index),
+                             block_of(source), block_of(target));
+                if ((lumped & static_cast<std::uint8_t>(~exact)) == 0u)
+                    continue;
+            }
+            spqr_topology::RawTopologyCliqueException exclusion;
+            exclusion.first_index = a < b ? a : b;
+            exclusion.second_index = a < b ? b : a;
+            exclusion.topology_mask_override = 0u;
+            exclusions[kept++] = exclusion;
+        }
+        // Count only longer cycles. They are rare, so triangles skip the atomic
+        if (count != 3u && !exclusions.empty())
+        {
+            se::counters().p_adjacent_cycle_pairs.fetch_add(exclusions.size(),
+                                                            std::memory_order_relaxed);
+            if (kept)
+                se::counters().side_only_exclusions.fetch_add(kept, std::memory_order_relaxed);
+        }
+        exclusions.resize(kept);
         std::sort(exclusions.begin(), exclusions.end(),
                   [](const auto &a, const auto &b)
                   {

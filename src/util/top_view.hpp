@@ -1073,7 +1073,37 @@ namespace spqr_partition_index::top_view::writer
 namespace haplobubble
 {
 
+    // --factors-out is read by an outside tool, so a first pass writes plain factors.
+    // The TSV with end sides is built after it, so their memory does not add up
+    class BareFactorExportPass
+    {
+      public:
+        BareFactorExportPass();
+        ~BareFactorExportPass();
+        BareFactorExportPass(const BareFactorExportPass &) = delete;
+        BareFactorExportPass &operator=(const BareFactorExportPass &) = delete;
+
+      private:
+        unsigned bare_scope_token_ = 0u;
+    };
+
+    class FactorExportSuppressed
+    {
+      public:
+        FactorExportSuppressed();
+        ~FactorExportSuppressed();
+        FactorExportSuppressed(const FactorExportSuppressed &) = delete;
+        FactorExportSuppressed &operator=(const FactorExportSuppressed &) = delete;
+
+      private:
+        std::string saved_;
+    };
+
     struct PartitionTopViewStreamResult;
+
+    // Folder gives DIR/endpoint_haplotypes.tsv, and file gives STEM.endpoint_haplotypes.tsv next to it
+    // Names that are too long are cut and get a hash added (see README)
+    std::string endpoint_haplotypes_path(const std::string &tsv_path, bool directory_output);
 
     // One final pair as `stats query --expand-pairs` gives it, with masks, strength, counts
     // first < second (by bytes). A segment is never paired with itself

@@ -231,6 +231,8 @@ namespace haplobubble::spqr_topology
             std::uint32_t parent_edge = spqrv::invalid_id;
             // bit 0 is child side counted and bit 1 is parent side counted, packed to keep 32 bytes
             std::uint8_t seen_mask = 0u;
+            // Set when the local pole order matches the original node order, so reroot can read sides without decoding
+            std::uint8_t local_raw_order = 0u;
         };
         static_assert(sizeof(TwoSepArcSlot) == 32u, "2sep per-tree-arc scratch must stay compact");
 
@@ -322,11 +324,12 @@ namespace haplobubble::spqr_topology
                     {
                         // A P node has exactly these two poles, already checked. No edge list needed
                         const auto poles = tree.parallel_poles(tree_node);
-                        const auto key = project_key(poles[0], poles[1]);
+                        std::uint8_t raw_order = 0u;
+                        const auto key = project_key(poles[0], poles[1], &raw_order);
                         const std::uint8_t p_combos =
-                            sides_ ? oriented(two_sep_sides::p_combos(*sides_, tree_node, poles[0],
-                                                                      poles[1]),
-                                              poles[0], poles[1])
+                            sides_ ? by_raw_order(two_sep_sides::p_combos(*sides_, tree_node,
+                                                                          poles[0], poles[1]),
+                                                  raw_order)
                                    : std::uint8_t{0u};
                         if (tree_node != plan.root())
                         {
@@ -456,7 +459,8 @@ namespace haplobubble::spqr_topology
                             fail("transient 2sep parent edge binding changed");
                         }
                         const auto poles = local_poles(skeleton, child_edge);
-                        const auto key = project_key(poles.first, poles.second);
+                        std::uint8_t raw_order = 0u;
+                        const auto key = project_key(poles.first, poles.second, &raw_order);
                         if (direct_parent_edges_)
                         {
                             // Parent edges can be read directly here, so only check for duplicates
@@ -475,6 +479,7 @@ namespace haplobubble::spqr_topology
                             slot.child_edge = child_edge;
                             slot.parent_edge = parent_edge;
                             slot.seen_mask = 3u;
+                            slot.local_raw_order = raw_order;
                         }
                         checked_add(virtual_incidences_, 2u, "2sep virtual incidence overflow");
                         checked_add(reciprocal_pairs_, 1u, "2sep reciprocal pair overflow");
@@ -489,7 +494,7 @@ namespace haplobubble::spqr_topology
                             occurrence.child_tree_node = tree_node;
                             occurrence.parent_tree_node = parent;
                             occurrence.two_sep_combos =
-                                arc_combos(tree_node, parent, poles.first, poles.second);
+                                arc_combos(tree_node, parent, poles.first, poles.second, raw_order);
                             sink_->push(occurrence);
                             checked_add(emitted_, 1u, "2sep emitted counter overflow");
                         }
@@ -536,7 +541,9 @@ namespace haplobubble::spqr_topology
                         }
                         const auto arc = tree.arc_for_virtual(tree_node, local_edge);
                         const auto poles = local_poles(skeleton, local_edge);
-                        const CanonicalTwoSepKey key = project_key(poles.first, poles.second);
+                        std::uint8_t raw_order = 0u;
+                        const CanonicalTwoSepKey key =
+                            project_key(poles.first, poles.second, &raw_order);
 
                         TwoSepArcSlot &slot = slots_.at(arc.child);
                         if (tree_node == arc.child)
@@ -552,6 +559,7 @@ namespace haplobubble::spqr_topology
                             slot.child_edge = local_edge;
                             slot.parent_edge = twin.edge_index;
                             slot.seen_mask = static_cast<std::uint8_t>(slot.seen_mask | 1u);
+                            slot.local_raw_order = raw_order;
                         }
                         else if (tree_node == arc.parent)
                         {
@@ -601,10 +609,12 @@ namespace haplobubble::spqr_topology
                     if (emit_arcs_in_postorder_ && reader.node_type(node) == 1u)
                     {
                         const auto poles = reader.parallel_poles(node);
-                        sink.push({project_key(poles[0], poles[1]), block_, node, node, 0u, 0u,
-                                   sides_ ? oriented(two_sep_sides::p_combos(*sides_, node,
-                                                                             poles[0], poles[1]),
-                                                     poles[0], poles[1])
+                        std::uint8_t raw_order = 0u;
+                        const auto key = project_key(poles[0], poles[1], &raw_order);
+                        sink.push({key, block_, node, node, 0u, 0u,
+                                   sides_ ? by_raw_order(two_sep_sides::p_combos(
+                                                             *sides_, node, poles[0], poles[1]),
+                                                         raw_order)
                                           : std::uint8_t{0u}});
                         checked_add(result.p_nodes, 1u, "2sep P-node counter overflow");
                         checked_add(result.p_pair_factors, 1u, "2sep P-pair counter overflow");
@@ -726,9 +736,10 @@ namespace haplobubble::spqr_topology
                     occurrence.parent_edge_index = tree.transient_parent_twin_edge(child);
                     const auto poles =
                         local_poles(tree.skeleton(child), occurrence.child_edge_index);
-                    occurrence.key = project_key(poles.first, poles.second);
+                    std::uint8_t raw_order = 0u;
+                    occurrence.key = project_key(poles.first, poles.second, &raw_order);
                     occurrence.two_sep_combos =
-                        arc_combos(child, parent, poles.first, poles.second);
+                        arc_combos(child, parent, poles.first, poles.second, raw_order);
                 }
                 else
                 {
@@ -740,9 +751,12 @@ namespace haplobubble::spqr_topology
                     occurrence.parent_edge_index = slot.parent_edge;
                     if (sides_)
                     {
-                        const auto poles = local_poles(tree.skeleton(child), slot.child_edge);
+                        // 0 and 1 select the table's low then high order
+                        const auto lo_hi =
+                            two_sep_sides::arc_combos(*sides_, child, parent, 0u, 1u);
                         occurrence.two_sep_combos =
-                            arc_combos(child, parent, poles.first, poles.second);
+                            slot.local_raw_order ? lo_hi
+                                                 : signed_endpoints::transpose_combo_set(lo_hi);
                     }
                 }
                 occurrence.block = block_;
@@ -867,7 +881,7 @@ namespace haplobubble::spqr_topology
                     const auto &s = *sides_;
                     const auto real = [&](std::uint32_t edge, std::uint32_t at)
                     { return s.table.real_side(s.table.state, edge, at); };
-                    const auto x = leaf[0], z = leaf[1], y = leaf[2], parent = leaf[5];
+                    const auto x = leaf[0], z = leaf[1], y = leaf[2];
                     namespace se = haplobubble::signed_endpoints;
                     ports[sorted[1]] = se::port(real(leaf[3], z), real(leaf[4], z));
                     ports[sorted[2]] =
@@ -875,7 +889,6 @@ namespace haplobubble::spqr_topology
                     ports[sorted[0]] =
                         se::port(two_sep_sides::outside_sides(s, node, x, y), real(leaf[3], x));
                     clique.endpoint_ports = ports.data();
-                    if (two_sep_sides::is_p(s, parent))
                     {
                         auto a = sorted[0], b = sorted[2];
                         if (b < a)
@@ -901,6 +914,21 @@ namespace haplobubble::spqr_topology
                                                 projection_.to_raw_global(projection_.state, y));
             }
 
+            static std::uint8_t by_raw_order(std::uint8_t combos_xy,
+                                             std::uint8_t raw_order) noexcept
+            {
+                return raw_order ? combos_xy : signed_endpoints::transpose_combo_set(combos_xy);
+            }
+
+            std::uint8_t arc_combos(std::uint32_t child, std::uint32_t parent, std::uint32_t x,
+                                    std::uint32_t y, std::uint8_t raw_order) const
+            {
+                if (!sides_)
+                    return 0u;
+                return by_raw_order(two_sep_sides::arc_combos(*sides_, child, parent, x, y),
+                                    raw_order);
+            }
+
             std::uint8_t arc_combos(std::uint32_t child, std::uint32_t parent, std::uint32_t x,
                                     std::uint32_t y) const
             {
@@ -920,8 +948,10 @@ namespace haplobubble::spqr_topology
                 return {first, second};
             }
 
-            CanonicalTwoSepKey project_key(std::uint32_t first_pole,
-                                           std::uint32_t second_pole) const
+            // If given, raw_order is set to 1 when the first pole has the smaller global id
+            // This saves a second lookup
+            CanonicalTwoSepKey project_key(std::uint32_t first_pole, std::uint32_t second_pole,
+                                           std::uint8_t *raw_order = nullptr) const
             {
                 if (first_pole >= projection_.block_nodes || second_pole >= projection_.block_nodes)
                 {
@@ -937,6 +967,8 @@ namespace haplobubble::spqr_topology
                 {
                     fail("2sep raw pole projection");
                 }
+                if (raw_order)
+                    *raw_order = first < second ? 1u : 0u;
                 return first < second ? CanonicalTwoSepKey{first, second}
                                       : CanonicalTwoSepKey{second, first};
             }
@@ -1450,6 +1482,9 @@ namespace haplobubble::spqr_topology
         bool sided_two_sep_sinks(const CanonicalTwoSepSink &sink,
                                  const IntraRawOutputs *intra) noexcept
         {
+            // With minimality and signed output, sides come only from the minimality code
+            if (signed_endpoints::narrow_minimum_sides())
+                return false;
             const bool sided = sink.wants_signed_endpoints();
             return sided || (intra && intra->two_sep_factors &&
                              intra->two_sep_factors->wants_signed_endpoints());
@@ -1596,6 +1631,19 @@ namespace haplobubble::spqr_topology
         impl_->ultrabubble.share_shard_cache_from(owner.impl_->ultrabubble, topology);
     }
 
+    SideTableView
+    OwnedRawTopologyWorkspace::minimum_side_table(std::uint64_t block,
+                                                  std::uint64_t tree_nodes) const noexcept
+    {
+        return impl_ ? impl_->snarl.side_table(block, tree_nodes) : SideTableView{};
+    }
+
+    void OwnedRawTopologyWorkspace::release_minimum_side_table() noexcept
+    {
+        if (impl_)
+            impl_->snarl.release_side_table();
+    }
+
     std::uint64_t OwnedRawTopologyWorkspace::scratch_bytes() const noexcept
     {
         if (impl_ == nullptr)
@@ -1700,7 +1748,9 @@ namespace haplobubble::spqr_topology
         const SpqrTraversalPlan plan = build_spqr_traversal_plan(*tree);
         // Sides need the snarl pass (and ultrabubble pass) first, then the 2 separation pass
         const bool sided = sided_two_sep_sinks(two_sep_output, nullptr);
-        workspace.impl_->snarl.request_side_table(sided);
+        // The minimality check for signed output also reads the side table, after this block
+        const bool keep_sides = signed_endpoints::narrow_minimum_sides();
+        workspace.impl_->snarl.request_side_table(sided || keep_sides);
         if (profile)
             trace_owned_raw_block(global_block, "build_spqr_traversal_plan",
                                   elapsed_seconds(profile_start));
@@ -1749,7 +1799,8 @@ namespace haplobubble::spqr_topology
             (void)run_two_sep_traversal(*tree, plan, workspace.impl_->reroot, two_sep, adapter,
                                         nullptr);
             two_sep.bind_sides(nullptr);
-            workspace.impl_->snarl.release_side_table();
+            if (!keep_sides)
+                workspace.impl_->snarl.release_side_table();
         }
         if (profile)
             profile_start = ProfileClock::now();
@@ -1850,9 +1901,17 @@ namespace haplobubble::spqr_topology
                                 ? std::launch::deferred
                                 : std::launch::async;
         bool native_snarl_used = false; // read only after future.get() joins
+        // Signed sides need the snarl side table, and the snarl code fills it more cheaply.
+        // BF_SIGNED_MACRO_SIDES_DP=1 keeps the other snarl code plus an extra pass for sides
+        const bool sided = sided_two_sep_sinks(two_sep_output, intra);
+        const bool keep_sides = signed_endpoints::narrow_minimum_sides();
+        const bool side_table = sided || keep_sides;
+        const bool macro_snarls =
+            macro_snarl_runner &&
+            (!side_table || std::getenv("BF_SIGNED_MACRO_SIDES_DP") != nullptr);
         const auto snarl_task = [&]()
         {
-            if (macro_snarl_runner)
+            if (macro_snarls)
             {
                 CountingRawTopologySink counted(snarl_output);
                 const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
@@ -1904,8 +1963,7 @@ namespace haplobubble::spqr_topology
         };
         // In deferred mode call the tasks directly, because a deferred future only adds allocations.
         // Order is separation pairs, snarls, ultrabubbles. Snarls go first if signed sides are needed
-        const bool sided = sided_two_sep_sinks(two_sep_output, intra);
-        workspace.impl_->snarl.request_side_table(sided);
+        workspace.impl_->snarl.request_side_table(side_table);
         const bool direct_policies = launch == std::launch::deferred;
         std::future<SpqrTopologyCertificate> snarl_future, ultrabubble_future;
         if (!direct_policies)
@@ -1915,20 +1973,22 @@ namespace haplobubble::spqr_topology
         }
         std::optional<SpqrTopologyCertificate> snarl_done;
         std::optional<TwoSepSideState> sides;
+        // Extra pass just for end sides, because the snarl code on the SP compressed graph skips the main DP
+        const auto side_table_dp = [&]
+        {
+            const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
+            workspace.impl_->snarl.compute_side_table(*tree, topology, block, plan);
+            signed_endpoints::counters().side_table_fallback_blocks.fetch_add(
+                1u, std::memory_order_relaxed);
+            if (profile)
+                trace_owned_raw_block(global_block, "snarl_side_table_dp",
+                                      elapsed_seconds(started));
+        };
         if (sided)
         {
             snarl_done = direct_policies ? snarl_task() : snarl_future.get();
             if (native_snarl_used)
-            {
-                // The compressed tree runner skipped the DP, so build the side table now
-                const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
-                workspace.impl_->snarl.compute_side_table(*tree, topology, block, plan);
-                signed_endpoints::counters().side_table_fallback_blocks.fetch_add(
-                    1u, std::memory_order_relaxed);
-                if (profile)
-                    trace_owned_raw_block(global_block, "snarl_side_table_dp",
-                                          elapsed_seconds(started));
-            }
+                side_table_dp();
             sides.emplace(block_two_sep_sides(workspace.impl_->snarl, *tree, block.block,
                                               plan.tree_node_count()));
         }
@@ -1943,7 +2003,7 @@ namespace haplobubble::spqr_topology
             fail("parallel 2sep factors require a distinct budgeted sink");
         two_sep.prepare(*tree, topology, block, plan, raw_node_count, global_block, two_sep_output,
                         workspace.impl_->two_sep_internal, separate_factors);
-        if (sides)
+        if (sided)
             two_sep.bind_sides(&*sides);
         if (profile_two_sep_phases)
             trace_owned_raw_block(global_block, "two_sep_prepare", elapsed_seconds(two_sep_begin));
@@ -1987,12 +2047,15 @@ namespace haplobubble::spqr_topology
         {
             two_sep.bind_sides(nullptr);
             sides.reset();
-            workspace.impl_->snarl.release_side_table();
+            if (!keep_sides)
+                workspace.impl_->snarl.release_side_table();
         }
 
         const SpqrTopologyCertificate snarl_traversal = snarl_done        ? *snarl_done
                                                         : direct_policies ? snarl_task()
                                                                           : snarl_future.get();
+        if (keep_sides && !sided && native_snarl_used)
+            side_table_dp();
         const SpqrTopologyCertificate ultrabubble_traversal =
             direct_policies ? ultrabubble_task() : ultrabubble_future.get();
 

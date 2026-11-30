@@ -3097,9 +3097,9 @@ namespace spqr_partition_index::top_view::writer
         : names_(names)
     {
         names_.require_bound();
+        sided_ = !haplobubble::signed_endpoints::bare_facts_requested();
         minimum_c0_elision_ = bf_private_minimality::source_minimum_catalogue_elision_enabled() &&
                               names_.canonical_name_count == names_.global_node_count;
-        sided_ = !haplobubble::signed_endpoints::bare_facts_requested();
     }
 
     ShardFactBuffer::~ShardFactBuffer() = default;
@@ -3316,7 +3316,8 @@ namespace spqr_partition_index::top_view::writer
         }
         const std::uint8_t combos =
             sided_ ? static_cast<std::uint8_t>(occurrence.two_sep_combos & 15u) : 0u;
-        if (sided_ && !combos)
+        if (sided_ && !combos && !haplobubble::signed_endpoints::query64_minimum_sides() &&
+            !haplobubble::signed_endpoints::narrow_minimum_sides())
             haplobubble::signed_endpoints::counters().sideless_two_sep_facts.fetch_add(
                 1u, std::memory_order_relaxed);
         if (owner != invalid_id)
@@ -3815,7 +3816,8 @@ namespace spqr_partition_index::top_view::writer
             return;
         }
         const bool sided_clique = sided_ && clique.endpoint_ports != nullptr;
-        if (sided_ && !sided_clique)
+        if (sided_ && !sided_clique && !haplobubble::signed_endpoints::query64_minimum_sides() &&
+            !haplobubble::signed_endpoints::narrow_minimum_sides())
             haplobubble::signed_endpoints::counters().sideless_two_sep_facts.fetch_add(
                 1u, std::memory_order_relaxed);
         if (clique.endpoint_count == 2u)
@@ -6820,11 +6822,15 @@ namespace spqr_partition_index::top_view::writer
                   {
                       const auto left_endpoints = left.endpoints(ranked_clique_endpoints);
                       const auto right_endpoints = right.endpoints(ranked_clique_endpoints);
-                      if (signed_mode && left_endpoints == right_endpoints)
-                          return signed_tail(left, right) < 0;
-                      return std::lexicographical_compare(
-                          left_endpoints.begin(), left_endpoints.end(), right_endpoints.begin(),
-                          right_endpoints.end());
+                      const auto mismatch =
+                          std::mismatch(left_endpoints.begin(), left_endpoints.end(),
+                                        right_endpoints.begin(), right_endpoints.end());
+                      if (mismatch.first != left_endpoints.end() &&
+                          mismatch.second != right_endpoints.end())
+                          return *mismatch.first < *mismatch.second;
+                      if (left_endpoints.size() != right_endpoints.size())
+                          return left_endpoints.size() < right_endpoints.size();
+                      return signed_mode && signed_tail(left, right) < 0;
                   });
         result.cliques.reserve(cliques.size());
         bool borrow_clique_arenas = result.query_rank_endpoints && local_factor_reduction &&

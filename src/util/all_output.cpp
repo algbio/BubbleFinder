@@ -10,8 +10,10 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -698,14 +700,16 @@ namespace haplobubble
             writer_fail("sink selection");
         }
 
+        // isobubble means the same non empty haplotype set at both ends
+        // allobubble means both sets are non empty but different
         const char *strength_name(StrengthClass strength)
         {
             switch (strength)
             {
             case StrengthClass::Iso:
-                return "isobubbles";
+                return "isobubble";
             case StrengthClass::Allo:
-                return "allobubbles";
+                return "allobubble";
             case StrengthClass::Unknown:
                 return "unknown";
             }
@@ -1106,6 +1110,22 @@ namespace haplobubble
             return false;
         }
 
+        // rows come sorted by left name, often repeated, so cache the last written names
+        void append_cached_endpoint(NameId id, char sign, std::uint64_t &cached_id,
+                                    std::string &cached)
+        {
+            if (id != cached_id)
+            {
+                cached.clear();
+                append_name(id, cached);
+                if (cached.empty())
+                    writer_fail("empty mapped endpoint name");
+                cached_id = id;
+            }
+            row_buffer += cached;
+            row_buffer.push_back(sign);
+        }
+
         void append_endpoint(NameId id, char sign)
         {
             const std::size_t begin = row_buffer.size();
@@ -1323,6 +1343,13 @@ namespace haplobubble
         {
             if (ids.empty())
                 return;
+            if (ids.size() == 1u)
+            {
+                // Only one endpoint on this side, so reuse the name the previous row wrote
+                append_cached_endpoint(ids.front(), sign_char(signs.front()), cached_left_id,
+                                       cached_left_name);
+                return;
+            }
             bool first_token = true;
             for (const std::uint8_t sign : {std::uint8_t{2u}, std::uint8_t{0u}, std::uint8_t{1u}})
             {
@@ -1333,8 +1360,7 @@ namespace haplobubble
                 if (signed_group_scratch.empty())
                     continue;
                 append_group_separator(first_token);
-                const std::vector<NameId> subset = signed_group_scratch;
-                append_endpoint_group_explicit(subset, sign_char(sign));
+                append_endpoint_group_explicit(signed_group_scratch, sign_char(sign));
             }
         }
 
@@ -1482,9 +1508,10 @@ namespace haplobubble
                     const char second_sign = dot                                             ? '.'
                                              : signed_endpoints::row_second_minus(row.signs) ? '-'
                                                                                              : '+';
-                    append_endpoint(row.first, first_sign);
+                    append_cached_endpoint(row.first, first_sign, cached_left_id, cached_left_name);
                     row_buffer.push_back('	');
-                    append_endpoint(row.second, second_sign);
+                    append_cached_endpoint(row.second, second_sign, cached_right_id,
+                                           cached_right_name);
                 }
                 row_buffer.push_back('	');
                 append_topology(row_buffer, topology);
@@ -1505,6 +1532,11 @@ namespace haplobubble
                     else
                         write_all(outputs[index], row_buffer.data(), row_buffer.size());
                     add_count(certificate.sinks[index].emitted_pairs, 1u, "emitted pair");
+                    if (endpoints != nullptr)
+                    {
+                        endpoints->mark(row.first);
+                        endpoints->mark(row.second);
+                    }
                 }
             }
 
@@ -1693,6 +1725,13 @@ namespace haplobubble
                         write_all(outputs[index], row_buffer.data(), row_buffer.size());
                     add_count(certificate.sinks[index].emitted_pairs, row.represented_pairs,
                               "emitted pair");
+                    if (endpoints != nullptr)
+                    {
+                        for (const NameId id : left_endpoints)
+                            endpoints->mark(id);
+                        for (const NameId id : right_endpoints)
+                            endpoints->mark(id);
+                    }
                 }
             }
         }
@@ -1743,8 +1782,13 @@ namespace haplobubble
         const std::vector<PartitionAllStreamSinkSpec> &sink_specs;
         const std::vector<std::FILE *> &outputs;
         std::vector<std::string> *batch_outputs = nullptr;
+        PartitionAllEndpointSet *endpoints = nullptr; // only with a single output
         PartitionAllStreamCertificate certificate;
         std::string row_buffer;
+        std::uint64_t cached_left_id = ~std::uint64_t{0}; // this start value is never a real NameId
+        std::uint64_t cached_right_id = ~std::uint64_t{0};
+        std::string cached_left_name;
+        std::string cached_right_name;
         std::vector<NameId> factor_left_scratch;
         std::vector<NameId> factor_right_scratch;
         PartitionAllOrientedKey previous_key{};
@@ -1856,6 +1900,7 @@ namespace haplobubble
                                target.sink_specs, target.outputs, &product.bytes);
                     local.allow_batch_pairs = ordered_pairs;
                     local.canonical_endpoint_ranges_only = target.canonical_endpoint_ranges_only;
+                    local.endpoints = target.endpoints;
                     PartitionAllStreamWriter writer(&local);
                     producer(ordinal, writer);
                     local.finish();
@@ -1952,23 +1997,108 @@ namespace haplobubble
             std::rethrow_exception(error);
     }
 
+    namespace
+    {
+        std::optional<std::string> g_endpoint_haplotypes_request;
+    }
+
+    EndpointHaplotypesRequest::EndpointHaplotypesRequest(std::string path)
+    {
+        if (path.empty())
+            writer_fail("empty endpoint haplotypes path");
+        had_previous_ = g_endpoint_haplotypes_request.has_value();
+        if (had_previous_)
+            previous_ = *g_endpoint_haplotypes_request;
+        g_endpoint_haplotypes_request = std::move(path);
+    }
+
+    EndpointHaplotypesRequest::~EndpointHaplotypesRequest()
+    {
+        if (had_previous_)
+            g_endpoint_haplotypes_request = previous_;
+        else
+            g_endpoint_haplotypes_request.reset();
+    }
+
+    const std::string *requested_endpoint_haplotypes_path() noexcept
+    {
+        return g_endpoint_haplotypes_request ? &*g_endpoint_haplotypes_request : nullptr;
+    }
+
+    void write_endpoint_haplotypes_header(std::FILE *output, const std::vector<std::string> *names,
+                                          std::uint64_t carriers)
+    {
+        if (names != nullptr && names->size() != carriers)
+            writer_fail("endpoint haplotype names binding");
+        std::string buffer = "#haplotypes\t" + std::to_string(carriers) + "\n";
+        for (std::uint64_t index = 0u; index != carriers; ++index)
+        {
+            buffer += "#haplotype\t";
+            buffer += std::to_string(index);
+            buffer.push_back('\t');
+            if (names != nullptr)
+                append_field(buffer, (*names)[static_cast<std::size_t>(index)]);
+            else
+                buffer += "unnamed:" + std::to_string(index);
+            buffer.push_back('\n');
+            if (buffer.size() >= (1u << 16u))
+            {
+                write_all(output, buffer.data(), buffer.size());
+                buffer.clear();
+            }
+        }
+        buffer += "segment\thaplotypes\n";
+        write_all(output, buffer.data(), buffer.size());
+    }
+
     void write_empty_haplotype_selection_atomic(CompactSelection selection,
                                                 const std::string &output_path)
     {
         if (selection != CompactSelection::Iso && selection != CompactSelection::Allo)
             writer_fail("empty haplotype projection requires isobubble or allobubble");
         validate_sinks({{selection, output_path}});
-        atomic_output::write_file(
-            output_path, output_description(selection), [](std::FILE *output)
-            { write_all(output, active_tsv_header(), active_tsv_header_size()); });
+        const auto write_tsv = [&]
+        {
+            atomic_output::write_file(
+                output_path, output_description(selection), [](std::FILE *output)
+                { write_all(output, active_tsv_header(), active_tsv_header_size()); });
+        };
+        const std::string *side = requested_endpoint_haplotypes_path();
+        if (side == nullptr)
+        {
+            write_tsv();
+            return;
+        }
+        if (*side == output_path)
+            writer_fail("endpoint haplotypes side file aliases the TSV");
+        // no eligible haplotype, so write "#haplotypes 0" and no rows
+        atomic_output::write_file(*side, "endpoint haplotypes TSV output",
+                                  [&](std::FILE *output)
+                                  {
+                                      write_tsv();
+                                      write_endpoint_haplotypes_header(output, nullptr, 0u);
+                                  });
+    }
+
+    PartitionAllEndpointSet::PartitionAllEndpointSet(std::uint64_t canonical_names)
+        : names_(canonical_names),
+          words_(static_cast<std::size_t>(canonical_names / 64u + (canonical_names % 64u != 0u)),
+                 0u)
+    {
     }
 
     PartitionAllStreamCertificate write_partition_all_streams_atomic_mapped(
         const std::vector<PartitionAllStreamSinkSpec> &sinks, std::uint64_t canonical_names,
         const PartitionAllNameAppender &append_name, bool include_trivial,
-        const PartitionAllRowStream &producer)
+        const PartitionAllRowStream &producer, PartitionAllEndpointSet *endpoints,
+        const PartitionAllRowsFinished &rows_finished)
     {
         validate_sinks(sinks);
+        if (endpoints != nullptr &&
+            (sinks.size() != 1u || endpoints->canonical_names() != canonical_names))
+            writer_fail("endpoint set binding (one sink, one bit per canonical name)");
+        if (rows_finished && endpoints == nullptr)
+            writer_fail("rows-finished callback without endpoint set");
         const std::uint64_t maximum_names =
             static_cast<std::uint64_t>(std::numeric_limits<NameId>::max()) + 1u;
         if (canonical_names == 0u || canonical_names > maximum_names || !append_name)
@@ -1999,6 +2129,7 @@ namespace haplobubble
 
                 PartitionAllStreamWriter::Impl implementation(canonical_names, append_name,
                                                               include_trivial, sinks, outputs);
+                implementation.endpoints = endpoints;
                 PartitionAllStreamWriter writer(&implementation);
                 increment(producer_invocations, "producer invocation");
                 if (producer_invocations != 1u)
@@ -2008,6 +2139,8 @@ namespace haplobubble
                 producer(writer);
                 implementation.finish();
                 result = implementation.certificate;
+                if (rows_finished)
+                    rows_finished(*endpoints);
                 return;
             }
 

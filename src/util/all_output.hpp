@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -199,6 +200,57 @@ namespace haplobubble
     // Appends the escaped name of one id in [0, canonical_names). The mapped file must stay open
     using PartitionAllNameAppender = std::function<void(NameId, std::string &)>;
 
+    // One bit per name that was written as an endpoint. Read it after the producer ends
+    class PartitionAllEndpointSet
+    {
+      public:
+        explicit PartitionAllEndpointSet(std::uint64_t canonical_names);
+        std::uint64_t canonical_names() const noexcept { return names_; }
+        std::uint64_t bytes() const noexcept { return words_.size() * sizeof(std::uint64_t); }
+        bool contains(NameId id) const noexcept
+        {
+            return ((words_[id >> 6u] >> (id & 63u)) & 1u) != 0u;
+        }
+        void mark(NameId id) noexcept
+        {
+            std::uint64_t &word = words_[id >> 6u];
+            const std::uint64_t bit = std::uint64_t{1} << (id & 63u);
+            if ((__atomic_load_n(&word, __ATOMIC_RELAXED) & bit) == 0u)
+                __atomic_fetch_or(&word, bit, __ATOMIC_RELAXED);
+        }
+        std::uint64_t word(std::uint64_t index) const noexcept { return words_[index]; }
+        std::uint64_t word_count() const noexcept { return words_.size(); }
+
+      private:
+        std::uint64_t names_ = 0;
+        std::vector<std::uint64_t> words_;
+    };
+
+    // called once after the last row, before publishing
+    using PartitionAllRowsFinished = std::function<void(const PartitionAllEndpointSet &)>;
+
+// every all/isobubbles/allobubbles TSV comes with endpoint_haplotypes.tsv
+// written next to the TSV, and only if the TSV itself is written
+#define BF_ENDPOINT_HAPLOTYPES_SIDE_FILE 1
+    class EndpointHaplotypesRequest
+    {
+      public:
+        explicit EndpointHaplotypesRequest(std::string path);
+        ~EndpointHaplotypesRequest();
+        EndpointHaplotypesRequest(const EndpointHaplotypesRequest &) = delete;
+        EndpointHaplotypesRequest &operator=(const EndpointHaplotypesRequest &) = delete;
+
+      private:
+        std::string previous_;
+        bool had_previous_ = false;
+    };
+    // Path asked for by the innermost open request, or nullptr
+    const std::string *requested_endpoint_haplotypes_path() noexcept;
+    // Writes "#haplotypes<TAB>N", one "#haplotype<TAB>idx<TAB>name" per haplotype,
+    // then "segment<TAB>haplotypes". A missing name becomes "unnamed:idx"
+    void write_endpoint_haplotypes_header(std::FILE *output, const std::vector<std::string> *names,
+                                          std::uint64_t carriers);
+
     // Use only when the isobubble or allobubble set is known to be empty. Writes just the header
     void write_empty_haplotype_selection_atomic(CompactSelection selection,
                                                 const std::string &output_path);
@@ -208,10 +260,12 @@ namespace haplobubble
                                        const std::vector<std::string> &names, bool include_trivial,
                                        const PartitionAllRowStream &producer);
 
+    // If endpoints is set, which needs a single output, rows_finished runs before the files are published
     PartitionAllStreamCertificate write_partition_all_streams_atomic_mapped(
         const std::vector<PartitionAllStreamSinkSpec> &sinks, std::uint64_t canonical_names,
         const PartitionAllNameAppender &append_name, bool include_trivial,
-        const PartitionAllRowStream &producer);
+        const PartitionAllRowStream &producer, PartitionAllEndpointSet *endpoints = nullptr,
+        const PartitionAllRowsFinished &rows_finished = {});
 
     // Exists only during one producer call. Each row is formatted once and sent to every output
     class PartitionAllStreamWriter
@@ -254,10 +308,10 @@ namespace haplobubble
         write_partition_all_streams_atomic(const std::vector<PartitionAllStreamSinkSpec> &,
                                            const std::vector<std::string> &, bool,
                                            const PartitionAllRowStream &);
-        friend PartitionAllStreamCertificate
-        write_partition_all_streams_atomic_mapped(const std::vector<PartitionAllStreamSinkSpec> &,
-                                                  std::uint64_t, const PartitionAllNameAppender &,
-                                                  bool, const PartitionAllRowStream &);
+        friend PartitionAllStreamCertificate write_partition_all_streams_atomic_mapped(
+            const std::vector<PartitionAllStreamSinkSpec> &, std::uint64_t,
+            const PartitionAllNameAppender &, bool, const PartitionAllRowStream &,
+            PartitionAllEndpointSet *, const PartitionAllRowsFinished &);
     };
 
     // Each file is replaced atomically, but not all files together

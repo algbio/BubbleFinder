@@ -12,8 +12,10 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
@@ -2626,6 +2628,8 @@ namespace spqr_partition_index
             ScratchFile cardinalities;
             ScratchFile profiles;
             std::uint32_t profile_order_policy = profile_order_hash_bitmap_lex_v1;
+            // Names of the bits in each node's haplotype set (as in endpoint_haplotypes.tsv), if known
+            std::shared_ptr<const std::vector<std::string>> haplotype_names;
         };
 
         struct PreparedProfileView::Impl
@@ -2634,7 +2638,131 @@ namespace spqr_partition_index
             Counts counts;
             ScratchMapping node_ids;
             ScratchMapping profiles;
+            std::shared_ptr<const std::vector<std::string>> haplotype_names;
         };
+
+        // Haplotype names for endpoint_haplotypes.tsv, in bit order, only for haplotype groups that count.
+        // GFA uses "sample#haplotype" or the path name. GBZ uses "sample#phase" or the path name
+        std::vector<std::string> globhaps_carrier_names(const std::uint8_t *data,
+                                                        std::uint64_t size, std::uint32_t policy)
+        {
+            namespace spi = spqr_partition_index;
+            struct
+            {
+                const std::uint8_t *data;
+                std::uint64_t size;
+            } payload{data, size};
+            if (policy == grouping_gbwt_sample_phase_first_v1 ||
+                policy == grouping_gbwt_physical_singletons_v1)
+            {
+                std::istringstream in(std::string(reinterpret_cast<const char *>(payload.data),
+                                                  static_cast<std::size_t>(payload.size)));
+                const auto metadata =
+                    spi::haplotypes_v3::read_global_haplotypes_v3(in, payload.size);
+                std::map<std::pair<std::string, std::uint64_t>, std::size_t> keyed;
+                std::vector<std::string> group_names;
+                std::vector<char> eligible;
+                for (const auto &record : metadata.records())
+                {
+                    std::size_t group = group_names.size();
+                    if (policy == grouping_gbwt_sample_phase_first_v1)
+                    {
+                        const auto found =
+                            keyed.emplace(std::pair{record.sample, record.haplotype}, group).first;
+                        group = found->second;
+                        if (group == group_names.size())
+                            group_names.push_back(
+                                record.sample + "#" +
+                                (record.haplotype == std::numeric_limits<std::uint64_t>::max()
+                                     ? std::string("*")
+                                     : std::to_string(record.haplotype)));
+                    }
+                    else
+                    {
+                        group_names.push_back(record.name);
+                    }
+                    if (group == eligible.size())
+                        eligible.push_back(1);
+                    eligible[group] = static_cast<char>(eligible[group] && record.eligible);
+                }
+                std::vector<std::string> names;
+                for (std::size_t group = 0; group != group_names.size(); ++group)
+                    if (eligible[group])
+                        names.push_back(std::move(group_names[group]));
+                return names;
+            }
+            if (policy != grouping_sample_haplotype_first_v1)
+                return {};
+            const std::uint8_t *at = payload.data;
+            std::uint64_t left = payload.size;
+            bool ok = true;
+            const auto take = [&](std::uint64_t bytes) -> const std::uint8_t *
+            {
+                if (!ok || bytes > left)
+                {
+                    ok = false;
+                    return nullptr;
+                }
+                const auto *value = at;
+                at += bytes;
+                left -= bytes;
+                return value;
+            };
+            const auto number = [&](unsigned bytes)
+            {
+                std::uint64_t value = 0u;
+                if (const auto *p = take(bytes))
+                    for (unsigned i = 0; i != bytes; ++i)
+                        value |= std::uint64_t{p[i]} << (8u * i);
+                return value;
+            };
+            const auto text = [&]()
+            {
+                const std::uint64_t size = number(8u);
+                const auto *p = take(size);
+                return p ? std::string(reinterpret_cast<const char *>(p),
+                                       static_cast<std::size_t>(size))
+                         : std::string();
+            };
+            static constexpr char magic[8] = {'B', 'F', 'H', 'A', 'P', 'S', '\0', '\0'};
+            const auto *file_magic = take(8u);
+            if (!file_magic || std::memcmp(file_magic, magic, 8u) != 0)
+                return {};
+            const auto version = static_cast<std::uint32_t>(number(4u));
+            if (version != 1u && version != spi::global_haplotypes_v2_version &&
+                version != spi::global_haplotypes_packed_v4_version)
+                return {};
+            (void)take(4u);   // Skip the id width and flags fields
+            (void)number(8u); // graph nodes
+            const std::uint64_t paths = number(8u);
+            (void)number(8u); // steps
+            if (!ok || paths > left / 64u)
+                return {};
+            spi::GlobalHaplotypes records;
+            records.source_version = version;
+            records.paths.resize(static_cast<std::size_t>(paths));
+            for (auto &path : records.paths)
+            {
+                path.name = text();
+                path.sample = text();
+                (void)text(); // locus
+                path.haplotype = number(8u);
+                (void)number(8u); // phase block
+                (void)take(1u);   // skip the sense byte
+                const auto flags = number(1u);
+                path.eligible = version == 1u || (flags & 1u) == 0u;
+                (void)take(22u); // reserved, step range
+                if (!ok)
+                    return {};
+            }
+            const auto logical = spi::logical_haplotypes::group_logical_haplotypes(records);
+            return spi::logical_haplotypes::eligible_logical_group_names(records.paths, logical);
+        }
+
+        const std::vector<std::string> *PreparedProfileView::haplotype_names() const noexcept
+        {
+            return impl_ != nullptr ? impl_->haplotype_names.get() : nullptr;
+        }
 
         PreparedProfileView::PreparedProfileView() = default;
         PreparedProfileView::~PreparedProfileView() = default;
@@ -2751,6 +2879,7 @@ namespace spqr_partition_index
             auto view = std::make_unique<PreparedProfileView::Impl>();
             view->encoding = impl_->encoding;
             view->counts = impl_->counts;
+            view->haplotype_names = impl_->haplotype_names;
             if (view->encoding == Encoding::empty_implicit_zero)
             {
                 if (view->counts.words_per_profile != 0u || view->counts.profile_count != 1u ||
@@ -3107,6 +3236,14 @@ namespace spqr_partition_index
                 &graph, graph.node_count(), topology.graph_edges, impl->counts.physical_records,
                 impl->counts.source_steps, topology.checked_transitions,
                 options.validate_haplotype_topology));
+            // take the haplotype names now, while the source paths are still alive
+            {
+                auto names = std::make_shared<std::vector<std::string>>(
+                    logical_haplotypes::eligible_logical_group_names(paths, logical));
+                if (names->size() != impl->counts.eligible_groups)
+                    fail("haplotype carrier names do not match the eligible groups");
+                impl->haplotype_names = std::move(names);
+            }
 
             if (impl->counts.eligible_groups == 0)
             {

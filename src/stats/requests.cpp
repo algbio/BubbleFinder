@@ -4,6 +4,7 @@
 #include "util/mem_time.hpp"
 #include "util/run_reports.hpp"
 #include "util/safe_files.hpp"
+#include "util/top_view.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/index_haplotypes.hpp"
 #include <algorithm>
@@ -609,6 +610,15 @@ namespace bubblefinder::stats
         std::vector<std::string> outputs{q->output_, q->report_};
         if (seen.count("--factors-out"))
             outputs.push_back(q->factors_output_);
+        const bool endpoint_haplotypes =
+            q->analysis_ == "all" || q->analysis_ == "isobubbles" || q->analysis_ == "allobubbles";
+        if (endpoint_haplotypes)
+        {
+            // Path of the extra endpoint haplotypes file, same rule as the command line
+            q->endpoint_haplotypes_output_ =
+                haplobubble::endpoint_haplotypes_path(q->output_, false);
+            outputs.push_back(q->endpoint_haplotypes_output_);
+        }
         reserve({q->input_}, outputs, q->locks_);
         q->input_ = fs::absolute(q->input_).lexically_normal().string();
         q->output_ = fs::absolute(q->output_).lexically_normal().string();
@@ -619,6 +629,12 @@ namespace bubblefinder::stats
         {
             q->factors_output_ = fs::absolute(q->factors_output_).lexically_normal().string();
             q->factors_tmp_ = temporary(q->factors_output_);
+        }
+        if (!q->endpoint_haplotypes_output_.empty())
+        {
+            q->endpoint_haplotypes_output_ =
+                fs::absolute(q->endpoint_haplotypes_output_).lexically_normal().string();
+            q->endpoint_haplotypes_tmp_ = temporary(q->endpoint_haplotypes_output_);
         }
         q->arguments_ = {argv[0], q->analysis_,   "-g", q->input_,
                          "-o",    q->result_tmp_, "-j", std::to_string(q->threads_)};
@@ -646,6 +662,7 @@ namespace bubblefinder::stats
         query_unique_pairs_completed = false;
         query_unique_pairs = query_unique_count_ns = 0;
         query_factors_output = q->factors_tmp_;
+        query_endpoint_haplotypes_output = q->endpoint_haplotypes_tmp_;
         query_factors_completed = false;
         query_factors_export_ns = 0;
         query_expanded_pairs = q->expanded_pairs_;
@@ -669,6 +686,7 @@ namespace bubblefinder::stats
             query_count_unique_pairs = query_unique_pairs_completed = false;
             query_unique_pairs = query_unique_count_ns = 0;
             query_factors_output.clear();
+            query_endpoint_haplotypes_output.clear();
             query_factors_completed = false;
             query_factors_export_ns = 0;
             query_expanded_pairs = false;
@@ -681,6 +699,8 @@ namespace bubblefinder::stats
             ::unlink(report_tmp_.c_str());
         if (!factors_tmp_.empty())
             ::unlink(factors_tmp_.c_str());
+        if (!endpoint_haplotypes_tmp_.empty())
+            ::unlink(endpoint_haplotypes_tmp_.c_str());
         cleanup(locks_);
     }
 
@@ -735,6 +755,10 @@ namespace bubblefinder::stats
                 "stats query: selected route did not produce its exact unique-pair count");
         if (!factors_output_.empty() && !query_factors_completed)
             throw std::runtime_error("stats query: selected route did not export its factors");
+        // A written side file always has its header, so empty means not written
+        if (!endpoint_haplotypes_tmp_.empty() && fs::file_size(endpoint_haplotypes_tmp_) == 0u)
+            throw std::runtime_error(
+                "stats query: selected route did not write endpoint_haplotypes.tsv");
         const auto stop = Clock::now();
         const auto bytes = fs::file_size(result_tmp_);
         std::ostringstream json;
@@ -784,6 +808,9 @@ namespace bubblefinder::stats
         if (!factors_output_.empty())
             json << ",\"factor_export\":{\"path\":" << quote(factors_output_)
                  << ",\"format\":\"BFUCF001\",\"unfiltered\":true}";
+        if (!endpoint_haplotypes_output_.empty())
+            json << ",\"endpoint_haplotypes\":{\"path\":" << quote(endpoint_haplotypes_output_)
+                 << ",\"bytes\":" << fs::file_size(endpoint_haplotypes_tmp_) << '}';
         json << ",\"endpoint_phases\":{\"schema\":\"bubblefinder-endpoint-phases/1\",\"available\":"
              << (endpoint_output_finished_ ? "true" : "false");
         if (endpoint_output_finished_)
@@ -820,7 +847,19 @@ namespace bubblefinder::stats
         missing(report_);
         if (!factors_output_.empty())
             publish(factors_tmp_, factors_output_);
-        publish(result_tmp_, output_);
+        // Put the endpoint haplotypes file in place first, and remove it again if writing the TSV fails
+        if (!endpoint_haplotypes_output_.empty())
+            publish(endpoint_haplotypes_tmp_, endpoint_haplotypes_output_);
+        try
+        {
+            publish(result_tmp_, output_);
+        }
+        catch (...)
+        {
+            if (!endpoint_haplotypes_output_.empty())
+                ::unlink(endpoint_haplotypes_output_.c_str());
+            throw;
+        }
         publish(report_tmp_, report_);
         cleanup(locks_);
     }

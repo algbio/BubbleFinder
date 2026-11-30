@@ -68,6 +68,8 @@ namespace bubblefinder::stats
     inline std::string query_factors_output;
     inline bool query_factors_completed = false;
     inline std::uint64_t query_factors_export_ns = 0;
+    // temp path for endpoint_haplotypes.tsv. An existing file is never replaced
+    inline std::string query_endpoint_haplotypes_output;
 
     inline void query_endpoint_read_ready(const char *scope)
     {
@@ -119,6 +121,7 @@ namespace bubblefinder::stats
         std::string compression_mode_;
         std::string minimality_mode_;
         std::string factors_output_, factors_tmp_;
+        std::string endpoint_haplotypes_output_, endpoint_haplotypes_tmp_;
         bool compression_collection_ = false;
         bool expanded_pairs_ = false;
         bool count_unique_pairs_ = false;
