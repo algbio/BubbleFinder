@@ -257,6 +257,8 @@ static void printVersion()
 {
     std::cout << "BubbleFinder " << BUBBLEFINDER_VERSION << "\n";
 }
+static bool g_cli_expand_pairs = false;
+
 
 [[noreturn]] static void fastSuccessfulExit(int code = 0)
 {
@@ -302,6 +304,21 @@ static void usage(const char *prog, int exitCode)
           "      Doubled mode (--doubled): no such restriction, but uses more RAM due to graph doubling." },
         { "spqr-tree",
           "Compute and output the SPQR tree of the input graph" },
+        { "spqri-create",
+          "Build a partitioned outer-v4 index with source identity and durable publication; "
+          "DIRSPQR is included by default and adds construction time and file size" },
+        { "spqri-certificate",
+          "Load a binary .spqri and certify its stored SPQR decomposition" },
+        { "dirspqr-tree-certificate",
+          "Validate traversal of partitioned DIRSPQR trees, including reciprocal virtual twins" },
+        { "spqri-verify-fast",
+          "Recompute and compare a GFA/.spqri exact bounded-memory certificate" },
+        { "spqri-project",
+          "Create a separate compact RAW copy for indexed ALL --minimality on; keep the original archive" },
+#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
+        { "spqr-tree stats",
+          "Measure SPQR time/RSS, count S/P/R nodes, and list differing categories" },
+#endif
         { "spqr-index",
           "Load a .spqr/.spqri file, build the in-RAM index, and write a binary .spqri cache" }
     };
@@ -341,6 +358,8 @@ static void usage(const char *prog, int exitCode)
 
         { "--sp-compress", "<mode>",
           "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/haplobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
+        { "--expand-pairs", nullptr,
+          "all/isobubbles/allobubbles/haplobubbles: write one pair row per represented pair (same six columns) instead of factorized rows" },
         { "--endpoint-haplotypes", nullptr,
           "all/isobubbles/allobubbles/haplobubbles: also write the endpoint_haplotypes.tsv side file (haplotype support of every TSV endpoint segment; default: not written, not computed)" },
         { "--minimality", "<on|off>",
@@ -750,6 +769,17 @@ void readArgs(int argc, char **argv)
                 std::exit(1);
             }
             C.includeTrivial = true;
+        }
+        else if (s == "--expand-pairs")
+        {
+            if (!isHaplotypeClassCommand(cmd))
+            {
+                std::cerr << "Error: option '--expand-pairs' is only supported with the "
+                             "'all', 'isobubbles', 'allobubbles' or 'haplobubbles' command.\n";
+                std::exit(1);
+            }
+            bubblefinder::stats::query_expanded_pairs = true;
+            g_cli_expand_pairs = true;
         }
         else if (s == "--endpoint-haplotypes")
         {
@@ -26283,20 +26313,20 @@ runHaplobubbleSuperbubbleReplay(const Context& source)
 static std::vector<haplobubble::CandidatePair>
 runHaplobubbleUltrabubbleReplay(const Context& source, bool include_trivial)
 {
-    haplobubble::verify_direct_input_identity(source, "before ultrabubble replay");
-    Context local;
-    configureHaplobubbleTopologyReplay(
-        local, source, Context::BubbleType::ULTRABUBBLE, include_trivial);
-    std::vector<haplobubble::CandidatePair> candidates;
-    {
-        // Use a Context separate from the snarl run. The Rust root setting is put back on every exit
-        HaplobubbleCanonicalizeRootScope canonicalize_root(true);
-        ContextOverride override_context(local);
-        if (auto wide = GraphIO::readGraphDynamic()) {
-            candidates = collectHaplobubbleWideUltrabubbleCandidates(*wide, local);
-        } else {
-            solver::ultrabubble_spqr::solve();
-            candidates = haplobubble::extract_ultrabubble_candidates(local, !include_trivial);
+    auto& C = ctx();
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+        throw std::runtime_error(
+            "isobubbles, allobubbles, haplobubbles and all require the direct compact SPQR route; "
+            "wide graph execution is not part of their worst-case linear contract");
+    }
+    // Set the Rust thread count only for big graphs with 64 bit ids. 32 bit graphs keep the default
+    ::spqr_set_thread_count(C.threads);
+    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
+        if (C.outputPath.empty() ||
+            !spqr_index::detail::ends_with_case_insensitive(
+                C.outputPath, ".spqri")) {
+            throw std::runtime_error(
+                "a graph with wide ids needs partitioned .spqri output");
         }
     }
     haplobubble::verify_direct_input_identity(source, "after ultrabubble replay");
@@ -26326,38 +26356,10 @@ collectHaplobubbleOptionalTopologyCandidates(const Context& source)
         return result;
     }
 
-static void runWideGraphInput(gfa_wide::Graph& graph)
-{
-    auto& C = ctx();
-    if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
-        throw std::runtime_error(
-            "isobubbles, allobubbles, haplobubbles and all require the direct compact SPQR route; "
-            "wide graph execution is not part of their worst-case linear contract");
-    }
-    // Set the Rust thread count only for big graphs with 64 bit ids. 32 bit graphs keep the default
-    ::spqr_set_thread_count(C.threads);
-    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
-        if (C.outputPath.empty() ||
-            !spqr_index::detail::ends_with_case_insensitive(
-                C.outputPath, ".spqri")) {
-            throw std::runtime_error(
-                "a graph with wide ids needs partitioned .spqri output");
-        }
-        spqr_index::build_partitioned_spqri(
-            graph, C.outputPath, C.threads, 0, C.spqrTreeView,
-            C.spqriMacroTreeCache, C.buildDirectedSpqrView, nullptr,
-            C.buildDirectedSpqrView);
-        return;
-    }
-    if (!C.spqrIndexPath.empty()) {
-        throw std::runtime_error(
-            "--spqr-index cannot be combined with a wide graph input");
-    }
-    if (C.bubbleType == Context::BubbleType::SNARL) {
-        runWideGraphInMemory(graph);
-    } else {
-        runWideBubbleComponents(graph);
-    }
+    // Keep the full and the nontrivial results as separate factors. Their flags are merged later
+    appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, true));
+    appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, false));
+    return result;
 }
 
 static bool isHaplobubbleWideRealNode(const gfa_wide::Graph& graph,
@@ -27302,100 +27304,6 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-
-#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
-    prepareSpqrStats();
-#endif
-
-    const bool direct_spqr_index_uses_input =
-        ctx().inputFormat == Context::InputFormat::SpqrIndex &&
-        !ctx().spqrIndexPath.empty() &&
-        sameInputFile(ctx().graphPath, ctx().spqrIndexPath);
-    std::vector<std::string> materialized_spqr_inputs;
-    struct RemoveMaterializedSpqrInput {
-        std::vector<std::string>* paths;
-        ~RemoveMaterializedSpqrInput() {
-            finish();
-        }
-        void finish() {
-            if (paths != nullptr) {
-                for (const auto& path : *paths) std::remove(path.c_str());
-                paths->clear();
-            }
-        }
-    } remove_materialized_spqr_input{&materialized_spqr_inputs};
-    if (ctx().forcePartitionedSpqri &&
-        ctx().compression != Context::Compression::None) {
-        materialized_spqr_inputs.push_back(GraphIO::decompressInputToTempFile(
-            ctx().graphPath, ctx().compression));
-        ctx().graphPath = materialized_spqr_inputs.back();
-        ctx().compression = Context::Compression::None;
-    }
-    if (ctx().inputFormat == Context::InputFormat::SpqrIndex &&
-        ctx().compression != Context::Compression::None) {
-        materialized_spqr_inputs.push_back(GraphIO::decompressInputToTempFile(
-            ctx().graphPath, ctx().compression));
-        ctx().graphPath = materialized_spqr_inputs.back();
-        ctx().compression = Context::Compression::None;
-        if (direct_spqr_index_uses_input) {
-            ctx().spqrIndexPath = ctx().graphPath;
-        }
-    }
-    if (!ctx().spqrIndexPath.empty() && !direct_spqr_index_uses_input) {
-        std::string core_extension;
-        const auto compression = detectCompressionAndCoreExt(
-            ctx().spqrIndexPath, core_extension);
-        if (core_extension == "spqri" &&
-            compression != Context::Compression::None) {
-            materialized_spqr_inputs.push_back(
-                GraphIO::decompressInputToTempFile(
-                    ctx().spqrIndexPath, compression));
-            ctx().spqrIndexPath = materialized_spqr_inputs.back();
-        }
-    }
-    // Replay the GFA stored in a non partitioned .spqri, so output matches a run on the same GFA
-    if (ctx().strictBubbleMode != Context::StrictBubbleMode::None &&
-        ctx().inputFormat == Context::InputFormat::SpqrIndex &&
-        !spqr_partition_index::is_partitioned(ctx().graphPath))
-    {
-        const std::string replayed_index = ctx().graphPath;
-        materialized_spqr_inputs.push_back(
-            haplobubble::materialize_raw_spqri_as_gfa(replayed_index));
-        ctx().graphPath = materialized_spqr_inputs.back();
-        ctx().inputFormat = Context::InputFormat::Gfa;
-        ctx().gfaInput = true;
-        ctx().forcePartitionedSpqri = true;
-        if (sameInputFile(ctx().spqrIndexPath, replayed_index) ||
-            ctx().spqrIndexPath == replayed_index) {
-            ctx().spqrIndexPath.clear();
-        }
-        std::cerr << "Note: " << replayed_index
-                  << " is a direct .spqri; all/isobubbles/allobubbles/haplobubbles replay its stored "
-                     "graph and paths through the GFA route.\n";
-    }
-    const auto successful_exit = [&]() {
-#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
-        finishSpqrStats();
-#endif
-        if (g_spqr_command_live_progress)
-            g_spqr_command_live_progress->finish();
-        if (stats_build) {
-            // Stop all background writes before checking and publishing the final file
-            g_spqr_command_live_progress.reset();
-            stats_build->finish();
-            stats_build.reset();
-        }
-        if (stats_query) {
-            stats_query->finish();
-            stats_query.reset();
-        }
-        if (stats_compression) {
-            stats_compression->finish();
-            stats_compression.reset();
-        }
-        remove_materialized_spqr_input.finish();
-        fastSuccessfulExit(0);
-    };
 
     if (ctx().bubbleType == Context::BubbleType::SPQR_INDEX)
     {

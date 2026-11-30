@@ -20,30 +20,8 @@ All algorithms run in **linear time** in the size of the input graph (`O(|V|+|E|
   - [Input data](#input-data)
   - [Command-line options](#command-line-options)
 - [Output format](#output-format)
+- [Haplobubbles](#haplobubbles)
 - [References](#references)
-
-### Analysis versus statistics
-
-Ordinary `all`, `snarls`, `superbubbles`, `ultrabubbles --spqr`, `isobubbles`,
-`allobubbles` and `haplobubbles` compute their requested results without enabling auxiliary statistics.
-Legacy profiling, shadow/oracle, event-report and temporary-file-retention
-environment switches are no longer supported. They do not activate collectors,
-extra reports or reference computations. `--report-json` is not an analysis option.
-
-Request statistics explicitly, separately from clean performance measurements:
-
-```sh
-BubbleFinder snarls -g graph.gfa -o snarls.tsv --sp-compress on -j 1
-BubbleFinder stats compression -g graph.gfa -o compression.json --sp-compress on -j 1
-BubbleFinder stats query --analysis snarls -g graph.gfa -o measured-snarls.tsv --report query.json -j 1
-```
-
-The same separation applies to compression `off`. `stats compression --edge-counts`
-can export original-edge counts per reduced edge without expanding the graph.
-`stats query` retains its explicit endpoint-phase and query metrics; legacy
-unqualified mark-scope reports are unavailable. Necessary computation temporaries
-are cleaned up normally. Explicit index creation/progress outputs, requested
-output formats, and algorithm/resource settings are distinct from diagnostics.
 
 **Additional resources (Wiki):**
 - [Flowchart](../../wiki/Flowchart), which details execution paths for all commands
@@ -137,49 +115,6 @@ For a detailed walkthrough of all execution paths, see the [Flowchart](../../wik
 
 ## Running BubbleFinder
 
-### Compression statistics versus query performance
-
-SP reduction is **on by default** for `all`, `isobubbles`, `allobubbles`, `haplobubbles`, `snarls`,
-`superbubbles` and `ultrabubbles --spqr`. Use `--sp-compress off` to disable
-it during graph construction, or `--sp-compress on` to request it explicitly.
-Both modes retain the same scientific definitions and outputs. The shared
-compression backend serves each command's own extraction kernel; selecting
-one command does not run all the other analyses. `all`/`isobubbles`/`allobubbles`/`haplobubbles` reuse
-the native macro-direct snarl producer for their snarl contributions.
-This option does not rebuild or rewrite trees already stored in `.spqri`.
-The non-SPQR ultrabubble algorithm is unchanged.
-
-Ordinary queries do not collect compression/unitig statistics. To measure the
-query itself, run both modes without a statistics collector:
-
-```sh
-BubbleFinder snarls --sp-compress on  -g graph.gfa -o on.tsv  -j 1
-BubbleFinder snarls --sp-compress off -g graph.gfa -o off.tsv -j 1
-```
-
-Collect statistics in separate processes (GFA or GBZ):
-
-```sh
-BubbleFinder stats compression --sp-compress on  -g graph.gfa -o on.stats.json  -j 1
-BubbleFinder stats compression --sp-compress off -g graph.gfa -o off.stats.json -j 1
-```
-
-The statistics report distinguishes maximal nonbranching unitigs from reduced
-SP core edges. `original_edges_per_reduced_edge` contains the exact histogram,
-count, sum, minimum, mean and maximum of original-edge occurrences represented
-by the observed block cores. Series and parallel children are counted using
-memoized integer sums, without expanding the graph. Counts use the same block
-domain before and after reduction; they must not be divided by the physical
-graph-edge count when block inputs duplicate edges.
-
-Use `--edge-counts edges.tsv` to additionally emit one row per reduced edge.
-`block_observation_id` identifies the block's collector observation, not a
-persistent SPQR block identifier. Use `--snarls-output output.tsv` only if the
-collector's solver output should also be retained. Otherwise that private
-temporary output is removed. The old `BUBBLEFINDER_METRICS_*` environment
-variables no longer activate collection. Statistics-run wall/RSS include the
-collector and are not uninstrumented query performance.
-
 ```text
 ./BubbleFinder <command> -g <graphFile> -o <outputFile> [options]
 ```
@@ -218,7 +153,6 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 | `-g <file>` | Input graph file (possibly compressed) |
 | `-o <file>` | Output file |
 | `-j <threads>` | Number of threads |
-| `--minimality <on\|off>` | Structural series minimality for `all`, `isobubbles`, `allobubbles` and `haplobubbles`; default `on` (`off` keeps the full structural universe). See below. |
 | `--gfa` | Force GFA input (bidirected) |
 | `--gfa-directed` | Force GFA input interpreted as directed graph |
 | `--graph` | Force `.graph` text format |
@@ -229,55 +163,10 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 | `-T`, `--include-trivial` | Include trivial bubbles in output |
 | `--compact-output-chains` | Compact consecutive output bubbles into maximal chains |
 | `--clsd-trees <file>` | Write ultrabubble hierarchy to `<file>` (`ultrabubbles` only) |
-| `--report-json <file>` | Write JSON metrics report |
 | `-m <bytes>` | Stack size in bytes |
 | `-h`, `--help` | Show help and exit |
 
 ---
-
-### Structural series minimality
-
-```bash
-./BubbleFinder isobubbles -g graph.gfa -o iso_min.tsv            # minimality on (default)
-./BubbleFinder allobubbles -g graph.gfa -o allo_min.tsv
-./BubbleFinder stats query --analysis all -g graph.gfa -o all_min.tsv \
-  --report all_min.json
-./BubbleFinder all -g graph.gfa -o all_full.tsv --minimality off   # full universe
-```
-
-Minimality is **on by default** for `all`, `isobubbles`, `allobubbles`, `haplobubbles`, `stats query
---analysis all|isobubbles|allobubbles|haplobubbles` and the `stats export --records
-query-factors|query-sites` exports; `--minimality off` is the explicit
-opt-out. Other commands do not accept `--minimality on`.
-
-The initial catalogue contains physical SPQR 2-separation pairs, before
-haplotype classification or minimality filtering. Admitted regions come from
-SPQR cut expansions and S-node cyclic arcs, including the corresponding
-parallel branch expansions rather than arbitrary subsets of edges.
-
-A region `R(x,y)` decomposes if an interior vertex `z` and two nonempty,
-connected admitted regions `L(x,z)` and `Q(z,y)` satisfy these conditions:
-
-- Both child boundary pairs belong to.
-- The children meet at exactly `z`, without sharing an edge.
-- Their union covers every vertex and edge of `R`, and each child has
-  strictly fewer edges than `R`.
-
-A pair is kept if **at least one** admitted region has no such decomposition.
-It is removed only when **every** admitted region decomposes. Children can
-have different ISO/ALLO classes from their parent. The existing haplotype
-classifier and topology annotations are preserved; no equivalence with
-native signed snarl minimality is assumed. `-T` controls triviality separately.
-With `off`, output is the ordinary full result; with `on` (the default),
-`all` also writes only the structural minima.
-
-The filter reuses the SPQR owner already built or loaded by the query. It
-supports narrow and query64 readers within their existing input domains and
-stores no bubble answers in `.spqri`. `stats query --expand-pairs` requests
-individual retained pairs. `--count-unique-pairs` reads the full structural
-universe: it is rejected with a message asking for `--minimality off`. The
-JSON query report of `all`, `isobubbles`, `allobubbles` and `haplobubbles` always states the effective
-`minimality` (`on` unless `--minimality off` was given).
 
 ## Output format
 
@@ -373,6 +262,150 @@ H v0.4 https://github.com/sebschmi/SPQR-tree-file-format
 For details on line types and semantics, refer to the specification repository.
 
 </details>
+
+---
+
+## Haplobubbles
+
+A **haplobubble** is a bubble whose two ends are both traversed by haplotypes of the graph. Comparing the haplotypes at the two ends separates two kinds:
+
+- an **isobubble**: exactly the same haplotypes pass through both ends;
+- an **allobubble**: both ends are traversed, but not by the same set of haplotypes (for example, a haplotype that starts, ends or breaks inside the region).
+
+For an end `x`, its haplotype set `H(x)` contains every haplotype that visits `x` at least once. A bubble with ends `a` and `b` is an isobubble when `H(a) = H(b)` (non-empty), and an allobubble when both sets are non-empty and differ. When one of the two sets is empty, the bubble is not a haplobubble; it is reported as `unknown` by `all` only.
+
+Haplobubbles are found among all snarls, superbubbles, ultrabubbles and 2-separations of the graph, so one table covers every bubble type.
+
+### Running
+
+```text
+./BubbleFinder haplobubbles -g graph.gfa -o haplobubbles.tsv
+./BubbleFinder isobubbles   -g graph.gfa -o isobubbles.tsv
+./BubbleFinder allobubbles  -g graph.gfa -o allobubbles.tsv
+```
+
+| Command | Rows written |
+|---|---|
+| `haplobubbles` | isobubbles and allobubbles, in one table |
+| `isobubbles` | isobubbles only |
+| `allobubbles` | allobubbles only |
+| `all` | every bubble, including those with an `unknown` haplotype class |
+
+The haplotypes are read from the **P-lines and W-lines** of a GFA file, or from the haplotypes stored in a GBZ file. A GFA without paths gives no haplobubble (every bubble is `unknown`).
+
+Options specific to these commands:
+
+| Option | Description |
+|---|---|
+| `--endpoint-haplotypes` | Also write the haplotypes passing through each end (see [below](#haplotypes-at-each-end)) |
+| `--minimality <on\|off>` | `on` (default): drop a bubble that is only a chain of two smaller consecutive bubbles. `off`: keep every bubble |
+| `-T`, `--include-trivial` | Include trivial bubbles |
+| `--expand-pairs` | Write one `pair` row per bubble instead of grouped rows (can be much larger) |
+
+### Reading the output
+
+The output is a tab-separated table with a header line and six columns:
+
+| Column | Meaning |
+|---|---|
+| `factor_type` | How the row lists its bubbles: `pair`, `bipartite`, `clique` (see below) |
+| `left_signed` | One end, or a comma-separated list of ends |
+| `right_signed` | The other end, or a list of ends (empty for `clique`) |
+| `topology_class` | The bubble types of the pair, comma-separated: `snarl`, `superbubble`, `ultrabubble`, `2sep` |
+| `haplotype_class` | `isobubble`, `allobubble`, or `unknown` (only with `all`) |
+| `represented_pairs` | The number of bubbles (pairs of ends) the row stands for |
+
+**Ends.** An end is a segment with a side, as in the `snarls` output: `a+` or `a-` is the side of segment `a` that faces into the bubble. The two sides of the same segment are never paired with each other.
+
+**Bubble types.** `snarl`, `superbubble` and `ultrabubble` are the usual definitions. `2sep` marks two ends that cut the graph into separate parts (a 2-separation); such a pair is not always a snarl. One row lists every type that holds for the same pair with the same sides, e.g. `snarl,2sep,ultrabubble`. A superbubble has a direction, from its source to its sink: it is written twice, once in each direction (`a+ -> b-` and its reverse complement `b- -> a+`), and the second row carries only `superbubble`.
+
+**Grouped rows.** To keep the output small when many ends pair with each other, one row can stand for several bubbles:
+
+| `factor_type` | Bubbles represented |
+|---|---|
+| `pair` | the single pair `left_signed`–`right_signed` |
+| `exception` | a single pair, like `pair` |
+| `bipartite` | every end of `left_signed` with every end of `right_signed` |
+| `clique` | every two different ends of `left_signed` (`right_signed` is empty) |
+| `bipartite_except`, `clique_except` | like `bipartite` / `clique`, but only some of these combinations are bubbles of this row; `represented_pairs` gives their number |
+
+To get every bubble on its own row, use `--expand-pairs`.
+
+**Example.** In this graph, three haplotypes go through two consecutive SNP-like bubbles, `u -> x|y -> v` and `v -> p|q -> w`. `hap3` stops at `v`:
+
+```text
+S	u	A
+S	x	C
+S	y	G
+S	v	T
+S	p	A
+S	q	C
+S	w	G
+L	u	+	x	+	0M
+L	u	+	y	+	0M
+L	x	+	v	+	0M
+L	y	+	v	+	0M
+L	v	+	p	+	0M
+L	v	+	q	+	0M
+L	p	+	w	+	0M
+L	q	+	w	+	0M
+P	hap1	u+,x+,v+,p+,w+	*
+P	hap2	u+,y+,v+,q+,w+	*
+P	hap3	u+,x+,v+	*
+```
+
+`./BubbleFinder haplobubbles -g example.gfa -o example.tsv` writes:
+
+```text
+factor_type	left_signed	right_signed	topology_class	haplotype_class	represented_pairs
+pair	p+	q+	snarl,2sep	allobubble	1
+pair	p-	q-	snarl,2sep	allobubble	1
+pair	u+	v-	snarl,2sep,superbubble,ultrabubble	isobubble	1
+pair	v-	u+	superbubble	isobubble	1
+pair	v+	w-	snarl,2sep,superbubble,ultrabubble	allobubble	1
+pair	w-	v+	superbubble	allobubble	1
+pair	x+	y+	snarl,2sep	allobubble	1
+pair	x-	y-	snarl,2sep	allobubble	1
+```
+
+- `u+ v-` is the first bubble. All three haplotypes pass through `u` and through `v`: it is an **isobubble**. It is a snarl, an ultrabubble, a 2-separation and a superbubble from `u` to `v`; the next row is the same superbubble read in the opposite direction.
+- `v+ w-` is the second bubble. `hap3` passes through `v` but not through `w`: it is an **allobubble**.
+- The rows `x+ y+`, `x- y-`, `p+ q+` and `p- q-` are the snarls formed by the two alleles of each bubble.
+- Minimality is on by default. `--minimality off` also writes the 2-separations that are only chains of smaller bubbles (four more `bipartite` and `clique` rows on this graph).
+
+`isobubbles` would write only the two `isobubble` rows, `allobubbles` the six others. `all` writes the same table plus, on graphs where some ends are visited by no haplotype, the `unknown` rows.
+
+The order of the rows is not significant.
+
+### Haplotypes at each end
+
+With `--endpoint-haplotypes`, a second file is written next to the table: for `-o X.tsv`, it is `X.endpoint_haplotypes.tsv`. It lists the haplotypes that pass through each end of the table. For the example above:
+
+```text
+#haplotypes	3
+#haplotype	0	hap1
+#haplotype	1	hap2
+#haplotype	2	hap3
+segment	haplotypes
+p	0
+q	1
+u	all
+v	all
+w	0-1
+x	0,2
+y	1
+```
+
+- The first line gives the number of haplotypes `N`, followed by one line per haplotype with its number (0 to N-1) and its name, then the header `segment	haplotypes`.
+- Each segment used as an end in the table appears once. Its haplotypes are written as ranges of numbers (`0-41,43-89`, `3,17,52`), `all` when every haplotype passes through it, and `-` when none does.
+- A haplotype is a P-line, or all W-lines of one sample and haplotype number (named `sample#haplotype`); in a GBZ file, one sample and phase (named `sample#phase`).
+- Comparing the sets of two ends gives back the `haplotype_class` column.
+- When the graph has no haplotypes, the file contains only the line `#haplotypes	0` and the header.
+
+### Changes to the outputs
+
+- `haplobubbles`, `isobubbles`, `allobubbles` and `all` are new commands. They write the tab-separated table described above, with a header line, instead of the plain-text output of the other commands (an integer `N` followed by `N` lines).
+- `snarls` without `-T` no longer expands its cliques into pairs: a line can still list more than two incidences, and the lines together cover exactly the non-trivial snarls. See [Snarls](#output-format).
 
 ---
 
