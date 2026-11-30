@@ -58,7 +58,6 @@ struct InputHaplotypePath
     bool eligible = true;
 };
 
-
 struct Context
 {
     enum LogLevel

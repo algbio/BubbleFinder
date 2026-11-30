@@ -32,28 +32,6 @@ struct BiLink {
     char orient_dst;
 };
 
-struct BiHaplotypeStep {
-    uint32_t node = 0;
-    uint8_t is_reverse = 0;
-};
-
-struct BiHaplotypePath {
-    char kind = 'P';
-    std::uint64_t input_ordinal = 0;
-    std::string name;
-    std::string sample;
-    std::string locus;
-    std::string metadata;
-    uint64_t haplotype = std::numeric_limits<uint64_t>::max();
-    uint64_t phase_block = std::numeric_limits<uint64_t>::max();
-    uint8_t sense = 0;
-    uint64_t range_begin = std::numeric_limits<uint64_t>::max();
-    uint64_t range_end = std::numeric_limits<uint64_t>::max();
-    uint64_t step_begin = 0;
-    uint64_t step_end = 0;
-    bool eligible = true;
-};
-
 struct BiGraph {
     uint32_t                 n_nodes = 0;
     std::vector<std::string> node_names;
@@ -317,39 +295,25 @@ struct NameMap {
         return {next_id, true, false};
     }
 
-    uint32_t find(StringView sv) const {
-        if (nodes.empty()) return UINT32_MAX;
-        size_t parent = 0;
-        uint32_t offset = 0;
-        while (offset < sv.len) {
-            const size_t child = find_child(
-                parent, static_cast<unsigned char>(sv.ptr[offset]));
-            if (child == no_index) return UINT32_MAX;
-            const Node& node = nodes[child];
-            if (node.name_len > sv.len - offset ||
-                std::memcmp(store.data() + node.name_off,
-                            sv.ptr + offset, node.name_len) != 0) {
-                return UINT32_MAX;
-            }
-            offset += node.name_len;
-            parent = child;
+    std::vector<std::string> to_names() const {
+        std::vector<std::string> result;
+        result.reserve(names_by_id.size());
+        for (const StoredName& name : names_by_id) {
+            result.emplace_back(store.data() + name.off, name.len);
         }
         return result;
     }
 
-    bool is_declared(StringView sv) const {
-        if (nodes.empty()) return false;
-        size_t parent = 0;
-        uint32_t offset = 0;
-        while (offset < sv.len) {
-            const size_t child = find_child(
-                parent, static_cast<unsigned char>(sv.ptr[offset]));
-            if (child == no_index) return false;
-            const Node& node = nodes[child];
-            if (node.name_len > sv.len - offset ||
-                std::memcmp(store.data() + node.name_off,
-                            sv.ptr + offset, node.name_len) != 0) {
-                return false;
+private:
+    size_t find_child(size_t parent, unsigned char first) const {
+        const Node& node = nodes[parent];
+        if (node.dense_children != no_index) {
+            return dense_tables[node.dense_children][first];
+        }
+        size_t child = node.first_child;
+        while (child != no_index) {
+            if (static_cast<unsigned char>(store[nodes[child].name_off]) == first) {
+                return child;
             }
             child = nodes[child].next_sibling;
         }
@@ -475,7 +439,8 @@ inline const char* next_tab(const char* p, const char* end) {
     return p;
 }
 inline const char* skip_line(const char* p, const char* end) {
-    while (p < end && *p != '\n') ++p;
+    while (p < end && *p != '\n')
+        ++p;
     return (p < end) ? p + 1 : p;
 }
 
@@ -648,10 +613,6 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
             }
             scan.links.push_back({gfa_id_value(src_id), gfa_id_value(dst_id),
                                   o1, o2});
-        } else if (*p == 'P' || *p == 'W') {
-            // Paths need the serial parser, so stop this fast scan instead of skipping them
-            scan.ok = false;
-            return scan;
         } else {
             p = skip_line(p, end);
         }
@@ -857,120 +818,6 @@ struct ParseState {
     }
 
 private:
-    static StringView take_field(const char*& p, const char* end, bool required)
-    {
-        const char* begin = p;
-        p = next_tab(p, end);
-        const StringView result{begin, static_cast<std::uint32_t>(p - begin)};
-        if (required && (result.len == 0 || p >= end || *p != '\t'))
-            throw std::runtime_error("incomplete GFA path record");
-        if (p < end && *p == '\t') ++p;
-        return result;
-    }
-
-    static bool ascii_equal_ci(const char* begin, const char* end,
-                               const char* literal)
-    {
-        for (const char* p = begin; p != end; ++p, ++literal) {
-            if (*literal == '\0') return false;
-            if (std::tolower(static_cast<unsigned char>(*p)) !=
-                std::tolower(static_cast<unsigned char>(*literal))) {
-                return false;
-            }
-        }
-        return *literal == '\0';
-    }
-
-    static bool haplotype_tags_eligible(const char* p, const char* end)
-    {
-        while (p < end && (*p == '\t' || *p == '\r' || *p == '\n')) {
-            if (*p == '\r' || *p == '\n') return true;
-            ++p;
-        }
-        while (p < end && *p != '\r' && *p != '\n') {
-            const char* field = p;
-            while (p < end && *p != '\t' && *p != '\r' && *p != '\n') ++p;
-            const char* field_end = p;
-            if (field_end - field >= 5 && field[0] == 'H' &&
-                field[2] == ':' && field[4] == ':') {
-                const char* value = field + 5;
-                if (field[1] == 'Q') {
-                    if (value != field_end &&
-                        !ascii_equal_ci(value, field_end, "pass")) {
-                        return false;
-                    }
-                } else if (field[1] == 'C') {
-                    if (ascii_equal_ci(value, field_end, "incomplete") ||
-                        ascii_equal_ci(value, field_end, "partial") ||
-                        ascii_equal_ci(value, field_end, "failed") ||
-                        ascii_equal_ci(value, field_end, "fail")) {
-                        return false;
-                    }
-                }
-            }
-            if (p < end && *p == '\t') ++p;
-        }
-        return true;
-    }
-
-    static std::uint64_t parse_optional_u64(StringView value, const char* what)
-    {
-        if (value.len == 1 && value.ptr[0] == '*')
-            return std::numeric_limits<std::uint64_t>::max();
-        if (value.len == 0) throw std::runtime_error(std::string("empty ") + what);
-        std::uint64_t result = 0;
-        for (std::uint32_t i = 0; i < value.len; ++i) {
-            if (value.ptr[i] < '0' || value.ptr[i] > '9' ||
-                result > (std::numeric_limits<std::uint64_t>::max() -
-                         static_cast<std::uint64_t>(value.ptr[i] - '0')) / 10u)
-                throw std::runtime_error(std::string("invalid ") + what);
-            result = result * 10u + static_cast<std::uint64_t>(value.ptr[i] - '0');
-        }
-        return result;
-    }
-
-    void append_step(StringView name, bool reverse)
-    {
-        if (!valid_gfa_segment_name(name) || !names.is_declared(name))
-            throw std::runtime_error("GFA path references an undefined segment");
-        const std::uint32_t id = names.find(name);
-        if (id == UINT32_MAX)
-            throw std::runtime_error("GFA path segment lookup failed");
-        haplotype_steps.push_back({id, static_cast<std::uint8_t>(reverse)});
-    }
-
-    void append_oriented_list(StringView list)
-    {
-        const char* p = list.ptr;
-        const char* end = list.ptr + list.len;
-        while (p < end) {
-            const char* token = p;
-            while (p < end && *p != ',') ++p;
-            const std::uint32_t length = static_cast<std::uint32_t>(p - token);
-            if (length < 2u || (token[length - 1u] != '+' && token[length - 1u] != '-'))
-                throw std::runtime_error("invalid GFA P oriented step");
-            append_step({token, length - 1u}, token[length - 1u] == '-');
-            if (p < end) ++p;
-        }
-    }
-
-    void append_walk(StringView walk)
-    {
-        const char* p = walk.ptr;
-        const char* end = walk.ptr + walk.len;
-        if (*p == '>' || *p == '<') {
-            while (p < end) {
-                const bool reverse = *p++ == '<';
-                const char* token = p;
-                while (p < end && *p != '>' && *p != '<') ++p;
-                if (token == p) throw std::runtime_error("invalid GFA W walk step");
-                append_step({token, static_cast<std::uint32_t>(p - token)}, reverse);
-            }
-            return;
-        }
-        append_oriented_list(walk);
-    }
-
     NameMap::Lookup intern_link_endpoint(StringView name) {
         const auto entry = names.get_or_insert(name, next_id);
         if (entry.inserted) {
@@ -1100,12 +947,15 @@ private:
         madvise(m, sz, MADV_SEQUENTIAL);
 
         const char* data = (const char*)m;
-        try {
-        BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
-        munmap(m, sz);
-        close(fd);
-        return bg;
-        } catch (...) {
+        try
+        {
+            BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
+            munmap(m, sz);
+            close(fd);
+            return bg;
+        }
+        catch (...)
+        {
             munmap(m, sz);
             close(fd);
             throw;
