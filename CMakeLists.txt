@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 project(sbSPQRnew LANGUAGES CXX C VERSION 1.0.5)
 
-
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -26,7 +25,6 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib")
 set(CMAKE_BUILD_RPATH_USE_ORIGIN TRUE)
 
-
 include(FetchContent)
 
 FetchContent_Declare(spdlog
@@ -48,7 +46,6 @@ if(_needs_fetch)
     message(FATAL_ERROR "The source bundle is incomplete; embedded dependencies are required.")
 endif()
 
-
 find_package(PkgConfig QUIET)
 set(ZSTD_TARGET "")
 
@@ -62,8 +59,6 @@ if(ZSTD_SYS_FOUND)
 else()
     message(FATAL_ERROR "libzstd development files are required; this bundle never fetches at configure time.")
 endif()
-
-
 
 set(CRYPTO_TARGET "")
 
@@ -89,10 +84,8 @@ else()
     endif()
 endif()
 
-
 find_package(OpenMP QUIET)
 find_package(Threads REQUIRED)
-
 
 add_library(sbutil OBJECT
     src/util/safe_files.cpp
@@ -122,7 +115,6 @@ target_include_directories(sbio
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/src
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/io)
 target_link_libraries(sbio PUBLIC sbutil Threads::Threads)
-
 
 # sdsl lite
 set(WITH_GOOGLETEST OFF CACHE BOOL "" FORCE)
@@ -205,7 +197,6 @@ add_executable(gbz_component_stats
 target_include_directories(gbz_component_stats PRIVATE src)
 target_link_libraries(gbz_component_stats PRIVATE gbwtgraph)
 target_compile_features(gbz_component_stats PRIVATE cxx_std_17)
-
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -353,7 +344,6 @@ if(SB_ENABLE_SANITIZERS)
     endif()
 endif()
 
-
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ipo_ok OUTPUT ipo_err)
 if(SB_ENABLE_LTO AND ipo_ok AND NOT SB_ENABLE_SANITIZERS)
@@ -363,7 +353,6 @@ if(SB_ENABLE_LTO AND ipo_ok AND NOT SB_ENABLE_SANITIZERS)
         endif()
     endforeach()
 endif()
-
 
 foreach(t BubbleFinder BubbleFinder_spqr_ogdf sbio sbutil spqr_partition_index)
     if(TARGET ${t})
@@ -380,7 +369,6 @@ foreach(t BubbleFinder BubbleFinder_spqr_ogdf sbio sbutil spqr_partition_index)
     endif()
 endforeach()
 
-
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "spqr-rust lib: ${SPQR_RUST_LIB}")
@@ -393,10 +381,10 @@ message(STATUS "Native optimizations (-march=native): ${SB_NATIVE_OPTIMIZATIONS}
 
 message(STATUS "BubbleFinder instrumentation: ${BUBBLEFINDER_INSTRUMENT}")
 
-
 add_executable(snarls_bf src/snarls_bruteforce.cpp)
 add_executable(superbubbles_bf src/superbubbles_bruteforce.cpp)
 add_executable(ultrabubbles_bf src/ultrabubbles_bruteforce.cpp)
+
 
 # Standalone Rust statistics consume their private numeric certificate stream
 # without the per-endpoint owning-string expansion of the general reader.
@@ -412,23 +400,12 @@ target_include_directories(bubblefinder_all_topology PRIVATE
     src external/spqr-rust/include)
 target_link_libraries(bubblefinder_all_topology PRIVATE ${CRYPTO_TARGET})
 
-# A3 Level-2 order-independent scientific pair certificate.
-
 target_sources(BubbleFinder PRIVATE
     $<TARGET_OBJECTS:bubblefinder_all_topology>
     src/util/run_reports.cpp
 )
 target_link_libraries(BubbleFinder PRIVATE ${CRYPTO_TARGET})
 
-
-# source candidate: fail-closed Figure 2 compression-statistics/C orchestration.
-
-# source candidate: endpoint-only Figure 2 Panel D2 contract.
-
 # Bubble metrics collected during stats compression.
 target_sources(BubbleFinder PRIVATE)
-
-# exact, versioned D2 CSV boundary contract.
-
-# executable contracts for the mapped, section-only strict route.
 
