@@ -47,15 +47,6 @@ namespace haplobubble
             total += value;
         }
 
-        void validate_selection(CompactSelection selection)
-        {
-            if (selection != CompactSelection::All && selection != CompactSelection::Iso &&
-                selection != CompactSelection::Allo)
-            {
-                fail("selection");
-            }
-        }
-
         void validate_masks(std::uint8_t topology_mask, std::uint8_t nontrivial_topology_mask,
                             bool require_two_sep)
         {
@@ -66,292 +57,6 @@ namespace haplobubble
             {
                 fail("topology masks");
             }
-        }
-
-        std::uint64_t choose_two(std::uint64_t count)
-        {
-            if (count < 2u)
-                return 0u;
-            std::uint64_t left = count;
-            std::uint64_t right = count - 1u;
-            if ((left & 1u) == 0u)
-            {
-                left /= 2u;
-            }
-            else
-            {
-                right /= 2u;
-            }
-            if (left != 0u && right > std::numeric_limits<std::uint64_t>::max() / left)
-            {
-                throw std::overflow_error("canonical clique pair counter overflow");
-            }
-            return left * right;
-        }
-
-        void validate_universe_cliques(const CanonicalPartitionTwoSep &canonical)
-        {
-            const auto &certificate = canonical.certificate();
-            const auto &cliques = canonical.universe_cliques();
-            if (certificate.dropped_empty_universe_clique_factor_count >
-                    certificate.raw_universe_clique_factor_count ||
-                certificate.canonical_universe_clique_factor_count !=
-                    certificate.raw_universe_clique_factor_count -
-                        certificate.dropped_empty_universe_clique_factor_count ||
-                certificate.canonical_universe_clique_factor_count != cliques.size() ||
-                certificate.canonical_universe_clique_endpoint_count >
-                    certificate.raw_universe_clique_endpoint_count ||
-                certificate.canonical_universe_clique_full_exclusion_count >
-                    certificate.raw_universe_clique_full_exclusion_count)
-            {
-                fail("canonical universe clique certificate");
-            }
-
-            std::uint64_t endpoints = 0u;
-            std::uint64_t full_exclusions = 0u;
-            std::uint64_t pair_occurrences = 0u;
-            const std::size_t name_count = canonical.candidates().names.size();
-            for (const auto &clique : cliques)
-            {
-                if (clique.endpoints.size() < 2u ||
-                    !std::is_sorted(clique.endpoints.begin(), clique.endpoints.end()) ||
-                    std::adjacent_find(clique.endpoints.begin(), clique.endpoints.end()) !=
-                        clique.endpoints.end() ||
-                    clique.endpoints.back() >= name_count)
-                {
-                    fail("canonical universe clique");
-                }
-
-                const CanonicalPartitionTwoSepFullExclusion *previous = nullptr;
-                for (const auto &exclusion : clique.full_exclusions)
-                {
-                    if (exclusion.first >= exclusion.second || exclusion.second >= name_count ||
-                        (previous != nullptr && (previous->first > exclusion.first ||
-                                                 (previous->first == exclusion.first &&
-                                                  previous->second >= exclusion.second))))
-                    {
-                        fail("canonical universe clique full exclusion");
-                    }
-                    previous = &exclusion;
-                }
-
-                const std::uint64_t clique_pairs = choose_two(clique.endpoints.size());
-                if (clique.full_exclusions.size() > clique_pairs)
-                {
-                    fail("canonical universe clique pair count");
-                }
-                add(endpoints, clique.endpoints.size(),
-                    "canonical universe endpoint counter overflow");
-                add(full_exclusions, clique.full_exclusions.size(),
-                    "canonical universe full exclusion counter overflow");
-                add(pair_occurrences, clique_pairs - clique.full_exclusions.size(),
-                    "canonical universe pair occurrence counter overflow");
-            }
-
-            if (endpoints != certificate.canonical_universe_clique_endpoint_count ||
-                full_exclusions != certificate.canonical_universe_clique_full_exclusion_count ||
-                pair_occurrences != certificate.canonical_factor_pair_occurrences)
-            {
-                fail("canonical universe clique counts");
-            }
-        }
-
-        void validate_overlay_certificate(const CanonicalPartitionTwoSep &canonical)
-        {
-            const auto &certificate = canonical.overlay_certificate();
-            const auto &topology_certificate = canonical.topology_overlay_certificate();
-            const auto &cliques = canonical.topology_cliques();
-            if (topology_certificate.canonicalizer_version != 2u ||
-                topology_certificate.input_clique_factor_count !=
-                    certificate.reduced_clique_factor_count ||
-                topology_certificate.input_clique_endpoint_count !=
-                    certificate.reduced_clique_endpoint_count ||
-                topology_certificate.input_clique_exception_count !=
-                    certificate.reduced_clique_exception_count ||
-                topology_certificate.input_clique_full_exclusion_count !=
-                    certificate.reduced_clique_full_exclusion_count ||
-                topology_certificate.preserved_clique_factor_count !=
-                    certificate.preserved_clique_factor_count ||
-                topology_certificate.preserved_clique_endpoint_count !=
-                    certificate.preserved_clique_endpoint_count ||
-                topology_certificate.preserved_clique_exception_count !=
-                    certificate.preserved_clique_exception_count ||
-                topology_certificate.preserved_clique_full_exclusion_count !=
-                    certificate.preserved_clique_full_exclusion_count ||
-                topology_certificate.dropped_clique_full_exclusion_count !=
-                    certificate.dropped_clique_full_exclusion_count ||
-                topology_certificate.preserved_clique_factor_count >
-                    topology_certificate.input_clique_factor_count ||
-                topology_certificate.dropped_clique_factor_count !=
-                    topology_certificate.input_clique_factor_count -
-                        topology_certificate.preserved_clique_factor_count ||
-                topology_certificate.preserved_clique_endpoint_count >
-                    topology_certificate.input_clique_endpoint_count ||
-                topology_certificate.dropped_clique_endpoint_count !=
-                    topology_certificate.input_clique_endpoint_count -
-                        topology_certificate.preserved_clique_endpoint_count ||
-                topology_certificate.preserved_clique_exception_count >
-                    topology_certificate.input_clique_exception_count ||
-                topology_certificate.dropped_clique_exception_count !=
-                    topology_certificate.input_clique_exception_count -
-                        topology_certificate.preserved_clique_exception_count ||
-                topology_certificate.preserved_clique_full_exclusion_count >
-                    topology_certificate.input_clique_full_exclusion_count ||
-                topology_certificate.dropped_clique_full_exclusion_count !=
-                    topology_certificate.input_clique_full_exclusion_count -
-                        topology_certificate.preserved_clique_full_exclusion_count)
-            {
-                fail("canonical topology overlay certificate");
-            }
-            if (certificate.merge_version == 0u)
-            {
-                if (certificate.raw_pair_factor_count != 0u ||
-                    certificate.reduced_pair_factor_count != 0u ||
-                    certificate.duplicate_pair_factor_count != 0u ||
-                    certificate.matched_pair_factor_count != 0u ||
-                    certificate.outside_universe_pair_factor_count != 0u ||
-                    certificate.raw_clique_factor_count != 0u ||
-                    certificate.raw_clique_endpoint_count != 0u ||
-                    certificate.raw_clique_exception_count != 0u ||
-                    certificate.raw_clique_full_exclusion_count != 0u ||
-                    certificate.reduced_clique_factor_count != 0u ||
-                    certificate.reduced_clique_endpoint_count != 0u ||
-                    certificate.reduced_clique_exception_count != 0u ||
-                    certificate.reduced_clique_full_exclusion_count != 0u ||
-                    certificate.duplicate_clique_factor_count != 0u ||
-                    certificate.duplicate_clique_endpoint_count != 0u ||
-                    certificate.duplicate_clique_exception_count != 0u ||
-                    certificate.duplicate_clique_full_exclusion_count != 0u ||
-                    certificate.preserved_clique_factor_count != 0u ||
-                    certificate.preserved_clique_endpoint_count != 0u ||
-                    certificate.preserved_clique_exception_count != 0u ||
-                    certificate.preserved_clique_full_exclusion_count != 0u ||
-                    certificate.dropped_clique_full_exclusion_count != 0u || !cliques.empty())
-                {
-                    fail("absent topology overlay certificate");
-                }
-                return;
-            }
-            if (certificate.merge_version != 2u ||
-                certificate.duplicate_pair_factor_count > certificate.raw_pair_factor_count ||
-                certificate.reduced_pair_factor_count !=
-                    certificate.raw_pair_factor_count - certificate.duplicate_pair_factor_count ||
-                certificate.matched_pair_factor_count > certificate.reduced_pair_factor_count ||
-                certificate.outside_universe_pair_factor_count !=
-                    certificate.reduced_pair_factor_count - certificate.matched_pair_factor_count ||
-                certificate.duplicate_clique_factor_count > certificate.raw_clique_factor_count ||
-                certificate.reduced_clique_factor_count !=
-                    certificate.raw_clique_factor_count -
-                        certificate.duplicate_clique_factor_count ||
-                certificate.duplicate_clique_endpoint_count >
-                    certificate.raw_clique_endpoint_count ||
-                certificate.reduced_clique_endpoint_count !=
-                    certificate.raw_clique_endpoint_count -
-                        certificate.duplicate_clique_endpoint_count ||
-                certificate.duplicate_clique_exception_count >
-                    certificate.raw_clique_exception_count ||
-                certificate.reduced_clique_exception_count !=
-                    certificate.raw_clique_exception_count -
-                        certificate.duplicate_clique_exception_count ||
-                certificate.duplicate_clique_full_exclusion_count >
-                    certificate.raw_clique_full_exclusion_count ||
-                certificate.reduced_clique_full_exclusion_count !=
-                    certificate.raw_clique_full_exclusion_count -
-                        certificate.duplicate_clique_full_exclusion_count ||
-                certificate.preserved_clique_factor_count != cliques.size() ||
-                certificate.preserved_clique_factor_count >
-                    certificate.reduced_clique_factor_count ||
-                certificate.preserved_clique_endpoint_count >
-                    certificate.reduced_clique_endpoint_count ||
-                certificate.preserved_clique_exception_count >
-                    certificate.reduced_clique_exception_count ||
-                certificate.preserved_clique_full_exclusion_count >
-                    certificate.reduced_clique_full_exclusion_count ||
-                certificate.dropped_clique_full_exclusion_count !=
-                    certificate.reduced_clique_full_exclusion_count -
-                        certificate.preserved_clique_full_exclusion_count)
-            {
-                fail("topology overlay certificate");
-            }
-
-            std::uint64_t endpoints = 0;
-            std::uint64_t exceptions = 0;
-            std::uint64_t full_exclusions = 0;
-            for (std::size_t index = 0; index != cliques.size(); ++index)
-            {
-                const auto &clique = cliques[index];
-                validate_masks(clique.topology_mask, clique.nontrivial_topology_mask, false);
-                if (clique.factor_id != index || clique.endpoints.size() < 2u ||
-                    !std::is_sorted(clique.endpoints.begin(), clique.endpoints.end()) ||
-                    std::adjacent_find(clique.endpoints.begin(), clique.endpoints.end()) !=
-                        clique.endpoints.end() ||
-                    clique.endpoints.back() >= canonical.candidates().names.size())
-                {
-                    fail("canonical topology clique");
-                }
-                const CanonicalPartitionTopologyCliqueException *previous = nullptr;
-                for (const auto &exception : clique.exceptions)
-                {
-                    if (exception.first >= exception.second ||
-                        exception.second >= canonical.candidates().names.size() ||
-                        (exception.topology_mask & ~clique.topology_mask) != 0u ||
-                        (exception.nontrivial_topology_mask & ~exception.topology_mask) != 0u ||
-                        (previous != nullptr && (previous->first > exception.first ||
-                                                 (previous->first == exception.first &&
-                                                  previous->second >= exception.second))))
-                    {
-                        fail("canonical topology clique exception");
-                    }
-                    if (exception.topology_mask == 0u)
-                    {
-                        add(full_exclusions, 1u,
-                            "canonical clique full exclusion counter overflow");
-                    }
-                    previous = &exception;
-                }
-                add(endpoints, clique.endpoints.size(),
-                    "canonical clique endpoint counter overflow");
-                add(exceptions, clique.exceptions.size(),
-                    "canonical clique exception counter overflow");
-            }
-            if (endpoints != certificate.preserved_clique_endpoint_count ||
-                exceptions != certificate.preserved_clique_exception_count ||
-                full_exclusions != certificate.preserved_clique_full_exclusion_count)
-            {
-                fail("canonical topology clique counts");
-            }
-        }
-
-        void validate_canonical(const CanonicalPartitionTwoSep &canonical)
-        {
-            const CompactIdCandidates &candidates = canonical.candidates();
-            const CanonicalPartitionTwoSepCertificate &certificate = canonical.certificate();
-            if (certificate.canonicalizer_version != 2u || certificate.raw_nodes == 0u ||
-                certificate.raw_global_unique > certificate.raw_occurrences ||
-                certificate.canonical_raw_universe_pair_count > certificate.raw_global_unique ||
-                certificate.canonical_name_pairs < certificate.canonical_raw_universe_pair_count ||
-                certificate.raw_duplicate_occurrences !=
-                    certificate.raw_occurrences - certificate.raw_global_unique ||
-                certificate.canonical_name_count != candidates.names.size() ||
-                certificate.canonical_name_pairs != candidates.explicit_pairs.size() ||
-                certificate.referenced_raw_nodes < certificate.canonical_name_count ||
-                certificate.aliased_raw_nodes !=
-                    certificate.referenced_raw_nodes - certificate.canonical_name_count ||
-                certificate.name_alias_collapses !=
-                    certificate.raw_global_unique - certificate.canonical_raw_universe_pair_count ||
-                certificate.canonical_self_pairs != 0u || !candidates.snarls.empty())
-            {
-                fail("canonical certificate");
-            }
-            for (std::size_t index = 1; index < candidates.names.size(); ++index)
-            {
-                if (candidates.names[index - 1u] >= candidates.names[index])
-                {
-                    fail("canonical name order");
-                }
-            }
-            validate_universe_cliques(canonical);
-            validate_overlay_certificate(canonical);
         }
 
         void validate_postings(const spqr_partition_index::haplotype_postings::View &postings,
@@ -380,6 +85,10 @@ namespace haplobubble
             {
                 return strength == StrengthClass::Iso;
             }
+            if (selection == CompactSelection::Haplo)
+            {
+                return strength == StrengthClass::Iso || strength == StrengthClass::Allo;
+            }
             return strength == StrengthClass::Allo;
         }
 
@@ -397,34 +106,6 @@ namespace haplobubble
                                          previous->second.name >= pair.second.name)))
             {
                 fail("canonical pair order");
-            }
-        }
-
-        void validate_pair_visit(const CanonicalPartitionTwoSep &canonical,
-                                 const CanonicalTwoSepVisitCertificate &visit,
-                                 std::uint64_t observed_pairs)
-        {
-            std::uint64_t occurrences = visit.explicit_pair_occurrences;
-            add(occurrences, visit.clique_pair_occurrences,
-                "canonical pair occurrence counter overflow");
-            std::uint64_t heap_limit = visit.clique_factor_count;
-            add(heap_limit, 1u, "canonical pair cursor heap limit overflow");
-
-            const auto &canonical_certificate = canonical.certificate();
-            const std::uint64_t expected_full_exclusions =
-                canonical_certificate.canonical_universe_clique_full_exclusion_count;
-            if (visit.visitor_version != 2u ||
-                visit.explicit_pair_occurrences != canonical.candidates().explicit_pairs.size() ||
-                visit.clique_factor_count != canonical.universe_cliques().size() ||
-                visit.clique_pair_occurrences !=
-                    canonical_certificate.canonical_factor_pair_occurrences ||
-                visit.full_exclusions_skipped != expected_full_exclusions ||
-                visit.duplicate_pair_occurrences > occurrences ||
-                visit.unique_pairs != occurrences - visit.duplicate_pair_occurrences ||
-                visit.unique_pairs != observed_pairs || visit.peak_heap_entries > heap_limit)
-            {
-                throw std::logic_error(
-                    "partitioned all classifier traversal counts are inconsistent");
             }
         }
 
@@ -572,51 +253,6 @@ namespace haplobubble
         return names().at(id);
     }
 
-    PartitionAllClassifierCertificate
-    classify_partitioned_all_stream(const CanonicalPartitionTwoSep &canonical,
-                                    const spqr_partition_index::haplotype_postings::View &postings,
-                                    CompactSelection selection, PartitionAllRowSink &sink)
-    {
-        validate_selection(selection);
-        validate_canonical(canonical);
-        const auto &canonical_certificate = canonical.certificate();
-        validate_postings(postings, canonical_certificate.raw_nodes);
-
-        PartitionAllClassifierCertificate certificate;
-        certificate.selection = selection;
-        certificate.raw_nodes = canonical_certificate.raw_nodes;
-        certificate.canonical_names = canonical.candidates().names.size();
-        const std::vector<std::uint32_t> profiles = bind_profiles(canonical, postings, certificate);
-
-        ClassifierPairSink pair_sink(canonical, profiles, selection, sink, certificate);
-        certificate.pair_visit = canonical.visit_pairs(pair_sink);
-        validate_pair_visit(canonical, certificate.pair_visit, certificate.input_pairs);
-
-        std::uint64_t expected_emitted = certificate.input_pairs;
-        if (selection == CompactSelection::Iso)
-        {
-            expected_emitted = certificate.iso_pairs;
-        }
-        else if (selection == CompactSelection::Allo)
-        {
-            expected_emitted = certificate.allo_pairs;
-        }
-        if (certificate.topology_clique_queries != certificate.input_pairs ||
-            certificate.iso_pairs > certificate.input_pairs ||
-            certificate.allo_pairs > certificate.input_pairs - certificate.iso_pairs ||
-            certificate.unknown_pairs !=
-                certificate.input_pairs - certificate.iso_pairs - certificate.allo_pairs ||
-            certificate.matched_topology_clique_exceptions >
-                certificate.matched_topology_clique_factors ||
-            certificate.matched_topology_clique_full_exclusions >
-                certificate.matched_topology_clique_exceptions ||
-            certificate.emitted_pairs != expected_emitted)
-        {
-            throw std::logic_error("partitioned all classifier counts are inconsistent");
-        }
-        return certificate;
-    }
-
     // Writes the results of the all topology run as a sorted stream, one row for each oriented pair.
     namespace
     {
@@ -667,6 +303,8 @@ namespace haplobubble
                 return 1u;
             case CompactSelection::Allo:
                 return 2u;
+            case CompactSelection::Haplo:
+                return 3u;
             }
             writer_fail("sink selection");
         }
@@ -681,6 +319,8 @@ namespace haplobubble
                 return "isobubbles";
             case CompactSelection::Allo:
                 return "allobubbles";
+            case CompactSelection::Haplo:
+                return "haplo";
             }
             writer_fail("sink selection");
         }
@@ -696,6 +336,8 @@ namespace haplobubble
                 return strength == StrengthClass::Iso;
             case CompactSelection::Allo:
                 return strength == StrengthClass::Allo;
+            case CompactSelection::Haplo:
+                return strength == StrengthClass::Iso || strength == StrengthClass::Allo;
             }
             writer_fail("sink selection");
         }
@@ -759,7 +401,7 @@ namespace haplobubble
             if (sinks.empty())
                 writer_fail("no output sink");
 
-            std::array<bool, 3> seen_selection{};
+            std::array<bool, 4> seen_selection{};
             for (std::size_t index = 0; index != sinks.size(); ++index)
             {
                 const auto &sink = sinks[index];
@@ -863,6 +505,8 @@ namespace haplobubble
                 return certificate.rendered_iso_pairs;
             case CompactSelection::Allo:
                 return certificate.rendered_allo_pairs;
+            case CompactSelection::Haplo:
+                return certificate.rendered_iso_pairs + certificate.rendered_allo_pairs;
             }
             writer_fail("sink selection");
         }
@@ -2054,8 +1698,9 @@ namespace haplobubble
     void write_empty_haplotype_selection_atomic(CompactSelection selection,
                                                 const std::string &output_path)
     {
-        if (selection != CompactSelection::Iso && selection != CompactSelection::Allo)
-            writer_fail("empty haplotype projection requires isobubble or allobubble");
+        if (selection != CompactSelection::Iso && selection != CompactSelection::Allo &&
+            selection != CompactSelection::Haplo)
+            writer_fail("empty haplotype projection requires isobubbles, allobubbles or haplo");
         validate_sinks({{selection, output_path}});
         const auto write_tsv = [&]
         {

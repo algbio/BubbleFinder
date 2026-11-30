@@ -104,7 +104,7 @@ namespace haplobubble
         void validate_selection(CompactSelection selection)
         {
             if (selection != CompactSelection::All && selection != CompactSelection::Iso &&
-                selection != CompactSelection::Allo)
+                selection != CompactSelection::Allo && selection != CompactSelection::Haplo)
             {
                 fail("selection");
             }
@@ -5063,6 +5063,9 @@ namespace haplobubble
                     return;
                 if (selection == CompactSelection::Allo && row.strength != StrengthClass::Allo)
                     return;
+                if (selection == CompactSelection::Haplo && row.strength != StrengthClass::Iso &&
+                    row.strength != StrengthClass::Allo)
+                    return;
                 add(count, 1, "unique pair count overflow");
             }
         };
@@ -9191,21 +9194,6 @@ namespace haplobubble
             return true;
         }
 
-        bool selection_keeps(CompactSelection selection, StrengthClass strength)
-        {
-            switch (selection)
-            {
-            case CompactSelection::All:
-                return strength == StrengthClass::Iso || strength == StrengthClass::Allo ||
-                       strength == StrengthClass::Unknown;
-            case CompactSelection::Iso:
-                return strength == StrengthClass::Iso;
-            case CompactSelection::Allo:
-                return strength == StrengthClass::Allo;
-            }
-            return false;
-        }
-
         void
         validate_classifier_certificate_fields(const PartitionAllClassifierCertificate &certificate,
                                                std::size_t canonical_names,
@@ -9235,6 +9223,10 @@ namespace haplobubble
             else if (certificate.selection == CompactSelection::Allo)
             {
                 expected_emitted = certificate.allo_pairs;
+            }
+            else if (certificate.selection == CompactSelection::Haplo)
+            {
+                expected_emitted = certificate.iso_pairs + certificate.allo_pairs;
             }
             if (certificate.emitted_pairs != expected_emitted)
             {
@@ -9832,7 +9824,8 @@ namespace haplobubble
                                                        const std::string &output_path,
                                                        CompactSelection selection)
     {
-        if (selection != CompactSelection::Iso && selection != CompactSelection::Allo)
+        if (selection != CompactSelection::Iso && selection != CompactSelection::Allo &&
+            selection != CompactSelection::Haplo)
             return false;
         if (index_path.empty() || output_path.empty() || index_path == output_path)
             strict_fail("empty haplotype projection paths");

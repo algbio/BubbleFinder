@@ -511,6 +511,13 @@ namespace bubblefinder::stats
         return 0;
     }
 
+    // Analyses that classify pairs by haplotypes
+    static bool haplotype_class_analysis(const std::string &analysis)
+    {
+        return analysis == "all" || analysis == "isobubbles" || analysis == "allobubbles" ||
+               analysis == "haplobubbles";
+    }
+
     std::unique_ptr<QueryRequest> QueryRequest::parse(int argc, char **argv)
     {
         if (argc < 3 || std::string(argv[1]) != "stats" || std::string(argv[2]) != "query")
@@ -518,12 +525,12 @@ namespace bubblefinder::stats
         if (help(argc, argv))
         {
             std::cout
-                << "Usage: BubbleFinder stats query --analysis all|isobubble|allobubble|snarls|superbubbles|ultrabubbles\n"
+                << "Usage: BubbleFinder stats query --analysis all|isobubbles|allobubbles|haplobubbles|snarls|superbubbles|ultrabubbles\n"
                    "       -g INPUT -o OUTPUT.tsv --report REPORT.json [-j N] [-T] [--sp-compress on|off|macro-direct]\n"
                    "       [--directed] [--spqr]\n"
-                   "       [--minimality on|off] (all/isobubbles/allobubbles; default: on)\n"
-                   "       [--expand-pairs] [--count-unique-pairs] (all/isobubbles/allobubbles only)\n"
-                   "       [--endpoint-haplotypes] (all/isobubbles/allobubbles: also write OUTPUT's endpoint_haplotypes.tsv side file)\n"
+                   "       [--minimality on|off] (all/isobubbles/allobubbles/haplobubbles; default: on)\n"
+                   "       [--expand-pairs] [--count-unique-pairs] (all/isobubbles/allobubbles/haplobubbles only)\n"
+                   "       [--endpoint-haplotypes] (all/isobubbles/allobubbles/haplobubbles: also write OUTPUT's endpoint_haplotypes.tsv side file)\n"
                    "Exact counting preserves compact TSV output; its additional traversal is timed explicitly.\n"
                    "Explicit export uses the same predicates without a pair count limit.\n"
                    "Minimality keeps pairs with at least one admitted region lacking an exact series decomposition; it is independent of haplotype class and native snarl minimality.\n"
@@ -579,17 +586,16 @@ namespace bubblefinder::stats
             else
                 throw std::runtime_error("stats query: unknown option " + key);
         }
-        const std::set<std::string> analyses{"all",    "isobubbles",   "allobubbles",
-                                             "snarls", "superbubbles", "ultrabubbles"};
+        const std::set<std::string> analyses{"all",          "isobubbles", "allobubbles",
+                                             "haplobubbles", "snarls",     "superbubbles",
+                                             "ultrabubbles"};
         if (!analyses.count(q->analysis_))
             throw std::runtime_error("stats query: unknown or missing analysis");
-        if (q->minimality_mode_ == "on" && q->analysis_ != "all" && q->analysis_ != "isobubbles" &&
-            q->analysis_ != "allobubbles")
+        if (q->minimality_mode_ == "on" && !haplotype_class_analysis(q->analysis_))
             throw std::runtime_error(
-                "stats query: --minimality on requires all/isobubbles/allobubbles");
-        // on by default for all/isobubbles/allobubbles, and passed on so the report shows it
-        if (q->minimality_mode_.empty() && (q->analysis_ == "all" || q->analysis_ == "isobubbles" ||
-                                            q->analysis_ == "allobubbles"))
+                "stats query: --minimality on requires all/isobubbles/allobubbles/haplobubbles");
+        // Turn --minimality on by default for these analyses, and pass the flag on so the run reports it
+        if (q->minimality_mode_.empty() && haplotype_class_analysis(q->analysis_))
         {
             q->minimality_mode_ = "on";
             extra.insert(extra.end(), {"--minimality", "on"});
@@ -599,14 +605,13 @@ namespace bubblefinder::stats
                 std::string(
                     "stats query: --count-unique-pairs reads the full structural universe; pass --minimality off") +
                 (seen.count("--minimality") ? "" : " (minimality is on by default)"));
-        if ((q->expanded_pairs_ || q->count_unique_pairs_) && q->analysis_ != "all" &&
-            q->analysis_ != "isobubbles" && q->analysis_ != "allobubbles")
+        if ((q->expanded_pairs_ || q->count_unique_pairs_) &&
+            !haplotype_class_analysis(q->analysis_))
             throw std::runtime_error(
-                "stats query: explicit pairs require all/isobubbles/allobubbles");
-        if (q->endpoint_haplotypes_requested_ && q->analysis_ != "all" &&
-            q->analysis_ != "isobubbles" && q->analysis_ != "allobubbles")
+                "stats query: explicit pairs require all/isobubbles/allobubbles/haplobubbles");
+        if (q->endpoint_haplotypes_requested_ && !haplotype_class_analysis(q->analysis_))
             throw std::runtime_error(
-                "stats query: --endpoint-haplotypes requires all/isobubbles/allobubbles");
+                "stats query: --endpoint-haplotypes requires all/isobubbles/allobubbles/haplobubbles");
         if (seen.count("--directed") && q->analysis_ != "superbubbles")
             throw std::runtime_error("stats query: --directed requires superbubbles");
         if (seen.count("--spqr") && q->analysis_ != "ultrabubbles")
@@ -754,7 +759,7 @@ namespace bubblefinder::stats
              << quote(expanded_pairs_ ? "explicit-oriented-unique" : "factorized");
         if (!minimality_mode_.empty())
             json << ",\"minimality\":" << quote(minimality_mode_);
-        if (analysis_ == "all")
+        if (haplotype_class_analysis(analysis_))
             json << ",\"endpoint_haplotypes_requested\":"
                  << (endpoint_haplotypes_requested_ ? "true" : "false");
         if (analysis_ == "all" && minimality_mode_ == "on")

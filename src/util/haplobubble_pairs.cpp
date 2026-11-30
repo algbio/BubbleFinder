@@ -261,7 +261,7 @@ namespace haplobubble
         {
             const std::uint8_t value = static_cast<std::uint8_t>(selection);
             if (value < static_cast<std::uint8_t>(CompactSelection::Iso) ||
-                value > static_cast<std::uint8_t>(CompactSelection::All))
+                value > static_cast<std::uint8_t>(CompactSelection::Haplo))
             {
                 throw std::runtime_error("invalid haplobubble compact selection");
             }
@@ -2496,6 +2496,8 @@ namespace haplobubble
                 return strength == StrengthClass::Iso;
             case CompactSelection::Allo:
                 return strength == StrengthClass::Allo;
+            case CompactSelection::Haplo:
+                return strength == StrengthClass::Iso || strength == StrengthClass::Allo;
             case CompactSelection::All:
                 return strength == StrengthClass::Iso || strength == StrengthClass::Allo ||
                        strength == StrengthClass::Unknown;
@@ -2806,6 +2808,8 @@ namespace haplobubble
                 return iso_count;
             case CompactSelection::Allo:
                 return allo_count;
+            case CompactSelection::Haplo:
+                return iso_count + allo_count;
             case CompactSelection::All:
                 return iso_count + allo_count + unknown_count;
             }
@@ -4880,6 +4884,8 @@ namespace haplobubble
                 return CompactSelection::Allo;
             case Context::StrictBubbleMode::All:
                 return CompactSelection::All;
+            case Context::StrictBubbleMode::Haplo:
+                return CompactSelection::Haplo;
             case Context::StrictBubbleMode::None:
                 break;
             }
@@ -4896,6 +4902,8 @@ namespace haplobubble
                 return "allobubbles.tsv";
             case Context::StrictBubbleMode::All:
                 return "bubbles.tsv";
+            case Context::StrictBubbleMode::Haplo:
+                return "haplobubbles.tsv";
             case Context::StrictBubbleMode::None:
                 break;
             }

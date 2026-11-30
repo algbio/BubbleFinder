@@ -64,7 +64,7 @@ namespace bubblefinder::stats
     inline bool query_unique_pairs_completed = false;
     inline std::uint64_t query_unique_pairs = 0;
     inline std::uint64_t query_unique_count_ns = 0;
-    // temp path for endpoint_haplotypes.tsv. Empty when not asked for
+    // Private path for endpoint_haplotypes.tsv. Empty if not requested
     inline std::string query_endpoint_haplotypes_output;
 
     inline void query_endpoint_read_ready(const char *scope)

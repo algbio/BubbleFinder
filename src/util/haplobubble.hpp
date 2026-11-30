@@ -188,9 +188,10 @@ namespace haplobubble
 
     enum class CompactSelection : std::uint8_t
     {
-        Iso = 1,
-        Allo = 2,
+        Iso = 1,  // isobubbles
+        Allo = 2, // allobubbles
         All = 3,
+        Haplo = 4, // haplobubbles are either isobubbles or allobubbles
     };
 
     struct CompactEndpointProfile

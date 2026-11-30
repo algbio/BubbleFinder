@@ -22,6 +22,29 @@ All algorithms run in **linear time** in the size of the input graph (`O(|V|+|E|
 - [Output format](#output-format)
 - [References](#references)
 
+### Analysis versus statistics
+
+Ordinary `all`, `snarls`, `superbubbles`, `ultrabubbles --spqr`, `isobubbles`,
+`allobubbles` and `haplobubbles` compute their requested results without enabling auxiliary statistics.
+Legacy profiling, shadow/oracle, event-report and temporary-file-retention
+environment switches are no longer supported. They do not activate collectors,
+extra reports or reference computations. `--report-json` is not an analysis option.
+
+Request statistics explicitly, separately from clean performance measurements:
+
+```sh
+BubbleFinder snarls -g graph.gfa -o snarls.tsv --sp-compress on -j 1
+BubbleFinder stats compression -g graph.gfa -o compression.json --sp-compress on -j 1
+BubbleFinder stats query --analysis snarls -g graph.gfa -o measured-snarls.tsv --report query.json -j 1
+```
+
+The same separation applies to compression `off`. `stats compression --edge-counts`
+can export original-edge counts per reduced edge without expanding the graph.
+`stats query` retains its explicit endpoint-phase and query metrics; legacy
+unqualified mark-scope reports are unavailable. Necessary computation temporaries
+are cleaned up normally. Explicit index creation/progress outputs, requested
+output formats, and algorithm/resource settings are distinct from diagnostics.
+
 **Additional resources (Wiki):**
 - [Flowchart](../../wiki/Flowchart), which details execution paths for all commands
 - [Internals](../../wiki/Internals), covering graph representation, optimization notes, and theoretical background
@@ -114,6 +137,49 @@ For a detailed walkthrough of all execution paths, see the [Flowchart](../../wik
 
 ## Running BubbleFinder
 
+### Compression statistics versus query performance
+
+SP reduction is **on by default** for `all`, `isobubbles`, `allobubbles`, `haplobubbles`, `snarls`,
+`superbubbles` and `ultrabubbles --spqr`. Use `--sp-compress off` to disable
+it during graph construction, or `--sp-compress on` to request it explicitly.
+Both modes retain the same scientific definitions and outputs. The shared
+compression backend serves each command's own extraction kernel; selecting
+one command does not run all the other analyses. `all`/`isobubbles`/`allobubbles`/`haplobubbles` reuse
+the native macro-direct snarl producer for their snarl contributions.
+This option does not rebuild or rewrite trees already stored in `.spqri`.
+The non-SPQR ultrabubble algorithm is unchanged.
+
+Ordinary queries do not collect compression/unitig statistics. To measure the
+query itself, run both modes without a statistics collector:
+
+```sh
+BubbleFinder snarls --sp-compress on  -g graph.gfa -o on.tsv  -j 1
+BubbleFinder snarls --sp-compress off -g graph.gfa -o off.tsv -j 1
+```
+
+Collect statistics in separate processes (GFA or GBZ):
+
+```sh
+BubbleFinder stats compression --sp-compress on  -g graph.gfa -o on.stats.json  -j 1
+BubbleFinder stats compression --sp-compress off -g graph.gfa -o off.stats.json -j 1
+```
+
+The statistics report distinguishes maximal nonbranching unitigs from reduced
+SP core edges. `original_edges_per_reduced_edge` contains the exact histogram,
+count, sum, minimum, mean and maximum of original-edge occurrences represented
+by the observed block cores. Series and parallel children are counted using
+memoized integer sums, without expanding the graph. Counts use the same block
+domain before and after reduction; they must not be divided by the physical
+graph-edge count when block inputs duplicate edges.
+
+Use `--edge-counts edges.tsv` to additionally emit one row per reduced edge.
+`block_observation_id` identifies the block's collector observation, not a
+persistent SPQR block identifier. Use `--snarls-output output.tsv` only if the
+collector's solver output should also be retained. Otherwise that private
+temporary output is removed. The old `BUBBLEFINDER_METRICS_*` environment
+variables no longer activate collection. Statistics-run wall/RSS include the
+collector and are not uninstrumented query performance.
+
 ```text
 ./BubbleFinder <command> -g <graphFile> -o <outputFile> [options]
 ```
@@ -152,6 +218,7 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 | `-g <file>` | Input graph file (possibly compressed) |
 | `-o <file>` | Output file |
 | `-j <threads>` | Number of threads |
+| `--minimality <on\|off>` | Structural series minimality for `all`, `isobubbles`, `allobubbles` and `haplobubbles`; default `on` (`off` keeps the full structural universe). See below. |
 | `--gfa` | Force GFA input (bidirected) |
 | `--gfa-directed` | Force GFA input interpreted as directed graph |
 | `--graph` | Force `.graph` text format |
@@ -167,6 +234,50 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 | `-h`, `--help` | Show help and exit |
 
 ---
+
+### Structural series minimality
+
+```bash
+./BubbleFinder isobubbles -g graph.gfa -o iso_min.tsv            # minimality on (default)
+./BubbleFinder allobubbles -g graph.gfa -o allo_min.tsv
+./BubbleFinder stats query --analysis all -g graph.gfa -o all_min.tsv \
+  --report all_min.json
+./BubbleFinder all -g graph.gfa -o all_full.tsv --minimality off   # full universe
+```
+
+Minimality is **on by default** for `all`, `isobubbles`, `allobubbles`, `haplobubbles`, `stats query
+--analysis all|isobubbles|allobubbles|haplobubbles` and the `stats export --records
+query-factors|query-sites` exports; `--minimality off` is the explicit
+opt-out. Other commands do not accept `--minimality on`.
+
+The initial catalogue contains physical SPQR 2-separation pairs, before
+haplotype classification or minimality filtering. Admitted regions come from
+SPQR cut expansions and S-node cyclic arcs, including the corresponding
+parallel branch expansions rather than arbitrary subsets of edges.
+
+A region `R(x,y)` decomposes if an interior vertex `z` and two nonempty,
+connected admitted regions `L(x,z)` and `Q(z,y)` satisfy these conditions:
+
+- Both child boundary pairs belong to.
+- The children meet at exactly `z`, without sharing an edge.
+- Their union covers every vertex and edge of `R`, and each child has
+  strictly fewer edges than `R`.
+
+A pair is kept if **at least one** admitted region has no such decomposition.
+It is removed only when **every** admitted region decomposes. Children can
+have different ISO/ALLO classes from their parent. The existing haplotype
+classifier and topology annotations are preserved; no equivalence with
+native signed snarl minimality is assumed. `-T` controls triviality separately.
+With `off`, output is the ordinary full result; with `on` (the default),
+`all` also writes only the structural minima.
+
+The filter reuses the SPQR owner already built or loaded by the query. It
+supports narrow and query64 readers within their existing input domains and
+stores no bubble answers in `.spqri`. `stats query --expand-pairs` requests
+individual retained pairs. `--count-unique-pairs` reads the full structural
+universe: it is rejected with a message asking for `--minimality off`. The
+JSON query report of `all`, `isobubbles`, `allobubbles` and `haplobubbles` always states the effective
+`minimality` (`on` unless `--minimality off` was given).
 
 ## Output format
 

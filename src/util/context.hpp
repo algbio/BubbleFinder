@@ -96,9 +96,10 @@ struct Context
     enum class StrictBubbleMode
     {
         None,
-        Iso,
-        Allo,
-        All
+        Iso,  // isobubbles command
+        Allo,  // allobubbles command
+        All,
+        Haplo    // haplobubbles: isobubbles and allobubbles in one TSV
     };
 
     struct PairHash

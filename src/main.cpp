@@ -289,9 +289,11 @@ static void usage(const char *prog, int exitCode)
         { "snarls",
           "Snarls (typically on bidirected graphs from GFA)" },
         { "isobubbles",
-          "Write isobubble pairs (snarl/superbubble/ultrabubble/2sep) as six-column factorized TSV" },
+          "Write isobubble pairs (snarl/superbubble/ultrabubble/2sep; same non-empty haplotype support on both sides) as six-column factorized TSV" },
         { "allobubbles",
-          "Write allobubble pairs (snarl/superbubble/ultrabubble/2sep) as six-column factorized TSV" },
+          "Write allobubble pairs (snarl/superbubble/ultrabubble/2sep; different non-empty haplotype supports) as six-column factorized TSV" },
+        { "haplobubbles",
+          "Write isobubble and allobubble pairs together as one six-column factorized TSV" },
         { "all",
           "Write every canonical 2-separation pair and every snarl, superbubble and ultrabubble pair with topology and haplotype classes as six-column factorized TSV" },
         { "ultrabubbles",
@@ -307,7 +309,7 @@ static void usage(const char *prog, int exitCode)
     static const OptionHelp options[] = {
         { "-g", "<file>",    "Input graph file (possibly compressed)" },
         { "-o", "<file|directory>",
-          "Output file; isobubbles/allobubbles/all directories publish isobubbles.tsv/allobubbles.tsv/bubbles.tsv" },
+          "Output file; isobubbles/allobubbles/haplobubbles/all directories publish isobubbles.tsv/allobubbles.tsv/haplobubbles.tsv/bubbles.tsv" },
         { "-j", "<threads>", "Number of threads" },
 
         { "--gfa", nullptr,          "Force GFA input (bidirected)" },
@@ -338,11 +340,11 @@ static void usage(const char *prog, int exitCode)
           "Include/load GBZ haplotype path metadata and steps in .spqri when available" },
 
         { "--sp-compress", "<mode>",
-          "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
+          "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/haplobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
         { "--endpoint-haplotypes", nullptr,
-          "all/isobubbles/allobubbles: also write the endpoint_haplotypes.tsv side file (haplotype support of every TSV endpoint segment; default: not written, not computed)" },
+          "all/isobubbles/allobubbles/haplobubbles: also write the endpoint_haplotypes.tsv side file (haplotype support of every TSV endpoint segment; default: not written, not computed)" },
         { "--minimality", "<on|off>",
-          "Structural series minimality for all/isobubbles/allobubbles (default: on; --minimality off keeps the full structural universe): keep a pair if at least one admitted region has no exact series decomposition. Independent of haplotype class and native snarl minimality." },
+          "Structural series minimality for all/isobubbles/allobubbles/haplobubbles (default: on; --minimality off keeps the full structural universe): keep a pair if at least one admitted region has no exact series decomposition. Independent of haplotype class and native snarl minimality." },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -551,6 +553,13 @@ static bool outputParentDirWritable(const std::string &path, std::string &errOut
     return true;
 }
 
+static bool isHaplotypeClassCommand(const std::string& cmd)
+{
+    return cmd == "all" || cmd == "isobubbles" || cmd == "allobubbles" ||
+           cmd == "haplobubbles";
+}
+
+
 
 void readArgs(int argc, char **argv)
 {
@@ -595,14 +604,15 @@ void readArgs(int argc, char **argv)
         C.spCompressMode = Context::SpCompressMode::MacroDirect;
         C.skipCanonicalizeRoot = true;
     }
-    else if (cmd == "isobubbles" || cmd == "allobubbles" || cmd == "all")
+    else if (isHaplotypeClassCommand(cmd))
     {
         // Same solver and input as `snarls`, so counts and times can be compared
         C.bubbleType = Context::BubbleType::SNARL;
         C.strictBubbleMode =
             cmd == "isobubbles" ? Context::StrictBubbleMode::Iso :
             cmd == "allobubbles" ? Context::StrictBubbleMode::Allo :
-                            Context::StrictBubbleMode::All;
+            cmd == "haplobubbles" ? Context::StrictBubbleMode::Haplo :
+                                    Context::StrictBubbleMode::All;
         C.directedSuperbubbles = false;
         C.spCompressMode = Context::SpCompressMode::On;
         C.skipCanonicalizeRoot = true;
@@ -743,10 +753,10 @@ void readArgs(int argc, char **argv)
         }
         else if (s == "--endpoint-haplotypes")
         {
-            if (cmd != "all" && cmd != "isobubbles" && cmd != "allobubbles")
+            if (!isHaplotypeClassCommand(cmd))
             {
                 std::cerr << "Error: option '--endpoint-haplotypes' is only supported with the "
-                             "'all', 'isobubble' or 'allobubble' command.\n";
+                             "'all', 'isobubbles', 'allobubbles' or 'haplobubbles' command.\n";
                 std::exit(1);
             }
             C.endpointHaplotypes = true;
@@ -760,7 +770,7 @@ void readArgs(int argc, char **argv)
         {
             if (C.strictBubbleMode != Context::StrictBubbleMode::None)
             {
-                std::cerr << "Error: --compact-output-chains is not supported with 'isobubble', 'allobubble' or 'all'.\n";
+                std::cerr << "Error: --compact-output-chains is not supported with 'isobubbles', 'allobubbles', 'haplobubbles' or 'all'.\n";
                 std::exit(1);
             }
             C.compactOutputChains = true;
@@ -777,7 +787,7 @@ void readArgs(int argc, char **argv)
             if (C.strictBubbleMode != Context::StrictBubbleMode::None)
             {
                 std::cerr << "Error: option '--spqr-index' is not supported with "
-                             "'isobubble', 'allobubble' or 'all'; those commands rebuild "
+                             "'isobubbles', 'allobubbles', 'haplobubbles' or 'all'; those commands rebuild "
                              "their direct compact SPQR route.\n";
                 std::exit(1);
             }
@@ -887,8 +897,8 @@ void readArgs(int argc, char **argv)
             const std::string value = nextArgOrDie(args, i, "--minimality");
             if (value != "on" && value != "off")
                 throw std::invalid_argument("--minimality expects on or off");
-            if (value == "on" && cmd != "all" && cmd != "isobubbles" && cmd != "allobubbles")
-                throw std::invalid_argument("--minimality on requires all, isobubble or allobubble");
+            if (value == "on" && !isHaplotypeClassCommand(cmd))
+                throw std::invalid_argument("--minimality on requires all, isobubbles, allobubbles or haplobubbles");
             bf_private_minimality::configure_query(value == "on");
         }
         else if (s == "--sp-compress")
@@ -941,8 +951,7 @@ void readArgs(int argc, char **argv)
         C.spqrWeakUltrabubbles && !sp_compress_explicit)
         C.spCompressMode = Context::SpCompressMode::On;
 
-    // minimality is on by default for all/isobubbles/allobubbles, and turn off with --minimality off
-    if (!minimality_explicit && (cmd == "all"))
+    if (!minimality_explicit && isHaplotypeClassCommand(cmd))
         bf_private_minimality::configure_query(true);
 
     if (C.graphPath.empty())
@@ -1062,7 +1071,7 @@ void readArgs(int argc, char **argv)
     if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
         coreExt == "spqr")
     {
-        std::cerr << "Error: isobubbles, allobubbles and all require binary .spqri input; "
+        std::cerr << "Error: isobubbles, allobubbles, haplobubbles and all require binary .spqri input; "
                      "text .spqr input is not part of their worst-case linear route.\n";
         std::exit(1);
     }
@@ -1114,7 +1123,7 @@ void readArgs(int argc, char **argv)
     if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
         C.inputFormat == Context::InputFormat::GfaDirected)
     {
-        std::cerr << "Error: isobubbles, allobubbles and all do not support directed GFA input; "
+        std::cerr << "Error: isobubbles, allobubbles, haplobubbles and all do not support directed GFA input; "
                      "use bidirected GFA with --gfa or omit --gfa-directed.\n";
         std::exit(1);
     }
@@ -8563,6 +8572,7 @@ namespace solver
                     case Context::StrictBubbleMode::Iso:
                     case Context::StrictBubbleMode::Allo:
                     case Context::StrictBubbleMode::All:
+                    case Context::StrictBubbleMode::Haplo:
                         return true;
                 }
                 return true;
@@ -15923,11 +15933,37 @@ namespace solver
             if (!graph_index::fits_sp_compress_count_size(blockNodeCount(blk)) ||
                 !graph_index::fits_sp_compress_count_size(blockEdgeCount(blk)))
             {
+                if (strictMacroDirect)
+                {
+                    throw std::runtime_error(
+                        "strict snarl SP-compression input exceeds the 32-bit backend; "
+                        "partition the input before running isobubbles, allobubbles, haplobubbles or all");
+                }
+                if (bfcore::native_metrics::active()) {
+                    throw std::runtime_error(
+                        "compression-statistics SP-compress block exceeds the exact 32-bit backend; "
+                        "alternate uncompressed execution is forbidden");
+                }
+                if (mode == Context::SpCompressMode::On) {
+                    throw std::runtime_error(
+                        "--sp-compress on input exceeds the direct compression backend; "
+                        "StaticSPQR fallback is forbidden");
+                }
                 return buildBlockSpqrPlain(blk);
             }
-            std::vector<uint8_t> contractible = buildContractibleMask(blk);
-
-            if (mode == Context::SpCompressMode::MacroDirect)
+            if (strictMacroDirect &&
+                static_cast<std::uint64_t>(blockEdgeCount(blk)) >
+                    strict_sp_compress_compact_payload_max)
+            {
+                throw std::runtime_error(
+                    "strict snarl SP-compression input exceeds the compact child-ref "
+                    "payload; partition the input before running isobubbles, allobubbles, haplobubbles or all");
+            }
+            const uint32_t n_blk = graph_index::require_spqr_count_size(
+                blockNodeCount(blk), "block SPQR node count");
+            if ((mode == Context::SpCompressMode::On ||
+                 mode == Context::SpCompressMode::MacroDirect) &&
+                tryLoadBlockMacroTreeFromLoadedIndex(blk, n_blk))
             {
                 std::vector<SpCompressInputEdge> ffi_edges_storage;
                 const SpCompressInputEdge *ffi_edges_ptr = nullptr;
@@ -15945,8 +15981,49 @@ namespace solver
                 }
                 const uint32_t max_original_edge_id =
                     ffi_edges_len == 0 ? 0u : ffi_edges_len - 1u;
-                SpCompressHandle *raw_handle =
-                    sp_compress_ffi(
+                if (indexedFlatMacroDirect)
+                {
+                    max_original_edge_id =
+                        blk.flatEdgeCount == 0 ? 0u : blk.flatEdgeCount - 1u;
+                }
+                if (strictMacroDirect)
+                {
+                    for (uint32_t i = 0; i < ffi_edges_len; ++i)
+                    {
+                        max_original_edge_id = std::max(
+                            max_original_edge_id, ffi_edges_ptr[i].original_edge_id);
+                    }
+                    if (max_original_edge_id >
+                        strict_sp_compress_compact_payload_max)
+                    {
+                        throw std::runtime_error(
+                            "strict snarl SP-compression input contains an original "
+                            "edge id outside the compact child-ref payload; partition "
+                            "the input before running isobubbles, allobubbles, haplobubbles or all");
+                    }
+                }
+                const bool stats_blocks = bfcore::native_metrics::query_blocks_active();
+                bfcore::native_metrics::QueryBackendProbe stats_probe;
+                SpCompressHandle *raw_handle = nullptr;
+                if (mode == Context::SpCompressMode::On && !blk.flatEdges)
+                {
+                    raw_handle = sp_compress_graph_ffi(
+                        blk.Gblk->raw().raw(), contractible.data(), n_blk, 1);
+                }
+                else if (indexedFlatDirect)
+                {
+                    raw_handle = sp_compress_indexed_ffi(
+                        n_blk,
+                        blk.flatEdgeSrc.empty() ? nullptr : blk.flatEdgeSrc.data(),
+                        blk.flatEdgeDst.empty() ? nullptr : blk.flatEdgeDst.data(),
+                        blk.flatEdgeCount,
+                        contractible.data(),
+                        n_blk,
+                        1);
+                }
+                else
+                {
+                    raw_handle = sp_compress_ffi(
                         n_blk,
                         ffi_edges_ptr,
                         ffi_edges_len,
@@ -25191,6 +25268,10 @@ static void runPartitionedSpqrInput(int argc,
                 selection = haplobubble::CompactSelection::All;
                 default_name = "bubbles.tsv";
                 break;
+            case Context::StrictBubbleMode::Haplo:
+                selection = haplobubble::CompactSelection::Haplo;
+                default_name = "haplobubbles.tsv";
+                break;
             case Context::StrictBubbleMode::None:
             default:
                 throw std::logic_error(
@@ -25223,7 +25304,8 @@ static void runPartitionedSpqrInput(int argc,
                 : C.partitionedSpqriWorkers;
         // Fast exit when only the plain TSV is asked for. Extra debug output still needs the full run
         if ((selection == haplobubble::CompactSelection::Iso ||
-             selection == haplobubble::CompactSelection::Allo) &&
+             selection == haplobubble::CompactSelection::Allo ||
+             selection == haplobubble::CompactSelection::Haplo) &&
             !bubblefinder::stats::query_expanded_pairs &&
             !bubblefinder::stats::query_count_unique_pairs &&
             !bubblefinder::stats::query_endpoint_hooks.read_ready &&
@@ -25271,7 +25353,7 @@ static void runPartitionedSpqrInput(int argc,
     C.spqrIndexInputGraphView = partitioned_snarls::readGraphProfile(reader);
     if (strict && !spqr_index::graph_profile_is_raw(C.spqrIndexInputGraphView)) {
         throw std::runtime_error(
-            "isobubbles, allobubbles and all require a raw partitioned .spqri graph profile");
+            "isobubbles, allobubbles, haplobubbles and all require a raw partitioned .spqri graph profile");
     }
     if (strict && C.strictBubbleMode == Context::StrictBubbleMode::All &&
         (C.allIncludeSuperbubbles || C.allIncludeUltrabubbles)) {
@@ -25295,7 +25377,7 @@ static void runPartitionedSpqrInput(int argc,
         partitioned_snarls::wideGraphComponentSections(reader);
     if (strict && oriented_shards) {
         throw std::runtime_error(
-            "isobubbles, allobubbles and all do not support oriented partitioned shard selection");
+            "isobubbles, allobubbles, haplobubbles and all do not support oriented partitioned shard selection");
     }
     if (strict && !bfcore::haplobubble::pair_export_requested()) {
         haplobubble::verify_direct_input_identity(C, "before partitioned payload extraction");
@@ -26244,10 +26326,38 @@ collectHaplobubbleOptionalTopologyCandidates(const Context& source)
         return result;
     }
 
-    // Keep the full and the nontrivial results as separate factors. Their flags are merged later
-    appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, true));
-    appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, false));
-    return result;
+static void runWideGraphInput(gfa_wide::Graph& graph)
+{
+    auto& C = ctx();
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+        throw std::runtime_error(
+            "isobubbles, allobubbles, haplobubbles and all require the direct compact SPQR route; "
+            "wide graph execution is not part of their worst-case linear contract");
+    }
+    // Set the Rust thread count only for big graphs with 64 bit ids. 32 bit graphs keep the default
+    ::spqr_set_thread_count(C.threads);
+    if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
+        if (C.outputPath.empty() ||
+            !spqr_index::detail::ends_with_case_insensitive(
+                C.outputPath, ".spqri")) {
+            throw std::runtime_error(
+                "a graph with wide ids needs partitioned .spqri output");
+        }
+        spqr_index::build_partitioned_spqri(
+            graph, C.outputPath, C.threads, 0, C.spqrTreeView,
+            C.spqriMacroTreeCache, C.buildDirectedSpqrView, nullptr,
+            C.buildDirectedSpqrView);
+        return;
+    }
+    if (!C.spqrIndexPath.empty()) {
+        throw std::runtime_error(
+            "--spqr-index cannot be combined with a wide graph input");
+    }
+    if (C.bubbleType == Context::BubbleType::SNARL) {
+        runWideGraphInMemory(graph);
+    } else {
+        runWideBubbleComponents(graph);
+    }
 }
 
 static bool isHaplobubbleWideRealNode(const gfa_wide::Graph& graph,
@@ -26947,6 +27057,10 @@ static bool runWideGfaInput(int argc, char **argv)
                 selection = haplobubble::CompactSelection::All;
                 default_name = "bubbles.tsv";
                 break;
+            case Context::StrictBubbleMode::Haplo:
+                selection = haplobubble::CompactSelection::Haplo;
+                default_name = "haplobubbles.tsv";
+                break;
             case Context::StrictBubbleMode::None:
             default:
                 throw std::logic_error(
@@ -26977,7 +27091,8 @@ static bool runWideGfaInput(int argc, char **argv)
         std::uint64_t emitted = 0u;
         std::function<void()> empty_haplotype_consumer;
         if ((selection == haplobubble::CompactSelection::Iso ||
-             selection == haplobubble::CompactSelection::Allo) &&
+             selection == haplobubble::CompactSelection::Allo ||
+             selection == haplobubble::CompactSelection::Haplo) &&
             !bubblefinder::stats::query_expanded_pairs &&
             !bubblefinder::stats::query_count_unique_pairs &&
             !bubblefinder::stats::query_endpoint_hooks.read_ready &&
@@ -27120,6 +27235,7 @@ int main(int argc, char **argv)
                     case Context::StrictBubbleMode::Iso: return "isobubbles.tsv";
                     case Context::StrictBubbleMode::Allo: return "allobubbles.tsv";
                     case Context::StrictBubbleMode::All: return "bubbles.tsv";
+                    case Context::StrictBubbleMode::Haplo: return "haplobubbles.tsv";
                     case Context::StrictBubbleMode::None: break;
                 }
                 return nullptr;
@@ -27186,6 +27302,100 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+
+#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
+    prepareSpqrStats();
+#endif
+
+    const bool direct_spqr_index_uses_input =
+        ctx().inputFormat == Context::InputFormat::SpqrIndex &&
+        !ctx().spqrIndexPath.empty() &&
+        sameInputFile(ctx().graphPath, ctx().spqrIndexPath);
+    std::vector<std::string> materialized_spqr_inputs;
+    struct RemoveMaterializedSpqrInput {
+        std::vector<std::string>* paths;
+        ~RemoveMaterializedSpqrInput() {
+            finish();
+        }
+        void finish() {
+            if (paths != nullptr) {
+                for (const auto& path : *paths) std::remove(path.c_str());
+                paths->clear();
+            }
+        }
+    } remove_materialized_spqr_input{&materialized_spqr_inputs};
+    if (ctx().forcePartitionedSpqri &&
+        ctx().compression != Context::Compression::None) {
+        materialized_spqr_inputs.push_back(GraphIO::decompressInputToTempFile(
+            ctx().graphPath, ctx().compression));
+        ctx().graphPath = materialized_spqr_inputs.back();
+        ctx().compression = Context::Compression::None;
+    }
+    if (ctx().inputFormat == Context::InputFormat::SpqrIndex &&
+        ctx().compression != Context::Compression::None) {
+        materialized_spqr_inputs.push_back(GraphIO::decompressInputToTempFile(
+            ctx().graphPath, ctx().compression));
+        ctx().graphPath = materialized_spqr_inputs.back();
+        ctx().compression = Context::Compression::None;
+        if (direct_spqr_index_uses_input) {
+            ctx().spqrIndexPath = ctx().graphPath;
+        }
+    }
+    if (!ctx().spqrIndexPath.empty() && !direct_spqr_index_uses_input) {
+        std::string core_extension;
+        const auto compression = detectCompressionAndCoreExt(
+            ctx().spqrIndexPath, core_extension);
+        if (core_extension == "spqri" &&
+            compression != Context::Compression::None) {
+            materialized_spqr_inputs.push_back(
+                GraphIO::decompressInputToTempFile(
+                    ctx().spqrIndexPath, compression));
+            ctx().spqrIndexPath = materialized_spqr_inputs.back();
+        }
+    }
+    // Replay the GFA stored in a non partitioned .spqri, so output matches a run on the same GFA
+    if (ctx().strictBubbleMode != Context::StrictBubbleMode::None &&
+        ctx().inputFormat == Context::InputFormat::SpqrIndex &&
+        !spqr_partition_index::is_partitioned(ctx().graphPath))
+    {
+        const std::string replayed_index = ctx().graphPath;
+        materialized_spqr_inputs.push_back(
+            haplobubble::materialize_raw_spqri_as_gfa(replayed_index));
+        ctx().graphPath = materialized_spqr_inputs.back();
+        ctx().inputFormat = Context::InputFormat::Gfa;
+        ctx().gfaInput = true;
+        ctx().forcePartitionedSpqri = true;
+        if (sameInputFile(ctx().spqrIndexPath, replayed_index) ||
+            ctx().spqrIndexPath == replayed_index) {
+            ctx().spqrIndexPath.clear();
+        }
+        std::cerr << "Note: " << replayed_index
+                  << " is a direct .spqri; all/isobubbles/allobubbles/haplobubbles replay its stored "
+                     "graph and paths through the GFA route.\n";
+    }
+    const auto successful_exit = [&]() {
+#if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
+        finishSpqrStats();
+#endif
+        if (g_spqr_command_live_progress)
+            g_spqr_command_live_progress->finish();
+        if (stats_build) {
+            // Stop all background writes before checking and publishing the final file
+            g_spqr_command_live_progress.reset();
+            stats_build->finish();
+            stats_build.reset();
+        }
+        if (stats_query) {
+            stats_query->finish();
+            stats_query.reset();
+        }
+        if (stats_compression) {
+            stats_compression->finish();
+            stats_compression.reset();
+        }
+        remove_materialized_spqr_input.finish();
+        fastSuccessfulExit(0);
+    };
 
     if (ctx().bubbleType == Context::BubbleType::SPQR_INDEX)
     {
