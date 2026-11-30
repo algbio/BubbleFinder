@@ -1006,6 +1006,8 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
+        if (section_open())
+            throw error(path_, "cannot add a shard while a streamed section is open");
         check_mapping(local_to_global, counts, global_counts_, path_);
 
         ShardDescriptor descriptor;
@@ -1084,6 +1086,8 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
+        if (section_open())
+            throw error(path_, "cannot add a shard while a streamed section is open");
         if (mapping_count != counts.nodes || (mapping_count != 0 && local_to_global == nullptr))
         {
             throw error(path_, "local-to-global mapping does not match shard node count");
@@ -1155,6 +1159,8 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
+        if (section_open())
+            throw error(path_, "cannot add a shard while a streamed section is open");
         if (counts.nodes > global_counts_.nodes)
         {
             throw error(path_, "identity shard is outside global node range");
@@ -1188,6 +1194,8 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "cannot add a shard after finishing partition index");
+        if (section_open())
+            throw error(path_, "cannot add a shard while a streamed section is open");
         if (source.global_counts_.nodes != global_counts_.nodes)
         {
             throw error(path_, "copied shard global node count differs");
@@ -1288,6 +1296,8 @@ namespace spqr_partition_index
             throw error(path_, "persisted bubble result sections are forbidden");
         if (finished_)
             throw error(path_, "cannot add a section after finishing partition index");
+        if (section_open())
+            throw error(path_, "cannot add a section while a streamed section is open");
         SectionDescriptor descriptor;
         descriptor.type = type;
         descriptor.offset = tellp(output_, path_);
@@ -1299,6 +1309,48 @@ namespace spqr_partition_index
             throw error(path_, "partition index section size overflow");
         descriptor.size = end - descriptor.offset;
         sections_.push_back(descriptor);
+    }
+
+    namespace
+    {
+        // Placeholder size of a section that is still open. Never a real size
+        constexpr std::uint64_t open_section_size = std::numeric_limits<std::uint64_t>::max();
+    }
+
+    bool Writer::section_open() const noexcept
+    {
+        return !sections_.empty() && sections_.back().size == open_section_size;
+    }
+
+    std::ostream &Writer::begin_section(const SectionType &type)
+    {
+        const SectionType topview = {'T', 'O', 'P', 'V', 'I', 'E', 'W', 0};
+        const SectionType ubview = {'U', 'B', 'V', 'I', 'E', 'W', 0, 0};
+        if (type == topview || type == ubview)
+            throw error(path_, "persisted bubble result sections are forbidden");
+        if (finished_)
+            throw error(path_, "cannot add a section after finishing partition index");
+        if (section_open())
+            throw error(path_, "a streamed section is already open");
+        SectionDescriptor descriptor;
+        descriptor.type = type;
+        descriptor.offset = tellp(output_, path_);
+        descriptor.size = open_section_size;
+        sections_.push_back(descriptor);
+        return output_;
+    }
+
+    void Writer::end_section()
+    {
+        if (finished_ || !section_open())
+            throw error(path_, "no streamed section is open");
+        if (!output_)
+            throw error(path_, "cannot write partition index section");
+        const std::uint64_t end = tellp(output_, path_);
+        auto &descriptor = sections_.back();
+        if (end < descriptor.offset || end - descriptor.offset == open_section_size)
+            throw error(path_, "partition index section size overflow");
+        descriptor.size = end - descriptor.offset;
     }
 
     void Writer::patch(std::uint64_t offset, const void *data, std::uint64_t size)
@@ -1334,6 +1386,8 @@ namespace spqr_partition_index
     {
         if (finished_)
             throw error(path_, "partition index is already finished");
+        if (section_open())
+            throw error(path_, "cannot finish while a streamed section is open");
         const std::uint64_t directory_offset = tellp(output_, path_);
         write_directory(output_, shards_, sections_, path_);
         seekp(output_, 0, path_);

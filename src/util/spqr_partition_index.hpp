@@ -152,6 +152,11 @@ namespace spqr_partition_index
         void add_section(const SectionType &type,
                          const std::function<void(std::ostream &)> &write_payload);
 
+        // Open a section to fill later through the returned stream
+        // Nothing else can be added until end_section()
+        std::ostream &begin_section(const SectionType &type);
+        void end_section();
+
         // Overwrite bytes already written, and the write position is kept
         void patch(std::uint64_t offset, const void *data, std::uint64_t size);
 
@@ -162,6 +167,7 @@ namespace spqr_partition_index
         const std::vector<ShardDescriptor> &shards() const noexcept;
 
       private:
+        bool section_open() const noexcept;
         template <class Node>
         void add_mapped_shard(const ShardCounts &, const Node *, std::uint64_t,
                               const std::function<void(std::ostream &)> &);
