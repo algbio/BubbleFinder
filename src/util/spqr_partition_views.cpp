@@ -2242,6 +2242,16 @@ namespace spqr_partition_index::topology_view
 
 #undef BF_TOPOLOGY_COLUMN
 
+    void MappedTopologyView::forget_owned_column(TopologyViewArray array)
+    {
+        if (!valid() || !use_owned_columns_ || !live_logical_binding_ ||
+            array >= TopologyViewArray::count)
+        {
+            throw std::logic_error("TOPOLOGY column release requires a live owned facade");
+        }
+        owned_columns_[array_index(array)] = {};
+    }
+
     MappedTopologyEdgeColumn MappedTopologyView::edges() const
     {
         if (!use_owned_columns_ && header().version == format_version_v3)
@@ -5359,6 +5369,12 @@ namespace spqr_partition_index::split_view
     }
 
     SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph,
+                                                 SplitViewWriteMode mode)
+        : SplitViewStreamWriter(out, graph, false, mode)
+    {
+    }
+
+    SplitViewStreamWriter::SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph,
                                                  bool graph_is_validated, SplitViewWriteMode mode)
         : out_(&out), graph_(&graph)
     {
@@ -7128,6 +7144,27 @@ namespace spqr_partition_index::spqr_view
         if (bytes && edges >= (1u << 20u))
             bfcore::profile_query_memory("native_core_owner_index_released", nodes,
                                          bytes / sizeof(std::uint32_t));
+        return bytes;
+    }
+
+    std::uint64_t
+    CompactSpqrTree::borrow_input_endpoints_for_consuming_query(const std::uint32_t *rows,
+                                                                std::uint64_t pairs)
+    {
+        if (!valid() || reader_ || plan_.use_count() != 1 || cached_skeleton_node_ != invalid_id ||
+            rows == nullptr || pairs != input_edge_count_)
+            return 0;
+        const auto bytes =
+            sp_compress_logical_plan_borrow_input_endpoints_ffi(plan_.get(), rows, pairs);
+        if (!bytes)
+            return 0;
+        // The Rust code changed the tree data, so refresh every pointer into it
+        view_ = sp_compress_logical_plan_get_view(plan_.get());
+        if (!sp_compress_logical_plan_native_macro_view_ffi(plan_.get(), &native_macro_view_))
+            compact_fail("cannot refresh borrowed-endpoint native macro columns");
+        if (native_macro_view_.tree.input_endpoints_ptr != rows ||
+            native_macro_view_.tree.input_endpoints_len != 2u * pairs)
+            compact_fail("borrowed plan endpoints not exported");
         return bytes;
     }
 

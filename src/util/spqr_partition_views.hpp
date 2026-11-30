@@ -2985,6 +2985,8 @@ namespace spqr_partition_index
             MappedColumn<TopologyEndpointRecord> block_input_endpoints() const;
             MappedColumn<TopologyCutRecord> cuts() const;
             MappedColumn<TopologyCutIncidenceRecord> cut_incidences() const;
+            // call after the last reader and before the caller frees the column, because reads then fail
+            void forget_owned_column(TopologyViewArray array);
 
           private:
             struct OwnedColumnRef
@@ -4391,6 +4393,10 @@ namespace spqr_partition_index::spqr_view
         void prepare_readers() const;
         // Only a query that holds this tree alone and frees its input may drop this lookup
         std::uint64_t release_core_owner_index_for_consuming_query();
+        // Use the block's endpoint rows in place instead of a copy. The rows must outlive this tree
+        // Returns the bytes freed, or 0 if the copy was kept
+        std::uint64_t borrow_input_endpoints_for_consuming_query(const std::uint32_t *rows,
+                                                                 std::uint64_t pairs);
         // Heap bytes held by this object, including the reduction plan and core cache
         std::uint64_t retained_heap_bytes() const;
         // Shares the compressed tree with the minimum reader, without rebuilding or copying it
@@ -5091,6 +5097,9 @@ namespace spqr_partition_index::split_view
         SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph);
         SplitViewStreamWriter(std::ostream &out, const ValidatedSplitViewData &validated);
         SplitViewStreamWriter(std::ostream &out, const ValidatedSplitViewData &validated,
+                              SplitViewWriteMode mode);
+        // Writes as it goes. The graph is checked here and each append() checks its block
+        SplitViewStreamWriter(std::ostream &out, const SplitGraphData &graph,
                               SplitViewWriteMode mode);
         ~SplitViewStreamWriter();
 

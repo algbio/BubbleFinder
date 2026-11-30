@@ -1,13 +1,54 @@
-// Prints memory use at a stage of a query when BF_PROFILE_QUERY_MEMORY is set.
+// Counts the memory a query uses at each step, for the memory report of a run.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <string>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
+
+// Reports the memory used by query columns when profiling is on.
+namespace bfcore
+{
+
+    inline bool profile_query_memory_enabled() noexcept
+    {
+        return std::getenv("BF_PROFILE_QUERY_MEMORY") != nullptr;
+    }
+
+    template <class Vector> inline std::uint64_t capacity_bytes(const Vector &values) noexcept
+    {
+        return static_cast<std::uint64_t>(values.capacity()) * sizeof(typename Vector::value_type);
+    }
+
+    using QueryMemoryColumn = std::pair<const char *, std::uint64_t>;
+
+    inline void profile_query_columns(const char *name,
+                                      std::initializer_list<QueryMemoryColumn> columns)
+    {
+        if (!profile_query_memory_enabled())
+            return;
+        std::string line = "[query-memory-column] name=";
+        line += name;
+        for (const auto &column : columns)
+        {
+            line += ' ';
+            line += column.first;
+            line += '=';
+            line += std::to_string(column.second);
+        }
+        line += '\n';
+        std::fputs(line.c_str(), stderr);
+    }
+
+}
+
+// Prints memory use at a stage of a query when BF_PROFILE_QUERY_MEMORY is set.
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif

@@ -22,6 +22,7 @@
 #include "util/spqr_partition_views.hpp"
 #include "util/haplobubble.hpp"
 #include "util/all_topology.hpp"
+#include "util/query_memory_profile.hpp"
 
 // Finds snarls on the SPQR tree and emits the factors for each cut.
 namespace haplobubble::spqr_topology
@@ -158,6 +159,83 @@ namespace haplobubble::spqr_topology
             target.minus += source.minus;
         }
 
+        // Plus and minus degree of each block node, as 32 bit values
+        // Switches all rows to 16 bytes (two 64 bit values) on overflow
+        class LiveDegreeColumn
+        {
+          public:
+            void assign(std::size_t count)
+            {
+                narrow_ = std::getenv("BF_DISABLE_SNARL_NARROW_LIVE_DEGREES") == nullptr;
+                if (narrow_)
+                {
+                    narrow_rows_.assign(count, {0u, 0u});
+                    std::vector<Counts>().swap(wide_rows_);
+                }
+                else
+                {
+                    wide_rows_.assign(count, {});
+                    std::vector<std::array<std::uint32_t, 2>>().swap(narrow_rows_);
+                }
+            }
+            void release() noexcept
+            {
+                std::vector<std::array<std::uint32_t, 2>>().swap(narrow_rows_);
+                std::vector<Counts>().swap(wide_rows_);
+            }
+            void clear() noexcept
+            {
+                narrow_rows_.clear();
+                wide_rows_.clear();
+            }
+            bool empty() const noexcept
+            {
+                return narrow_ ? narrow_rows_.empty() : wide_rows_.empty();
+            }
+            Counts at(std::size_t index) const
+            {
+                if (!narrow_)
+                    return wide_rows_.at(index);
+                const auto &row = narrow_rows_.at(index);
+                return {row[0], row[1]};
+            }
+            void increment(std::size_t index, Sign sign)
+            {
+                if (narrow_)
+                {
+                    if (sign != Sign::plus && sign != Sign::minus)
+                        return;
+                    auto &cell = narrow_rows_[index][sign == Sign::plus ? 0u : 1u];
+                    if (cell != std::numeric_limits<std::uint32_t>::max())
+                    {
+                        ++cell;
+                        return;
+                    }
+                    promote();
+                }
+                add(wide_rows_[index], sign);
+            }
+            std::uint64_t capacity_bytes() const noexcept
+            {
+                return static_cast<std::uint64_t>(narrow_rows_.capacity()) *
+                           sizeof(narrow_rows_[0]) +
+                       static_cast<std::uint64_t>(wide_rows_.capacity()) * sizeof(Counts);
+            }
+
+          private:
+            void promote()
+            {
+                wide_rows_.resize(narrow_rows_.size());
+                for (std::size_t i = 0; i < narrow_rows_.size(); ++i)
+                    wide_rows_[i] = {narrow_rows_[i][0], narrow_rows_[i][1]};
+                std::vector<std::array<std::uint32_t, 2>>().swap(narrow_rows_);
+                narrow_ = false;
+            }
+            std::vector<std::array<std::uint32_t, 2>> narrow_rows_;
+            std::vector<Counts> wide_rows_;
+            bool narrow_ = false;
+        };
+
         inline Counts subtract(const Counts &total, const Counts &part)
         {
             if (part.plus > total.plus || part.minus > total.minus)
@@ -263,13 +341,17 @@ namespace haplobubble::spqr_topology
             std::vector<BoundaryState> legacy_up;
             topov::MappedExactBlockDegrees exact_degrees{};
             // Live queries have no stored degrees, so count them during the input scan
-            std::vector<Counts> live_degrees;
+            LiveDegreeColumn live_degrees;
             bool has_self_loops = false;
             bool derive_outside = false;
             bool verify_outside = false;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> s_memberships;
             std::vector<std::uint32_t> virtual_edge_to_parent;
             std::vector<std::uint32_t> virtual_edge_from_parent;
+            // Set once before the workers start, then only read
+            bool pack_rigid_leaves = true;
+            std::uint64_t packed_p_leaves = 0u;
+            std::uint64_t packed_r_leaves = 0u;
             // One byte per tree node of the current block, only built when asked for
             std::vector<std::uint8_t> side_table;
             bool side_table_requested = false;
@@ -364,11 +446,15 @@ namespace haplobubble::spqr_topology
         static constexpr std::uint32_t packed_down_ready = 4u;
         static constexpr std::uint32_t packed_cuts_ready = 8u;
         static constexpr std::uint32_t packed_foreign_cut = 16u;
+        // Marks an S3 leaf under an R node. Its poles are stored as {pole_b, pole_a}
+        static constexpr std::uint32_t packed_r_parent = std::uint32_t{1} << 30u;
         // P nodes never use S cuts, so the same 12 bytes hold their signature counts
         static constexpr std::uint8_t p_signature_ready = 254u;
         static constexpr std::uint8_t p_signature_rejected = 255u;
         mutable std::uint32_t cached_boundary_parent = invalid32;
         mutable std::array<std::uint32_t, 2> cached_boundary_poles{};
+        mutable std::uint32_t cached_r_leaf = invalid32;
+        mutable std::array<std::uint32_t, 2> cached_r_leaf_poles{};
 
         std::uint32_t state_slot(std::uint32_t node) const
         {
@@ -388,6 +474,25 @@ namespace haplobubble::spqr_topology
             return cached_boundary_poles;
         }
 
+        // Same pole order that compute_down gives, which is {pole_b, pole_a}
+        std::array<std::uint32_t, 2> rigid_leaf_poles(std::uint32_t node) const
+        {
+            if (node != cached_r_leaf)
+            {
+                std::array<std::uint32_t, 7> recipe;
+                if (!tree->leaf_triangle(node, recipe))
+                    throw std::logic_error("packed snarl R leaf lost its recipe");
+                cached_r_leaf_poles = {{recipe[2], recipe[0]}};
+                cached_r_leaf = node;
+            }
+            return cached_r_leaf_poles;
+        }
+
+        std::array<std::uint32_t, 2> packed_poles(std::uint32_t node, std::uint32_t slot) const
+        {
+            return (slot & packed_r_parent) ? rigid_leaf_poles(node) : parent_poles(node);
+        }
+
         BoundaryState down_state(std::uint32_t node) const
         {
             const auto slot = state_slot(node);
@@ -396,7 +501,7 @@ namespace haplobubble::spqr_topology
             if (!(slot & packed_down_ready))
                 throw std::runtime_error("packed snarl down state not ready");
             BoundaryState result;
-            result.pole = parent_poles(node);
+            result.pole = packed_poles(node, slot);
             for (unsigned i = 0; i < 2u; ++i)
                 add(result.counts[i], (slot & (1u << i)) ? Sign::minus : Sign::plus);
             return result;
@@ -499,7 +604,7 @@ namespace haplobubble::spqr_topology
                 states[slot].down = value;
                 return;
             }
-            const auto poles = parent_poles(node);
+            const auto poles = packed_poles(node, slot);
             std::uint32_t bits = packed_down_ready;
             for (unsigned i = 0; i < 2u; ++i)
             {
@@ -522,7 +627,7 @@ namespace haplobubble::spqr_topology
                 states[slot].s_cut_count = value.s_cut_count;
                 return;
             }
-            const auto poles = parent_poles(node);
+            const auto poles = packed_poles(node, slot);
             const auto a = topology_node(poles[0]), b = topology_node(poles[1]);
             std::uint32_t bits = packed_cuts_ready;
             for (unsigned i = 0; i < value.s_cut_count; ++i)
@@ -555,7 +660,7 @@ namespace haplobubble::spqr_topology
             include(saturating_size_bytes(states.capacity(), sizeof(SnarlNodeState)));
             include(saturating_vector_capacity_bytes(state_slots));
             include(saturating_vector_capacity_bytes(legacy_up));
-            include(saturating_vector_capacity_bytes(live_degrees));
+            include(live_degrees.capacity_bytes());
             include(saturating_vector_capacity_bytes(dense_unique_neighbors));
             include(saturating_vector_capacity_bytes(p_pending_s_neighbors));
             include(saturating_vector_capacity_bytes(p_status));
@@ -586,6 +691,38 @@ namespace haplobubble::spqr_topology
             include(saturating_size_bytes(unique_neighbors.size(), charged_entry_width));
             include(saturating_size_bytes(unique_neighbors.bucket_count(), sizeof(void *)));
             return total;
+        }
+
+        void profile_columns(const char *stage) const
+        {
+            using bfcore::capacity_bytes;
+            bfcore::profile_query_columns(
+                stage,
+                {{"states", capacity_bytes(states)},
+                 {"state_slots", capacity_bytes(state_slots)},
+                 {"legacy_up", capacity_bytes(legacy_up)},
+                 {"live_degrees", live_degrees.capacity_bytes()},
+                 {"dense_unique_neighbors", capacity_bytes(dense_unique_neighbors)},
+                 {"known_p_signatures", capacity_bytes(known_p_signatures)},
+                 {"p_pending_s_neighbors", capacity_bytes(p_pending_s_neighbors)},
+                 {"p_status", capacity_bytes(p_status)},
+                 {"s_memberships", capacity_bytes(s_memberships)},
+                 {"local_counts", capacity_bytes(local_counts)},
+                 {"virtual_edge_to_parent", capacity_bytes(virtual_edge_to_parent)},
+                 {"virtual_edge_from_parent", capacity_bytes(virtual_edge_from_parent)},
+                 {"side_table", capacity_bytes(side_table)},
+                 {"s_cycle_nodes", capacity_bytes(s_cycle_nodes)},
+                 {"s_cycle_edges", capacity_bytes(s_cycle_edges)},
+                 {"s_cuts", capacity_bytes(s_cuts)},
+                 {"cut_oriented", capacity_bytes(cut_oriented)},
+                 {"clique_endpoints", capacity_bytes(clique_endpoints)},
+                 {"oriented_raw", capacity_bytes(oriented_raw)},
+                 {"candidate_index_pairs", capacity_bytes(candidate_index_pairs)},
+                 {"component_state", capacity_bytes(component_state)},
+                 {"dfs_stack", capacity_bytes(dfs_stack)},
+                 {"side_masks", capacity_bytes(side_masks)},
+                 {"unique_neighbors_entries", static_cast<std::uint64_t>(unique_neighbors.size())},
+                 {"total", scratch_bytes()}});
         }
 
         std::uint64_t block_node_count() const noexcept
@@ -2421,7 +2558,7 @@ namespace haplobubble::spqr_topology
                 std::vector<SnarlNodeState>().swap(states);
                 std::vector<std::uint32_t>().swap(state_slots);
                 std::vector<BoundaryState>().swap(legacy_up);
-                std::vector<Counts>().swap(live_degrees);
+                live_degrees.release();
             }
         }
 
@@ -2437,6 +2574,12 @@ namespace haplobubble::spqr_topology
             known_p_owner = invalid32;
             cached_p_projection_owner = invalid32;
             cached_boundary_parent = invalid32;
+            cached_r_leaf = invalid32;
+            // Read once, since this runs for every block. On unless the env var is set
+            static const bool pack_rigid_leaves_enabled =
+                std::getenv("BF_DISABLE_SNARL_PACKED_R_LEAVES") == nullptr;
+            shared->pack_rigid_leaves = pack_rigid_leaves_enabled;
+            shared->packed_p_leaves = shared->packed_r_leaves = 0u;
             local_s3_enabled = phase_barriers && std::getenv("BF_EXPERIMENTAL_J1_PIPELINE") &&
                                !std::getenv("BF_DISABLE_LOCAL_SNARL_S3");
             profile_local_s3 = false;
@@ -2499,7 +2642,7 @@ namespace haplobubble::spqr_topology
                                             !(disable_outside && disable_outside[0] == '1');
             if (build_live_degrees)
             {
-                live_degrees.assign(block_node_count(), {});
+                live_degrees.assign(block_node_count());
                 derive_outside = true;
             }
             for (std::uint64_t i = block.node_begin; i < block.node_end; ++i)
@@ -2521,10 +2664,10 @@ namespace haplobubble::spqr_topology
                 const auto orientation = input_orientations.at(i);
                 if (build_live_degrees)
                 {
-                    add(live_degrees[endpoint.source], source_sign(orientation));
-                    add(live_degrees[endpoint.target], endpoint.source == endpoint.target
-                                                           ? source_sign(orientation)
-                                                           : target_sign(orientation));
+                    live_degrees.increment(endpoint.source, source_sign(orientation));
+                    live_degrees.increment(endpoint.target, endpoint.source == endpoint.target
+                                                                ? source_sign(orientation)
+                                                                : target_sign(orientation));
                 }
                 if (endpoint.source == endpoint.target)
                 {
@@ -2546,8 +2689,13 @@ namespace haplobubble::spqr_topology
                 side_table.assign(state_count, 0u);
             else if (side_table.capacity() != 0u)
                 std::vector<std::uint8_t>().swap(side_table);
+            std::uint64_t pack_minimum = 100000u;
+#ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
+            if (const char *forced = std::getenv("BF_DIAGNOSTIC_SNARL_PACK_MIN_TREE_NODES"))
+                pack_minimum = std::strtoull(forced, nullptr, 10);
+#endif
             const bool pack_states = phase_barriers && tree->compact_backed() &&
-                                     state_count >= 100000u && state_count < packed_leaf;
+                                     state_count >= pack_minimum && state_count < packed_leaf;
             const bool summarize_empty_s3 = pack_states && derive_outside &&
                                             std::getenv("BF_DISABLE_LOCAL_SNARL_S3") == nullptr;
             // Only when query output runs on one thread. These leaf cuts do not need the parent DP
@@ -2599,7 +2747,7 @@ namespace haplobubble::spqr_topology
                 }
                 if (pack_states)
                 {
-                    bool leaf = false;
+                    bool leaf = false, rigid_leaf = false;
                     bool silent = false, foreign = false;
                     BoundaryState leaf_down;
                     std::array<std::uint32_t, 7> prepared_leaf;
@@ -2653,13 +2801,52 @@ namespace haplobubble::spqr_topology
                             }
                         }
                     }
-                    state_slots[node] = leaf ? packed_leaf : dense_states++;
+                    else if (shared->pack_rigid_leaves && type == node_type_s &&
+                             node != plan->root() && plan->children(node).empty() &&
+                             tree->node_type(plan->parent(node)) == node_type_r &&
+                             tree->leaf_triangle(node, prepared_leaf))
+                    {
+                        // Same checks as the R and S3 leaf shortcut in the ultrabubble code. Others use the general path
+                        // The leaf data is pole_a, middle, pole_b, first, second, neighbor, twin
+                        const auto *r = prepared_leaf.data();
+                        const auto parent = plan->parent(node);
+                        if (r[5] == parent && r[6] != invalid32 &&
+                            tree->transient_parent_edge(node) == 2u &&
+                            tree->transient_parent_twin_edge(node) == r[6] && r[0] != r[1] &&
+                            r[0] != r[2] && r[1] != r[2] && r[3] < input_edge_count() &&
+                            r[4] < input_edge_count())
+                        {
+                            // the same two real edges that compute_down reads
+                            BoundaryState candidate;
+                            candidate.pole = {{r[2], r[0]}};
+                            candidate.counts[0] = input_counts_at(r[4], r[2]);
+                            candidate.counts[1] = input_counts_at(r[3], r[0]);
+                            const auto unit = [](const Counts &c) {
+                                return (c.plus == 1u && c.minus == 0u) ||
+                                       (c.plus == 0u && c.minus == 1u);
+                            };
+                            if (unit(candidate.counts[0]) && unit(candidate.counts[1]))
+                            {
+                                leaf = rigid_leaf = true;
+                                leaf_down = candidate;
+                            }
+                        }
+                    }
+                    state_slots[node] =
+                        leaf ? packed_leaf | (rigid_leaf ? packed_r_parent : 0u) : dense_states++;
+                    if (leaf)
+                    {
+                        if (rigid_leaf)
+                            ++shared->packed_r_leaves;
+                        else
+                            ++shared->packed_p_leaves;
+                    }
                     if (leaf)
                         store_down(node, leaf_down);
                     if (silent)
                         state_slots[node] |=
                             packed_cuts_ready | (foreign ? packed_foreign_cut : 0u);
-                    else if (leaf && emit_native_s3)
+                    else if (leaf && !rigid_leaf && emit_native_s3)
                     {
                         SnarlNodeState cuts;
                         with_known_p(plan->parent(node),
@@ -3007,6 +3194,7 @@ namespace haplobubble::spqr_topology
         s.is_finished = false;
         s.cached_p_projection_owner = invalid32;
         s.cached_boundary_parent = invalid32;
+        s.cached_r_leaf = invalid32;
         s.known_p_enabled = false;
         s.known_p_owner = invalid32;
         s.known_p_lo = s.known_p_hi = 0u;
@@ -3210,7 +3398,7 @@ namespace haplobubble::spqr_topology
             std::vector<SnarlNodeState>().swap(impl.states);
             std::vector<std::uint32_t>().swap(impl.state_slots);
             std::vector<BoundaryState>().swap(impl.legacy_up);
-            std::vector<Counts>().swap(impl.live_degrees);
+            impl.live_degrees.release();
         }
     }
 
@@ -3531,9 +3719,22 @@ namespace haplobubble::spqr_topology
         const bool early_leaf_output = serial && tree.compact_backed() &&
                                        outputs[0]->accepts_known_p() &&
                                        !outputs[0]->signed_snarl_sink();
-        // Both modes finish all S node summaries before any P output, so no ready flags are needed
+        // Optional memory markers for big blocks, written to stderr
+        const bool profile_memory = plan.tree_node_count() >= 100000u &&
+                                    block.input_edge_end - block.input_edge_begin >= (1u << 20u) &&
+                                    bfcore::profile_query_memory_enabled();
+        const auto mark = [&](const char *stage)
+        {
+            if (!profile_memory)
+                return;
+            bfcore::profile_query_memory(stage, plan.tree_node_count(),
+                                         block.input_edge_end - block.input_edge_begin);
+            state.profile_columns(stage);
+        };
+        mark("snarl_kernel_begin");
         state.validate_and_prepare(tree, topology, block, plan, true,
                                    early_leaf_output ? sinks[0].get() : nullptr);
+        mark("snarl_kernel_prepared");
         if (serial && tree.compact_backed() && plan.tree_node_count() >= 100000u &&
             state.nodes.size <= std::uint64_t{invalid32} - 1u &&
             state.nodes.size <= 2u * state.block_node_count())
@@ -3583,6 +3784,7 @@ namespace haplobubble::spqr_topology
                     local.known_p_enabled && !std::getenv("BF_DISABLE_LOCAL_SNARL_S3");
             }
         }
+        mark("snarl_kernel_scratch_ready");
         std::vector<std::uint64_t> post(outputs.size()), pre(outputs.size());
         schedule.postorder(
             [&](auto lane, auto node)
@@ -3590,6 +3792,7 @@ namespace haplobubble::spqr_topology
                 contexts[lane]->compute_down(node);
                 ++post[lane];
             });
+        mark("snarl_kernel_postorder_done");
         const auto emit_s_rr = [&](auto lane, auto id)
         {
             const auto node = static_cast<std::uint32_t>(id);
@@ -3609,6 +3812,7 @@ namespace haplobubble::spqr_topology
             });
         if (!serial)
             schedule.independent(plan.tree_node_count(), emit_s_rr);
+        mark("snarl_kernel_preorder_done");
         // All S summaries are done before any P node reads them
         schedule.independent(plan.tree_node_count(),
                              [&](auto lane, auto id)
@@ -3616,6 +3820,7 @@ namespace haplobubble::spqr_topology
                                  if (tree.node_type(id) == node_type_p)
                                      contexts[lane]->emit_p(id, *sinks[lane]);
                              });
+        mark("snarl_kernel_p_done");
         // Work in chunks to avoid one atomic operation per input edge
         constexpr std::uint64_t chunk = 16384;
         const auto chunks = (state.input_edge_count() + chunk - 1u) / chunk;
@@ -3624,6 +3829,7 @@ namespace haplobubble::spqr_topology
         state.p_remaining = 0;
         state.is_finished = true;
         state.mark_side_table_complete();
+        mark("snarl_kernel_e_done");
         const auto certificate = subtree_certificate(plan, sinks, post, pre);
         state.reader_view = {};
         state.tree = nullptr;
@@ -3635,16 +3841,27 @@ namespace haplobubble::spqr_topology
             if (local_s3_nodes)
                 std::cerr << "[snarl-query-s3] nodes=" << local_s3_nodes << '\n';
         }
+        if (plan.tree_node_count() >= 100000u && std::getenv("BF_PROFILE_QUERY_MEMORY"))
+        {
+            std::cerr << "[query-memory-counters] stage=snarl block=" << block.block
+                      << " tree_nodes=" << plan.tree_node_count()
+                      << " dense_states=" << state.states.size() << " state_bytes="
+                      << saturating_size_bytes(state.states.size(), sizeof(SnarlNodeState))
+                      << " packed_p_leaves=" << state.shared->packed_p_leaves
+                      << " packed_r_leaves=" << state.shared->packed_r_leaves
+                      << " pair_factors=" << certificate.pair_factors << '\n';
+        }
         // Free a big block's states early. Nothing reads them after output
         if (plan.tree_node_count() >= 100000u)
         {
             std::vector<SnarlNodeState>().swap(state.states);
             std::vector<std::uint32_t>().swap(state.state_slots);
             std::vector<BoundaryState>().swap(state.legacy_up);
-            std::vector<Counts>().swap(state.live_degrees);
+            state.live_degrees.release();
             std::vector<std::uint32_t>().swap(state.dense_unique_neighbors);
             std::vector<std::uint8_t>().swap(state.known_p_signatures);
         }
+        mark("snarl_kernel_released");
         return certificate;
     }
 
@@ -8183,6 +8400,156 @@ namespace haplobubble::spqr_topology
             return capacity * sizeof(T);
         }
 
+        // Plus and minus degrees of a block's nodes as 32 bit rows, or 64 bit for all if one value is too big
+        class BlockSideDegrees
+        {
+          public:
+            using Row = std::array<std::uint64_t, 2>;
+            void assign_zero(std::size_t count, bool permit_narrow)
+            {
+                narrow_ = permit_narrow;
+                if (narrow_)
+                {
+                    narrow_rows_.assign(count, {0u, 0u});
+                    std::vector<Row>().swap(wide_rows_);
+                }
+                else
+                {
+                    wide_rows_.assign(count, {0u, 0u});
+                    std::vector<std::array<std::uint32_t, 2>>().swap(narrow_rows_);
+                }
+            }
+            void release() noexcept
+            {
+                std::vector<std::array<std::uint32_t, 2>>().swap(narrow_rows_);
+                std::vector<Row>().swap(wide_rows_);
+            }
+            void clear() noexcept
+            {
+                narrow_rows_.clear();
+                wide_rows_.clear();
+            }
+            Row at(std::size_t index) const
+            {
+                if (!narrow_)
+                    return wide_rows_.at(index);
+                const auto &row = narrow_rows_.at(index);
+                return {row[0], row[1]};
+            }
+            void increment(std::size_t index, std::uint8_t sign, const char *detail)
+            {
+                if (narrow_)
+                {
+                    auto &cell = narrow_rows_[index][sign];
+                    if (cell != std::numeric_limits<std::uint32_t>::max())
+                    {
+                        ++cell;
+                        return;
+                    }
+                    promote();
+                }
+                ultrabubble_checked_add(wide_rows_[index][sign], 1u, detail);
+            }
+            std::uint64_t capacity_bytes() const noexcept
+            {
+                return vector_capacity_bytes(narrow_rows_) + vector_capacity_bytes(wide_rows_);
+            }
+
+          private:
+            void promote()
+            {
+                wide_rows_.resize(narrow_rows_.size());
+                for (std::size_t i = 0; i < narrow_rows_.size(); ++i)
+                    wide_rows_[i] = {narrow_rows_[i][0], narrow_rows_[i][1]};
+                std::vector<std::array<std::uint32_t, 2>>().swap(narrow_rows_);
+                narrow_ = false;
+            }
+            std::vector<std::array<std::uint32_t, 2>> narrow_rows_;
+            std::vector<Row> wide_rows_;
+            bool narrow_ = false;
+        };
+
+        // Degree on each side of each node for one skeleton
+        // Rows are 8 bytes when values fit in 32 bits, else 16
+        class LocalSideDegrees
+        {
+          public:
+            using Row = std::array<std::uint64_t, 2>;
+            // Change the row width only between expansions. assign() rewrites every row first
+            void use_narrow(bool narrow) noexcept { narrow_ = narrow; }
+            bool narrow() const noexcept { return narrow_; }
+            void assign(std::size_t count, const Row &value)
+            {
+                if (narrow_)
+                {
+                    if (value[0] > std::numeric_limits<std::uint32_t>::max() ||
+                        value[1] > std::numeric_limits<std::uint32_t>::max())
+                        throw std::overflow_error("ultrabubble narrow degree initial value");
+                    narrow_rows_.assign(count, {static_cast<std::uint32_t>(value[0]),
+                                                static_cast<std::uint32_t>(value[1])});
+                    wide_rows_.clear();
+                }
+                else
+                {
+                    wide_rows_.assign(count, value);
+                    narrow_rows_.clear();
+                }
+            }
+            std::size_t size() const noexcept
+            {
+                return narrow_ ? narrow_rows_.size() : wide_rows_.size();
+            }
+            Row at(std::size_t index) const
+            {
+                if (!narrow_)
+                    return wide_rows_.at(index);
+                const auto &row = narrow_rows_.at(index);
+                return {row[0], row[1]};
+            }
+            Row operator[](std::size_t index) const
+            {
+                if (!narrow_)
+                    return wide_rows_[index];
+                const auto &row = narrow_rows_[index];
+                return {row[0], row[1]};
+            }
+            void add(std::size_t index, std::uint8_t sign, std::uint64_t value, const char *detail)
+            {
+                if (!narrow_)
+                {
+                    ultrabubble_checked_add(wide_rows_.at(index)[sign], value, detail);
+                    return;
+                }
+                auto &target = narrow_rows_.at(index)[sign];
+                if (value > std::numeric_limits<std::uint32_t>::max() - target)
+                {
+                    throw std::overflow_error(std::string("ultrabubble narrow degree overflow: ") +
+                                              detail);
+                }
+                target += static_cast<std::uint32_t>(value);
+            }
+            void clear() noexcept
+            {
+                narrow_rows_.clear();
+                wide_rows_.clear();
+            }
+            void swap(LocalSideDegrees &other) noexcept
+            {
+                narrow_rows_.swap(other.narrow_rows_);
+                wide_rows_.swap(other.wide_rows_);
+                std::swap(narrow_, other.narrow_);
+            }
+            std::uint64_t capacity_bytes() const noexcept
+            {
+                return vector_capacity_bytes(narrow_rows_) + vector_capacity_bytes(wide_rows_);
+            }
+
+          private:
+            std::vector<std::array<std::uint32_t, 2>> narrow_rows_;
+            std::vector<Row> wide_rows_;
+            bool narrow_ = false;
+        };
+
         void add_scratch(std::uint64_t &total, std::uint64_t amount) noexcept
         {
             if (amount > std::numeric_limits<std::uint64_t>::max() - total)
@@ -8238,6 +8605,7 @@ namespace haplobubble::spqr_topology
             bool postorder_done = false;
             bool outgoing_ready = false;
             bool small_p_ready = false;
+            bool r_expansions_emitted = false;
             // Up to six unit degree child branches in 4 bins of (real 3 bits, virtual 3,
             // source/sink 1), then 4 signature bits
             std::uint32_t small_p_bins = 0u;
@@ -8279,6 +8647,8 @@ namespace haplobubble::spqr_topology
             std::vector<NodeState> node_states;
             bool group_requested = false;
             bool prepare_native_group_summaries = false;
+            bool pack_r_requested = false;
+            std::uint64_t packed_r_leaves = 0u;
             std::vector<std::uint32_t> group_slots;
             std::vector<std::uint8_t> group_roots;
             spqr_partition_index::spqr_view::BorrowedSpqrSpan<std::uint32_t> group_slot_view;
@@ -8291,7 +8661,7 @@ namespace haplobubble::spqr_topology
             std::vector<std::uint32_t> node_flags;
             std::vector<std::uint8_t> confined_masks;
             BorrowedBlockEdges block_edges;
-            std::vector<std::array<std::uint64_t, 2>> block_degree;
+            BlockSideDegrees block_degree;
             topov::MappedExactBlockDegrees mapped_block_degrees;
             std::vector<std::uint32_t> virtual_edge_to_parent;
 
@@ -8344,6 +8714,15 @@ namespace haplobubble::spqr_topology
         std::array<NodeState, 4> group_scratch{};
         std::array<std::uint32_t, 4> group_nodes{};
         std::uint32_t group_size = 0u;
+        static constexpr std::uint32_t packed_r_slot = bidirected_invalid_node - 1u;
+        static constexpr std::uint32_t packed_r_post_done = 1u << 20u;
+        static constexpr std::uint32_t packed_r_up_ready = 1u << 21u;
+        static constexpr std::uint32_t packed_r_outgoing_ready = 1u << 22u;
+
+        bool packed_r_leaf(std::uint32_t node) const
+        {
+            return shared->packed_r_leaves != 0u && group_slot_view.at(node) == packed_r_slot;
+        }
 
         // Keep inline, because this runs on every branch state access
 #if defined(__GNUC__) || defined(__clang__)
@@ -8355,6 +8734,8 @@ namespace haplobubble::spqr_topology
             if (group_slot_view.empty())
                 return node_states.at(node);
             const auto slot = group_slot_view.at(node);
+            if (slot == packed_r_slot)
+                throw std::logic_error("packed R/S3 leaf requested a full node state");
             if (slot != bidirected_invalid_node)
                 return node_states.at(slot);
             for (std::uint32_t i = 0u; i < group_size; ++i)
@@ -8380,6 +8761,7 @@ namespace haplobubble::spqr_topology
             group_slot_view = {};
             group_root_view = {};
             shared->persisted_groups = false;
+            shared->packed_r_leaves = 0u;
             group_size = 0u;
             shared->grouped_leaves = 0u;
             const bool requested = std::exchange(shared->group_requested, false);
@@ -8478,7 +8860,28 @@ namespace haplobubble::spqr_topology
                 }
                 shared->grouped_leaves += children.size();
             }
-            if (groups == 0u)
+            if (shared->pack_r_requested)
+            {
+                for (std::uint32_t leaf = 0u; leaf < n; ++leaf)
+                {
+                    if (tree->node_type(leaf) != k_spqr_s_node || !plan->children(leaf).empty() ||
+                        leaf == plan->root())
+                        continue;
+                    const auto parent = plan->parent(leaf);
+                    if (tree->node_type(parent) != k_spqr_r_node)
+                        continue;
+                    std::array<std::uint32_t, 7> recipe;
+                    if (!tree->leaf_triangle(leaf, recipe))
+                        continue;
+                    if (recipe[5] != parent || tree->transient_parent_edge(leaf) != 2u ||
+                        recipe[6] != tree->transient_parent_twin_edge(leaf))
+                        throw std::logic_error("packed R/S3 parent binding");
+                    group_slots[leaf] = packed_r_slot;
+                    leaf_down_codes[leaf] = pack_leaf_down(compute_leaf_series(recipe.data()));
+                    ++shared->packed_r_leaves;
+                }
+            }
+            if (groups == 0u && shared->packed_r_leaves == 0u)
             {
                 group_slots.clear();
                 group_roots.clear();
@@ -8489,7 +8892,7 @@ namespace haplobubble::spqr_topology
             }
             std::uint32_t slots = 0u;
             for (auto &slot : group_slots)
-                if (slot != bidirected_invalid_node)
+                if (slot != bidirected_invalid_node && slot != packed_r_slot)
                     slot = slots++;
             node_states.clear();
             node_states.resize(slots);
@@ -8657,9 +9060,28 @@ namespace haplobubble::spqr_topology
         const bool direct_sp_acyclic = std::getenv("BF_DISABLE_DIRECT_SP_UB_ACYCLIC") == nullptr;
         const bool p_signature_bins_enabled = std::getenv("BF_DISABLE_P_SIGNATURE_BINS") == nullptr;
         const bool experimental_j1_pipeline = std::getenv("BF_EXPERIMENTAL_J1_PIPELINE") != nullptr;
+        const bool compact_outgoing = std::getenv("BF_DISABLE_UB_OUTGOING_STORAGE") == nullptr;
 
-        std::vector<std::array<std::uint64_t, 2>> local_degree;
-        std::vector<std::array<std::uint64_t, 2>> fallback_degree;
+        const bool narrow_local_degrees =
+            std::getenv("BF_DISABLE_UB_NARROW_LOCAL_DEGREES") == nullptr;
+        LocalSideDegrees local_degree;
+        LocalSideDegrees fallback_degree;
+        void reserve_large_effective_edges(std::uint64_t edges)
+        {
+            if (edges >= 4096u && edges > effective_edges.capacity() &&
+                std::getenv("BF_DISABLE_UB_EXACT_EFFECTIVE_EDGES") == nullptr)
+                effective_edges.reserve(static_cast<std::size_t>(edges));
+        }
+        // Call once per block, after its side degrees are known
+        void choose_local_degree_width(std::uint64_t edge_count,
+                                       std::uint64_t max_side_degree) noexcept
+        {
+            const bool narrow = narrow_local_degrees &&
+                                (edge_count <= std::numeric_limits<std::uint32_t>::max() / 2u ||
+                                 max_side_degree <= std::numeric_limits<std::uint32_t>::max());
+            local_degree.use_narrow(narrow);
+            fallback_degree.use_narrow(narrow);
+        }
         std::vector<std::uint8_t> local_extremity;
         std::vector<BidirectedEdge> effective_edges;
         std::vector<BranchMeta> branches;
@@ -8676,6 +9098,8 @@ namespace haplobubble::spqr_topology
             topology = nullptr;
             group_slot_view = {};
             group_root_view = {};
+            shared->packed_r_leaves = 0u;
+            shared->pack_r_requested = false;
             block = {};
             tree = nullptr;
             shared->tree = nullptr;
@@ -9068,9 +9492,10 @@ namespace haplobubble::spqr_topology
             confined_masks.assign(node_count, 0u);
             mapped_block_degrees = view.exact_block_degrees();
             if (mapped_block_degrees.empty())
-                block_degree.assign(node_count, {0u, 0u});
+                block_degree.assign_zero(
+                    node_count, std::getenv("BF_DISABLE_UB_NARROW_BLOCK_DEGREES") == nullptr);
             else
-                std::vector<std::array<std::uint64_t, 2>>().swap(block_degree);
+                block_degree.release();
             for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
                  ++local)
             {
@@ -9123,12 +9548,11 @@ namespace haplobubble::spqr_topology
                     BidirectedEdge item{endpoints.source, endpoints.target,
                                         ultrabubble_source_sign(orientation),
                                         ultrabubble_target_sign(orientation), edge};
-                    ultrabubble_checked_add(block_degree[item.first][item.first_sign], 1u,
-                                            "block source");
-                    ultrabubble_checked_add(block_degree[item.second][item.second_sign], 1u,
-                                            "block target");
+                    block_degree.increment(item.first, item.first_sign, "block source");
+                    block_degree.increment(item.second, item.second_sign, "block target");
                 }
 
+            std::uint64_t max_side_degree = 0u;
             for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
                  ++local)
             {
@@ -9145,7 +9569,10 @@ namespace haplobubble::spqr_topology
                 {
                     node_flags[local] |= topov::node_tip_flag;
                 }
+                max_side_degree = std::max(
+                    {max_side_degree, block_degree_at(local)[0], block_degree_at(local)[1]});
             }
+            choose_local_degree_width(local_edge_count, max_side_degree);
 
             prepare_node_storage();
 
@@ -9303,9 +9730,10 @@ namespace haplobubble::spqr_topology
             confined_masks.assign(node_count, 0u);
             mapped_block_degrees = view.exact_block_degrees();
             if (mapped_block_degrees.empty())
-                block_degree.assign(node_count, {0u, 0u});
+                block_degree.assign_zero(
+                    node_count, std::getenv("BF_DISABLE_UB_NARROW_BLOCK_DEGREES") == nullptr);
             else
-                std::vector<std::array<std::uint64_t, 2>>().swap(block_degree);
+                block_degree.release();
             for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
                  ++local)
             {
@@ -9357,12 +9785,11 @@ namespace haplobubble::spqr_topology
                     const BidirectedEdge item{endpoints.source, endpoints.target,
                                               ultrabubble_source_sign(orientation),
                                               ultrabubble_target_sign(orientation), edge};
-                    ultrabubble_checked_add(block_degree[item.first][item.first_sign], 1u,
-                                            "non-tree block source");
-                    ultrabubble_checked_add(block_degree[item.second][item.second_sign], 1u,
-                                            "non-tree block target");
+                    block_degree.increment(item.first, item.first_sign, "non-tree block source");
+                    block_degree.increment(item.second, item.second_sign, "non-tree block target");
                 }
 
+            std::uint64_t max_side_degree = 0u;
             for (std::uint32_t local = 0; local < static_cast<std::uint32_t>(local_node_count);
                  ++local)
             {
@@ -9378,7 +9805,10 @@ namespace haplobubble::spqr_topology
                 {
                     node_flags[local] |= topov::node_tip_flag;
                 }
+                max_side_degree = std::max(
+                    {max_side_degree, block_degree_at(local)[0], block_degree_at(local)[1]});
             }
+            choose_local_degree_width(local_edge_count, max_side_degree);
 
             local_degree.clear();
             local_extremity.clear();
@@ -9439,6 +9869,23 @@ namespace haplobubble::spqr_topology
                 return result;
             }
             throw std::logic_error("ultrabubble virtual twin is not a traversal neighbor");
+        }
+
+        const ExpansionState &branch_state_at(std::uint32_t current, std::uint32_t neighbor,
+                                              const BorrowedSpqrSkeleton &skeleton,
+                                              std::uint32_t edge, ExpansionState &storage) const
+        {
+            if (!packed_r_leaf(neighbor))
+                return branch_state(current, neighbor);
+            if (plan->parent(neighbor) != current)
+                throw std::logic_error("packed R/S3 branch has a different owner");
+            const auto row = skeleton.edge(edge);
+            std::array<std::uint32_t, 2> poles{skeleton.original(row.source),
+                                               skeleton.original(row.target)};
+            if (poles[1] < poles[0])
+                std::swap(poles[0], poles[1]);
+            storage = unpack_leaf_down(neighbor, poles);
+            return storage;
         }
 
         static std::uint32_t pole_index(const ExpansionState &state, std::uint32_t block_local)
@@ -9554,30 +10001,24 @@ namespace haplobubble::spqr_topology
             return {edge.source, edge.target, signs[first_pole], signs[second_pole], local_edge};
         }
 
-        void add_real_degrees(const BidirectedEdge &edge,
-                              std::vector<std::array<std::uint64_t, 2>> &degrees)
+        void add_real_degrees(const BidirectedEdge &edge, LocalSideDegrees &degrees)
         {
-            ultrabubble_checked_add(degrees.at(edge.first)[edge.first_sign], 1u,
-                                    "real skeleton first endpoint");
-            ultrabubble_checked_add(degrees.at(edge.second)[edge.second_sign], 1u,
-                                    "real skeleton second endpoint");
+            degrees.add(edge.first, edge.first_sign, 1u, "real skeleton first endpoint");
+            degrees.add(edge.second, edge.second_sign, 1u, "real skeleton second endpoint");
         }
 
         void add_branch_degrees(const BorrowedSpqrSkeleton &skeleton, std::uint32_t local_edge,
-                                const ExpansionState &state,
-                                std::vector<std::array<std::uint64_t, 2>> &degrees)
+                                const ExpansionState &state, LocalSideDegrees &degrees)
         {
             const SpqrSkeletonEdgeRecord &edge = skeleton.edge(local_edge);
             const std::uint32_t first_original = skeleton.original(edge.source);
             const std::uint32_t second_original = skeleton.original(edge.target);
             for (std::uint8_t sign = 0; sign < 2u; ++sign)
             {
-                ultrabubble_checked_add(degrees.at(edge.source)[sign],
-                                        degree_at(state, first_original, sign),
-                                        "virtual skeleton first endpoint");
-                ultrabubble_checked_add(degrees.at(edge.target)[sign],
-                                        degree_at(state, second_original, sign),
-                                        "virtual skeleton second endpoint");
+                degrees.add(edge.source, sign, degree_at(state, first_original, sign),
+                            "virtual skeleton first endpoint");
+                degrees.add(edge.target, sign, degree_at(state, second_original, sign),
+                            "virtual skeleton second endpoint");
             }
         }
 
@@ -10081,6 +10522,8 @@ namespace haplobubble::spqr_topology
             }
 
             effective_edges.clear();
+            if (!summary_only && result.no_inner_extremity)
+                reserve_large_effective_edges(skeleton.edge_count());
             bool included_cyclic = false;
             // A bad inner vertex or a cyclic branch rejects this for good, so skip the edge list
             bool retain_effective_edges = !summary_only && result.no_inner_extremity;
@@ -10114,7 +10557,9 @@ namespace haplobubble::spqr_topology
                 const std::uint32_t neighbor = skeleton.twin(local_edge).tree_node;
                 if (first_down && neighbor == plan->parent(node))
                     throw std::runtime_error("SPQR tree repeats its parent virtual edge");
-                const ExpansionState &sub = branch_state(node, neighbor);
+                ExpansionState packed_branch;
+                const ExpansionState &sub =
+                    branch_state_at(node, neighbor, skeleton, local_edge, packed_branch);
                 if (small_p)
                     keep_small_branch(state_degrees_in_poles(skeleton, local_edge, sub), false,
                                       sub.no_inner_extremity &&
@@ -10252,6 +10697,14 @@ namespace haplobubble::spqr_topology
 
         void postorder(std::uint32_t node)
         {
+            if (packed_r_leaf(node))
+            {
+                auto &code = leaf_down_codes.at(node);
+                if (code & packed_r_post_done)
+                    throw std::logic_error("packed R/S3 postorder was visited twice");
+                code |= packed_r_post_done;
+                return;
+            }
             if (tree->node_type(node) > k_spqr_r_node)
                 throw std::runtime_error("ultrabubble tree has an unknown SPQR node type");
             NodeState &state = node_state(node);
@@ -10261,7 +10714,8 @@ namespace haplobubble::spqr_topology
             }
             for (const std::uint32_t child : plan->children(node))
             {
-                if (!node_state(child).postorder_done)
+                if (packed_r_leaf(child) ? (leaf_down_codes.at(child) & packed_r_post_done) == 0u
+                                         : !node_state(child).postorder_done)
                 {
                     throw std::logic_error("ultrabubble postorder is not child-first");
                 }
@@ -10354,8 +10808,17 @@ namespace haplobubble::spqr_topology
             throw std::runtime_error("P-node edge does not join its two poles");
         }
 
-        void prepare_outgoing(std::uint32_t node)
+        void prepare_outgoing(std::uint32_t node, RawTopologySink *immediate_sink = nullptr,
+                              SignedRawUltrabubbleSink *immediate_signed_sink = nullptr)
         {
+            if (packed_r_leaf(node))
+            {
+                auto &code = leaf_down_codes.at(node);
+                if ((code & packed_r_up_ready) == 0u)
+                    throw std::logic_error("packed R/S3 parent side unavailable");
+                code |= packed_r_outgoing_ready;
+                return;
+            }
             NodeState &node_state = this->node_state(node);
             if (node_state.outgoing_ready)
                 return;
@@ -10379,18 +10842,63 @@ namespace haplobubble::spqr_topology
             local_degree.assign(static_cast<std::size_t>(skeleton.node_count()), {0u, 0u});
             local_extremity.assign(static_cast<std::size_t>(skeleton.node_count()), 0u);
             std::uint64_t local_bad_count = 0u;
+            bool possible_tipless = true;
             for (std::uint32_t local = 0; local < skeleton.node_count(); ++local)
             {
-                if (is_extremity(skeleton.original(local)))
+                const auto flags = node_flags.at(skeleton.original(local));
+                if (flags & (topov::node_tip_flag | topov::node_cut_flag))
                 {
                     local_extremity[local] = 1u;
                     ++local_bad_count;
                 }
+                possible_tipless &= (flags & topov::node_tip_flag) == 0u;
             }
 
             branches.clear();
             effective_edges.clear();
             const bool direct_series = direct_sp_acyclic && tree->node_type(node) == k_spqr_s_node;
+            const bool is_p = tree->node_type(node) == k_spqr_p_node;
+            if (is_p && skeleton.node_count() != 2u)
+            {
+                throw std::runtime_error("SPQR P-node does not have exactly two poles");
+            }
+            const bool replay_children = compact_outgoing && tree->has_transient_parent_edges();
+            if (replay_children && branches.capacity() >= 100000u)
+                decltype(branches)().swap(branches);
+            bool materialize_effective = !compact_outgoing && !direct_series;
+            if (compact_outgoing && !is_p && !direct_series && local_bad_count <= 2u &&
+                possible_tipless)
+            {
+                // Fast pre check on branch summaries only. The degrees below still decide
+                const auto good = [](const ExpansionState &state)
+                { return state.no_inner_extremity && state.acyclic == AcyclicValue::true_value; };
+                materialize_effective = node == plan->root() || good(node_state.up);
+                if (materialize_effective)
+                {
+                    for (const auto child : plan->children(node))
+                    {
+                        bool child_good;
+                        if (packed_r_leaf(child))
+                        {
+                            const auto code = leaf_down_codes.at(child);
+                            child_good = ((code >> 10u) & 1u) != 0u &&
+                                         ((code >> 8u) & 3u) == unsigned(AcyclicValue::true_value);
+                        }
+                        else
+                            child_good = good(this->node_state(child).down);
+                        if (!child_good)
+                        {
+                            materialize_effective = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            std::array<std::uint64_t, 4> p_signature_counts{};
+            std::uint8_t p_real_direct_mask = 0u;
+            // At most one row per skeleton edge, so reserve that size. Doubling costs too much on a huge R node
+            if (materialize_effective)
+                reserve_large_effective_edges(skeleton.edge_count());
             std::uint64_t bad_branch_count = 0u;
             std::uint64_t cyclic_branch_count = 0u;
             std::uint64_t internal_branch_count = 0u;
@@ -10403,13 +10911,22 @@ namespace haplobubble::spqr_topology
                 {
                     const BidirectedEdge edge = real_skeleton_edge(skeleton, local_edge);
                     add_real_degrees(edge, local_degree);
-                    if (!direct_series)
+                    if (materialize_effective)
                         effective_edges.push_back(edge);
+                    if (is_p)
+                    {
+                        const auto signature = normalized_signature(edge);
+                        ultrabubble_checked_add(p_signature_counts[signature], 1u,
+                                                "P-node signature");
+                        p_real_direct_mask |= signature_bit(signature >> 1u, signature & 1u);
+                    }
                     continue;
                 }
                 const std::uint32_t neighbor = skeleton.twin(local_edge).tree_node;
                 has_child_branch |= plan->parent(neighbor) == node;
-                const ExpansionState &sub = branch_state(node, neighbor);
+                ExpansionState packed_branch;
+                const ExpansionState &sub =
+                    branch_state_at(node, neighbor, skeleton, local_edge, packed_branch);
                 add_branch_degrees(skeleton, local_edge, sub, local_degree);
                 BranchMeta branch;
                 branch.local_edge = local_edge;
@@ -10435,10 +10952,17 @@ namespace haplobubble::spqr_topology
                 {
                     branch.summary = summary_edge(skeleton, local_edge, sub);
                     branch.has_summary = true;
-                    if (!direct_series)
+                    if (materialize_effective)
                         effective_edges.push_back(branch.summary);
+                    if (is_p)
+                    {
+                        ultrabubble_checked_add(
+                            p_signature_counts[normalized_signature(branch.summary)], 1u,
+                            "P-node signature");
+                    }
                 }
-                branches.push_back(branch);
+                if (!replay_children)
+                    branches.push_back(branch);
             }
 
             std::uint64_t local_leakage_count = 0u;
@@ -10453,42 +10977,19 @@ namespace haplobubble::spqr_topology
                 local_source_sink_count += full[0] == 0u || full[1] == 0u;
             }
 
-            const bool is_p = tree->node_type(node) == k_spqr_p_node;
-            if (is_p && skeleton.node_count() != 2u)
-            {
-                throw std::runtime_error("SPQR P-node does not have exactly two poles");
-            }
-
-            std::array<std::uint64_t, 4> p_signature_counts{};
-            std::uint8_t p_real_direct_mask = 0u;
-            if (is_p)
-            {
-                for (const BidirectedEdge &edge : effective_edges)
-                {
-                    ultrabubble_checked_add(p_signature_counts[normalized_signature(edge)], 1u,
-                                            "P-node signature");
-                }
-                for (std::uint32_t local_edge = 0; local_edge < skeleton.edge_count(); ++local_edge)
-                {
-                    if (skeleton.is_virtual(local_edge))
-                        continue;
-                    const BidirectedEdge edge = real_skeleton_edge(skeleton, local_edge);
-                    p_real_direct_mask |=
-                        signature_bit(static_cast<std::uint8_t>(normalized_signature(edge) >> 1u),
-                                      static_cast<std::uint8_t>(normalized_signature(edge) & 1u));
-                }
-            }
-
             bool feedback_usable = false;
             BidirectedFeedbackEdgeResult feedback{};
-            feedback_marks.assign(
-                !is_p && !direct_series ? static_cast<std::size_t>(skeleton.edge_count()) : 0u, 0u);
+            feedback_marks.assign(!compact_outgoing && !is_p && !direct_series
+                                      ? static_cast<std::size_t>(skeleton.edge_count())
+                                      : 0u,
+                                  0u);
             if (!is_p && !direct_series && has_child_branch && bad_branch_count == 0u &&
-                cyclic_branch_count == 0u)
+                cyclic_branch_count == 0u && (!compact_outgoing || local_bad_count <= 2u))
             {
                 bool tipless = true;
-                for (const auto &degree : local_degree)
+                for (std::size_t local = 0; local < local_degree.size(); ++local)
                 {
+                    const auto degree = local_degree[local];
                     if (degree[0] == 0u || degree[1] == 0u)
                     {
                         tipless = false;
@@ -10497,10 +10998,30 @@ namespace haplobubble::spqr_topology
                 }
                 if (tipless)
                 {
+                    // The hint never rejects, so build the edge list now if the pre check skipped it
+                    if (!materialize_effective)
+                    {
+                        effective_edges.reserve(skeleton.edge_count());
+                        for (std::uint32_t edge = 0u; edge < skeleton.edge_count(); ++edge)
+                        {
+                            if (!skeleton.is_virtual(edge))
+                                effective_edges.push_back(real_skeleton_edge(skeleton, edge));
+                            else
+                            {
+                                ExpansionState packed_branch;
+                                effective_edges.push_back(summary_edge(
+                                    skeleton, edge,
+                                    branch_state_at(node, skeleton.twin(edge).tree_node, skeleton,
+                                                    edge, packed_branch)));
+                            }
+                        }
+                    }
                     const BidirectedGraphView full_graph{
                         skeleton.node_count(),
                         effective_edges.empty() ? nullptr : effective_edges.data(),
                         static_cast<std::uint64_t>(effective_edges.size())};
+                    if (compact_outgoing)
+                        feedback_marks.assign(static_cast<std::size_t>(skeleton.edge_count()), 0u);
                     feedback =
                         compute_tipless_bidirected_feedback_edges(full_graph, feedback_workspace);
                     feedback_usable = true;
@@ -10517,12 +11038,40 @@ namespace haplobubble::spqr_topology
                 }
             }
 
-            for (const BranchMeta &excluded : branches)
+            // Every child rejects early here, so free a big edge list left from postorder
+            if (compact_outgoing &&
+                (local_bad_count > 2u || bad_branch_count + cyclic_branch_count >= 2u))
             {
-                if (plan->parent(excluded.neighbor) != node)
-                {
-                    continue;
-                }
+                if (effective_edges.capacity() >= 100000u)
+                    decltype(effective_edges)().swap(effective_edges);
+                if (feedback_marks.capacity() >= 100000u)
+                    decltype(feedback_marks)().swap(feedback_marks);
+            }
+
+            const bool emit_r_children =
+                shared->packed_r_leaves != 0u && tree->node_type(node) == k_spqr_r_node;
+            if (emit_r_children && immediate_sink == nullptr)
+                throw std::logic_error("packed R/S3 parent has no immediate output");
+            const auto publish_up = [&](const BranchMeta &excluded, const ExpansionState &output)
+            {
+                if (!packed_r_leaf(excluded.neighbor))
+                    this->node_state(excluded.neighbor).up = output;
+                else
+                    leaf_down_codes.at(excluded.neighbor) |= packed_r_up_ready;
+                if (!emit_r_children)
+                    return;
+                const auto child_type = tree->node_type(excluded.neighbor);
+                if (child_type == k_spqr_r_node)
+                    enumerate_r_expansion(*excluded.state, output, *immediate_sink,
+                                          immediate_signed_sink, 1u, k_spqr_r_node, child_type,
+                                          false);
+                if (child_type != k_spqr_p_node)
+                    enumerate_r_expansion(output, *excluded.state, *immediate_sink,
+                                          immediate_signed_sink, 2u, k_spqr_r_node, child_type,
+                                          false);
+            };
+            const auto prepare_child = [&](const BranchMeta &excluded)
+            {
                 ExpansionState output;
                 const bool no_inner = local_no_inner_for_exclusion(
                     skeleton, excluded, local_bad_count, bad_branch_count);
@@ -10557,8 +11106,8 @@ namespace haplobubble::spqr_topology
                 if (!no_inner)
                 {
                     output.acyclic = AcyclicValue::null_value;
-                    this->node_state(excluded.neighbor).up = output;
-                    continue;
+                    publish_up(excluded, output);
+                    return;
                 }
 
                 const bool excluded_cyclic = excluded.state->no_inner_extremity &&
@@ -10568,8 +11117,8 @@ namespace haplobubble::spqr_topology
                 if (included_cyclic != 0u)
                 {
                     output.acyclic = AcyclicValue::false_value;
-                    this->node_state(excluded.neighbor).up = output;
-                    continue;
+                    publish_up(excluded, output);
+                    return;
                 }
 
                 if (direct_series)
@@ -10648,11 +11197,42 @@ namespace haplobubble::spqr_topology
                         }
                         ~RestoreDegrees() { aggregate.swap(scratch); }
                     } restore(local_degree, fallback_degree);
+                    if (compact_outgoing && effective_edges.capacity() < skeleton.edge_count())
+                        effective_edges.reserve(skeleton.edge_count());
                     output = compute_direct(node, excluded.local_edge);
                 }
-                this->node_state(excluded.neighbor).up = output;
+                publish_up(excluded, output);
+            };
+            if (replay_children)
+            {
+                // Child order does not matter, because no event is sent before all children are ready
+                for (const auto child : plan->children(node))
+                {
+                    BranchMeta excluded;
+                    ExpansionState packed_down;
+                    excluded.local_edge = tree->transient_parent_twin_edge(child);
+                    excluded.neighbor = child;
+                    excluded.state =
+                        &branch_state_at(node, child, skeleton, excluded.local_edge, packed_down);
+                    if (is_p && excluded.state->acyclic == AcyclicValue::true_value)
+                    {
+                        excluded.summary =
+                            summary_edge(skeleton, excluded.local_edge, *excluded.state);
+                        excluded.has_summary = true;
+                    }
+                    prepare_child(excluded);
+                }
+            }
+            else
+            {
+                for (const BranchMeta &excluded : branches)
+                {
+                    if (plan->parent(excluded.neighbor) == node)
+                        prepare_child(excluded);
+                }
             }
 
+            node_state.r_expansions_emitted = emit_r_children;
             node_state.outgoing_ready = true;
         }
 
@@ -11050,9 +11630,11 @@ namespace haplobubble::spqr_topology
                 });
             if (profile)
                 post_end = std::chrono::steady_clock::now();
+            mark_memory("ub_kernel_postorder_done");
             emit_pre_spqr(sink, signed_sink);
             if (profile)
                 pre_spqr_end = std::chrono::steady_clock::now();
+            mark_memory("ub_kernel_pre_spqr_done");
             schedule.preorder(
                 [&](auto, auto node)
                 {
@@ -11064,7 +11646,7 @@ namespace haplobubble::spqr_topology
                         return;
                     }
                     activate_group(node, true);
-                    prepare_outgoing(node);
+                    prepare_outgoing(node, &sink, signed_sink);
                     enumerate_ready_node(node, sink, signed_sink);
                     ++pre_visits;
                     if (group_root(node))
@@ -11475,6 +12057,7 @@ namespace haplobubble::spqr_topology
         {
             enumerate_trivial(sink, signed_sink);
             // Quick filter. A whole block needs exactly two tips, so reject before building any graph
+            bool whole_block_candidate = true;
             if (std::getenv("BF_DISABLE_WHOLE_BLOCK_TIP_PREFILTER") == nullptr)
             {
                 unsigned tips = 0u;
@@ -11483,12 +12066,19 @@ namespace haplobubble::spqr_topology
                     if ((sides[0] != k_no_side) != (sides[1] != k_no_side))
                     {
                         if (++tips > 2u)
-                            return;
+                            break;
                     }
                 }
-                if (tips != 2u)
-                    return;
+                whole_block_candidate = tips == 2u;
             }
+            // Free big side profile buffers now, and keep small ones for normal blocks
+            if (side_profiles.capacity() >= 100000u &&
+                std::getenv("BF_DISABLE_UB_EARLY_SIDE_PROFILE_RELEASE") == nullptr)
+                decltype(side_profiles)().swap(side_profiles);
+            else
+                side_profiles.clear();
+            if (!whole_block_candidate)
+                return;
             enumerate_whole_block(sink, signed_sink);
         }
 
@@ -11496,11 +12086,19 @@ namespace haplobubble::spqr_topology
         void enumerate_ready_node(std::uint32_t node, RawTopologySink &sink,
                                   SignedRawUltrabubbleSink *signed_sink)
         {
+            if (packed_r_leaf(node))
+            {
+                if ((leaf_down_codes.at(node) & packed_r_outgoing_ready) == 0u)
+                    throw std::logic_error("packed R/S3 enumeration precedes preorder");
+                return;
+            }
             if (tree == nullptr || plan == nullptr || !node_state(node).outgoing_ready)
             {
                 throw std::logic_error("ultrabubble node enumerated before reroot state is ready");
             }
             enumerate_p_node(node, sink, signed_sink);
+            if (node_state(node).r_expansions_emitted)
+                return;
 
             const auto children = plan->children(node);
             for (const std::uint32_t child : children)
@@ -11524,6 +12122,48 @@ namespace haplobubble::spqr_topology
             }
         }
 
+        // Set by the giant block kernel when BF_PROFILE_QUERY_MEMORY is on
+        bool memory_markers = false;
+        void mark_memory(const char *stage) const
+        {
+            if (!memory_markers)
+                return;
+            bfcore::profile_query_memory(stage, plan ? plan->tree_node_count() : 0u, 0u);
+            profile_columns(stage);
+        }
+
+        void profile_columns(const char *stage) const
+        {
+            using bfcore::capacity_bytes;
+            bfcore::profile_query_columns(
+                stage,
+                {{"node_states", capacity_bytes(node_states)},
+                 {"group_slots", capacity_bytes(group_slots)},
+                 {"group_roots", capacity_bytes(group_roots)},
+                 {"leaf_down_codes", capacity_bytes(leaf_down_codes)},
+                 {"node_flags", capacity_bytes(node_flags)},
+                 {"global_degree_override_bits", capacity_bytes(global_degree_override_bits)},
+                 {"confined_masks", capacity_bytes(confined_masks)},
+                 {"block_degree", block_degree.capacity_bytes()},
+                 {"virtual_edge_to_parent", capacity_bytes(virtual_edge_to_parent)},
+                 {"cut_by_node_entries", static_cast<std::uint64_t>(cut_by_node.size())},
+                 {"cut_side_block_counts", capacity_bytes(cut_side_block_counts)},
+                 {"cut_global_side_degree", capacity_bytes(cut_global_side_degree)},
+                 {"local_degree", local_degree.capacity_bytes()},
+                 {"fallback_degree", fallback_degree.capacity_bytes()},
+                 {"local_extremity", capacity_bytes(local_extremity)},
+                 {"effective_edges", capacity_bytes(effective_edges)},
+                 {"branches", capacity_bytes(branches)},
+                 {"p_items", capacity_bytes(p_items)},
+                 {"feedback_marks", capacity_bytes(feedback_marks)},
+                 {"side_profiles", capacity_bytes(side_profiles)},
+                 {"acyclic_workspace", acyclic_workspace.scratch_bytes()},
+                 {"feedback_workspace", feedback_workspace.scratch_bytes()},
+                 {"cut_cache_owner",
+                  static_cast<std::uint64_t>(shared->cut_cache_owner != nullptr)},
+                 {"total", scratch_bytes()}});
+        }
+
         std::uint64_t scratch_bytes() const noexcept
         {
             std::uint64_t result = 0u;
@@ -11535,7 +12175,7 @@ namespace haplobubble::spqr_topology
             if (!shared->cut_cache_owner)
                 add_scratch(result, vector_capacity_bytes(global_degree_override_bits));
             add_scratch(result, vector_capacity_bytes(confined_masks));
-            add_scratch(result, vector_capacity_bytes(block_degree));
+            add_scratch(result, block_degree.capacity_bytes());
             add_scratch(result, vector_capacity_bytes(virtual_edge_to_parent));
             if (!shared->cut_cache_owner)
             {
@@ -11549,8 +12189,8 @@ namespace haplobubble::spqr_topology
                 add_scratch(result, vector_capacity_bytes(cut_side_block_counts));
                 add_scratch(result, vector_capacity_bytes(cut_global_side_degree));
             }
-            add_scratch(result, vector_capacity_bytes(local_degree));
-            add_scratch(result, vector_capacity_bytes(fallback_degree));
+            add_scratch(result, local_degree.capacity_bytes());
+            add_scratch(result, fallback_degree.capacity_bytes());
             add_scratch(result, vector_capacity_bytes(local_extremity));
             add_scratch(result, vector_capacity_bytes(effective_edges));
             add_scratch(result, vector_capacity_bytes(branches));
@@ -11663,7 +12303,7 @@ namespace haplobubble::spqr_topology
         }
         workspace_->impl_->emit_pre_spqr(sink, signed_sink_);
         pre_spqr_emitted_ = true;
-        workspace_->impl_->prepare_outgoing(root);
+        workspace_->impl_->prepare_outgoing(root, &sink, signed_sink_);
         workspace_->impl_->enumerate_ready_node(root, sink, signed_sink_);
         if (plan.tree_arc_count() == 0u)
         {
@@ -11680,7 +12320,7 @@ namespace haplobubble::spqr_topology
         {
             throw std::logic_error("ultrabubble preorder binding/order changed");
         }
-        workspace_->impl_->prepare_outgoing(child);
+        workspace_->impl_->prepare_outgoing(child, &sink, signed_sink_);
         workspace_->impl_->enumerate_ready_node(child, sink, signed_sink_);
         const auto preorder = plan.preorder();
         if (!preorder.empty() && child == preorder.at(preorder.size() - 1u))
@@ -11722,11 +12362,31 @@ namespace haplobubble::spqr_topology
             (schedule.workers() == 1u ||
              std::getenv("BF_DISABLE_PARALLEL_UB_MICROTREES") == nullptr);
         workspace.impl_->shared->prepare_native_group_summaries = schedule.workers() == 1u;
+        workspace.impl_->shared->pack_r_requested =
+            std::getenv("BF_EXPERIMENTAL_UB_PACKED_R_LEAVES") != nullptr &&
+            schedule.workers() == 1u && tree.compact_backed() &&
+            tree.has_transient_parent_edges() && workspace.impl_->compact_outgoing &&
+            workspace.impl_->direct_sp_acyclic && workspace.impl_->shared->group_requested &&
+            tree.microtree_slots().empty();
         const bool profile = false && plan.tree_node_count() >= 100000u;
         const auto prepare_begin =
             profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool profile_memory = plan.tree_node_count() >= 100000u &&
+                                    block.input_edge_end - block.input_edge_begin >= (1u << 20u) &&
+                                    bfcore::profile_query_memory_enabled();
+        const auto mark = [&](const char *stage)
+        {
+            if (!profile_memory)
+                return;
+            bfcore::profile_query_memory(stage, plan.tree_node_count(),
+                                         block.input_edge_end - block.input_edge_begin);
+            workspace.impl_->profile_columns(stage);
+        };
+        mark("ub_kernel_begin");
+        workspace.impl_->memory_markers = profile_memory;
         UltrabubblePolicy policy(topology, block, workspace, signed_outputs[0]);
         policy.prepare_block(tree, plan);
+        mark("ub_kernel_prepared");
         const auto prepare_end =
             profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto post_end = prepare_end, pre_spqr_end = prepare_end;
@@ -11742,6 +12402,8 @@ namespace haplobubble::spqr_topology
             if (lane)
             {
                 forks.emplace_back(std::make_unique<UltrabubbleBlockWorkspace::Impl>(state.shared));
+                forks.back()->local_degree.use_narrow(state.local_degree.narrow());
+                forks.back()->fallback_degree.use_narrow(state.local_degree.narrow());
                 contexts.push_back(forks.back().get());
             }
         }
@@ -11763,13 +12425,15 @@ namespace haplobubble::spqr_topology
                 });
             if (profile)
                 post_end = std::chrono::steady_clock::now();
+            state.mark_memory("ub_kernel_postorder_done");
             state.emit_pre_spqr(*sinks[0], signed_outputs[0]);
+            state.mark_memory("ub_kernel_pre_spqr_done");
             if (profile)
                 pre_spqr_end = std::chrono::steady_clock::now();
             schedule.preorder(
                 [&](auto lane, auto node)
                 {
-                    contexts[lane]->prepare_outgoing(node);
+                    contexts[lane]->prepare_outgoing(node, sinks[lane].get(), signed_outputs[lane]);
                     contexts[lane]->enumerate_ready_node(node, *sinks[lane], signed_outputs[lane]);
                     ++pre[lane];
                 });
@@ -11808,7 +12472,9 @@ namespace haplobubble::spqr_topology
                 schedule.postorder(postorder_node);
             if (profile)
                 post_end = std::chrono::steady_clock::now();
+            state.mark_memory("ub_kernel_postorder_done");
             state.emit_pre_spqr(*sinks[0], signed_outputs[0]);
+            state.mark_memory("ub_kernel_pre_spqr_done");
             if (profile)
                 pre_spqr_end = std::chrono::steady_clock::now();
             const auto preorder_node = [&](auto lane, auto node)
@@ -11816,7 +12482,7 @@ namespace haplobubble::spqr_topology
                 if (contexts[lane]->grouped_leaf(node))
                     return;
                 contexts[lane]->activate_group(node, true);
-                contexts[lane]->prepare_outgoing(node);
+                contexts[lane]->prepare_outgoing(node, sinks[lane].get(), signed_outputs[lane]);
                 contexts[lane]->enumerate_ready_node(node, *sinks[lane], signed_outputs[lane]);
                 ++pre[lane];
                 if (contexts[lane]->group_root(node))
@@ -11842,6 +12508,7 @@ namespace haplobubble::spqr_topology
                       << " pre_spqr=" << seconds(post_end, pre_spqr_end)
                       << " preorder=" << seconds(pre_spqr_end, traversal_end) << '\n';
         }
+        mark("ub_kernel_traversal_done");
         const auto certificate = subtree_certificate(plan, sinks, post, pre);
         state.reader_view = {};
         state.tree = nullptr;
@@ -11855,6 +12522,8 @@ namespace haplobubble::spqr_topology
             state.group_slot_view = {};
             state.group_root_view = {};
         }
+        mark("ub_kernel_released");
+        state.memory_markers = false;
         return certificate;
     }
 

@@ -2057,13 +2057,14 @@ namespace gfa_wide
         }
         std::vector<PathChunkCounts> path_counts;
         std::vector<RangeFailure> path_scan_failures;
-        // Only for the single thread query. No steps or walk text are kept
+        // Only the single thread query that records which haplotypes visit each node asks for this.
+        // GFA walk lines are not kept as text
         const bool collect_presence_layout =
             presence_receiver && threads == 1 && graph.named_node_count() == graph.node_count();
         const bool defer_names =
             defer_presence_names && retain_source_metadata && collect_presence_layout &&
             private_detail::can_defer_presence_names(graph.node_count(), threads);
-        bool presence_layout_is_W_only = collect_presence_layout;
+        bool presence_layout_complete = collect_presence_layout;
         std::vector<std::vector<HaplotypePath>> presence_chunk_paths;
         if (collect_presence_layout)
             presence_chunk_paths.resize(ranges.size());
@@ -2150,16 +2151,8 @@ namespace gfa_wide
                                     }
                                     if (collect_presence_layout)
                                     {
-                                        if (parsed.kind != 'W')
-                                        {
-                                            presence_layout_is_W_only = false;
-                                        }
-                                        else
-                                        {
-                                            presence_chunk_paths[range].push_back(
-                                                materialize_wide_path(parsed, path_count.paths,
-                                                                      path_count.steps, false));
-                                        }
+                                        presence_chunk_paths[range].push_back(materialize_wide_path(
+                                            parsed, path_count.paths, path_count.steps, false));
                                     }
                                     path_count.paths =
                                         checked_add(path_count.paths, 1, "too many GFA paths");
@@ -2253,7 +2246,7 @@ namespace gfa_wide
 
             bool stream_presence = false;
             std::vector<HaplotypePath> presence_layout;
-            if (presence_layout_is_W_only)
+            if (presence_layout_complete)
             {
                 presence_layout.reserve(as_size(path_count, "too many GFA paths"));
                 for (std::size_t range = 0; range < ranges.size(); ++range)
