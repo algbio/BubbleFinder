@@ -30,6 +30,7 @@
 #include "util/minimality.hpp"
 #include "util/all_topology.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/query_memory_profile.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/index_haplotypes.hpp"
 #include "util/top_view.hpp"
@@ -303,6 +304,9 @@ namespace bf_private_minimality
                 signed_minimum ? &compact_sides : nullptr);
             retained = signed_minimum ? minimum.take_unordered_retained_pairs(combos)
                                       : minimum.take_unordered_retained_pairs();
+            if (block.input_edge_end - block.input_edge_begin >= (1u << 20u))
+                bfcore::profile_query_memory("minimum_pairs_taken", tree.tree_node_count(),
+                                             retained.size());
         }
         else
         {
@@ -319,7 +323,19 @@ namespace bf_private_minimality
             retained = signed_minimum ? minimum.take_unordered_retained_pairs(combos)
                                       : minimum.take_unordered_retained_pairs();
         }
+        const bool profile_memory = block.input_edge_end - block.input_edge_begin >= (1u << 20u);
+        if (profile_memory)
+            bfcore::profile_query_memory("minimum_binder_released", tree.tree_node_count(),
+                                         retained.size());
         append_completed_pairs(global_block, std::move(retained), std::move(combos));
+        if (profile_memory)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            bfcore::profile_query_columns("minimum_raw_pairs",
+                                          {{"raw_pair_bytes", bfcore::capacity_bytes(raw_pairs)},
+                                           {"raw_combo_bytes", bfcore::capacity_bytes(raw_combos)},
+                                           {"raw_pairs", raw_pairs.size()}});
+        }
     }
     RawPairHandoff take_raw_candidates_after_join(bool has_rank_authority)
     {

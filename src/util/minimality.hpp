@@ -1806,11 +1806,13 @@ namespace bf_private_minimality
 // Only a one way test. A wheel is 3 connected, and adding a vertex with at least 3 earlier
 // neighbours keeps it so. A fail only means it was not shown. Parallel edges are rejected
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
+#include "util/query_memory_profile.hpp"
 
 namespace bf_private_minimality
 {
@@ -1819,11 +1821,123 @@ namespace bf_private_minimality
         IndependentConstruction,
         NativeFamilyRelative
     };
+    // Same checks and messages as the version below, with less scratch memory
+    template <class Offset, class Skeleton>
+    void verify_native_r_family_admission_lean(const Skeleton &sk)
+    {
+        const auto n = sk.node_count(), m = sk.edge_count();
+        const auto invalid = std::numeric_limits<std::uint32_t>::max();
+        const auto mark = [&](const char *stage)
+        {
+            if (m >= (1u << 20u))
+                bfcore::profile_query_memory(stage, n, m);
+        };
+        std::vector<Offset> offsets(static_cast<std::size_t>(n) + 1, 0);
+        for (std::uint32_t i = 0; i < m; ++i)
+        {
+            const auto e = sk.edge(i);
+            if (e.source >= n || e.target >= n || e.source == e.target)
+                throw std::invalid_argument("invalid native rigid incidence");
+            ++offsets[e.source + 1];
+            ++offsets[e.target + 1];
+        }
+        for (std::uint32_t i = 0; i < n; ++i)
+            if (offsets[i + 1] < 3)
+                throw std::invalid_argument("native rigid local degree below three");
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        std::vector<std::uint32_t> neighbours(static_cast<std::size_t>(offsets.back()));
+        // The prefix sums double as the fill cursor. Shift back after
+        for (std::uint32_t i = 0; i < m; ++i)
+        {
+            const auto e = sk.edge(i);
+            neighbours[offsets[e.source]++] = e.target;
+            neighbours[offsets[e.target]++] = e.source;
+        }
+        for (std::size_t v = n; v > 0; --v)
+            offsets[v] = offsets[v - 1];
+        offsets[0] = 0;
+        mark("rigid_admission_csr_built");
+        {
+            std::vector<std::uint32_t> seen(n, invalid);
+            for (std::uint32_t v = 0; v < n; ++v)
+                for (auto at = offsets[v]; at < offsets[std::size_t(v) + 1]; ++at)
+                {
+                    const auto w = neighbours[at];
+                    if (seen[w] == v)
+                        throw std::invalid_argument("parallel native rigid incidence");
+                    seen[w] = v;
+                }
+        }
+        mark("rigid_admission_sorted");
+        std::vector<std::uint32_t> entry(n, 0), low(n, 0);
+        struct Frame
+        {
+            std::uint32_t vertex, next;
+        };
+        std::vector<Frame> stack;
+        // Each vertex is pushed once, so depth <= n
+        stack.reserve(n);
+        std::uint32_t clock = 1, root_children = 0;
+        entry[0] = low[0] = clock;
+        stack.push_back({0, 0});
+        while (!stack.empty())
+        {
+            const auto depth = stack.size();
+            auto &frame = stack.back();
+            const auto v = frame.vertex;
+            const auto begin = offsets[v];
+            if (frame.next < offsets[std::size_t(v) + 1] - begin)
+            {
+                const auto w = neighbours[begin + frame.next++];
+                if (!entry[w])
+                {
+                    if (!v)
+                        ++root_children;
+                    entry[w] = low[w] = ++clock;
+                    stack.push_back({w, 0});
+                }
+                else
+                {
+                    const auto parent = depth >= 2 ? stack[depth - 2].vertex : invalid;
+                    if (w != parent)
+                        low[v] = std::min(low[v], entry[w]);
+                }
+            }
+            else
+            {
+                stack.pop_back();
+                if (!stack.empty())
+                {
+                    const auto p = stack.back().vertex;
+                    low[p] = std::min(low[p], low[v]);
+                    if (stack.size() >= 2 && low[v] >= entry[p])
+                        throw std::invalid_argument(
+                            "native rigid region connectivity not admitted");
+                }
+            }
+        }
+        mark("rigid_admission_dfs_done");
+        if (clock != n || root_children > 1)
+            throw std::invalid_argument("native rigid region connectivity not admitted");
+    }
     template <class Skeleton> void verify_native_r_family_admission(const Skeleton &sk)
     {
         const auto n = sk.node_count(), m = sk.edge_count();
         if (n < 4 || m < 4)
             throw std::invalid_argument("rigid family lacks three remaining slots");
+        if (std::getenv("BF_DISABLE_MINIMUM_R_ADMISSION_LEAN_CSR") == nullptr)
+        {
+            if (2ull * m <= std::numeric_limits<std::uint32_t>::max())
+                verify_native_r_family_admission_lean<std::uint32_t>(sk);
+            else
+                verify_native_r_family_admission_lean<std::uint64_t>(sk);
+            return;
+        }
+        const auto mark = [&](const char *stage)
+        {
+            if (m >= (1u << 20u))
+                bfcore::profile_query_memory(stage, n, m);
+        };
         // Build a CSR instead of sorting all edges. Parallel edges show up as equal sorted neighbours
         std::vector<std::size_t> offsets(static_cast<std::size_t>(n) + 1, 0);
         for (std::uint32_t i = 0; i < m; ++i)
@@ -1846,6 +1960,7 @@ namespace bf_private_minimality
             neighbours[cursor[e.source]++] = e.target;
             neighbours[cursor[e.target]++] = e.source;
         }
+        mark("rigid_admission_csr_built");
         for (std::uint32_t v = 0; v < n; ++v)
         {
             const auto begin = neighbours.begin() + offsets[v],
@@ -1854,6 +1969,7 @@ namespace bf_private_minimality
             if (std::adjacent_find(begin, end) != end)
                 throw std::invalid_argument("parallel native rigid incidence");
         }
+        mark("rigid_admission_sorted");
         const auto invalid = std::numeric_limits<std::uint32_t>::max();
         std::vector<std::uint32_t> parent(n, invalid), entry(n, 0), low(n, 0), children(n, 0),
             stack;
@@ -1890,6 +2006,7 @@ namespace bf_private_minimality
                 }
             }
         }
+        mark("rigid_admission_dfs_done");
         if (clock != n || children[0] > 1)
             throw std::invalid_argument("native rigid region connectivity not admitted");
     }
@@ -2527,6 +2644,96 @@ namespace bf_private_minimality
 
 namespace bf_private_minimality
 {
+    // Maps each block vertex to its graph node id. Stored as u32 when all ids fit, else u64
+    class BlockRawProjection
+    {
+        std::vector<std::uint32_t> narrow_;
+        std::vector<std::uint64_t> wide_;
+        bool narrow_mode_ = false;
+
+      public:
+        BlockRawProjection(std::size_t count, std::uint64_t raw_nodes)
+            : narrow_mode_(raw_nodes <= std::numeric_limits<std::uint32_t>::max() &&
+                           !std::getenv("BF_DISABLE_MINIMUM_NARROW_RAW_PROJECTION"))
+        {
+            if (narrow_mode_)
+                narrow_.resize(count);
+            else
+                wide_.resize(count);
+        }
+        std::size_t size() const noexcept { return narrow_mode_ ? narrow_.size() : wide_.size(); }
+        std::uint64_t operator[](std::size_t i) const noexcept
+        {
+            return narrow_mode_ ? narrow_[i] : wide_[i];
+        }
+        std::uint64_t at(std::size_t i) const { return narrow_mode_ ? narrow_.at(i) : wide_.at(i); }
+        void set(std::size_t i, std::uint64_t value)
+        {
+            if (!narrow_mode_)
+            {
+                wide_[i] = value;
+                return;
+            }
+            if (value > std::numeric_limits<std::uint32_t>::max())
+                throw std::invalid_argument("narrow RAW projection value outside u32");
+            narrow_[i] = static_cast<std::uint32_t>(value);
+        }
+        void require_injective(std::uint64_t domain, const char *error) const
+        {
+            if (narrow_mode_)
+                require_bounded_mapping_injective(narrow_.begin(), narrow_.end(), domain, error);
+            else
+                require_bounded_mapping_injective(wide_.begin(), wide_.end(), domain, error);
+        }
+        std::uint64_t capacity_bytes() const noexcept
+        {
+            return narrow_.capacity() * sizeof(std::uint32_t) +
+                   wide_.capacity() * sizeof(std::uint64_t);
+        }
+        Pair pair(std::size_t a, std::size_t b) const noexcept
+        {
+            const auto x = (*this)[a], y = (*this)[b];
+            return x < y ? Pair{x, y} : Pair{y, x};
+        }
+    };
+    // Points to columns of the compressed tree without copying them
+    // The cut table keeps only the poles and flags of each tree edge
+    struct LentCutColumns
+    {
+        SpCompressLogicalPlan *plan = nullptr;
+        const std::uint32_t *parents = nullptr;
+        const std::uint8_t *types = nullptr;
+        const std::uint32_t *parent_edges = nullptr;
+        const std::uint32_t *twin_edges = nullptr;
+        std::uint32_t nodes = 0;
+        std::unique_ptr<SpCompressLogicalReader, decltype(&sp_compress_logical_reader_free_ffi)>
+            reader{nullptr, sp_compress_logical_reader_free_ffi};
+    };
+    inline std::size_t lent_cut_p2_delegation(const void *context, std::size_t index)
+    {
+        const auto &c = *static_cast<const LentCutColumns *>(context);
+        const auto bad = std::numeric_limits<std::uint32_t>::max();
+        const auto child = static_cast<std::uint32_t>(index / 2);
+        if (child >= c.nodes)
+            throw std::invalid_argument("lent cut delegation outside tree");
+        const auto node = index % 2 ? c.parents[child] : child;
+        const auto local = index % 2 ? c.twin_edges[child] : c.parent_edges[child];
+        if (node >= c.nodes || c.types[node] != 1 || local >= 2)
+            throw std::invalid_argument("lent cut delegation outside virtual P2");
+        const auto sk =
+            sp_compress_logical_reader_materialize_skeleton_ffi(c.plan, c.reader.get(), node);
+        if (sk.edges_len != 2 || !sk.edges_ptr)
+            throw std::invalid_argument("lent cut delegation P2 skeleton");
+        const auto other = sk.edges_ptr[1 - local];
+        const auto neighbor = other.neighbor_tree_node;
+        if (other.real_edge != bad || neighbor >= c.nodes || neighbor == node)
+            throw std::invalid_argument("lent cut delegation lacks virtual complement");
+        if (c.parents[node] == neighbor)
+            return std::size_t(node) * 2 + 1;
+        if (c.parents[neighbor] == node)
+            return std::size_t(neighbor) * 2;
+        throw std::invalid_argument("lent cut delegation outside actual tree incidence");
+    }
     struct LogicalPlanDeleter
     {
         void operator()(SpCompressLogicalPlan *plan) const
@@ -2695,6 +2902,14 @@ namespace bf_private_minimality
             throw std::invalid_argument("compact native minimum plan not admitted");
         const auto tree = sp_compress_logical_plan_get_view(owner.get());
         const auto n = tree.node_count;
+        const bool profile_memory =
+            physical.size() >= (1u << 20u) && bfcore::profile_query_memory_enabled();
+        const auto mark = [&](const char *stage)
+        {
+            if (profile_memory)
+                bfcore::profile_query_memory(stage, n, physical.size());
+        };
+        mark("minimum_begin");
         if (prepared_plan_only)
         {
             std::uint32_t parent_count = 0, twin_count = 0;
@@ -2751,6 +2966,7 @@ namespace bf_private_minimality
         }
         if (visited != n)
             throw std::invalid_argument("disconnected compact native tree");
+        mark("minimum_tree_validated");
         // Reuse the cached skeleton only for the same tree and block. The first pass has finished,
         // so this cannot race with the code that builds the CSR on demand
         if (native_r_owner &&
@@ -2764,24 +2980,24 @@ namespace bf_private_minimality
         if (!reader)
             throw std::bad_alloc();
         EdgeOwnershipBitmap owned(physical.size());
-        std::vector<std::uint64_t> raw(projection.block_nodes);
+        BlockRawProjection raw(projection.block_nodes, projection.raw_nodes);
         for (std::uint32_t v = 0; v < raw.size(); ++v)
         {
-            raw[v] = projection.to_raw_global(projection.state, v);
-            if (raw[v] >= projection.raw_nodes || projection.invalid_raw(projection.state, raw[v]))
+            const auto value = projection.to_raw_global(projection.state, v);
+            if (value >= projection.raw_nodes || projection.invalid_raw(projection.state, value))
                 throw std::invalid_argument("invalid compact neutral raw projection");
+            raw.set(v, value);
         }
-        require_bounded_mapping_injective(raw.begin(), raw.end(), projection.raw_nodes,
-                                          "noninjective physical block/raw projection");
+        raw.require_injective(projection.raw_nodes, "noninjective physical block/raw projection");
         if (local_physical)
             local_physical->require_binding(projection, block, physical);
+        mark("minimum_raw_projected");
         // Local ids map one to one to the original node ids, so equal local pairs mean equal original pairs
         const auto physical_matches = [&](std::uint32_t edge, std::uint32_t a, std::uint32_t b)
         {
             if (local_physical)
                 return local_physical->matches(edge, a, b);
-            const auto ends = std::minmax(raw[a], raw[b]);
-            return physical[edge] == Pair{ends.first, ends.second};
+            return physical[edge] == raw.pair(a, b);
         };
         // Only test runs that cross check build the full first list of pairs.
         // Normal runs keep only pairs and cycles
@@ -2793,6 +3009,7 @@ namespace bf_private_minimality
         haplobubble::TwoSepInternalFactorScratch factor_scratch;
         CompactMinimum result{std::move(owner), {}, {}, binding};
         std::unique_ptr<NativeCutSideAtomicity> cut_sides;
+        LentCutColumns lent_columns;
         if (exact_small_virtual_p)
         {
             const auto virtual_count = 2ull * (n - 1);
@@ -2800,10 +3017,34 @@ namespace bf_private_minimality
                 physical.size() > std::numeric_limits<std::uint64_t>::max() - virtual_count
                     ? 0
                     : physical.size() + virtual_count;
+            NativeCutSideAtomicity::ImmutableIncidences lent{};
+            if (completed_native_pass && prepared_plan_only && permit_compact_cut_storage &&
+                !std::getenv("BF_DISABLE_MINIMUM_LENT_TREE_COLUMNS"))
+            {
+                std::uint32_t parent_count = 0, twin_count = 0;
+                const auto *parent_edges = sp_compress_logical_plan_parent_edges_ffi(
+                    result.owner.get(), false, &parent_count);
+                const auto *twin_edges = sp_compress_logical_plan_parent_edges_ffi(
+                    result.owner.get(), true, &twin_count);
+                if (parent_edges && twin_edges && parent_count == n && twin_count == n)
+                {
+                    lent_columns.plan = result.owner.get();
+                    lent_columns.parents = tree.node_parents_ptr;
+                    lent_columns.types = tree.node_types_ptr;
+                    lent_columns.parent_edges = parent_edges;
+                    lent_columns.twin_edges = twin_edges;
+                    lent_columns.nodes = n;
+                    lent_columns.reader.reset(sp_compress_logical_reader_create_ffi());
+                    if (!lent_columns.reader)
+                        throw std::bad_alloc();
+                    lent = {parent_edges, twin_edges, tree.node_types_ptr, &lent_columns,
+                            &lent_cut_p2_delegation};
+                }
+            }
             cut_sides = std::make_unique<NativeCutSideAtomicity>(
                 n, tree.root, tree.node_parents_ptr,
                 permit_compact_cut_storage ? projection.raw_nodes : 0,
-                permit_compact_cut_storage ? bound : 0);
+                permit_compact_cut_storage ? bound : 0, lent);
         }
         // For signed output, read pair sides from the side table at each P branch, cut and cycle
         if (signed_sides &&
@@ -2837,6 +3078,20 @@ namespace bf_private_minimality
             completed_native_pass != nullptr && cut_sides != nullptr;
         CompactRIAccumulator counts(projection.block_nodes, n, permit_packed_occurrences,
                                     admit_ri_balance);
+        mark("minimum_tables_ready");
+        if (profile_memory)
+            bfcore::profile_query_columns(
+                "minimum_tables",
+                {{"tree_nodes", n},
+                 {"block_nodes", projection.block_nodes},
+                 {"physical_edges", physical.size()},
+                 {"raw_bytes", raw.capacity_bytes()},
+                 {"owned_bitmap_bytes", (physical.size() + 7u) / 8u},
+                 {"cut_table_bytes", cut_sides ? cut_sides->retained_summary_bytes() : 0u},
+                 {"cut_table_compact",
+                  cut_sides ? std::uint64_t(cut_sides->uses_compact_storage()) : 0u},
+                 {"ri_balance", std::uint64_t(counts.uses_balance())},
+                 {"arc_raw_order_bits", std::uint64_t(arc_raw_order.size())}});
         // Collect the first list of pairs only when there is no cut table, or when it is checked or passed on
         const bool capture_initial_pairs = !cut_sides || initial || native_initial_sink;
         std::vector<std::vector<std::size_t>> cycle_branch_slots;
@@ -2874,10 +3129,9 @@ namespace bf_private_minimality
                 ++observed_types[0];
                 observed_s_endpoints += 3;
                 observed_s_exclusions += 2;
-                const auto poles = std::minmax(raw[a], raw[b]);
+                const auto poles = raw.pair(a, b);
                 // The other path is two real edges in a row, so it cannot be split in series
-                cut_sides->bind(cut_sides->slot(node, other), {poles.first, poles.second}, 2,
-                                leaf[6], 0, 1);
+                cut_sides->bind(cut_sides->slot(node, other), poles, 2, leaf[6], 0, 1);
                 note_arc(node, other, a, b);
                 ++result.terminal_s3_cycles_elided;
                 ++result.leaf_s3_materializations_elided;
@@ -2925,6 +3179,18 @@ namespace bf_private_minimality
                 skeleton = sp_compress_logical_reader_materialize_skeleton_ffi(result.owner.get(),
                                                                                reader.get(), node);
             const LogicalSkeleton sk{skeleton, native_r ? &*native_r : nullptr};
+            const bool profile_rigid =
+                profile_memory && type == 2 && sk.edge_count() >= (1u << 20u);
+            if (profile_rigid)
+            {
+                bfcore::profile_query_memory("minimum_rigid_skeleton_ready", sk.node_count(),
+                                             sk.edge_count());
+                bfcore::profile_query_columns(
+                    "minimum_rigid", {{"tree_node", node},
+                                      {"borrowed_native_csr", std::uint64_t(native_r.has_value())},
+                                      {"vertices", sk.node_count()},
+                                      {"edges", sk.edge_count()}});
+            }
             if (!sk.valid() || type > 2 || (type == 0 && sk.node_count() < 3) ||
                 (type == 1 && (sk.node_count() != 2 || !sk.edge_count())))
                 throw std::invalid_argument("compact minimum outside normalized S/P/R domain");
@@ -2939,6 +3205,9 @@ namespace bf_private_minimality
                     verify_native_r_family_admission_borrowed_csr(sk);
                 else
                     verify_native_r_family_admission(sk);
+                if (profile_rigid)
+                    bfcore::profile_query_memory("minimum_rigid_admitted", sk.node_count(),
+                                                 sk.edge_count());
             }
             ++observed_types[type];
             if (type == 0)
@@ -3072,9 +3341,7 @@ namespace bf_private_minimality
                 for (std::uint32_t e = 0; e < sk.edge_count(); ++e)
                 {
                     const auto edge = sk.edge(e);
-                    const auto poles =
-                        std::minmax(raw[sk.original(edge.source)], raw[sk.original(edge.target)]);
-                    const Pair pair{poles.first, poles.second};
+                    const Pair pair = raw.pair(sk.original(edge.source), sk.original(edge.target));
                     if (edge.real_edge != bad)
                     {
                         if (type == 1)
@@ -3123,6 +3390,54 @@ namespace bf_private_minimality
                                     edge.twin_edge_index, type, atomic, delegated);
                 }
             }
+            // Free a huge skeleton now. Nothing else points to it,
+            // because cycles copy their order
+            if (!native_r && !parent_code && sk.edge_count() >= (1u << 20u) &&
+                !std::getenv("BF_DISABLE_MINIMUM_LARGE_SCRATCH_RELEASE"))
+            {
+                reader.reset(sp_compress_logical_reader_create_ffi());
+                if (!reader)
+                    throw std::bad_alloc();
+                if (profile_memory)
+                    bfcore::profile_query_memory("minimum_large_scratch_released", sk.node_count(),
+                                                 sk.edge_count());
+            }
+        }
+        if (profile_memory)
+        {
+            mark("minimum_scan_done");
+            std::uint64_t positions = 0, local_edge_bytes = 0, slot_bytes = 0, port_bytes = 0;
+            for (const auto &cycle : result.cycles)
+            {
+                positions += cycle.kernel.size();
+                local_edge_bytes += bfcore::capacity_bytes(cycle.cyclic_local_edges);
+            }
+            for (const auto &slots : cycle_branch_slots)
+                slot_bytes += bfcore::capacity_bytes(slots);
+            for (const auto &ports : result.cycle_ports)
+                port_bytes += bfcore::capacity_bytes(ports);
+            for (const auto &combos : result.cycle_edge_combos)
+                port_bytes += bfcore::capacity_bytes(combos);
+            bfcore::profile_query_columns(
+                "minimum_scan",
+                {{"s_cycles", result.cycles.size()},
+                 {"cycle_positions", positions},
+                 {"cycles_vector_bytes", bfcore::capacity_bytes(result.cycles)},
+                 {"cycle_local_edge_bytes", local_edge_bytes},
+                 {"cycle_kernel_bytes_min", positions * 9u},
+                 {"cycle_branch_slot_bytes",
+                  slot_bytes + bfcore::capacity_bytes(cycle_branch_slots)},
+                 {"cycle_side_bytes", port_bytes},
+                 {"real_p_pair_bytes", bfcore::capacity_bytes(real_p_pairs)},
+                 {"real_p_combo_bytes", bfcore::capacity_bytes(real_p_combos)},
+                 {"initial_pair_bytes", bfcore::capacity_bytes(initial_sink.explicit_pairs)},
+                 {"cut_table_bytes", cut_sides ? cut_sides->retained_summary_bytes() : 0u},
+                 {"terminal_s3_elided", result.terminal_s3_cycles_elided},
+                 {"leaf_s3_elided", result.leaf_s3_materializations_elided},
+                 {"p3_elided", result.parallel_three_materializations_elided},
+                 {"s_nodes", observed_types[0]},
+                 {"p_nodes", observed_types[1]},
+                 {"r_nodes", observed_types[2]}});
         }
         if (!owned.complete())
             throw std::invalid_argument("compact minimum missing physical edge");
@@ -3190,6 +3505,14 @@ namespace bf_private_minimality
             result.explicit_pairs.erase(
                 std::unique(result.explicit_pairs.begin(), result.explicit_pairs.end()),
                 result.explicit_pairs.end());
+        }
+        if (profile_memory)
+        {
+            mark("minimum_cuts_resolved");
+            bfcore::profile_query_columns(
+                "minimum_result",
+                {{"explicit_pair_bytes", bfcore::capacity_bytes(result.explicit_pairs)},
+                 {"explicit_combo_bytes", bfcore::capacity_bytes(result.explicit_combos)}});
         }
         return result;
     }

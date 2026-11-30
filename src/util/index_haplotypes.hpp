@@ -2143,8 +2143,8 @@ namespace gfa_wide::private_detail
 namespace spqr_partition_index::haplotype_postings::private_detail
 {
 
-    // single thread receiver, and records are fixed before any presence bit is written
-    // the graph is only tied in at the end, once it no longer moves
+    // Collects, from one parser thread, the bits that say which haplotypes are present where.
+    // begin() fixes the records before any bit is set, and finish() links the result to the final graph
     class StreamingDensePresence final : public gfa_wide::private_detail::PresenceOnlyReceiver
     {
       public:
@@ -2157,6 +2157,8 @@ namespace spqr_partition_index::haplotype_postings::private_detail
         void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) override;
         void complete(std::uint64_t records, std::uint64_t source_steps) override;
         bool completed() const noexcept;
+        // After begin() succeeds, tells if the packed storage format was picked
+        bool packed_events() const noexcept;
         std::uint64_t source_steps() const noexcept;
         Prepared finish(const gfa_wide::Graph &stable_graph);
 

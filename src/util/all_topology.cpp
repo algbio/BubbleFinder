@@ -25,6 +25,7 @@
 #include "util/haplobubble.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_bubbles.hpp"
+#include "util/query_memory_profile.hpp"
 #include "util/spqr_partition_topology_overlay.hpp"
 #include "util/spqr_topology_types.hpp"
 
@@ -1879,7 +1880,24 @@ namespace haplobubble::spqr_topology
         result.tree_backed = 1u;
         const bool profile = profile_owned_raw_block_for(global_block);
         const auto total_begin = profile ? ProfileClock::now() : ProfileClock::time_point{};
+        const std::uint64_t block_input_edges = block.input_edge_end - block.input_edge_begin;
+        const bool profile_memory =
+            block_input_edges >= (1u << 20u) && bfcore::profile_query_memory_enabled();
+        const auto mark = [&](const char *stage)
+        {
+            if (!profile_memory)
+                return;
+            bfcore::profile_query_memory(stage, tree->tree_node_count(), block_input_edges);
+            bfcore::profile_query_columns(
+                stage, {{"snarl_scratch", workspace.impl_->snarl.scratch_bytes()},
+                        {"ub_scratch", workspace.impl_->ultrabubble.scratch_bytes()},
+                        {"two_sep_scratch", workspace.impl_->two_sep_internal.scratch_bytes()},
+                        {"reroot_scratch",
+                         static_cast<std::uint64_t>(workspace.impl_->reroot.capacity())}});
+        };
+        mark("raw_block_begin");
         const SpqrTraversalPlan plan = build_spqr_traversal_plan(*tree);
+        mark("raw_block_plan_built");
 
         std::optional<SpqrSubtreeSchedule> subtree_schedule;
         if (intra)
@@ -1984,13 +2002,46 @@ namespace haplobubble::spqr_topology
                 trace_owned_raw_block(global_block, "snarl_side_table_dp",
                                       elapsed_seconds(started));
         };
+        mark("raw_block_schedule_built");
+        // No pair sides are needed, so run the snarl and ultrabubble passes first
+        // Their memory peak then comes before the separation pair rows
+        std::optional<SpqrTopologyCertificate> ultrabubble_done;
+        const void *const two_sep_object = dynamic_cast<const void *>(&two_sep_output);
+        const auto shares_two_sep = [&](const auto *sink)
+        { return sink != nullptr && dynamic_cast<const void *>(sink) == two_sep_object; };
+        bool kernel_sinks_distinct = !shares_two_sep(&snarl_output) &&
+                                     !shares_two_sep(&ultrabubble_topology_output) &&
+                                     !shares_two_sep(ultrabubble_output);
+        if (intra)
+        {
+            for (const auto *lane : intra->snarls)
+                kernel_sinks_distinct &= !shares_two_sep(lane);
+            for (const auto *lane : intra->ultrabubbles)
+                kernel_sinks_distinct &= !shares_two_sep(lane);
+            for (const auto *lane : intra->signed_ultrabubbles)
+                kernel_sinks_distinct &= !shares_two_sep(lane);
+        }
+        const bool kernels_first = direct_policies && !sided && kernel_sinks_distinct &&
+                                   std::getenv("BF_DISABLE_WIDE32_C0_AFTER_KERNELS") == nullptr;
+        if (kernels_first)
+        {
+            snarl_done = snarl_task();
+            // Only for minimality with signed output. It reads the table after this block's tasks finish
+            if (keep_sides && native_snarl_used)
+                side_table_dp();
+            mark("raw_block_snarl_done");
+            ultrabubble_done = ultrabubble_task();
+            mark("raw_block_ub_done");
+        }
         if (sided)
         {
             snarl_done = direct_policies ? snarl_task() : snarl_future.get();
+            mark("raw_block_snarl_done");
             if (native_snarl_used)
                 side_table_dp();
             sides.emplace(block_two_sep_sides(workspace.impl_->snarl, *tree, block.block,
                                               plan.tree_node_count()));
+            mark("raw_block_two_sep_sides_bound");
         }
 
         TwoSepRerootPolicy two_sep;
@@ -2005,6 +2056,7 @@ namespace haplobubble::spqr_topology
                         workspace.impl_->two_sep_internal, separate_factors);
         if (sided)
             two_sep.bind_sides(&*sides);
+        mark("raw_block_two_sep_prepared");
         if (profile_two_sep_phases)
             trace_owned_raw_block(global_block, "two_sep_prepare", elapsed_seconds(two_sep_begin));
         // Declared after the policy on purpose, so on error this task ends before the node mapping is freed
@@ -2035,6 +2087,7 @@ namespace haplobubble::spqr_topology
             run_two_sep_traversal(*tree, plan, workspace.impl_->reroot, two_sep, two_sep_adapter,
                                   separate_factors ? &factor_future : nullptr);
         result.two_sep = two_sep.finish();
+        mark("raw_block_two_sep_finished");
         if (profile_two_sep_phases)
         {
             trace_owned_raw_block(global_block, "two_sep_reroot",
@@ -2051,13 +2104,18 @@ namespace haplobubble::spqr_topology
                 workspace.impl_->snarl.release_side_table();
         }
 
+        mark("raw_block_two_sep_released");
         const SpqrTopologyCertificate snarl_traversal = snarl_done        ? *snarl_done
                                                         : direct_policies ? snarl_task()
                                                                           : snarl_future.get();
-        if (keep_sides && !sided && native_snarl_used)
+        if (keep_sides && !sided && native_snarl_used && !kernels_first)
             side_table_dp();
-        const SpqrTopologyCertificate ultrabubble_traversal =
-            direct_policies ? ultrabubble_task() : ultrabubble_future.get();
+        mark("raw_block_snarl_joined");
+        const SpqrTopologyCertificate ultrabubble_traversal = ultrabubble_done ? *ultrabubble_done
+                                                              : direct_policies
+                                                                  ? ultrabubble_task()
+                                                                  : ultrabubble_future.get();
+        mark("raw_block_ub_joined");
 
         const auto same_traversal =
             [](const SpqrTopologyCertificate &left, const SpqrTopologyCertificate &right)

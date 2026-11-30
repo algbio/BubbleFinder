@@ -511,6 +511,7 @@ namespace spqr_partition_index
                     return (buffer_words + 256u * bucket_words) * 8u;
                 }
                 std::size_t size() const noexcept { return count_; }
+                bool full() const noexcept { return appended_ == count_; }
                 void append(std::uint64_t value)
                 {
                     if (sorted_ || appended_ == count_)
@@ -2977,6 +2978,11 @@ namespace spqr_partition_index
             const std::uint8_t *source_node_length_known = nullptr;
             std::uint64_t words_per_profile = 0;
             std::uint64_t source_steps_seen = 0;
+            // Visits packed as (node << shift) | haplotype bit, in step order.
+            // Null when the full node by haplotype bit matrix is used instead
+            std::unique_ptr<PackedPresenceEventStore> events;
+            unsigned packed_bit_shift = 0;
+            bool consumed_packed = false;
             bool begun = false;
             bool complete = false;
             bool consumed = false;
@@ -2996,11 +3002,10 @@ namespace spqr_partition_index
             if (impl_->begun)
                 fail("streamed dense receiver reused");
             const auto &options = impl_->options;
+            // P and W lines are treated alike, and only sample, haplotype and step ranges are read
             if (options.validate_haplotype_topology ||
                 graph.named_node_count() != graph.node_count() ||
-                options.presence_strategy == PresenceBuildStrategy::PackedEvents ||
-                std::any_of(paths.begin(), paths.end(),
-                            [](const auto &p) { return p.kind != 'W'; }))
+                options.presence_strategy == PresenceBuildStrategy::PackedEvents)
                 return false;
             if (!graph.haplotype_paths.empty() || !graph.haplotype_steps.empty() ||
                 !graph.haplotype_steps.reverse.empty())
@@ -3039,8 +3044,8 @@ namespace spqr_partition_index
                                 options.presence_strategy == PresenceBuildStrategy::Automatic &&
                                 private_detail::prefer_packed_presence(
                                     graph.node_count(), eligible_steps, matrix_bytes);
-            if (packed)
-                return false;
+            if (packed && options.profile_growth_bytes == 0)
+                fail("zero packed profile growth interval");
             if (!little_endian())
                 fail("little-endian host required");
             if (options.sync_interval_steps == 0)
@@ -3072,20 +3077,69 @@ namespace spqr_partition_index
             }
             const auto maximum_profiles =
                 checked_add(graph.node_count(), 1u, "maximum profile count overflow");
-            // Check the full memory needed before the first matrix, not just the matrix size
-            admit_scratch(
-                *directory,
-                checked_sum(
-                    {matrix_bytes,
-                     checked_mul(graph.node_count(), sizeof(std::uint32_t),
-                                 "node ID size overflow"),
-                     checked_mul(maximum_profiles, sizeof(std::uint32_t),
-                                 "cardinality scratch size overflow"),
-                     checked_mul(maximum_profiles, row_bytes, "profile scratch size overflow"),
-                     checked_mul(hash_capacity(graph.node_count()), sizeof(ProfileSlot),
-                                 "profile hash size overflow")},
-                    "profile interning scratch admission overflow"),
-                5u, options.scratch_reserve_bytes, "streamed dense profile interning");
+            std::unique_ptr<PackedPresenceEventStore> events;
+            unsigned packed_bit_shift = 0;
+            if (packed)
+            {
+                // Same memory limit checks as the packed case in prepare_impl, in the same order
+                for (std::uint64_t value = validated.counts.eligible_groups - 1u; value != 0;
+                     value >>= 1u)
+                    ++packed_bit_shift;
+                const bool external_packed = eligible_steps > packed_event_ram_limit() / 16u;
+                const std::uint64_t external_event_bytes =
+                    external_packed
+                        ? checked_mul(eligible_steps, 16u, "packed external scratch size overflow")
+                        : 0u;
+                const auto node_id_bytes =
+                    checked_mul(graph.node_count(), sizeof(std::uint32_t), "node ID size overflow");
+                const auto cardinality_bytes = checked_mul(maximum_profiles, sizeof(std::uint32_t),
+                                                           "cardinality scratch size overflow");
+                const auto profile_bytes = checked_mul(
+                    checked_mul(maximum_profiles, words, "profile scratch size overflow"),
+                    sizeof(std::uint64_t), "profile scratch size overflow");
+                const auto table_bytes =
+                    checked_mul(hash_capacity(graph.node_count()), sizeof(ProfileSlot),
+                                "profile hash size overflow");
+                if (external_packed && private_detail::ram_disk_budget_bytes())
+                {
+                    private_detail::require_budgeted_external_event_storage(directory->fd());
+                    const auto first_profile_allocation =
+                        std::min(profile_bytes, std::max(row_bytes, options.profile_growth_bytes));
+                    private_detail::preflight_ram_disk_budget(
+                        directory->fd(),
+                        checked_sum({node_id_bytes, cardinality_bytes, table_bytes,
+                                     external_event_bytes, first_profile_allocation,
+                                     PackedPresenceEventStore::external_auxiliary_ram_bytes()},
+                                    "RAM disk packed phase overflow"),
+                        options.scratch_reserve_bytes);
+                }
+                admit_scratch(*directory,
+                              checked_sum({node_id_bytes, cardinality_bytes, table_bytes,
+                                           external_event_bytes},
+                                          "packed interning admission overflow"),
+                              external_packed ? 6u : 4u, options.scratch_reserve_bytes,
+                              "packed profile interning");
+                events = std::make_unique<PackedPresenceEventStore>(
+                    *directory, as_size(eligible_steps, "packed presence count"), external_packed,
+                    packed_bit_shift);
+            }
+            else
+            {
+                // Check the full memory needed before the first matrix, not just the matrix size
+                admit_scratch(
+                    *directory,
+                    checked_sum(
+                        {matrix_bytes,
+                         checked_mul(graph.node_count(), sizeof(std::uint32_t),
+                                     "node ID size overflow"),
+                         checked_mul(maximum_profiles, sizeof(std::uint32_t),
+                                     "cardinality scratch size overflow"),
+                         checked_mul(maximum_profiles, row_bytes, "profile scratch size overflow"),
+                         checked_mul(hash_capacity(graph.node_count()), sizeof(ProfileSlot),
+                                     "profile hash size overflow")},
+                        "profile interning scratch admission overflow"),
+                    5u, options.scratch_reserve_bytes, "streamed dense profile interning");
+            }
             impl_->paths = paths;
             impl_->logical = std::move(logical);
             impl_->validated = std::move(validated);
@@ -3093,11 +3147,19 @@ namespace spqr_partition_index
             for (auto group : impl_->logical.record_to_logical)
                 impl_->bit_by_record.push_back(impl_->validated.eligible_bit_by_logical[group]);
             impl_->directory = std::move(directory);
-            impl_->matrix_file = ScratchFile(*impl_->directory, "matrix", matrix_bytes);
-            impl_->matrix_mapping = impl_->matrix_file.map(MADV_RANDOM);
-            impl_->matrix = static_cast<std::uint64_t *>(impl_->matrix_mapping.data());
-            impl_->checkpoints = std::make_unique<PeriodicMappingCheckpoints>(
-                impl_->matrix_mapping, options.sync_interval_steps);
+            if (events)
+            {
+                impl_->events = std::move(events);
+                impl_->packed_bit_shift = packed_bit_shift;
+            }
+            else
+            {
+                impl_->matrix_file = ScratchFile(*impl_->directory, "matrix", matrix_bytes);
+                impl_->matrix_mapping = impl_->matrix_file.map(MADV_RANDOM);
+                impl_->matrix = static_cast<std::uint64_t *>(impl_->matrix_mapping.data());
+                impl_->checkpoints = std::make_unique<PeriodicMappingCheckpoints>(
+                    impl_->matrix_mapping, options.sync_interval_steps);
+            }
             impl_->graph_edges = graph.edge_count();
             impl_->source_name_mode = graph.node_name_mode;
             impl_->numeric_base = graph.has_numeric_node_names() ? graph.numeric_name_base() : 0u;
@@ -3128,6 +3190,15 @@ namespace spqr_partition_index
                 impl_->source_steps_seen >= path.step_end)
                 fail("streamed physical path step partition");
             ++impl_->source_steps_seen;
+            if (impl_->events)
+            {
+                // Same as the packed loop in prepare_impl, without checkpoints. Excluded steps are skipped
+                const auto packed_bit = impl_->bit_by_record[as_size(record, "stream record")];
+                if (packed_bit == excluded_bit)
+                    return;
+                impl_->events->append((node << impl_->packed_bit_shift) | packed_bit);
+                return;
+            }
             impl_->checkpoints->advance(); // counts excluded steps too
             const auto bit = impl_->bit_by_record[as_size(record, "stream record")];
             if (bit == excluded_bit)
@@ -3145,13 +3216,25 @@ namespace spqr_partition_index
                 source_steps != impl_->validated.counts.source_steps ||
                 source_steps != impl_->source_steps_seen)
                 fail("streamed source step coverage");
-            impl_->checkpoints->finish();
+            if (impl_->events)
+            {
+                if (!impl_->events->full())
+                    fail("packed presence count binding");
+            }
+            else
+            {
+                impl_->checkpoints->finish();
+            }
             impl_->complete = true;
         }
 
         bool private_detail::StreamingDensePresence::completed() const noexcept
         {
             return impl_->complete;
+        }
+        bool private_detail::StreamingDensePresence::packed_events() const noexcept
+        {
+            return impl_->begun && (impl_->events != nullptr || impl_->consumed_packed);
         }
         std::uint64_t private_detail::StreamingDensePresence::source_steps() const noexcept
         {
@@ -3349,6 +3432,8 @@ namespace spqr_partition_index
             const std::uint64_t intern_table_bytes =
                 checked_mul(hash_capacity(impl->counts.canonical_names), sizeof(ProfileSlot),
                             "profile hash size overflow");
+            // Streamed visits already have their storage, so only check the memory limit for the others
+            const std::uint64_t pending_event_bytes = streamed ? 0u : external_event_bytes;
             if (external_packed && private_detail::ram_disk_budget_bytes())
             {
                 private_detail::require_budgeted_external_event_storage(directory->fd());
@@ -3357,14 +3442,14 @@ namespace spqr_partition_index
                 private_detail::preflight_ram_disk_budget(
                     directory->fd(),
                     checked_sum({intern_node_id_bytes, intern_cardinality_bytes, intern_table_bytes,
-                                 external_event_bytes, first_profile_allocation,
+                                 pending_event_bytes, first_profile_allocation,
                                  PackedPresenceEventStore::external_auxiliary_ram_bytes()},
                                 "RAM disk packed phase overflow"),
                     options.scratch_reserve_bytes);
             }
             admit_scratch(*directory,
                           packed ? checked_sum({intern_node_id_bytes, intern_cardinality_bytes,
-                                                intern_table_bytes, external_event_bytes},
+                                                intern_table_bytes, pending_event_bytes},
                                                "packed interning admission overflow")
                                  : checked_sum({streamed ? 0u : matrix_bytes, intern_node_id_bytes,
                                                 intern_cardinality_bytes, intern_profile_bytes,
@@ -3379,11 +3464,21 @@ namespace spqr_partition_index
             std::unique_ptr<PackedPresenceEventStore> events;
             if (streamed)
             {
+                if (packed != (streamed->impl_->events != nullptr) ||
+                    (packed && (streamed->impl_->packed_bit_shift != packed_bit_shift ||
+                                streamed->impl_->events->size() != eligible_steps)))
+                    fail("streamed presence strategy changed");
                 if (packed)
-                    fail("streamed dense strategy changed");
-                matrix_file = std::move(streamed->impl_->matrix_file);
-                matrix_mapping = std::move(streamed->impl_->matrix_mapping);
-                matrix = static_cast<std::uint64_t *>(matrix_mapping.data());
+                {
+                    events = std::move(streamed->impl_->events);
+                    streamed->impl_->consumed_packed = true;
+                }
+                else
+                {
+                    matrix_file = std::move(streamed->impl_->matrix_file);
+                    matrix_mapping = std::move(streamed->impl_->matrix_mapping);
+                    matrix = static_cast<std::uint64_t *>(matrix_mapping.data());
+                }
             }
             else if (packed)
             {
@@ -3399,7 +3494,7 @@ namespace spqr_partition_index
             }
             PeriodicMappingCheckpoints matrix_checkpoints(matrix_mapping,
                                                           options.sync_interval_steps);
-            std::size_t event_position = 0;
+            std::size_t event_position = streamed && packed ? events->size() : 0u;
             if (!streamed)
                 for (std::size_t record = 0; record != paths.size(); ++record)
                 {
