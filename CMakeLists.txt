@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(sbSPQRnew LANGUAGES CXX C VERSION 1.0.5)
+project(sbSPQRnew LANGUAGES CXX C VERSION 1.1.0)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -204,6 +204,8 @@ include_directories(
 
 add_executable(BubbleFinder
     src/main.cpp
+    src/dominators/d_bubbles.cpp
+    src/dominators/d_bubbles_cli.cpp
     src/stats/cli.cpp
     src/stats/requests.cpp
     src/stats/commands.cpp
@@ -233,7 +235,7 @@ target_link_libraries(BubbleFinder PRIVATE bf_stats_provenance)
 target_link_libraries(spqr_partition_index PUBLIC bf_stats_provenance)
 
 find_program(CARGO cargo REQUIRED)
-set(SPQR_RUST_DIR "${CMAKE_SOURCE_DIR}/external/spqr-rust")
+set(SPQR_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust")
 set(SPQR_RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/spqr-rust")
 set(SPQR_RUST_LIB "${SPQR_RUST_TARGET_DIR}/release/libspqr_rust.a")
 file(GLOB_RECURSE SPQR_RUST_SOURCES CONFIGURE_DEPENDS "${SPQR_RUST_DIR}/src/*.rs")
@@ -286,6 +288,7 @@ endif()
 
 # Link against libdl (libspqr_rust.a indirectly calls dlsym).
 target_link_libraries(BubbleFinder PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(BubbleFinder PRIVATE Threads::Threads)
 
 # Optional SPQR benchmarking support; the default build neither configures nor searches it.
 if(BUBBLEFINDER_ENABLE_SPQR_STATS OR BUBBLEFINDER_ENABLE_SPQR_STATS_OGDF OR
@@ -381,10 +384,36 @@ message(STATUS "Native optimizations (-march=native): ${SB_NATIVE_OPTIMIZATIONS}
 
 message(STATUS "BubbleFinder instrumentation: ${BUBBLEFINDER_INSTRUMENT}")
 
+# GFA reader regression checks, including records longer than a scan window.
+add_executable(gfa_parser_test src/io/gfa_parser_test.cpp)
+target_include_directories(gfa_parser_test PRIVATE src/io)
+target_link_libraries(gfa_parser_test PRIVATE Threads::Threads)
+
 add_executable(snarls_bf src/snarls_bruteforce.cpp)
+add_executable(bc_tree_test src/dominators/bc_tree_test.cpp)
+target_include_directories(bc_tree_test PRIVATE src)
+target_link_libraries(bc_tree_test PRIVATE Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(bc_tree_test PRIVATE -Wall -Wextra -Wshadow -pedantic)
+endif()
 add_executable(superbubbles_bf src/superbubbles_bruteforce.cpp)
 add_executable(ultrabubbles_bf src/ultrabubbles_bruteforce.cpp)
 
+# Test the dominator bubbles.
+add_executable(d_bubbles_test src/dominators/d_bubbles.cpp src/dominators/d_bubbles_test.cpp)
+target_include_directories(d_bubbles_test PRIVATE src)
+target_link_libraries(d_bubbles_test PRIVATE Threads::Threads)
+add_executable(d_bubble_filter_test src/dominators/d_bubbles.cpp src/dominators/d_bubble_physical_filter_test.cpp)
+target_include_directories(d_bubble_filter_test PRIVATE src)
+target_link_libraries(d_bubble_filter_test PRIVATE Threads::Threads)
+add_executable(d_bubble_hierarchy_test src/dominators/d_bubbles.cpp src/dominators/d_bubble_hierarchy_test.cpp)
+target_include_directories(d_bubble_hierarchy_test PRIVATE src)
+target_link_libraries(d_bubble_hierarchy_test PRIVATE Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(d_bubbles_test PRIVATE -Wall -Wextra -Wshadow -pedantic)
+    target_compile_options(d_bubble_filter_test PRIVATE -Wall -Wextra -Wshadow -pedantic)
+    target_compile_options(d_bubble_hierarchy_test PRIVATE -Wall -Wextra -Wshadow -pedantic)
+endif()
 
 # Standalone Rust statistics consume their private numeric certificate stream
 # without the per-endpoint owning-string expansion of the general reader.

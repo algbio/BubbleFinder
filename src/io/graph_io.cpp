@@ -18,6 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -2726,6 +2727,47 @@ void readSpqrIndexGraph()
     }
 }
 
+// Store each link once with its two signs.
+void buildDominatorGraph(BiGraph& bg) {
+    auto &C = ctx();
+    ensureStringNodeNames(bg);
+
+    const uint32_t N = bg.n_nodes;
+    C.ubNumNodes = N;
+    if (bg.node_names.size() == N) {
+        C.ubNodeNames = std::move(bg.node_names);
+    } else {
+        C.ubNodeNames.resize(N);
+        for (uint32_t i = 0; i < N; ++i) C.ubNodeNames[i] = biGraphNodeName(bg, i);
+    }
+
+    C.domLinks.clear();
+    C.domLinks.reserve(bg.links.size());
+    for (auto& lk : bg.links) {
+        DomLink e{lk.src, lk.dst,
+                  (uint8_t)charToType(lk.orient_src),
+                  (uint8_t)charToType(flipSign(lk.orient_dst))};
+        if (e.u > e.v || (e.u == e.v && e.su > e.sv)) {
+            std::swap(e.u, e.v);
+            std::swap(e.su, e.sv);
+        }
+        C.domLinks.push_back(e);
+    }
+
+    {
+        std::vector<BiLink>().swap(bg.links);
+    }
+
+    auto key = [](const DomLink& e) { return std::make_tuple(e.u, e.v, e.su, e.sv); };
+    std::sort(C.domLinks.begin(), C.domLinks.end(),
+              [&](const DomLink& a, const DomLink& b) { return key(a) < key(b); });
+    C.domLinks.erase(std::unique(C.domLinks.begin(), C.domLinks.end(),
+                                 [&](const DomLink& a, const DomLink& b) { return key(a) == key(b); }),
+                     C.domLinks.end());
+
+    logger::info("dominators graph built: {} segments, {} links", N, C.domLinks.size());
+}
+
 }
 
 
@@ -2886,6 +2928,10 @@ void buildGfaGraph(BiGraph& bg)
 
     switch (C.bubbleType) {
         case Context::BubbleType::ULTRABUBBLE:
+            if (C.dominatorUltrabubbles) {
+                buildDominatorGraph(bg);
+                return;
+            }
             if (C.doubledUltrabubbles) {
                 buildSuperbubbleGraph(bg, false);
             } else {
@@ -2909,6 +2955,9 @@ void buildGfaGraph(BiGraph& bg)
                 buildSpqrGraph(bg);
             }
             break;
+        case Context::BubbleType::D_BUBBLES:
+            buildDominatorGraph(bg);
+            return;
         default:
             break;
     }
@@ -3356,7 +3405,8 @@ std::optional<gfa_wide::Graph> readGraphDynamic() {
     {
         if (auto wide = readGfaDynamic()) return wide;
 
-        if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
+        if ((C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) ||
+            C.bubbleType == Context::BubbleType::D_BUBBLES) {
             logger::info("Graph read");
             return std::nullopt;
         }
@@ -3386,6 +3436,9 @@ std::optional<gfa_wide::Graph> readGraphDynamic() {
         }
         if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
             throw std::runtime_error("Standard .graph input is not supported for spqr-tree, use GFA");
+        }
+        if (C.bubbleType == Context::BubbleType::D_BUBBLES) {
+            throw std::runtime_error("d-bubbles cannot read .graph files. Use GFA or GBZ");
         }
         readStandard();
     } catch (...) {

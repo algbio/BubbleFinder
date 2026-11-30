@@ -95,6 +95,8 @@
 
 #include "io/gbz_parser.hpp"
 
+#include "dominators/d_bubbles_cli.hpp"
+
 bool VERBOSE = false;
 extern char **environ;
 #define VLOG     \
@@ -470,6 +472,8 @@ static void usage(const char *prog, int exitCode)
           "      Doubled mode (--doubled): no such restriction, but uses more RAM due to graph doubling." },
         { "spqr-tree",
           "Compute and output the SPQR tree of the input graph" },
+        { "d-bubbles",
+          "Dominator bubbles in bidirected GFA / GBZ graphs; -T includes trivial bubbles." },
         { "spqri-create",
           "Build a partitioned outer-v4 index with source identity and durable publication; "
           "DIRSPQR is included by default and adds construction time and file size" },
@@ -521,14 +525,18 @@ static void usage(const char *prog, int exitCode)
 
         { "--doubled", nullptr,
           "Use the doubled-graph algorithm for ultrabubbles (no tip/cut-vertex requirement per CC, higher RAM)" },
+        { "--d-bubbles", nullptr,
+          "Find ultrabubbles by filtering dominator bubbles" },
 
         { "--clsd-trees", "<file>",
           "Write CLSD superbubble trees (ultrabubble hierarchy) to <file> (ultrabubbles command only)" },
         { "--spqr", nullptr,
           "Compute ultrabubbles directly on the raw SPQR trees" },
+        { "--spqr-weak-superbubbles", nullptr,
+          "Former name of --spqr (ultrabubbles command)" },
 
         { "-T, --include-trivial", nullptr,
-          "Include trivial bubbles in output (default: excluded; ultrabubbles, superbubbles and snarls commands)" },
+          "Include trivial bubbles in output (default: excluded; ultrabubbles, superbubbles, snarls, isobubbles, allobubbles, haplobubbles, all and d-bubbles commands)" },
         { "--compact-output-chains", nullptr,
           "Compact consecutive output bubbles into maximal chains" },
         { "--spqr-index", "<file>",
@@ -758,6 +766,27 @@ static bool sameInputFile(const std::string &left, const std::string &right)
 
 static bool outputParentDirWritable(const std::string &path, std::string &errOut)
 {
+    // Writing to /dev/null does not create a file.
+    if (path == "/dev/null" && ctx().domBubbles)
+    {
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0)
+        {
+            errOut = std::string("cannot check the output device: ") + std::strerror(errno);
+            return false;
+        }
+        if (!S_ISCHR(st.st_mode))
+        {
+            errOut = "'/dev/null' is not a character device";
+            return false;
+        }
+        if (access(path.c_str(), W_OK) != 0)
+        {
+            errOut = std::string("no write permission on '/dev/null': ") + std::strerror(errno);
+            return false;
+        }
+        return true;
+    }
     struct stat outputStat {};
     if (::lstat(path.c_str(), &outputStat) == 0)
     {
@@ -927,10 +956,16 @@ void readArgs(int argc, char **argv)
         C.bubbleType = Context::BubbleType::SPQR_INDEX;
         C.directedSuperbubbles = false;
     }
+    else if (cmd == "d-bubbles")
+    {
+        C.bubbleType = Context::BubbleType::D_BUBBLES;
+        C.directedSuperbubbles = false;
+        C.domBubbles = true;
+    }
     else
     {
         std::cerr << "Error: unknown command '" << cmd
-                  << "'. Expected one of: superbubbles, snarls, ultrabubbles, spqr-tree, spqr-index.\n\n";
+                  << "'. Expected one of: superbubbles, snarls, isobubbles, allobubbles, haplobubbles, all, ultrabubbles, spqr-tree, spqri-create, spqr-index, d-bubbles.\n\n";
         usage(args[0].c_str(), 1);
     }
 
@@ -1012,6 +1047,16 @@ void readArgs(int argc, char **argv)
             }
             C.doubledUltrabubbles = true;
         }
+        else if (s == "--d-bubbles")
+        {
+            if (C.bubbleType != Context::BubbleType::ULTRABUBBLE)
+            {
+                std::cerr << "Error: option '--d-bubbles' is only supported with the 'ultrabubbles' command.\n";
+                std::exit(1);
+            }
+            C.dominatorUltrabubbles = true;
+            C.domBubbles = true;
+        }
         else if (s == "--clsd-trees")
         {
             if (C.bubbleType != Context::BubbleType::ULTRABUBBLE)
@@ -1028,11 +1073,11 @@ void readArgs(int argc, char **argv)
                 std::exit(1);
             }
         }
-        else if (s == "--spqr")
+        else if (s == "--spqr" || s == "--spqr-weak-superbubbles")
         {
             if (C.bubbleType != Context::BubbleType::ULTRABUBBLE)
             {
-                std::cerr << "Error: option '--spqr' is only supported with the "
+                std::cerr << "Error: option '" << s << "' is only supported with the "
                              "'ultrabubbles' command.\n";
                 std::exit(1);
             }
@@ -1042,10 +1087,10 @@ void readArgs(int argc, char **argv)
         {
             if (C.bubbleType != Context::BubbleType::ULTRABUBBLE &&
                 C.bubbleType != Context::BubbleType::SUPERBUBBLE &&
-                C.bubbleType != Context::BubbleType::SNARL)
+                C.bubbleType != Context::BubbleType::SNARL && !C.domBubbles)
             {
                 std::cerr << "Error: option '-T' / '--include-trivial' is only supported with the "
-                             "'ultrabubbles', 'superbubbles' or 'snarls' command.\n";
+                             "'ultrabubbles', 'superbubbles', 'snarls', 'isobubbles', 'allobubbles', 'haplobubbles', 'all' or 'd-bubbles' command.\n";
                 std::exit(1);
             }
             C.includeTrivial = true;
@@ -1327,6 +1372,14 @@ void readArgs(int argc, char **argv)
         std::exit(1);
     }
 
+    if (C.dominatorUltrabubbles &&
+        (C.doubledUltrabubbles || C.spqrWeakUltrabubbles || C.clsdTrees || C.compactOutputChains))
+    {
+        std::cerr << "Error: '--d-bubbles' cannot be combined with '--doubled', "
+                     "'--spqr-weak-superbubbles', '--clsd-trees' or '--compact-output-chains'.\n";
+        std::exit(1);
+    }
+
     std::string coreExt;
     C.compression = detectCompressionAndCoreExt(C.graphPath, coreExt);
 
@@ -1362,6 +1415,108 @@ void readArgs(int argc, char **argv)
 
     C.gfaInput = (C.inputFormat == Context::InputFormat::Gfa ||
                   C.inputFormat == Context::InputFormat::GfaDirected);
+
+    if (C.domBubbles)
+    {
+        std::error_code ec;
+        const bool sameFile = std::filesystem::equivalent(C.graphPath, C.outputPath, ec) && !ec;
+        if (sameFile || std::filesystem::absolute(C.graphPath).lexically_normal() ==
+                            std::filesystem::absolute(C.outputPath).lexically_normal())
+        {
+            std::cerr << "Error: d-bubbles input and output must be distinct files.\n";
+            std::exit(1);
+        }
+    }
+    if (C.domBubbles && C.inputFormat != Context::InputFormat::Gfa)
+    {
+        std::cerr << "Error: d-bubbles need bidirected GFA or GBZ input "
+                     "(--gfa-directed and --graph are not supported).\n";
+        std::exit(1);
+    }
+
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        C.gfaInput)
+    {
+        C.forcePartitionedSpqri = true;
+    }
+
+    if (C.explicitBinarySpqriOutput && C.gfaInput)
+    {
+        // Use the partitioned layout so one .spqri file can also hold the haplotype data
+        C.forcePartitionedSpqri = true;
+    }
+
+    const bool binarySpqriOutputRequested =
+        C.explicitBinarySpqriOutput ||
+        (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
+         outputCoreExt == "spqri");
+
+    if (C.buildDirectedSpqrViewExplicit && !binarySpqriOutputRequested)
+    {
+        std::cerr << "Error: --directed-spqr-view/--no-directed-spqr-view "
+                     "are only valid while creating a persistent .spqri index.\n";
+        std::exit(1);
+    }
+
+    if (binarySpqriOutputRequested && C.gfaInput &&
+        !C.forcePartitionedSpqri && !C.spqrHaplotypes &&
+        C.strictBubbleMode == Context::StrictBubbleMode::None &&
+        C.spqrIndexPath.empty() && coreExt != "gbz" &&
+        std::getenv("BF_AUTO_PARTITIONED_SPQRI") != nullptr)
+    {
+        C.forcePartitionedSpqri = true;
+        std::cerr << "[spqri] auto-selecting component-partitioned .spqri "
+                  << "construction for topology-only GFA input\n";
+    }
+
+    if (C.bubbleType == Context::BubbleType::SPQR_INDEX &&
+        C.inputFormat != Context::InputFormat::SpqrIndex)
+    {
+        std::cerr << "Error: spqr-index requires .spqr/.spqri input; "
+                     "use spqr-tree to build an index from a graph.\n";
+        std::exit(1);
+    }
+    if (C.bubbleType == Context::BubbleType::SPQR_INDEX &&
+        C.spqrTreeViewExplicit)
+    {
+        std::cerr << "Error: spqr-index cannot change --spqr-profile metadata; "
+                     "rebuild the index with spqr-tree and the requested profile.\n";
+        std::exit(1);
+    }
+
+    if (C.forcePartitionedSpqri)
+    {
+        if (!C.gfaInput)
+        {
+            std::cerr << "Error: --force-partitioned-spqri requires GFA or native GBZ input, not graph or SPQR input.\n";
+            std::exit(1);
+        }
+        if (coreExt == "gbz" &&
+            C.compression != Context::Compression::None)
+        {
+            std::cerr << "Error: forced partitioned GBZ construction requires an uncompressed native .gbz input.\n";
+            std::exit(1);
+        }
+        if (C.bubbleType == Context::BubbleType::SPQR_INDEX)
+        {
+            std::cerr << "Error: --force-partitioned-spqri builds from GFA or GBZ and cannot be used with spqr-index.\n";
+            std::exit(1);
+        }
+    }
+    else if (C.partitionedSpqriWorkers != 0)
+    {
+        std::cerr << "Error: --partitioned-spqri-workers requires --force-partitioned-spqri "
+                     "or BF_FORCE_PARTITIONED_SPQRI=1.\n";
+        std::exit(1);
+    }
+
+    if (C.inputFormat == Context::InputFormat::SpqrIndex &&
+        !C.spqrIndexPath.empty() &&
+        !sameInputFile(C.graphPath, C.spqrIndexPath))
+    {
+        std::cerr << "Error: --spqr-index must name the direct SPQR input.\n";
+        std::exit(1);
+    }
 
     if (C.inputFormat == Context::InputFormat::SpqrIndex &&
         C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY)
@@ -34581,12 +34736,25 @@ int main(int argc, char **argv)
         successful_exit();
     }
 
-    if (stats_query && ctx().inputFormat != Context::InputFormat::SpqrIndex &&
-        !ctx().spqrIndex) {
-        bfcore::native_metrics::query_blocks_graph_ready(
-            ctx().G.numberOfNodes(), ctx().G.numberOfEdges());
+    if (ctx().domBubbles)
+    {
+        MARK_SCOPE_MEM("dominators/solve");
+        const int rc = dominators::runDBubbleCommand();
+        if (rc != 0)
+        {
+            logger::flush();
+            return rc;
+        }
     }
-    solveCurrentGraph();
+    else
+    {
+        if (stats_query && ctx().inputFormat != Context::InputFormat::SpqrIndex &&
+            !ctx().spqrIndex) {
+            bfcore::native_metrics::query_blocks_graph_ready(
+                ctx().G.numberOfNodes(), ctx().G.numberOfEdges());
+        }
+        solveCurrentGraph();
+    }
     bfcore::native_metrics::query_blocks_solve_finished();
     if (bfcore::native_metrics::active()) {
         bfcore::native_metrics::finish_solve();
@@ -34636,7 +34804,7 @@ int main(int argc, char **argv)
         bubblefinder::stats::QueryEndpointOutputScope endpoint_output(
             ctx().outputPath, "ordinary-dispatch-snarls",
             "final-GraphIO-tsv-materialization-and-close", false);
-        if (ctx().bubbleType == Context::BubbleType::SPQR_TREE_ONLY)
+        if (ctx().bubbleType == Context::BubbleType::SPQR_TREE_ONLY || ctx().domBubbles)
         {
         }
         else
