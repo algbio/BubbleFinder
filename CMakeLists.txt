@@ -211,8 +211,6 @@ include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/external/clsd)
 
-# scientific payload is linked into this executable.
-
 add_executable(BubbleFinder
     src/main.cpp
     src/stats/cli.cpp
