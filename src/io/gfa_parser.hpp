@@ -26,12 +26,14 @@ struct BiLink {
     char orient_dst;
 };
 
-struct BiHaplotypeStep {
+struct BiHaplotypeStep
+{
     uint32_t node = 0;
     uint8_t is_reverse = 0;
 };
 
-struct BiHaplotypePath {
+struct BiHaplotypePath
+{
     std::string name;
     std::string sample;
     std::string locus;
@@ -53,8 +55,7 @@ struct BiGraph {
     std::vector<BiHaplotypeStep> haplotype_steps;
 };
 
-static_assert(sizeof(BiLink) == sizeof(uint32_t) * 3,
-              "u32 GFA link layout must stay compact");
+static_assert(sizeof(BiLink) == sizeof(uint32_t) * 3, "u32 GFA link layout must stay compact");
 
 namespace gfa_detail {
 
@@ -156,21 +157,26 @@ struct NameMap {
     std::vector<std::string> to_names() const {
         std::vector<std::string> result;
         result.reserve(names_by_id.size());
-        for (const StoredName& name : names_by_id) {
+        for (const StoredName &name : names_by_id)
+        {
             result.emplace_back(store.data() + name.off, name.len);
         }
         return result;
     }
 
-private:
-    size_t find_child(size_t parent, unsigned char first) const {
-        const Node& node = nodes[parent];
-        if (node.dense_children != no_index) {
+  private:
+    size_t find_child(size_t parent, unsigned char first) const
+    {
+        const Node &node = nodes[parent];
+        if (node.dense_children != no_index)
+        {
             return dense_tables[node.dense_children][first];
         }
         size_t child = node.first_child;
-        while (child != no_index) {
-            if (static_cast<unsigned char>(store[nodes[child].name_off]) == first) {
+        while (child != no_index)
+        {
+            if (static_cast<unsigned char>(store[nodes[child].name_off]) == first)
+            {
                 return child;
             }
             child = nodes[child].next_sibling;
@@ -178,11 +184,12 @@ private:
         return no_index;
     }
 
-    void add_child(size_t parent, size_t child) {
-        const unsigned char first =
-            static_cast<unsigned char>(store[nodes[child].name_off]);
-        if (nodes[parent].dense_children != no_index) {
-            DenseChildren& table = dense_tables[nodes[parent].dense_children];
+    void add_child(size_t parent, size_t child)
+    {
+        const unsigned char first = static_cast<unsigned char>(store[nodes[child].name_off]);
+        if (nodes[parent].dense_children != no_index)
+        {
+            DenseChildren &table = dense_tables[nodes[parent].dense_children];
             table[first] = child;
             ++nodes[parent].child_count;
             nodes[child].next_sibling = no_index;
@@ -192,14 +199,15 @@ private:
         nodes[child].next_sibling = nodes[parent].first_child;
         nodes[parent].first_child = child;
         ++nodes[parent].child_count;
-        if (nodes[parent].child_count <= small_child_limit) return;
+        if (nodes[parent].child_count <= small_child_limit)
+            return;
 
         DenseChildren table;
         table.fill(no_index);
         size_t current = nodes[parent].first_child;
-        while (current != no_index) {
-            table[static_cast<unsigned char>(
-                store[nodes[current].name_off])] = current;
+        while (current != no_index)
+        {
+            table[static_cast<unsigned char>(store[nodes[current].name_off])] = current;
             current = nodes[current].next_sibling;
         }
         const size_t table_index = dense_tables.size();
@@ -208,13 +216,15 @@ private:
         nodes[parent].first_child = no_index;
     }
 
-    size_t remember_name(StringView sv, uint32_t next_id) {
-        if (gfa_wide::needs_wide_ids(
-                static_cast<std::uint64_t>(next_id) + 1u, 0)) {
+    size_t remember_name(StringView sv, uint32_t next_id)
+    {
+        if (gfa_wide::needs_wide_ids(static_cast<std::uint64_t>(next_id) + 1u, 0))
+        {
             throw_gfa_u32_limit("assigning segment ids");
         }
         const size_t offset = store.size();
-        if (sv.len != 0) {
+        if (sv.len != 0)
+        {
             store.insert(store.end(), sv.ptr, sv.ptr + sv.len);
         }
         names_by_id.push_back({offset, sv.len});
@@ -222,12 +232,9 @@ private:
         return offset;
     }
 
-    Lookup split_and_insert(size_t child,
-                            uint32_t common,
-                            StringView sv,
-                            uint32_t input_offset,
-                            uint32_t next_id,
-                            bool mark_declared) {
+    Lookup split_and_insert(size_t child, uint32_t common, StringView sv, uint32_t input_offset,
+                            uint32_t next_id, bool mark_declared)
+    {
         const size_t stored = remember_name(sv, next_id);
         Node suffix = nodes[child];
         suffix.name_off += common;
@@ -246,11 +253,14 @@ private:
         add_child(child, suffix_index);
 
         const uint32_t consumed = input_offset + common;
-        if (consumed == sv.len) {
+        if (consumed == sv.len)
+        {
             nodes[child].id = next_id;
             nodes[child].terminal = true;
             nodes[child].declared = mark_declared;
-        } else {
+        }
+        else
+        {
             const size_t leaf = nodes.size();
             Node node;
             node.name_off = stored + consumed;
@@ -289,7 +299,8 @@ inline const char* next_tab(const char* p, const char* end) {
     return p;
 }
 inline const char* skip_line(const char* p, const char* end) {
-    while (p < end && *p != '\n') ++p;
+    while (p < end && *p != '\n')
+        ++p;
     return (p < end) ? p + 1 : p;
 }
 
@@ -298,7 +309,8 @@ inline bool parse_u32_token(const char*& p, const char* end, uint32_t& out) {
     uint32_t v = 0;
     while (p < end && *p >= '0' && *p <= '9') {
         uint32_t digit = static_cast<uint32_t>(*p - '0');
-        if (v > (std::numeric_limits<uint32_t>::max() - digit) / 10u) return false;
+        if (v > (std::numeric_limits<uint32_t>::max() - digit) / 10u)
+            return false;
         v = static_cast<uint32_t>(v * 10u + digit);
         ++p;
     }
@@ -311,7 +323,8 @@ inline bool ensure_numeric_name(NumericScan& scan,
                                 const char* name,
                                 uint32_t name_len) {
     if (numeric_id == 0) return false;
-    if (numeric_id == UINT32_MAX) return false;
+    if (numeric_id == UINT32_MAX)
+        return false;
     if (numeric_id >= scan.id_map.size()) {
         size_t next_size = std::max<size_t>(numeric_id + 1, scan.id_map.size() * 2);
         scan.id_map.resize(next_size, UINT32_MAX);
@@ -485,13 +498,15 @@ struct ParseState {
                 links.push_back({uid, vid, o1, o2});
                 p = skip_line(p, end);
             }
-            else if (*p == 'P' && p+1 < end && p[1] == '\t') {
+            else if (*p == 'P' && p + 1 < end && p[1] == '\t')
+            {
                 p += 2;
                 const StringView name = take_field(p, end, true);
                 const StringView segments = take_field(p, end, true);
                 const StringView overlaps = take_field(p, end, false);
                 if (!valid_gfa_segment_name(name) || segments.len == 0 ||
-                    (overlaps.len == 0 && p < end && *p == '\t')) {
+                    (overlaps.len == 0 && p < end && *p == '\t'))
+                {
                     throw std::runtime_error("invalid GFA P path record");
                 }
                 BiHaplotypePath path;
@@ -508,7 +523,8 @@ struct ParseState {
                 haplotype_paths.push_back(std::move(path));
                 p = skip_line(p, end);
             }
-            else if (*p == 'W' && p+1 < end && p[1] == '\t') {
+            else if (*p == 'W' && p + 1 < end && p[1] == '\t')
+            {
                 p += 2;
                 const StringView sample = take_field(p, end, true);
                 const StringView haplotype = take_field(p, end, true);
@@ -516,8 +532,9 @@ struct ParseState {
                 const StringView start = take_field(p, end, true);
                 const StringView end_position = take_field(p, end, true);
                 const StringView walk = take_field(p, end, false);
-                if (!valid_gfa_segment_name(sample) ||
-                    !valid_gfa_segment_name(seqid) || walk.len == 0) {
+                if (!valid_gfa_segment_name(sample) || !valid_gfa_segment_name(seqid) ||
+                    walk.len == 0)
+                {
                     throw std::runtime_error("invalid GFA W path record");
                 }
                 BiHaplotypePath path;
@@ -539,7 +556,8 @@ struct ParseState {
                 haplotype_paths.push_back(std::move(path));
                 p = skip_line(p, end);
             }
-            else if (*p == 'S' || *p == 'L' || *p == 'P' || *p == 'W') {
+            else if (*p == 'S' || *p == 'L' || *p == 'P' || *p == 'W')
+            {
                 throw std::runtime_error("invalid GFA record delimiter");
             }
             else {
@@ -590,20 +608,22 @@ inline void enlarge_pipe(FILE* pipe, size_t target = 1 << 20) {
 class GFAParser {
 public:
     static BiGraph parse_file(const std::string& path, int threads = 1) {
-        const auto ends_with_case_insensitive = [](const std::string& value,
-                                                   const char* suffix) {
+        const auto ends_with_case_insensitive = [](const std::string &value, const char *suffix)
+        {
             const std::size_t length = std::strlen(suffix);
-            if (value.size() < length) return false;
-            for (std::size_t i = 0; i < length; ++i) {
-                const auto left = static_cast<unsigned char>(
-                    value[value.size() - length + i]);
+            if (value.size() < length)
+                return false;
+            for (std::size_t i = 0; i < length; ++i)
+            {
+                const auto left = static_cast<unsigned char>(value[value.size() - length + i]);
                 const auto right = static_cast<unsigned char>(suffix[i]);
-                if (std::tolower(left) != std::tolower(right)) return false;
+                if (std::tolower(left) != std::tolower(right))
+                    return false;
             }
             return true;
         };
-        bool gz = ends_with_case_insensitive(path, ".gz") ||
-                  ends_with_case_insensitive(path, ".bgz");
+        bool gz =
+            ends_with_case_insensitive(path, ".gz") || ends_with_case_insensitive(path, ".bgz");
         return gz ? parse_gz(path, threads) : parse_mmap(path, threads);
     }
 
@@ -669,8 +689,9 @@ private:
         BiGraph bg;
         bg.n_nodes = scan.n_nodes;
         bg.node_names.resize(scan.n_nodes);
-        for (uint32_t i = 0; i < scan.n_nodes; ++i) {
-            const auto& ref = scan.name_refs[i];
+        for (uint32_t i = 0; i < scan.n_nodes; ++i)
+        {
+            const auto &ref = scan.name_refs[i];
             bg.node_names[i] = std::string(ref.ptr, ref.len);
         }
         std::vector<uint32_t>().swap(scan.id_map);

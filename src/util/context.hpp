@@ -20,8 +20,7 @@ enum class EdgePartType : uint8_t
     NONE
 };
 
-static_assert(sizeof(EdgePartType) == sizeof(uint8_t),
-              "EdgePartType must stay byte-sized");
+static_assert(sizeof(EdgePartType) == sizeof(uint8_t), "EdgePartType must stay byte-sized");
 static_assert(sizeof(std::pair<EdgePartType, EdgePartType>) == 2 * sizeof(uint8_t),
               "edge type pairs must stay compact");
 
@@ -97,9 +96,9 @@ struct Context
     {
         None,
         Iso,  // isobubbles command
-        Allo,  // allobubbles command
+        Allo, // allobubbles command
         All,
-        Haplo    // haplobubbles: isobubbles and allobubbles in one TSV
+        Haplo // haplobubbles: isobubbles and allobubbles in one TSV
     };
 
     struct PairHash
@@ -254,38 +253,38 @@ struct Context
 
 inline EdgePartType storedEndpointTypeToPart(std::uint8_t value)
 {
-    if (value == 1u) return EdgePartType::PLUS;
-    if (value == 2u) return EdgePartType::MINUS;
+    if (value == 1u)
+        return EdgePartType::PLUS;
+    if (value == 2u)
+        return EdgePartType::MINUS;
     return EdgePartType::NONE;
 }
 
 inline std::uint8_t edgePartTypeToStoredEndpointType(EdgePartType type)
 {
-    if (type == EdgePartType::PLUS) return 1u;
-    if (type == EdgePartType::MINUS) return 2u;
+    if (type == EdgePartType::PLUS)
+        return 1u;
+    if (type == EdgePartType::MINUS)
+        return 2u;
     return 0u;
 }
 
 inline std::uint8_t packEdgePartTypes(EdgePartType a, EdgePartType b)
 {
-    return (static_cast<std::uint8_t>(a) << 2u) |
-           static_cast<std::uint8_t>(b);
+    return (static_cast<std::uint8_t>(a) << 2u) | static_cast<std::uint8_t>(b);
 }
 
-inline std::pair<EdgePartType, EdgePartType>
-storedEndpointTypesToParts(std::uint8_t packed)
+inline std::pair<EdgePartType, EdgePartType> storedEndpointTypesToParts(std::uint8_t packed)
 {
-    return {
-        storedEndpointTypeToPart(static_cast<std::uint8_t>((packed >> 4u) & 0x0fu)),
-        storedEndpointTypeToPart(static_cast<std::uint8_t>(packed & 0x0fu))
-    };
+    return {storedEndpointTypeToPart(static_cast<std::uint8_t>((packed >> 4u) & 0x0fu)),
+            storedEndpointTypeToPart(static_cast<std::uint8_t>(packed & 0x0fu))};
 }
 
-inline std::pair<EdgePartType, EdgePartType>
-edgePartTypes(const Context &C, spqr_compat::edge e)
+inline std::pair<EdgePartType, EdgePartType> edgePartTypes(const Context &C, spqr_compat::edge e)
 {
     if (!C.directSpqrGraphEdgeTypePairs.empty() &&
-        static_cast<std::size_t>(e.idx) < C.directSpqrGraphEdgeTypePairs.size()) {
+        static_cast<std::size_t>(e.idx) < C.directSpqrGraphEdgeTypePairs.size())
+    {
         return storedEndpointTypesToParts(C.directSpqrGraphEdgeTypePairs[e.idx]);
     }
     return C._edge2types(e);
