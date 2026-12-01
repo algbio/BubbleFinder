@@ -267,14 +267,14 @@ For details on line types and semantics, refer to the specification repository.
 
 ## Haplobubbles
 
-A **haplobubble** is a bubble whose two ends are both traversed by haplotypes of the graph. Comparing the haplotypes at the two ends separates two kinds:
+A **haplobubble** is a bubble whose two ends are both traversed by haplotypes. The haplotypes at the two ends tell two kinds apart:
 
 - an **isobubble**: exactly the same haplotypes pass through both ends;
-- an **allobubble**: both ends are traversed, but not by the same set of haplotypes (for example, a haplotype that starts, ends or breaks inside the region).
+- an **allobubble**: both ends are traversed, but not by the same haplotypes (for example, one starts, ends or breaks inside the region).
 
-For an end `x`, its haplotype set `H(x)` contains every haplotype that visits `x` at least once. A bubble with ends `a` and `b` is an isobubble when `H(a) = H(b)` (non-empty), and an allobubble when both sets are non-empty and differ. When one of the two sets is empty, the bubble is not a haplobubble; it is reported as `unknown` by `all` only.
+For an end `x`, `H(x)` is the set of haplotypes that visit `x` at least once. A bubble with ends `a` and `b` is an isobubble when `H(a) = H(b)` (non-empty). It is an allobubble when both sets are non-empty and differ. If one set is empty, it is not a haplobubble: only `all` reports it, as `unknown`.
 
-Haplobubbles are found among all snarls, superbubbles, ultrabubbles and 2-separations of the graph, so one table covers every bubble type.
+Haplobubbles are looked for among all snarls, superbubbles, ultrabubbles and 2-separations. One table covers every bubble type.
 
 ### Running
 
@@ -291,7 +291,7 @@ Haplobubbles are found among all snarls, superbubbles, ultrabubbles and 2-separa
 | `allobubbles` | allobubbles only |
 | `all` | every bubble, including those with an `unknown` haplotype class |
 
-The haplotypes are read from the **P-lines and W-lines** of a GFA file, or from the haplotypes stored in a GBZ file. A GFA without paths gives no haplobubble (every bubble is `unknown`).
+Haplotypes come from the **P-lines and W-lines** of a GFA file, or from the haplotypes stored in a GBZ file. A GFA without paths gives no haplobubble: every bubble is `unknown`.
 
 Options specific to these commands:
 
@@ -304,7 +304,7 @@ Options specific to these commands:
 
 ### Reading the output
 
-The output is a tab-separated table with a header line and six columns:
+The output is a tab-separated table: a header line, then six columns.
 
 | Column | Meaning |
 |---|---|
@@ -315,11 +315,11 @@ The output is a tab-separated table with a header line and six columns:
 | `haplotype_class` | `isobubble`, `allobubble`, or `unknown` (only with `all`) |
 | `represented_pairs` | The number of bubbles (pairs of ends) the row stands for |
 
-**Ends.** An end is a segment with a side, as in the `snarls` output: `a+` or `a-` is the side of segment `a` that faces into the bubble. The two sides of the same segment are never paired with each other.
+**Ends.** An end is a segment with a side, as in the `snarls` output. `a+` or `a-` is the side of `a` that faces into the bubble. The two sides of one segment are never paired.
 
-**Bubble types.** `snarl`, `superbubble` and `ultrabubble` are the usual definitions. `2sep` marks two ends that cut the graph into separate parts (a 2-separation); such a pair is not always a snarl. One row lists every type that holds for the same pair with the same sides, e.g. `snarl,2sep,ultrabubble`. A superbubble has a direction, from its source to its sink: it is written twice, once in each direction (`a+ -> b-` and its reverse complement `b- -> a+`), and the second row carries only `superbubble`.
+**Bubble types.** `snarl`, `superbubble` and `ultrabubble` have their usual meaning. `2sep` marks two ends that cut the graph into separate parts (a 2-separation); such a pair is not always a snarl. A row lists every type that holds for the same pair with the same sides, e.g. `snarl,2sep,ultrabubble`. Superbubbles have a direction, from source to sink, so each is written twice: `a+ -> b-` and its reverse complement `b- -> a+`. The second row carries only `superbubble`.
 
-**Grouped rows.** To keep the output small when many ends pair with each other, one row can stand for several bubbles:
+**Grouped rows.** When many ends pair with each other, one row can stand for several bubbles. This keeps the output small:
 
 | `factor_type` | Bubbles represented |
 |---|---|
@@ -327,9 +327,9 @@ The output is a tab-separated table with a header line and six columns:
 | `bipartite` | every end of `left_signed` with every end of `right_signed` |
 | `clique` | every two different ends of `left_signed` (`right_signed` is empty) |
 
-To get every bubble on its own row, use `--expand-pairs`.
+For one bubble per row, use `--expand-pairs`.
 
-**Example.** In this graph, three haplotypes go through two consecutive SNP-like bubbles, `u -> x|y -> v` and `v -> p|q -> w`. `hap3` stops at `v`:
+**Example.** Three haplotypes go through two SNP-like bubbles in a row, `u -> x|y -> v` and `v -> p|q -> w`. `hap3` stops at `v`:
 
 ```text
 S	u	A
@@ -366,18 +366,18 @@ pair	x+	y+	snarl,2sep	allobubble	1
 pair	x-	y-	snarl,2sep	allobubble	1
 ```
 
-- `u+ v-` is the first bubble. All three haplotypes pass through `u` and through `v`: it is an **isobubble**. It is a snarl, an ultrabubble, a 2-separation and a superbubble from `u` to `v`; the next row is the same superbubble read in the opposite direction.
-- `v+ w-` is the second bubble. `hap3` passes through `v` but not through `w`: it is an **allobubble**.
-- The rows `x+ y+`, `x- y-`, `p+ q+` and `p- q-` are the snarls formed by the two alleles of each bubble.
-- Minimality is on by default. `--minimality off` also writes the 2-separations that are only chains of smaller bubbles (four more `bipartite` and `clique` rows on this graph).
+- `u+ v-` is the first bubble. All three haplotypes pass through `u` and `v`, so it is an **isobubble**. It is a snarl, an ultrabubble, a 2-separation and a superbubble from `u` to `v`. The next row is the same superbubble, read the other way.
+- `v+ w-` is the second one. `hap3` passes through `v` but not `w`: an **allobubble**.
+- `x+ y+`, `x- y-`, `p+ q+` and `p- q-` are the snarls formed by the two alleles of each bubble.
+- Minimality is on by default. With `--minimality off`, the 2-separations that are only chains of smaller bubbles are written too (four more `bipartite` and `clique` rows on this graph).
 
-`isobubbles` would write only the two `isobubble` rows, `allobubbles` the six others. `all` writes the same table plus, on graphs where some ends are visited by no haplotype, the `unknown` rows.
+`isobubbles` would write only the two `isobubble` rows, and `allobubbles` the six others. `all` writes the same table, plus `unknown` rows when some ends are visited by no haplotype.
 
-The order of the rows is not significant.
+Rows come in no particular order.
 
 ### Haplotypes at each end
 
-With `--endpoint-haplotypes`, a second file is written next to the table: for `-o X.tsv`, it is `X.endpoint_haplotypes.tsv`. It lists the haplotypes that pass through each end of the table. For the example above:
+`--endpoint-haplotypes` writes a second file next to the table, `X.endpoint_haplotypes.tsv` for `-o X.tsv`. It lists the haplotypes that pass through each end. For the example above:
 
 ```text
 #haplotypes	3
@@ -394,16 +394,16 @@ x	0,2
 y	1
 ```
 
-- The first line gives the number of haplotypes `N`, followed by one line per haplotype with its number (0 to N-1) and its name, then the header `segment	haplotypes`.
-- Each segment used as an end in the table appears once. Its haplotypes are written as ranges of numbers (`0-41,43-89`, `3,17,52`), `all` when every haplotype passes through it, and `-` when none does.
+- The first line gives the number of haplotypes `N`. Then come one line per haplotype, with its number (0 to N-1) and its name, and the header `segment	haplotypes`.
+- Each segment used as an end appears once. Its haplotypes are ranges of numbers (`0-41,43-89`, `3,17,52`), `all` if every haplotype passes through it, `-` if none does.
 - A haplotype is a P-line, or all W-lines of one sample and haplotype number (named `sample#haplotype`); in a GBZ file, one sample and phase (named `sample#phase`).
 - Comparing the sets of two ends gives back the `haplotype_class` column.
-- When the graph has no haplotypes, the file contains only the line `#haplotypes	0` and the header.
+- With no haplotypes in the graph, the file holds only the line `#haplotypes	0` and the header.
 
 ### Changes to the outputs
 
-- `haplobubbles`, `isobubbles`, `allobubbles` and `all` are new commands. They write the tab-separated table described above, with a header line, instead of the plain-text output of the other commands (an integer `N` followed by `N` lines).
-- `snarls` without `-T` no longer expands its cliques into pairs: a line can still list more than two incidences, and the lines together cover exactly the non-trivial snarls. See [Snarls](#output-format).
+- `haplobubbles`, `isobubbles`, `allobubbles` and `all` are new commands. They write the table above, with its header line, not the plain-text output of the other commands (an integer `N`, then `N` lines).
+- `snarls` without `-T` no longer expands its cliques into pairs. A line can still list more than two incidences; together, the lines cover exactly the non-trivial snarls. See [Snarls](#output-format).
 
 ---
 
