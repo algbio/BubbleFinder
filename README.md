@@ -324,10 +324,8 @@ The output is a tab-separated table with a header line and six columns:
 | `factor_type` | Bubbles represented |
 |---|---|
 | `pair` | the single pair `left_signed`–`right_signed` |
-| `exception` | a single pair, like `pair` |
 | `bipartite` | every end of `left_signed` with every end of `right_signed` |
 | `clique` | every two different ends of `left_signed` (`right_signed` is empty) |
-| `bipartite_except`, `clique_except` | like `bipartite` / `clique`, but only some of these combinations are bubbles of this row; `represented_pairs` gives their number |
 
 To get every bubble on its own row, use `--expand-pairs`.
 

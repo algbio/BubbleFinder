@@ -370,8 +370,9 @@ namespace haplobubble
                 return "clique_except";
             case PartitionAllFactorKind::BipartiteExcept:
                 return "bipartite_except";
+            // a single pair (an exception, or one pair of a cover) is written as a plain pair row
             case PartitionAllFactorKind::Exception:
-                return "exception";
+                return "pair";
             case PartitionAllFactorKind::Exclude:
                 return "exclude";
             }

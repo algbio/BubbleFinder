@@ -2908,6 +2908,8 @@ namespace haplobubble
                 const std::vector<std::uint32_t> *right;
                 StrengthClass strength;
                 std::uint64_t count;
+                // An allobubble row covers every pair across the two groups, before removed pairs are taken out
+                bool structured = false;
             };
             std::vector<std::uint8_t> port_signs_ignored;
             std::vector<PortToken> port_tokens;
@@ -2952,6 +2954,205 @@ namespace haplobubble
             clique.exceptions_begin = 0u;
             clique.exceptions_count = static_cast<std::uint32_t>(merged.size());
             return same_rank;
+        }
+
+        // index is the caller's own endpoint index, used for exclusions
+        struct CoverEndpoint
+        {
+            NameId id = 0u;
+            std::uint8_t sign = 0u;
+            std::uint32_t index = 0u;
+        };
+        using CoverPairs = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+
+        // Write each pair of the clique (or of left x right) once, minus the excluded ones
+        // Stays small with few exclusions, by splitting into groups with no exclusion inside
+        template <class Emit>
+        std::uint64_t emit_exact_cover(const std::vector<CoverEndpoint> &left,
+                                       const std::vector<CoverEndpoint> &right,
+                                       const CoverPairs &excluded, const Emit &emit)
+        {
+            const bool bipartite = !right.empty();
+            const std::size_t nl = left.size(), n = nl + right.size();
+            const auto at = [&](std::size_t q) -> const CoverEndpoint &
+            { return q < nl ? left[q] : right[q - nl]; };
+            std::uint32_t limit = 0u;
+            for (std::size_t q = 0u; q != n; ++q)
+                limit = std::max(limit, at(q).index + 1u);
+            constexpr std::size_t absent = static_cast<std::size_t>(-1);
+            std::vector<std::size_t> position(limit, absent);
+            for (std::size_t q = 0u; q != n; ++q)
+                position[at(q).index] = q;
+            std::vector<std::vector<std::size_t>> adjacent(n);
+            const auto link = [&](std::size_t a, std::size_t b)
+            {
+                if (bipartite && ((a < nl) == (b < nl)))
+                    return; // not a pair of this row
+                adjacent[a].push_back(b);
+                adjacent[b].push_back(a);
+            };
+            for (const auto &[a, b] : excluded)
+                if (a < limit && b < limit && position[a] != absent && position[b] != absent)
+                    link(position[a], position[b]);
+            // Also exclude the two sides of one node (lists are sorted by name rank, then side)
+            if (!bipartite)
+            {
+                for (std::size_t q = 1u; q < nl; ++q)
+                    if (left[q].id == left[q - 1u].id)
+                        link(q - 1u, q);
+            }
+            else
+            {
+                for (std::size_t i = 0u, j = 0u; i < nl && j < right.size();)
+                {
+                    if (left[i].id < right[j].id)
+                    {
+                        ++i;
+                        continue;
+                    }
+                    if (right[j].id < left[i].id)
+                    {
+                        ++j;
+                        continue;
+                    }
+                    std::size_t i_end = i, j_end = j;
+                    while (i_end < nl && left[i_end].id == left[i].id)
+                        ++i_end;
+                    while (j_end < right.size() && right[j_end].id == left[i].id)
+                        ++j_end;
+                    for (std::size_t a = i; a != i_end; ++a)
+                        for (std::size_t b = j; b != j_end; ++b)
+                            link(a, nl + b);
+                    i = i_end;
+                    j = j_end;
+                }
+            }
+            for (auto &list : adjacent)
+            {
+                std::sort(list.begin(), list.end());
+                list.erase(std::unique(list.begin(), list.end()), list.end());
+            }
+
+            std::uint64_t total = 0u;
+            std::vector<CoverEndpoint> row_left, row_right;
+            const auto put =
+                [&](const std::vector<std::size_t> &l, const std::vector<std::size_t> &r)
+            {
+                // l and r are positions with no exclusion between or inside them
+                const std::uint64_t count =
+                    r.empty() ? (l.size() < 2u
+                                     ? 0u
+                                     : static_cast<std::uint64_t>(l.size()) * (l.size() - 1u) / 2u)
+                              : static_cast<std::uint64_t>(l.size()) * r.size();
+                if (!count)
+                    return;
+                total += count;
+                row_left.clear();
+                row_right.clear();
+                if (count == 1u)
+                {
+                    auto first = l.front(), second = r.empty() ? l.back() : r.front();
+                    if (std::pair{at(first).id, at(first).sign} >
+                        std::pair{at(second).id, at(second).sign})
+                        std::swap(first, second); // a pair row lists its lower endpoint first
+                    row_left.push_back(at(first));
+                    row_right.push_back(at(second));
+                    emit(PartitionAllFactorKind::Exception, row_left, row_right, std::uint64_t{1u});
+                    return;
+                }
+                for (auto q : l)
+                    row_left.push_back(at(q));
+                for (auto q : r)
+                    row_right.push_back(at(q));
+                emit(r.empty() ? PartitionAllFactorKind::Clique : PartitionAllFactorKind::Bipartite,
+                     row_left, row_right, count);
+            };
+            // Cover ls x rs[lo, hi) minus the exclusions, by cutting rs in half
+            std::vector<std::size_t> rank_in_r;
+            std::function<void(const std::vector<std::size_t> &, const std::vector<std::size_t> &,
+                               std::size_t, std::size_t)>
+                halve = [&](const std::vector<std::size_t> &ls, const std::vector<std::size_t> &rs,
+                            std::size_t lo, std::size_t hi)
+            {
+                if (ls.empty() || lo >= hi)
+                    return;
+                std::vector<std::size_t> untouched, touched;
+                for (auto v : ls)
+                {
+                    bool hit = false;
+                    for (auto u : adjacent[v])
+                    {
+                        const auto k = rank_in_r[u];
+                        if (k != absent && k >= lo && k < hi)
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    (hit ? touched : untouched).push_back(v);
+                }
+                if (!untouched.empty())
+                    put(untouched, std::vector<std::size_t>(rs.begin() + lo, rs.begin() + hi));
+                if (touched.empty() || hi - lo == 1u)
+                    return; // a single endpoint excluded with all of them
+                if (touched.size() == 1u)
+                {
+                    const auto v = touched.front();
+                    std::vector<std::size_t> partners;
+                    for (std::size_t k = lo; k != hi; ++k)
+                        if (!std::binary_search(adjacent[v].begin(), adjacent[v].end(), rs[k]))
+                            partners.push_back(rs[k]);
+                    if (!partners.empty())
+                        put(touched, partners);
+                    return;
+                }
+                const std::size_t mid = lo + (hi - lo) / 2u;
+                halve(touched, rs, lo, mid);
+                halve(touched, rs, mid, hi);
+            };
+            const auto cover_bipartite =
+                [&](const std::vector<std::size_t> &ls, const std::vector<std::size_t> &rs)
+            {
+                rank_in_r.assign(n, absent);
+                for (std::size_t k = 0u; k != rs.size(); ++k)
+                    rank_in_r[rs[k]] = k;
+                halve(ls, rs, 0u, rs.size());
+            };
+            if (bipartite)
+            {
+                std::vector<std::size_t> ls(nl), rs(right.size());
+                for (std::size_t q = 0u; q != nl; ++q)
+                    ls[q] = q;
+                for (std::size_t q = 0u; q != rs.size(); ++q)
+                    rs[q] = nl + q;
+                cover_bipartite(ls, rs);
+                return total;
+            }
+            // Greedy coloring that puts endpoints into groups with no exclusion inside
+            std::vector<std::size_t> colour(nl, absent);
+            std::size_t colours = 0u;
+            std::vector<char> used;
+            for (std::size_t q = 0u; q != nl; ++q)
+            {
+                used.assign(colours + 1u, 0);
+                for (auto u : adjacent[q])
+                    if (colour[u] != absent)
+                        used[colour[u]] = 1;
+                std::size_t c = 0u;
+                while (used[c])
+                    ++c;
+                colour[q] = c;
+                colours = std::max(colours, c + 1u);
+            }
+            std::vector<std::vector<std::size_t>> classes(colours);
+            for (std::size_t q = 0u; q != nl; ++q)
+                classes[colour[q]].push_back(q);
+            for (const auto &members : classes)
+                put(members, {});
+            for (std::size_t a = 0u; a != colours; ++a)
+                for (std::size_t b = a + 1u; b != colours; ++b)
+                    cover_bipartite(classes[a], classes[b]);
+            return total;
         }
 
         // Fast path for small cliques. Keep the clique as is and don't expand it into pairs
@@ -3067,6 +3268,40 @@ namespace haplobubble
                 add(certificate.final_rows, count, "TOPVIEW final row count overflow");
                 add_strength(certificate, strength, count);
             };
+            // A row with exclusions is written as a full cover (no *_except row)
+            CoverPairs cover_excluded;
+            for (unsigned i = 0; i != clique.exceptions_count; ++i)
+                cover_excluded.emplace_back(exceptions[i].first_index, exceptions[i].second_index);
+            const auto mask_items = [&](unsigned mask)
+            {
+                std::vector<CoverEndpoint> items;
+                for (unsigned i = 0; i != n; ++i)
+                    if (mask & (1u << i))
+                        items.push_back({ids[i],
+                                         workspace.clique_signs.empty() ? std::uint8_t{0u}
+                                                                        : workspace.clique_signs[i],
+                                         i});
+                return items;
+            };
+            const auto push_cover = [&](unsigned left, unsigned right, const CoverPairs &cut,
+                                        StrengthClass strength, unsigned count)
+            {
+                const auto emitted = emit_exact_cover(
+                    mask_items(left), mask_items(right), cut,
+                    [&](PartitionAllFactorKind kind, const std::vector<CoverEndpoint> &l,
+                        const std::vector<CoverEndpoint> &r, std::uint64_t c)
+                    {
+                        unsigned lm = 0u, rm = 0u;
+                        for (const auto &e : l)
+                            lm |= 1u << e.index;
+                        for (const auto &e : r)
+                            rm |= 1u << e.index;
+                        push(kind, lm, rm, strength, static_cast<unsigned>(c), topology,
+                             nontrivial);
+                    });
+                if (emitted != count)
+                    fail("small clique exact cover count");
+            };
             unsigned same_profile_pairs = 0;
             for (unsigned g = 0; g != groups; ++g)
             {
@@ -3077,10 +3312,13 @@ namespace haplobubble
                 if (group_exceptions[g] > total)
                     fail("small clique same-profile exceptions");
                 const auto count = total - group_exceptions[g];
-                if (count)
-                    push(group_exceptions[g] ? PartitionAllFactorKind::CliqueExcept
-                                             : PartitionAllFactorKind::Clique,
-                         members[g], 0u, StrengthClass::Iso, count, topology, nontrivial);
+                if (!count)
+                    continue;
+                if (group_exceptions[g])
+                    push_cover(members[g], 0u, cover_excluded, StrengthClass::Iso, count);
+                else
+                    push(PartitionAllFactorKind::Clique, members[g], 0u, StrengthClass::Iso, count,
+                         topology, nontrivial);
             }
             const auto empty_total = choose(size(empty_mask));
             const auto bipartite_total = size(empty_mask) * size(nonempty_mask);
@@ -3090,20 +3328,43 @@ namespace haplobubble
                 allo_exceptions > nonempty_total - same_profile_pairs)
                 fail("small clique cross-profile exceptions");
             if (empty_total > empty_exceptions)
-                push(empty_exceptions ? PartitionAllFactorKind::CliqueExcept
-                                      : PartitionAllFactorKind::Clique,
-                     empty_mask, 0u, StrengthClass::Unknown, empty_total - empty_exceptions,
-                     topology, nontrivial);
+            {
+                if (empty_exceptions)
+                    push_cover(empty_mask, 0u, cover_excluded, StrengthClass::Unknown,
+                               empty_total - empty_exceptions);
+                else
+                    push(PartitionAllFactorKind::Clique, empty_mask, 0u, StrengthClass::Unknown,
+                         empty_total, topology, nontrivial);
+            }
             if (bipartite_total > bipartite_exceptions)
-                push(bipartite_exceptions ? PartitionAllFactorKind::BipartiteExcept
-                                          : PartitionAllFactorKind::Bipartite,
-                     empty_mask, nonempty_mask, StrengthClass::Unknown,
-                     bipartite_total - bipartite_exceptions, topology, nontrivial);
+            {
+                if (bipartite_exceptions)
+                    push_cover(empty_mask, nonempty_mask, cover_excluded, StrengthClass::Unknown,
+                               bipartite_total - bipartite_exceptions);
+                else
+                    push(PartitionAllFactorKind::Bipartite, empty_mask, nonempty_mask,
+                         StrengthClass::Unknown, bipartite_total, topology, nontrivial);
+            }
             const auto allo_count = nonempty_total - same_profile_pairs - allo_exceptions;
             if (allo_count)
-                push(allo_count == nonempty_total ? PartitionAllFactorKind::Clique
-                                                  : PartitionAllFactorKind::CliqueExcept,
-                     nonempty_mask, 0u, StrengthClass::Allo, allo_count, topology, nontrivial);
+            {
+                if (allo_count == nonempty_total)
+                {
+                    push(PartitionAllFactorKind::Clique, nonempty_mask, 0u, StrengthClass::Allo,
+                         allo_count, topology, nontrivial);
+                }
+                else
+                {
+                    // Allobubble pairs cross groups, so also exclude the same group pairs
+                    CoverPairs cut = cover_excluded;
+                    for (unsigned i = 0; i != n; ++i)
+                        for (unsigned j = i + 1u; j != n; ++j)
+                            if (!empty[group[i]] && group[i] == group[j])
+                                cut.emplace_back(i, j);
+                    std::sort(cut.begin(), cut.end());
+                    push_cover(nonempty_mask, 0u, cut, StrengthClass::Allo, allo_count);
+                }
+            }
             for (unsigned i = 0; i != clique.exceptions_count; ++i)
             {
                 const auto &e = exceptions[i];
@@ -3346,7 +3607,8 @@ namespace haplobubble
                               : (except_shape || cut ? PartitionAllFactorKind::CliqueExcept
                                                      : PartitionAllFactorKind::Clique);
                 if (total - cut)
-                    pending.push_back({key, kind, &left, &right, strength, total - cut});
+                    pending.push_back(
+                        {key, kind, &left, &right, strength, total - cut, except_shape});
             };
             static const std::vector<std::uint32_t> none;
             for (unsigned part = 0u; part != 3u; ++part)
@@ -3421,9 +3683,117 @@ namespace haplobubble
             };
             std::sort(pending.begin(), pending.end(),
                       [](const auto &a, const auto &b) { return a.key < b.key; });
+            // A row that loses pairs is written as a full cover (no *_except row)
+            const auto items_of = [&](const std::vector<std::uint32_t> &list)
+            {
+                std::vector<CoverEndpoint> items;
+                items.reserve(list.size());
+                for (auto t : list)
+                    items.push_back({ids[tokens[t].endpoint], tokens[t].sign, t});
+                return items;
+            };
+            std::vector<std::uint32_t> cover_left, cover_right;
             for (const auto &item : pending)
-                put(item.kind, *item.left, *item.right, item.strength, topology, nontrivial,
-                    item.count);
+            {
+                if (item.kind != PartitionAllFactorKind::CliqueExcept &&
+                    item.kind != PartitionAllFactorKind::BipartiteExcept)
+                {
+                    put(item.kind, *item.left, *item.right, item.strength, topology, nontrivial,
+                        item.count);
+                    continue;
+                }
+                const unsigned part = std::get<0>(item.key);
+                CoverPairs cut;
+                for (const auto &[a, b] : removed_pairs)
+                {
+                    const int pa = part_of(tokens[a].kind, tokens[b].kind);
+                    if (pa >= 0 &&
+                        key_of(static_cast<unsigned>(pa), tokens[a], tokens[b]) == item.key)
+                        cut.emplace_back(std::min(a, b), std::max(a, b));
+                }
+                std::sort(cut.begin(), cut.end());
+                std::uint64_t emitted = 0u;
+                const auto emit_piece =
+                    [&](const std::vector<CoverEndpoint> &l, const std::vector<CoverEndpoint> &r)
+                {
+                    emitted += emit_exact_cover(
+                        l, r, cut,
+                        [&](PartitionAllFactorKind kind, const std::vector<CoverEndpoint> &a,
+                            const std::vector<CoverEndpoint> &b, std::uint64_t c)
+                        {
+                            cover_left.clear();
+                            cover_right.clear();
+                            for (const auto &e : a)
+                                cover_left.push_back(e.index);
+                            for (const auto &e : b)
+                                cover_right.push_back(e.index);
+                            put(kind, cover_left, cover_right, item.strength, topology, nontrivial,
+                                c);
+                        });
+                };
+                if (!item.structured)
+                {
+                    emit_piece(items_of(*item.left),
+                               part == 0u ? std::vector<CoverEndpoint>{} : items_of(*item.right));
+                }
+                else if (part == 0u)
+                {
+                    // Allobubble clique with no pairs inside one group. Pairs big groups with later tokens, then the single ones
+                    const auto &side = sides[part][0];
+                    std::vector<std::size_t> big;
+                    for (std::size_t g = 0u; g != groups; ++g)
+                        if (!grouped.groups[g].empty && side.group[g].size() >= 2u)
+                            big.push_back(g);
+                    std::vector<std::uint32_t> singles;
+                    for (std::size_t g = 0u; g != groups; ++g)
+                        if (!grouped.groups[g].empty && side.group[g].size() == 1u)
+                            singles.push_back(side.group[g].front());
+                    std::sort(singles.begin(), singles.end());
+                    for (std::size_t k = 0u; k != big.size(); ++k)
+                    {
+                        std::vector<std::uint32_t> later = singles;
+                        for (std::size_t m = k + 1u; m != big.size(); ++m)
+                            later.insert(later.end(), side.group[big[m]].begin(),
+                                         side.group[big[m]].end());
+                        std::sort(later.begin(), later.end());
+                        if (!later.empty())
+                            emit_piece(items_of(side.group[big[k]]), items_of(later));
+                    }
+                    if (singles.size() >= 2u)
+                        emit_piece(items_of(singles), {});
+                }
+                else
+                {
+                    // Allobubble rows form a bipartite clique without pairs inside one group
+                    // Handle the free left tokens first, then each group
+                    const auto &l = sides[part][0];
+                    const auto &r = sides[part][1];
+                    std::vector<std::uint32_t> free_left, others;
+                    for (std::size_t g = 0u; g != groups; ++g)
+                    {
+                        if (grouped.groups[g].empty || l.group[g].empty())
+                            continue;
+                        if (r.group[g].empty())
+                            free_left.insert(free_left.end(), l.group[g].begin(), l.group[g].end());
+                    }
+                    std::sort(free_left.begin(), free_left.end());
+                    if (!free_left.empty() && !r.nonempty.empty())
+                        emit_piece(items_of(free_left), items_of(r.nonempty));
+                    for (std::size_t g = 0u; g != groups; ++g)
+                    {
+                        if (grouped.groups[g].empty || l.group[g].empty() || r.group[g].empty())
+                            continue;
+                        others.clear();
+                        for (auto t : r.nonempty)
+                            if (group_of(tokens[t].endpoint) != g)
+                                others.push_back(t);
+                        if (!others.empty())
+                            emit_piece(items_of(l.group[g]), items_of(others));
+                    }
+                }
+                if (emitted != item.count)
+                    fail("TOPVIEW port clique exact cover count");
+            }
             if (!local_factors)
             {
                 std::vector<std::uint32_t> a1(1u), b1(1u);
@@ -3505,6 +3875,8 @@ namespace haplobubble
             auto &exception_outputs = workspace.exception_outputs;
             exception_outputs.clear();
             exception_outputs.reserve(clique.exceptions_count);
+            CoverPairs excluded_pairs;
+            excluded_pairs.reserve(clique.exceptions_count);
 
             tv::CliqueExceptionRecord previous_exception{};
             for (std::uint32_t index = 0u; index != clique.exceptions_count; ++index)
@@ -3530,6 +3902,7 @@ namespace haplobubble
                     fail("TOPVIEW clique exception factor");
                 }
                 previous_exception = exception;
+                excluded_pairs.emplace_back(exception.first_index, exception.second_index);
 
                 const NameId first = clique_names.at(exception.first_index);
                 const NameId second = clique_names.at(exception.second_index);
@@ -3594,6 +3967,54 @@ namespace haplobubble
                 add_strength(certificate, strength, count);
             };
 
+            const auto cover_item = [&](std::size_t input_index)
+            {
+                return CoverEndpoint{clique_names[input_index],
+                                     signed_view ? workspace.clique_signs[input_index]
+                                                 : std::uint8_t{0u},
+                                     static_cast<std::uint32_t>(input_index)};
+            };
+            const auto push_cover = [&](const std::vector<CoverEndpoint> &left,
+                                        const std::vector<CoverEndpoint> &right,
+                                        StrengthClass strength, std::uint64_t count)
+            {
+                std::vector<NameId> l, r;
+                std::vector<std::uint8_t> ls, rs;
+                const auto emitted = emit_exact_cover(
+                    left, right, excluded_pairs,
+                    [&](PartitionAllFactorKind kind, const std::vector<CoverEndpoint> &a,
+                        const std::vector<CoverEndpoint> &b, std::uint64_t c)
+                    {
+                        l.clear();
+                        r.clear();
+                        ls.clear();
+                        rs.clear();
+                        for (const auto &e : a)
+                        {
+                            l.push_back(e.id);
+                            if (signed_view)
+                                ls.push_back(e.sign);
+                        }
+                        for (const auto &e : b)
+                        {
+                            r.push_back(e.id);
+                            if (signed_view)
+                                rs.push_back(e.sign);
+                        }
+                        push_clique_factor(kind, l, r, strength, c, ls, rs);
+                    });
+                if (emitted != count)
+                    fail("TOPVIEW clique exact cover count");
+            };
+            const auto group_items = [&](std::size_t group)
+            {
+                std::vector<CoverEndpoint> items;
+                for (std::size_t i = 0u; i != clique_names.size(); ++i)
+                    if (grouped.group_by_input_index[i] == group)
+                        items.push_back(cover_item(i));
+                return items;
+            };
+
             auto &nonempty_names = workspace.nonempty_names;
             auto &empty_names = workspace.empty_names;
             nonempty_names.clear();
@@ -3635,12 +4056,14 @@ namespace haplobubble
                 const std::uint64_t count = maximum - exceptions_in_group;
                 if (count == 0u)
                     continue;
-                const PartitionAllFactorKind kind = exceptions_in_group == 0u
-                                                        ? PartitionAllFactorKind::Clique
-                                                        : PartitionAllFactorKind::CliqueExcept;
+                if (exceptions_in_group != 0u)
+                {
+                    push_cover(group_items(group), {}, StrengthClass::Iso, count);
+                    continue;
+                }
                 static const std::vector<NameId> empty_group;
-                push_clique_factor(kind, groups[group].names, empty_group, StrengthClass::Iso,
-                                   count, groups[group].signs);
+                push_clique_factor(PartitionAllFactorKind::Clique, groups[group].names, empty_group,
+                                   StrengthClass::Iso, count, groups[group].signs);
             }
 
             if (empty_names.size() >= 2u)
@@ -3651,14 +4074,19 @@ namespace haplobubble
                     fail("TOPVIEW empty clique exception count exceeds group size");
                 }
                 const std::uint64_t count = maximum - empty_empty_exception_count;
-                if (count != 0u)
+                if (count != 0u && empty_empty_exception_count != 0u)
                 {
-                    const PartitionAllFactorKind kind = empty_empty_exception_count == 0u
-                                                            ? PartitionAllFactorKind::Clique
-                                                            : PartitionAllFactorKind::CliqueExcept;
+                    std::vector<CoverEndpoint> items;
+                    for (std::size_t i = 0u; i != clique_names.size(); ++i)
+                        if (groups[grouped.group_by_input_index[i]].empty)
+                            items.push_back(cover_item(i));
+                    push_cover(items, {}, StrengthClass::Unknown, count);
+                }
+                else if (count != 0u)
+                {
                     static const std::vector<NameId> empty_group;
-                    push_clique_factor(kind, empty_names, empty_group, StrengthClass::Unknown,
-                                       count, empty_signs);
+                    push_clique_factor(PartitionAllFactorKind::Clique, empty_names, empty_group,
+                                       StrengthClass::Unknown, count, empty_signs);
                 }
             }
 
@@ -3671,14 +4099,20 @@ namespace haplobubble
                     fail("TOPVIEW empty/nonempty exception count exceeds group size");
                 }
                 const std::uint64_t count = maximum - empty_nonempty_exception_count;
-                if (count != 0u)
+                if (count != 0u && empty_nonempty_exception_count != 0u)
                 {
-                    const PartitionAllFactorKind kind =
-                        empty_nonempty_exception_count == 0u
-                            ? PartitionAllFactorKind::Bipartite
-                            : PartitionAllFactorKind::BipartiteExcept;
-                    push_clique_factor(kind, empty_names, nonempty_names, StrengthClass::Unknown,
-                                       count, empty_signs, nonempty_signs);
+                    std::vector<CoverEndpoint> empty_items, nonempty_items;
+                    for (std::size_t i = 0u; i != clique_names.size(); ++i)
+                        (groups[grouped.group_by_input_index[i]].empty ? empty_items
+                                                                       : nonempty_items)
+                            .push_back(cover_item(i));
+                    push_cover(empty_items, nonempty_items, StrengthClass::Unknown, count);
+                }
+                else if (count != 0u)
+                {
+                    push_clique_factor(PartitionAllFactorKind::Bipartite, empty_names,
+                                       nonempty_names, StrengthClass::Unknown, count, empty_signs,
+                                       nonempty_signs);
                 }
             }
 
@@ -3692,14 +4126,103 @@ namespace haplobubble
                 }
                 const std::uint64_t allo_cross_pairs = all_nonempty_pairs - same_profile_pair_count;
                 const std::uint64_t count = allo_cross_pairs - allo_cross_exception_count;
-                if (count != 0u)
+                if (count != 0u && count == all_nonempty_pairs)
                 {
-                    const PartitionAllFactorKind kind = count == all_nonempty_pairs
-                                                            ? PartitionAllFactorKind::Clique
-                                                            : PartitionAllFactorKind::CliqueExcept;
                     static const std::vector<NameId> empty_group;
-                    push_clique_factor(kind, nonempty_names, empty_group, StrengthClass::Allo,
-                                       count, nonempty_signs);
+                    push_clique_factor(PartitionAllFactorKind::Clique, nonempty_names, empty_group,
+                                       StrengthClass::Allo, count, nonempty_signs);
+                }
+                else if (count != 0u)
+                {
+                    // Allobubble pairs join different groups. Pair big groups with later endpoints first, then the single ones
+                    std::vector<std::size_t> size_of(grouped.active_groups, 0u);
+                    for (std::size_t i = 0u; i != clique_names.size(); ++i)
+                        ++size_of[grouped.group_by_input_index[i]];
+                    std::vector<std::size_t> big;
+                    for (std::size_t g = 0u; g != grouped.active_groups; ++g)
+                        if (!groups[g].empty && size_of[g] >= 2u)
+                            big.push_back(g);
+                    std::vector<std::size_t> rank_of(grouped.active_groups, big.size());
+                    for (std::size_t k = 0u; k != big.size(); ++k)
+                        rank_of[big[k]] = k;
+                    std::vector<CoverEndpoint> singles, later;
+                    for (std::size_t i = 0u; i != clique_names.size(); ++i)
+                    {
+                        const auto g = grouped.group_by_input_index[i];
+                        if (!groups[g].empty && size_of[g] == 1u)
+                            singles.push_back(cover_item(i));
+                    }
+                    std::uint64_t emitted = 0u;
+                    for (std::size_t k = 0u; k != big.size(); ++k)
+                    {
+                        later.clear();
+                        for (std::size_t i = 0u; i != clique_names.size(); ++i)
+                        {
+                            const auto g = grouped.group_by_input_index[i];
+                            if (groups[g].empty)
+                                continue;
+                            if (size_of[g] == 1u || rank_of[g] > k)
+                                later.push_back(cover_item(i));
+                        }
+                        if (later.empty())
+                            continue;
+                        const auto piece = group_items(big[k]);
+                        std::vector<NameId> l, r;
+                        std::vector<std::uint8_t> ls, rs;
+                        emitted += emit_exact_cover(
+                            piece, later, excluded_pairs,
+                            [&](PartitionAllFactorKind kind, const std::vector<CoverEndpoint> &a,
+                                const std::vector<CoverEndpoint> &b, std::uint64_t c)
+                            {
+                                l.clear();
+                                r.clear();
+                                ls.clear();
+                                rs.clear();
+                                for (const auto &e : a)
+                                {
+                                    l.push_back(e.id);
+                                    if (signed_view)
+                                        ls.push_back(e.sign);
+                                }
+                                for (const auto &e : b)
+                                {
+                                    r.push_back(e.id);
+                                    if (signed_view)
+                                        rs.push_back(e.sign);
+                                }
+                                push_clique_factor(kind, l, r, StrengthClass::Allo, c, ls, rs);
+                            });
+                    }
+                    if (singles.size() >= 2u)
+                    {
+                        std::vector<NameId> l, r;
+                        std::vector<std::uint8_t> ls, rs;
+                        emitted += emit_exact_cover(
+                            singles, {}, excluded_pairs,
+                            [&](PartitionAllFactorKind kind, const std::vector<CoverEndpoint> &a,
+                                const std::vector<CoverEndpoint> &b, std::uint64_t c)
+                            {
+                                l.clear();
+                                r.clear();
+                                ls.clear();
+                                rs.clear();
+                                for (const auto &e : a)
+                                {
+                                    l.push_back(e.id);
+                                    if (signed_view)
+                                        ls.push_back(e.sign);
+                                }
+                                for (const auto &e : b)
+                                {
+                                    r.push_back(e.id);
+                                    if (signed_view)
+                                        rs.push_back(e.sign);
+                                }
+                                push_clique_factor(kind, l, r, StrengthClass::Allo, c, ls, rs);
+                            });
+                    }
+                    if (emitted != count)
+                        fail("TOPVIEW allobubble clique exact cover count");
                 }
             }
 
@@ -3799,6 +4322,14 @@ namespace haplobubble
                     left = 7u;
                     kind = PartitionAllFactorKind::CliqueExcept;
                 }
+            }
+            // A three endpoint *_except row stands for one pair (a, b), so write just that pair
+            if (kind == PartitionAllFactorKind::CliqueExcept ||
+                kind == PartitionAllFactorKind::BipartiteExcept)
+            {
+                kind = PartitionAllFactorKind::Exception;
+                left = 1u << a;
+                right = 1u << b;
             }
             auto &row = workspace.row;
             row.left.clear();
