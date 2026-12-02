@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 project(sbSPQRnew LANGUAGES CXX C VERSION 1.1.0)
 
-
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -14,13 +13,17 @@ option(SB_NATIVE_OPTIMIZATIONS "Use -march=native in Release builds" ON)
 option(SB_ENABLE_SANITIZERS "Enable ASan/UBSan (Debug)" OFF)
 option(SB_ENABLE_LTO "Enable Link Time Optimization" ON)
 
-
+option(BUBBLEFINDER_ENABLE_SPQR_STATS
+    "Build optional `spqr-tree stats` support (SPQR-Rust backend)" OFF)
+option(BUBBLEFINDER_ENABLE_SPQR_STATS_OGDF
+    "Build the optional OGDF backend (also enables `spqr-tree stats`)" OFF)
+option(BUBBLEFINDER_ENABLE_SPQR_STATS_SAGEMATH
+    "Build the optional SageMath runner (also enables `spqr-tree stats`)" OFF)
 set(CMAKE_SKIP_BUILD_RPATH FALSE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib")
 set(CMAKE_BUILD_RPATH_USE_ORIGIN TRUE)
-
 
 include(FetchContent)
 
@@ -28,7 +31,8 @@ FetchContent_Declare(spdlog
     GIT_REPOSITORY https://github.com/gabime/spdlog.git
     GIT_TAG        v1.15.3)
 FetchContent_MakeAvailable(spdlog)
-
+# Private headers of the minimality code, found through -I.
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src/util/minimality_private")
 
 # Auto-fetch external submodules if missing (GBZ + spqr-rust)
 set(_needs_fetch FALSE)
@@ -40,52 +44,8 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust/Cargo.toml")
 endif()
 
 if(_needs_fetch)
-    find_package(Git REQUIRED)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.gitmodules")
-        message(STATUS "Initializing git submodules...")
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive
-            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-            RESULT_VARIABLE _sm_result)
-        if(NOT _sm_result EQUAL 0)
-            message(FATAL_ERROR "git submodule update failed (code ${_sm_result})")
-        endif()
-    endif()
-
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust/Cargo.toml")
-        message(STATUS "Cloning spqr-rust...")
-        file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/external")
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} clone https://github.com/algbio/spqr-rust.git spqr-rust
-            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/external
-            RESULT_VARIABLE _clone_result)
-        if(NOT _clone_result EQUAL 0)
-            message(FATAL_ERROR "git clone spqr-rust failed (code ${_clone_result})")
-        endif()
-    endif()
-
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/gbz/gbwtgraph/include")
-        file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/external/gbz")
-        foreach(repo
-            "https://github.com/vgteam/sdsl-lite.git"
-            "https://github.com/vgteam/libhandlegraph.git"
-            "https://github.com/jltsiren/gbwt.git"
-            "https://github.com/jltsiren/gbwtgraph.git")
-            get_filename_component(_name ${repo} NAME_WE)
-            if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/gbz/${_name}")
-                message(STATUS "Cloning ${_name}...")
-                execute_process(
-                    COMMAND ${GIT_EXECUTABLE} clone ${repo}
-                    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/external/gbz
-                    RESULT_VARIABLE _clone_result)
-                if(NOT _clone_result EQUAL 0)
-                    message(FATAL_ERROR "git clone ${repo} failed (code ${_clone_result})")
-                endif()
-            endif()
-        endforeach()
-    endif()
+    message(FATAL_ERROR "The source bundle is incomplete; embedded dependencies are required.")
 endif()
-
 
 find_package(PkgConfig QUIET)
 set(ZSTD_TARGET "")
@@ -98,33 +58,8 @@ if(ZSTD_SYS_FOUND)
     message(STATUS "zstd: using system (${ZSTD_SYS_VERSION})")
     set(ZSTD_TARGET PkgConfig::ZSTD_SYS)
 else()
-    message(STATUS "zstd: not found on system, building from source")
-    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-    set(ZSTD_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
-    set(ZSTD_BUILD_SHARED   OFF CACHE BOOL "" FORCE)
-    set(ZSTD_BUILD_STATIC   ON  CACHE BOOL "" FORCE)
-    set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
-
-    FetchContent_Declare(zstd
-        GIT_REPOSITORY https://github.com/facebook/zstd.git
-        GIT_TAG        v1.5.6
-        GIT_SHALLOW    TRUE
-        SOURCE_SUBDIR  build/cmake)
-    FetchContent_MakeAvailable(zstd)
-
-    if(TARGET libzstd_static)
-        set(ZSTD_TARGET libzstd_static)
-        # Ensure <zstd.h> is findable by downstream targets
-        get_target_property(_zstd_inc libzstd_static INTERFACE_INCLUDE_DIRECTORIES)
-        if(NOT _zstd_inc)
-            target_include_directories(libzstd_static INTERFACE
-                ${zstd_SOURCE_DIR}/lib)
-        endif()
-    else()
-        message(FATAL_ERROR "FetchContent built zstd but libzstd_static target not found")
-    endif()
+    message(FATAL_ERROR "libzstd development files are required; this bundle never fetches at configure time.")
 endif()
-
 
 set(CRYPTO_TARGET "")
 
@@ -150,27 +85,36 @@ else()
     endif()
 endif()
 
-
 find_package(OpenMP QUIET)
 find_package(Threads REQUIRED)
 
-
 add_library(sbutil OBJECT
+    src/util/safe_files.cpp
     src/util/context.cpp
     src/util/logger.cpp)
 target_include_directories(sbutil
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/src
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/util
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust/include)
-target_link_libraries(sbutil PUBLIC spdlog::spdlog_header_only)
+target_link_libraries(sbutil PUBLIC spdlog::spdlog_header_only ${ZSTD_TARGET})
+target_compile_definitions(sbutil PUBLIC BF_HAVE_ZSTD=1)
 
+add_library(spqr_partition_index STATIC
+    src/util/spqr_partition_index.cpp
+    src/util/spqr_partition_views.cpp
+    src/util/top_view_writer.cpp
+    src/util/top_view_names.cpp
+    src/util/spqr64_index_reader.cpp)
+target_include_directories(spqr_partition_index
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust/include)
 add_library(sbio OBJECT
-    src/io/graph_io.cpp)
+    src/io/graph_io.cpp
+    src/io/partitioned_input.cpp)
 target_include_directories(sbio
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/src
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/io)
-target_link_libraries(sbio PUBLIC sbutil)
-
+target_link_libraries(sbio PUBLIC sbutil Threads::Threads)
 
 # sdsl lite
 set(WITH_GOOGLETEST OFF CACHE BOOL "" FORCE)
@@ -213,6 +157,7 @@ target_compile_features(gbwt PUBLIC cxx_std_17)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(gbwt PUBLIC OpenMP::OpenMP_CXX)
 endif()
+target_link_libraries(spqr_partition_index PUBLIC gbwt ${CRYPTO_TARGET})
 
 # gbwtgraph
 add_library(gbwtgraph STATIC
@@ -237,7 +182,8 @@ if(OpenMP_CXX_FOUND)
     target_link_libraries(gbwtgraph PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-target_link_libraries(sbio PUBLIC gbwtgraph)
+target_link_libraries(spqr_partition_index PUBLIC gbwtgraph)
+target_link_libraries(sbio PUBLIC gbwtgraph spqr_partition_index)
 
 message(STATUS "GBZ support: ON (always enabled)")
 
@@ -252,7 +198,6 @@ target_include_directories(gbz_component_stats PRIVATE src)
 target_link_libraries(gbz_component_stats PRIVATE gbwtgraph)
 target_compile_features(gbz_component_stats PRIVATE cxx_std_17)
 
-
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/external/clsd)
@@ -261,8 +206,16 @@ add_executable(BubbleFinder
     src/main.cpp
     src/dominators/d_bubbles.cpp
     src/dominators/d_bubbles_cli.cpp
+    src/stats/cli.cpp
+    src/stats/requests.cpp
+    src/stats/commands.cpp
+    src/stats/haplotype_commands.cpp
+    src/batch/batch_topology.cpp
     src/fas.cpp
     src/util/clsd_interface.cpp
+    src/util/spqr64_bubbles.cpp
+    src/util/spqri_builder.cpp
+    src/util/ready_state.cpp
     external/clsd/graph.cc
     external/clsd/dfs.cc
     external/clsd/detect.cc
@@ -273,31 +226,19 @@ target_include_directories(BubbleFinder PRIVATE src)
 
 find_program(CARGO cargo REQUIRED)
 set(SPQR_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust")
-set(SPQR_RUST_LIB "${SPQR_RUST_DIR}/target/release/libspqr_rust.a")
+set(SPQR_RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/spqr-rust")
+set(SPQR_RUST_LIB "${SPQR_RUST_TARGET_DIR}/release/libspqr_rust.a")
+file(GLOB_RECURSE SPQR_RUST_SOURCES CONFIGURE_DEPENDS "${SPQR_RUST_DIR}/src/*.rs")
 
 add_custom_command(
     OUTPUT ${SPQR_RUST_LIB}
-    COMMAND ${CARGO} build --release --manifest-path ${SPQR_RUST_DIR}/Cargo.toml
+    COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${SPQR_RUST_TARGET_DIR}
+            ${CARGO} build --release --lib --locked --manifest-path ${SPQR_RUST_DIR}/Cargo.toml
     WORKING_DIRECTORY ${SPQR_RUST_DIR}
     DEPENDS ${SPQR_RUST_DIR}/Cargo.toml
             ${SPQR_RUST_DIR}/Cargo.lock
-            ${SPQR_RUST_DIR}/src/lib.rs
-            ${SPQR_RUST_DIR}/src/biconnected.rs
-            ${SPQR_RUST_DIR}/src/connected.rs
-            ${SPQR_RUST_DIR}/src/ffi.rs
-            ${SPQR_RUST_DIR}/src/spqr_format.rs
-            ${SPQR_RUST_DIR}/src/verify.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/mod.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/adj.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/arena.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/direct.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/ffi.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/integration.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/iso.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/pmap.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/reconstruct.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/reduction.rs
-            ${SPQR_RUST_DIR}/src/sp_compress/types.rs
+            ${SPQR_RUST_DIR}/rust-toolchain.toml
+            ${SPQR_RUST_SOURCES}
     COMMENT "Building spqr-rust (cargo --release)"
     VERBATIM)
 
@@ -305,7 +246,7 @@ add_custom_target(spqr_rust_build DEPENDS ${SPQR_RUST_LIB})
 add_dependencies(BubbleFinder spqr_rust_build)
 
 target_link_libraries(BubbleFinder PRIVATE
-    sbio sbutil
+    sbio sbutil spqr_partition_index
     ${SPQR_RUST_LIB}
     spdlog::spdlog_header_only)
 target_compile_definitions(BubbleFinder PRIVATE BUBBLEFINDER_VERSION="${PROJECT_VERSION}")
@@ -339,6 +280,47 @@ endif()
 target_link_libraries(BubbleFinder PRIVATE ${CMAKE_DL_LIBS})
 target_link_libraries(BubbleFinder PRIVATE Threads::Threads)
 
+# Optional SPQR benchmarking support; the default build neither configures nor searches it.
+if(BUBBLEFINDER_ENABLE_SPQR_STATS OR BUBBLEFINDER_ENABLE_SPQR_STATS_OGDF OR
+   BUBBLEFINDER_ENABLE_SPQR_STATS_SAGEMATH)
+    target_compile_definitions(BubbleFinder PRIVATE BF_ENABLE_SPQR_STATS=1)
+    message(STATUS "SPQR tree stats command: ON")
+    # libstdc++ before GCC 9 keeps std::filesystem in a separate archive.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_link_libraries(BubbleFinder PRIVATE stdc++fs)
+    endif()
+    if(BUBBLEFINDER_ENABLE_SPQR_STATS_OGDF)
+        find_package(OGDF REQUIRED)
+        add_executable(BubbleFinder_spqr_ogdf src/tools/spqr_stats_ogdf.cpp)
+        set_target_properties(BubbleFinder_spqr_ogdf PROPERTIES
+            OUTPUT_NAME "BubbleFinder-spqr-ogdf")
+        target_link_libraries(BubbleFinder_spqr_ogdf PRIVATE Threads::Threads)
+        target_include_directories(BubbleFinder_spqr_ogdf PRIVATE src)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+            target_link_libraries(BubbleFinder_spqr_ogdf PRIVATE stdc++fs)
+        endif()
+        if(TARGET OGDF)
+            target_link_libraries(BubbleFinder_spqr_ogdf PRIVATE OGDF)
+        elseif(TARGET OGDF::OGDF)
+            target_link_libraries(BubbleFinder_spqr_ogdf PRIVATE OGDF::OGDF)
+        else()
+            message(FATAL_ERROR "OGDF was found but exported neither OGDF nor OGDF::OGDF")
+        endif()
+        add_dependencies(BubbleFinder BubbleFinder_spqr_ogdf)
+        target_compile_definitions(BubbleFinder PRIVATE BF_ENABLE_SPQR_STATS_OGDF=1)
+        message(STATUS "SPQR tree stats backend OGDF: ON")
+    endif()
+    if(BUBBLEFINDER_ENABLE_SPQR_STATS_SAGEMATH)
+        configure_file(scripts/spqr_stats_sage.py spqr_stats_sage.py COPYONLY)
+        configure_file(scripts/BubbleFinder-spqr-sage BubbleFinder-spqr-sage COPYONLY)
+        file(CHMOD "${CMAKE_CURRENT_BINARY_DIR}/spqr_stats_sage.py"
+                   "${CMAKE_CURRENT_BINARY_DIR}/BubbleFinder-spqr-sage"
+             PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                         GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        target_compile_definitions(BubbleFinder PRIVATE BF_ENABLE_SPQR_STATS_SAGEMATH=1)
+        message(STATUS "SPQR tree stats backend SageMath: ON (runtime: sage on PATH)")
+    endif()
+endif()
 
 if(SB_ENABLE_SANITIZERS)
     if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -355,23 +337,21 @@ if(SB_ENABLE_SANITIZERS)
     endif()
 endif()
 
-
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ipo_ok OUTPUT ipo_err)
 if(SB_ENABLE_LTO AND ipo_ok AND NOT SB_ENABLE_SANITIZERS)
-    foreach(t BubbleFinder sbio sbutil)
+    foreach(t BubbleFinder BubbleFinder_spqr_ogdf sbio sbutil spqr_partition_index)
         if(TARGET ${t})
             set_property(TARGET ${t} PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
         endif()
     endforeach()
 endif()
 
-
-foreach(t BubbleFinder sbio sbutil)
+foreach(t BubbleFinder BubbleFinder_spqr_ogdf sbio sbutil spqr_partition_index)
     if(TARGET ${t})
         target_compile_options(${t} PRIVATE
             $<$<CONFIG:Release>:
-                -O3 -DNDEBUG -flto -pthread
+                -O3 -DNDEBUG
                 $<$<BOOL:${SB_NATIVE_OPTIMIZATIONS}>:-march=native>
             >
             $<$<CONFIG:RelWithDebInfo>:-O2 -g -DENABLE_PROFILING -fno-omit-frame-pointer>
@@ -381,7 +361,6 @@ foreach(t BubbleFinder sbio sbutil)
         endif()
     endif()
 endforeach()
-
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ standard: ${CMAKE_CXX_STANDARD}")
@@ -394,7 +373,6 @@ message(STATUS "Enable LTO: ${SB_ENABLE_LTO} (ipo_ok=${ipo_ok})")
 message(STATUS "Native optimizations (-march=native): ${SB_NATIVE_OPTIMIZATIONS}")
 
 message(STATUS "BubbleFinder instrumentation: ${BUBBLEFINDER_INSTRUMENT}")
-
 
 # GFA reader regression checks, including records longer than a scan window.
 add_executable(gfa_parser_test src/io/gfa_parser_test.cpp)
@@ -426,3 +404,31 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(d_bubble_filter_test PRIVATE -Wall -Wextra -Wshadow -pedantic)
     target_compile_options(d_bubble_hierarchy_test PRIVATE -Wall -Wextra -Wshadow -pedantic)
 endif()
+
+# Standalone Rust statistics consume their private numeric certificate stream
+# without the per-endpoint owning-string expansion of the general reader.
+target_sources(BubbleFinder PRIVATE src/util/certificates.cpp)
+set(BUBBLEFINDER_ALL_TOPOLOGY_SOURCES
+    src/util/stable_sha256.cpp
+    src/util/all_topology.cpp
+    src/util/spqr_bubbles.cpp
+    src/util/spqr_partition_topology_overlay.cpp
+    src/util/top_view_reload.cpp
+    src/util/two_separations.cpp)
+add_library(bubblefinder_all_topology OBJECT
+    ${BUBBLEFINDER_ALL_TOPOLOGY_SOURCES})
+target_include_directories(bubblefinder_all_topology PRIVATE
+    src external/spqr-rust/include)
+target_link_libraries(bubblefinder_all_topology PRIVATE ${CRYPTO_TARGET})
+
+# Link the structural bubble searches.
+target_sources(BubbleFinder PRIVATE
+    $<TARGET_OBJECTS:bubblefinder_all_topology>
+    src/util/run_reports.cpp
+    src/util/minimality.cpp
+)
+target_link_libraries(BubbleFinder PRIVATE ${CRYPTO_TARGET})
+
+# Bubble metrics collected during stats compression.
+target_sources(BubbleFinder PRIVATE)
+

@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 
+#include "util/safe_files.hpp"
 #include "util/logger.hpp"
 #include "util/mem_time.hpp"
 
@@ -43,6 +46,11 @@ inline std::vector<Stat*>& registry_list() {
     return v;
 }
 
+
+inline bool enabled() {
+    return false;
+}
+
 inline Stat* register_label(const char* label) {
     auto &m = registry_map();
     std::lock_guard<std::mutex> lk(registry_mutex());
@@ -57,15 +65,29 @@ inline Stat* register_label(const char* label) {
 }
 
 struct Scope {
-    Stat* s;
-    bool doMem;
-    std::chrono::steady_clock::time_point t0;
+    Stat* s{nullptr};
+    bool doMem{false};
+    std::chrono::steady_clock::time_point t0{};
     size_t rss0{0}, hwm0{0};
 
-    Scope(Stat* statPtr, bool enableMem)
-        : s(statPtr), doMem(enableMem),
-          t0(std::chrono::steady_clock::now())
+    Scope(const char* label, bool enableMem)
     {
+        if (!enabled()) return;
+        s = register_label(label);
+        doMem = enableMem;
+        t0 = std::chrono::steady_clock::now();
+        if (doMem) {
+            rss0 = memtime::currentRSSBytes();
+            hwm0 = memtime::peakRSSBytes();
+        }
+    }
+
+    Scope(Stat* statPtr, bool enableMem)
+    {
+        if (!enabled() || statPtr == nullptr) return;
+        s = statPtr;
+        doMem = enableMem;
+        t0 = std::chrono::steady_clock::now();
         if (doMem) {
             rss0 = memtime::currentRSSBytes();
             hwm0 = memtime::peakRSSBytes();
@@ -73,6 +95,7 @@ struct Scope {
     }
 
     ~Scope() {
+        if (s == nullptr) return;
         const auto t1 = std::chrono::steady_clock::now();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
         s->ns.fetch_add(ns, std::memory_order_relaxed);
@@ -109,6 +132,7 @@ struct Scope {
 };
 
 inline void report(std::size_t topN = 0) {
+    if (registry_list().empty()) return;
     auto &lst = registry_list();
     std::vector<Stat*> v(lst.begin(), lst.end());
     std::sort(v.begin(), v.end(), [](const Stat* a, const Stat* b) {
@@ -135,6 +159,7 @@ inline void report(std::size_t topN = 0) {
 }
 
 inline void report_to_json(const std::string& path, std::size_t topN = 0) {
+    if (registry_list().empty()) return;
     auto &lst = registry_list();
     std::vector<Stat*> v(lst.begin(), lst.end());
     std::sort(v.begin(), v.end(), [](const Stat* a, const Stat* b) {
@@ -142,46 +167,55 @@ inline void report_to_json(const std::string& path, std::size_t topN = 0) {
     });
     if (topN > 0 && v.size() > topN) v.resize(topN);
 
-    FILE* f = std::fopen(path.c_str(), "w");
-    if (!f) {
-        logger::info("mark::report_to_json: cannot open {}", path);
+    try {
+        atomic_output::write_file(
+            path, "metrics report",
+            [&](FILE* f) {
+                std::fprintf(f, "{\n  \"marks\": [\n");
+                for (size_t i = 0; i < v.size(); ++i) {
+                    Stat* s = v[i];
+                    const double secs =
+                        s->ns.load(std::memory_order_relaxed) / 1e9;
+                    const long long calls =
+                        s->calls.load(std::memory_order_relaxed);
+                    const long long mcalls =
+                        s->mem_calls.load(std::memory_order_relaxed);
+
+                    const long long rssSum =
+                        s->rss_delta_sum.load(std::memory_order_relaxed);
+                    const long long hwmSum =
+                        s->hwm_delta_sum.load(std::memory_order_relaxed);
+                    const unsigned long long rssMax =
+                        s->rss_max.load(std::memory_order_relaxed);
+                    const unsigned long long hwmMax =
+                        s->hwm_max.load(std::memory_order_relaxed);
+
+                    const char* name = (s->name ? s->name : "(null)");
+
+                    std::fprintf(
+                        f,
+                        "    {\"label\": \"%s\", "
+                        "\"seconds\": %.9f, "
+                        "\"calls\": %lld, "
+                        "\"mem_calls\": %lld, "
+                        "\"rss_delta_sum_bytes\": %lld, "
+                        "\"hwm_delta_sum_bytes\": %lld, "
+                        "\"rss_max_bytes\": %llu, "
+                        "\"hwm_max_bytes\": %llu}%s\n",
+                        name, secs, calls, mcalls,
+                        rssSum, hwmSum, rssMax, hwmMax,
+                        (i + 1 < v.size()) ? "," : "");
+                }
+                std::fprintf(f, "  ]\n}\n");
+            });
+    } catch (const std::exception& error) {
+        logger::info("mark::report_to_json: cannot write {}: {}", path, error.what());
         return;
     }
-
-    std::fprintf(f, "{\n  \"marks\": [\n");
-    for (size_t i = 0; i < v.size(); ++i) {
-        Stat* s = v[i];
-        const double secs      = s->ns.load(std::memory_order_relaxed) / 1e9;
-        const long long calls  = s->calls.load(std::memory_order_relaxed);
-        const long long mcalls = s->mem_calls.load(std::memory_order_relaxed);
-
-        const long long rssSum = s->rss_delta_sum.load(std::memory_order_relaxed);
-        const long long hwmSum = s->hwm_delta_sum.load(std::memory_order_relaxed);
-        const unsigned long long rssMax = s->rss_max.load(std::memory_order_relaxed);
-        const unsigned long long hwmMax = s->hwm_max.load(std::memory_order_relaxed);
-
-        const char* name = (s->name ? s->name : "(null)");
-
-        std::fprintf(
-            f,
-            "    {\"label\": \"%s\", "
-            "\"seconds\": %.9f, "
-            "\"calls\": %lld, "
-            "\"mem_calls\": %lld, "
-            "\"rss_delta_sum_bytes\": %lld, "
-            "\"hwm_delta_sum_bytes\": %lld, "
-            "\"rss_max_bytes\": %llu, "
-            "\"hwm_max_bytes\": %llu}%s\n",
-            name, secs, calls, mcalls,
-            rssSum, hwmSum, rssMax, hwmMax,
-            (i + 1 < v.size()) ? "," : "");
-    }
-    std::fprintf(f, "  ]\n}\n");
-    std::fclose(f);
     logger::info("Detailed time marks written to JSON {}", path);
 }
 
-} 
+}
 #define MARK_JOIN_IMPL(a, b) a##b
 #define MARK_JOIN(a, b)      MARK_JOIN_IMPL(a, b)
 
@@ -194,6 +228,5 @@ inline void report_to_json(const std::string& path, std::size_t topN = 0) {
 #define MARK_SCOPE_MEM(label_literal) \
     MARK_SCOPE_MEM_IMPL(label_literal, MARK_UNIQ())
 
-#define MARK_SCOPE_MEM_IMPL(label_literal, N)                                      \
-    static mark::Stat* MARK_JOIN(mark_mstat_, N) = mark::register_label(label_literal); \
-    mark::Scope        MARK_JOIN(mark_mscope_, N)(MARK_JOIN(mark_mstat_, N), true)
+#define MARK_SCOPE_MEM_IMPL(label_literal, N) \
+    mark::Scope MARK_JOIN(mark_mscope_, N)(label_literal, true)

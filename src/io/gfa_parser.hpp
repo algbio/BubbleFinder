@@ -1,18 +1,22 @@
+// Reads GFA segments and links into a graph with 32 bit node ids.
+// Keeps node names and link directions in input order.
 #pragma once
 
+#include "partitioned_input.hpp"
+
+#include <array>
 #include <cstdint>
-#include <cstdio>
+#include <cctype>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <iterator>
 #include <limits>
 #include <stdexcept>
-#include <thread>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -25,24 +29,43 @@
 struct BiLink {
     uint32_t src;
     uint32_t dst;
-    char     orient_src;
-    char     orient_dst;
+    char orient_src;
+    char orient_dst;
 };
 
 struct BiGraph {
     uint32_t                 n_nodes = 0;
     std::vector<std::string> node_names;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
     std::vector<uint64_t>    numeric_node_names;
     std::vector<uint8_t>     numeric_node_name_valid;
     std::vector<std::pair<uint32_t, std::string>> string_node_names;
     std::vector<BiLink>      links;
 };
 
+static_assert(sizeof(BiLink) == sizeof(uint32_t) * 3,
+              "u32 GFA link layout must stay compact");
+
 namespace gfa_detail {
 
+class GfaU32Limit final : public std::runtime_error {
+public:
+    explicit GfaU32Limit(const std::string& message)
+        : std::runtime_error(message) {}
+};
+
 inline void throw_gfa_u32_limit(const char* what) {
-    throw std::runtime_error(std::string("GFA exceeds current 32-bit backend limit while ") +
-                             what + "; a true u64 SPQR backend is required");
+    throw GfaU32Limit(
+        std::string("GFA exceeds the legacy 32-bit backend limit while ") + what);
+}
+
+inline void require_gfa_legacy_capacity(std::uint64_t nodes,
+                                        std::uint64_t edges,
+                                        const char* what) {
+    if (gfa_wide::needs_wide_ids(nodes, edges)) {
+        throw_gfa_u32_limit(what);
+    }
 }
 
 struct StringView {
@@ -50,120 +73,348 @@ struct StringView {
     uint32_t    len;
 };
 
-inline uint64_t sv_hash(StringView s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (uint32_t i = 0; i < s.len; ++i) {
-        h ^= (uint8_t)s.ptr[i];
-        h *= 1099511628211ULL;
+inline bool is_ascii_horizontal_space(char value) noexcept {
+    return value == ' ' || value == '\t';
+}
+
+inline bool is_ascii_control(char value) noexcept {
+    const unsigned char byte = static_cast<unsigned char>(value);
+    return byte < 0x20u || byte == 0x7fu;
+}
+
+inline bool valid_gfa_segment_name(StringView value) noexcept {
+    if (value.len == 0) return false;
+    for (uint32_t i = 0; i < value.len; ++i) {
+        if (is_ascii_horizontal_space(value.ptr[i]) ||
+            is_ascii_control(value.ptr[i])) {
+            return false;
+        }
     }
-    return h;
+    return true;
+}
+
+inline bool looks_like_relaxed_endpoint_field(StringView value) noexcept {
+    if (value.len < 3 ||
+        (value.ptr[value.len - 1u] != '+' && value.ptr[value.len - 1u] != '-')) {
+        return false;
+    }
+    uint32_t name_length = value.len - 1u;
+    while (name_length != 0 &&
+           is_ascii_horizontal_space(value.ptr[name_length - 1u])) {
+        --name_length;
+    }
+    return name_length != value.len - 1u &&
+           valid_gfa_segment_name({value.ptr, name_length});
+}
+
+struct RelaxedLinkFields {
+    StringView source{nullptr, 0};
+    char source_orientation = 0;
+    StringView target{nullptr, 0};
+    char target_orientation = 0;
+    StringView overlap{nullptr, 0};
+};
+
+// Some GFA files use spaces in L lines. The tab parser falls back to this one
+inline bool parse_space_separated_link(const char* line,
+                                       const char* end,
+                                       RelaxedLinkFields& fields) noexcept {
+    if (line == nullptr || end == nullptr || line >= end || *line != 'L' ||
+        end - line < 2 || line[1] != '\t') {
+        return false;
+    }
+
+    const char* record_end = line;
+    while (record_end < end && *record_end != '\n' && *record_end != '\r') {
+        ++record_end;
+    }
+    const char* current = line + 2;
+    uint32_t tab_count = 1;
+    StringView tokens[5];
+    for (uint32_t token_index = 0; token_index < 5; ++token_index) {
+        uint32_t separators = 0;
+        while (current < record_end &&
+               is_ascii_horizontal_space(*current)) {
+            separators += *current == '\t';
+            ++current;
+        }
+        if ((token_index == 0 && separators != 0) || separators > 1) {
+            return false;
+        }
+        tab_count += separators;
+        const char* begin = current;
+        while (current < record_end &&
+               !is_ascii_horizontal_space(*current)) {
+            if (is_ascii_control(*current)) return false;
+            ++current;
+        }
+        const std::ptrdiff_t length = current - begin;
+        if (length <= 0 ||
+            static_cast<std::uintmax_t>(length) >
+                std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        tokens[token_index] = {begin, static_cast<std::uint32_t>(length)};
+    }
+    if (tab_count < 4 ||
+        (current < record_end && *current != '\t')) {
+        return false;
+    }
+
+    if (!valid_gfa_segment_name(tokens[0]) ||
+        !valid_gfa_segment_name(tokens[2]) ||
+        tokens[1].len != 1 ||
+        (tokens[1].ptr[0] != '+' && tokens[1].ptr[0] != '-') ||
+        tokens[3].len != 1 ||
+        (tokens[3].ptr[0] != '+' && tokens[3].ptr[0] != '-') ||
+        tokens[4].len == 0) {
+        return false;
+    }
+
+    fields.source = tokens[0];
+    fields.source_orientation = tokens[1].ptr[0];
+    fields.target = tokens[2];
+    fields.target_orientation = tokens[3].ptr[0];
+    fields.overlap = tokens[4];
+    return true;
+}
+
+// Bit 31 marks an ID as declared, so no extra vector is needed
+constexpr uint32_t gfa_declared_id_bit = uint32_t{1} << 31u;
+constexpr uint32_t gfa_id_value_mask = gfa_declared_id_bit - 1u;
+static_assert(gfa_id_value_mask ==
+                  (std::numeric_limits<uint32_t>::max() >> 1u),
+              "the declared-id tag must match the legacy id boundary");
+
+inline uint32_t gfa_id_value(uint32_t tagged_id) noexcept {
+    return tagged_id & gfa_id_value_mask;
 }
 
 struct NameMap {
-    struct Slot {
-        uint64_t hash       = 0;
-        uint32_t id         = UINT32_MAX;
-        size_t   name_off   = 0;
-        uint32_t name_len   = 0;
-        bool     used       = false;
+    struct Lookup {
+        uint32_t id = 0;
+        bool inserted = false;
+        bool already_declared = false;
     };
 
-    std::vector<Slot> slots;
-    size_t            mask  = 0;
-    uint32_t          count = 0;
+    static constexpr size_t no_index = std::numeric_limits<size_t>::max();
+    static constexpr uint16_t small_child_limit = 8;
+
+    struct Node {
+        size_t name_off = 0;
+        size_t first_child = no_index;
+        size_t next_sibling = no_index;
+        size_t dense_children = no_index;
+        uint32_t name_len = 0;
+        uint32_t id = 0;
+        uint16_t child_count = 0;
+        bool terminal = false;
+        bool declared = false;
+    };
+
+    struct StoredName {
+        size_t off = 0;
+        uint32_t len = 0;
+    };
+
+    using DenseChildren = std::array<size_t, 256>;
+
+    std::vector<Node> nodes;
+    std::vector<DenseChildren> dense_tables;
+    std::vector<StoredName> names_by_id;
+    uint32_t count = 0;
     std::vector<char> store;
 
     void init(size_t cap) {
-        size_t sz = 1;
-        while (sz < cap * 2) sz <<= 1;
-        slots.resize(sz);
-        mask = sz - 1;
+        nodes.reserve(cap);
+        nodes.push_back(Node{});
+        names_by_id.reserve(cap);
         store.reserve(cap * 8);
     }
 
-    std::pair<uint32_t, bool> get_or_insert(StringView sv, uint32_t next_id) {
-        uint64_t h = sv_hash(sv);
-        size_t idx = static_cast<size_t>(h & mask);
-        while (true) {
-            auto& s = slots[idx];
-            if (!s.used) {
-                if (next_id == UINT32_MAX) {
-                    throw_gfa_u32_limit("assigning segment ids");
-                }
-                s.hash = h; s.id = next_id;
-                s.name_off = store.size();
-                s.name_len = sv.len;
-                store.insert(store.end(), sv.ptr, sv.ptr + sv.len);
-                s.used = true;
-                count++;
-                if (count * 2 > slots.size()) rehash();
-                return {next_id, true};
+    Lookup get_or_insert(StringView sv, uint32_t next_id,
+                         bool mark_declared = false) {
+        size_t parent = 0;
+        uint32_t offset = 0;
+        while (offset < sv.len) {
+            const unsigned char first =
+                static_cast<unsigned char>(sv.ptr[offset]);
+            const size_t child = find_child(parent, first);
+            if (child == no_index) {
+                const size_t stored = remember_name(sv, next_id);
+                const size_t leaf = nodes.size();
+                Node node;
+                node.name_off = stored + offset;
+                node.name_len = sv.len - offset;
+                node.id = next_id;
+                node.terminal = true;
+                node.declared = mark_declared;
+                nodes.push_back(node);
+                add_child(parent, leaf);
+                return {next_id, true, false};
             }
-            if (s.hash == h && s.name_len == sv.len &&
-                memcmp(&store[s.name_off], sv.ptr, sv.len) == 0)
-                return {s.id, false};
-            idx = (idx + 1) & mask;
-        }
-    }
 
-    uint32_t find(StringView sv) const {
-        if (slots.empty()) return UINT32_MAX;
-        uint64_t h = sv_hash(sv);
-        size_t idx = static_cast<size_t>(h & mask);
-        while (true) {
-            const auto& s = slots[idx];
-            if (!s.used) return UINT32_MAX;
-            if (s.hash == h && s.name_len == sv.len &&
-                memcmp(&store[s.name_off], sv.ptr, sv.len) == 0)
-                return s.id;
-            idx = (idx + 1) & mask;
-        }
-    }
+            const size_t edge_off = nodes[child].name_off;
+            const uint32_t edge_len = nodes[child].name_len;
+            uint32_t common = 0;
+            while (common < edge_len && offset + common < sv.len &&
+                   store[edge_off + common] == sv.ptr[offset + common]) {
+                ++common;
+            }
+            if (common != edge_len) {
+                return split_and_insert(
+                    child, common, sv, offset, next_id, mark_declared);
+            }
 
-    void rehash() {
-        if (slots.size() > std::numeric_limits<size_t>::max() / 2) {
-            throw std::runtime_error("GFA name map too large to rehash");
+            offset += edge_len;
+            if (offset == sv.len) {
+                if (nodes[child].terminal) {
+                    const bool already_declared = nodes[child].declared;
+                    if (mark_declared && !already_declared) {
+                        nodes[child].declared = true;
+                    }
+                    return {nodes[child].id, false, already_declared};
+                }
+                (void)remember_name(sv, next_id);
+                nodes[child].id = next_id;
+                nodes[child].terminal = true;
+                nodes[child].declared = mark_declared;
+                return {next_id, true, false};
+            }
+            parent = child;
         }
-        size_t nc = slots.size() * 2;
-        std::vector<Slot> old = std::move(slots);
-        slots.resize(nc); mask = nc - 1;
-        for (auto& s : old) {
-            if (!s.used) continue;
-            size_t idx = static_cast<size_t>(s.hash & mask);
-            while (slots[idx].used) idx = (idx + 1) & mask;
-            slots[idx] = s;
+
+        if (nodes[0].terminal) {
+            const bool already_declared = nodes[0].declared;
+            if (mark_declared && !already_declared) nodes[0].declared = true;
+            return {nodes[0].id, false, already_declared};
         }
+        (void)remember_name(sv, next_id);
+        nodes[0].id = next_id;
+        nodes[0].terminal = true;
+        nodes[0].declared = mark_declared;
+        return {next_id, true, false};
     }
 
     std::vector<std::string> to_names() const {
-        std::vector<std::string> v(count);
-        for (auto& s : slots)
-            if (s.used) v[s.id] = std::string(&store[s.name_off], s.name_len);
-        return v;
+        std::vector<std::string> result;
+        result.reserve(names_by_id.size());
+        for (const StoredName& name : names_by_id) {
+            result.emplace_back(store.data() + name.off, name.len);
+        }
+        return result;
+    }
+
+private:
+    size_t find_child(size_t parent, unsigned char first) const {
+        const Node& node = nodes[parent];
+        if (node.dense_children != no_index) {
+            return dense_tables[node.dense_children][first];
+        }
+        size_t child = node.first_child;
+        while (child != no_index) {
+            if (static_cast<unsigned char>(store[nodes[child].name_off]) == first) {
+                return child;
+            }
+            child = nodes[child].next_sibling;
+        }
+        return no_index;
+    }
+
+    void add_child(size_t parent, size_t child) {
+        const unsigned char first =
+            static_cast<unsigned char>(store[nodes[child].name_off]);
+        if (nodes[parent].dense_children != no_index) {
+            DenseChildren& table = dense_tables[nodes[parent].dense_children];
+            table[first] = child;
+            ++nodes[parent].child_count;
+            nodes[child].next_sibling = no_index;
+            return;
+        }
+
+        nodes[child].next_sibling = nodes[parent].first_child;
+        nodes[parent].first_child = child;
+        ++nodes[parent].child_count;
+        if (nodes[parent].child_count <= small_child_limit) return;
+
+        DenseChildren table;
+        table.fill(no_index);
+        size_t current = nodes[parent].first_child;
+        while (current != no_index) {
+            table[static_cast<unsigned char>(
+                store[nodes[current].name_off])] = current;
+            current = nodes[current].next_sibling;
+        }
+        const size_t table_index = dense_tables.size();
+        dense_tables.push_back(std::move(table));
+        nodes[parent].dense_children = table_index;
+        nodes[parent].first_child = no_index;
+    }
+
+    size_t remember_name(StringView sv, uint32_t next_id) {
+        if (gfa_wide::needs_wide_ids(
+                static_cast<std::uint64_t>(next_id) + 1u, 0)) {
+            throw_gfa_u32_limit("assigning segment ids");
+        }
+        const size_t offset = store.size();
+        if (sv.len != 0) {
+            store.insert(store.end(), sv.ptr, sv.ptr + sv.len);
+        }
+        names_by_id.push_back({offset, sv.len});
+        ++count;
+        return offset;
+    }
+
+    Lookup split_and_insert(size_t child,
+                            uint32_t common,
+                            StringView sv,
+                            uint32_t input_offset,
+                            uint32_t next_id,
+                            bool mark_declared) {
+        const size_t stored = remember_name(sv, next_id);
+        Node suffix = nodes[child];
+        suffix.name_off += common;
+        suffix.name_len -= common;
+        suffix.next_sibling = no_index;
+        const size_t suffix_index = nodes.size();
+        nodes.push_back(suffix);
+
+        nodes[child].name_len = common;
+        nodes[child].first_child = no_index;
+        nodes[child].dense_children = no_index;
+        nodes[child].child_count = 0;
+        nodes[child].id = 0;
+        nodes[child].terminal = false;
+        nodes[child].declared = false;
+        add_child(child, suffix_index);
+
+        const uint32_t consumed = input_offset + common;
+        if (consumed == sv.len) {
+            nodes[child].id = next_id;
+            nodes[child].terminal = true;
+            nodes[child].declared = mark_declared;
+        } else {
+            const size_t leaf = nodes.size();
+            Node node;
+            node.name_off = stored + consumed;
+            node.name_len = sv.len - consumed;
+            node.id = next_id;
+            node.terminal = true;
+            node.declared = mark_declared;
+            nodes.push_back(node);
+            add_child(child, leaf);
+        }
+        return {next_id, true, false};
     }
 };
 
-inline uint32_t numeric_dense_id_limit() {
-    constexpr uint32_t kDefaultMaxDenseNumericId = UINT32_MAX - 1;
-    const char* env = std::getenv("BF_GFA_NUMERIC_MAX_ID");
-    if (!env || !*env) return kDefaultMaxDenseNumericId;
-
-    errno = 0;
-    char* end = nullptr;
-    unsigned long long v = std::strtoull(env, &end, 10);
-    if (errno != 0 || end == env || (end && *end != '\0')) {
-        return kDefaultMaxDenseNumericId;
-    }
-    if (v >= static_cast<unsigned long long>(UINT32_MAX)) {
-        return UINT32_MAX - 1;
-    }
-    return static_cast<uint32_t>(v);
-}
-
-inline void require_more_gfa_links_fit_u32(size_t current_size) {
-    if (current_size >= static_cast<size_t>(UINT32_MAX)) {
+inline void require_more_gfa_links_fit_legacy(std::uint64_t nodes,
+                                              size_t current_size) {
+    if (current_size == std::numeric_limits<size_t>::max()) {
         throw_gfa_u32_limit("storing links");
     }
+    require_gfa_legacy_capacity(
+        nodes, static_cast<std::uint64_t>(current_size) + 1u, "storing links");
 }
 
 struct SegmentRef {
@@ -171,11 +422,23 @@ struct SegmentRef {
     uint32_t len = 0;
 };
 
-struct ChunkRange {
-    size_t begin = 0;
-    size_t end = 0;
+struct NumericScan {
+    bool ok = true;
+    uint32_t n_nodes = 0;
+    size_t undeclared = 0;
+    std::vector<uint32_t> id_map;
+    std::vector<SegmentRef> name_refs;
+    std::vector<std::uint64_t> numeric_names;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
+    std::vector<BiLink> links;
+    std::vector<size_t> link_offsets;
 };
 
+inline const char* next_tab(const char* p, const char* end) {
+    while (p < end && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+    return p;
+}
 // Release scanned file pages to limit memory use.
 struct MappedScanWindow;
 inline thread_local MappedScanWindow* active_mapped_scan = nullptr;
@@ -223,25 +486,6 @@ struct MappedScanWindow {
     }
 };
 
-struct ChunkScan {
-    std::vector<SegmentRef> segments;
-    size_t link_count = 0;
-    size_t first_link_offset = std::numeric_limits<size_t>::max();
-    size_t last_segment_offset = 0;
-};
-
-struct NumericScan {
-    bool ok = true;
-    uint32_t n_nodes = 0;
-    std::vector<uint32_t> id_map;
-    std::vector<SegmentRef> name_refs;
-    std::vector<size_t> link_offsets;
-};
-
-inline const char* next_tab(const char* p, const char* end) {
-    while (p < end && *p != '\t' && *p != '\n' && *p != '\r') ++p;
-    return p;
-}
 inline const char* skip_line(const char* p, const char* end) {
     if (p >= end) return p;
 
@@ -249,7 +493,7 @@ inline const char* skip_line(const char* p, const char* end) {
         const void* newline = std::memchr(p, '\n', static_cast<size_t>(end - p));
         return newline ? static_cast<const char*>(newline) + 1 : end;
     }
-    // Release pages even on long path lines.
+    // Release pages while skipping long records.
     while (p < end) {
         const size_t n = std::min(static_cast<size_t>(end - p), MappedScanWindow::batch_bytes);
         const void* newline = std::memchr(p, '\n', n);
@@ -262,13 +506,14 @@ inline const char* skip_line(const char* p, const char* end) {
 
 inline bool parse_u32_token(const char*& p, const char* end, uint32_t& out) {
     if (p >= end || *p < '0' || *p > '9') return false;
-    uint64_t v = 0;
+    uint32_t v = 0;
     while (p < end && *p >= '0' && *p <= '9') {
-        v = v * 10u + static_cast<uint64_t>(*p - '0');
-        if (v > std::numeric_limits<uint32_t>::max()) return false;
+        uint32_t digit = static_cast<uint32_t>(*p - '0');
+        if (v > (std::numeric_limits<uint32_t>::max() - digit) / 10u) return false;
+        v = static_cast<uint32_t>(v * 10u + digit);
         ++p;
     }
-    out = static_cast<uint32_t>(v);
+    out = v;
     return true;
 }
 
@@ -277,7 +522,14 @@ inline bool ensure_numeric_name(NumericScan& scan,
                                 const char* name,
                                 uint32_t name_len) {
     if (numeric_id == 0) return false;
-    if (numeric_id > numeric_dense_id_limit()) return false;
+    if (numeric_id == UINT32_MAX) return false;
+    // Names like "001" must keep their spelling, so use the string parser
+    if (name_len > 1 && name[0] == '0') return false;
+    // Use numeric IDs only when they have few gaps, to avoid huge allocations
+    constexpr std::uint64_t initial_map_size = std::uint64_t{1} << 20;
+    const std::uint64_t density_limit =
+        initial_map_size + 4 * (static_cast<std::uint64_t>(scan.n_nodes) + 1);
+    if (static_cast<std::uint64_t>(numeric_id) > density_limit) return false;
     if (numeric_id >= scan.id_map.size()) {
         size_t next_size = std::max<size_t>(numeric_id + 1, scan.id_map.size() * 2);
         scan.id_map.resize(next_size, UINT32_MAX);
@@ -285,13 +537,22 @@ inline bool ensure_numeric_name(NumericScan& scan,
 
     uint32_t& mapped = scan.id_map[numeric_id];
     if (mapped == UINT32_MAX) {
+        if (gfa_wide::needs_wide_ids(
+                static_cast<std::uint64_t>(scan.n_nodes) + 1u,
+                scan.links.size())) {
+            throw_gfa_u32_limit("assigning segment ids");
+        }
         if (scan.n_nodes == UINT32_MAX) return false;
         mapped = scan.n_nodes++;
         scan.name_refs.push_back({name, name_len});
+        scan.numeric_names.push_back(numeric_id);
+        scan.node_bp_lengths.push_back(0);
+        scan.node_bp_length_known.push_back(0);
+        ++scan.undeclared;
         return true;
     }
 
-    const SegmentRef& ref = scan.name_refs[mapped];
+    const SegmentRef& ref = scan.name_refs[gfa_id_value(mapped)];
     return ref.len == name_len && std::memcmp(ref.ptr, name, name_len) == 0;
 }
 
@@ -303,7 +564,10 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
 
     while (p < end) {
         const char* line = p;
-        if (*p == 'S' && p + 1 < end && p[1] == '\t') {
+        if ((*p == 'S' || *p == 'L') && (p + 1 >= end || p[1] != '\t')) {
+            scan.ok = false;
+            return scan;
+        } else if (*p == 'S' && p + 1 < end && p[1] == '\t') {
             p += 2;
             const char* name = p;
             uint32_t id = 0;
@@ -316,9 +580,36 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
+            std::uint32_t& mapped = scan.id_map[id];
+            if (mapped == UINT32_MAX ||
+                (mapped & gfa_declared_id_bit) != 0) {
+                scan.ok = false;
+                return scan;
+            }
+            mapped |= gfa_declared_id_bit;
+            --scan.undeclared;
+            const char* sequence = p;
+            std::uint64_t sequence_length = 0;
+            bool sequence_known = false;
+            if (sequence < end && *sequence == '\t') {
+                ++sequence;
+                const char* sequence_end = next_tab(sequence, end);
+                if (sequence_end != sequence && *sequence != '*') {
+                    sequence_length =
+                        static_cast<std::uint64_t>(sequence_end - sequence);
+                    sequence_known = true;
+                }
+            }
+            const std::uint32_t ordinal = gfa_id_value(mapped);
+            if (ordinal >= scan.node_bp_lengths.size())
+                scan.node_bp_lengths.resize(static_cast<std::size_t>(ordinal) + 1u, 0);
+            if (ordinal >= scan.node_bp_length_known.size())
+                scan.node_bp_length_known.resize(static_cast<std::size_t>(ordinal) + 1u, 0);
+            scan.node_bp_lengths[ordinal] = sequence_length;
+            scan.node_bp_length_known[ordinal] = sequence_known ? 1u : 0u;
             p = skip_line(p, end);
         } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
-            scan.link_offsets.push_back(static_cast<size_t>(line - data));
+            const size_t link_offset = static_cast<size_t>(line - data);
             p += 2;
 
             const char* src_name = p;
@@ -337,7 +628,7 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
-            ++p;
+            const char o1 = *p++;
             if (p >= end || *p != '\t') {
                 scan.ok = false;
                 return scan;
@@ -360,10 +651,35 @@ inline NumericScan scan_numeric_gfa_in_serial_order(const char* data, size_t siz
                 scan.ok = false;
                 return scan;
             }
+            const char o2 = *p++;
+            if (p >= end || *p != '\t') {
+                scan.ok = false;
+                return scan;
+            }
+            ++p;
+            const char* overlap = p;
+            p = next_tab(p, end);
+            if (p == overlap) {
+                scan.ok = false;
+                return scan;
+            }
             p = skip_line(p, end);
+            require_more_gfa_links_fit_legacy(scan.n_nodes, scan.links.size());
+            const uint32_t src_id = scan.id_map[src];
+            const uint32_t dst_id = scan.id_map[dst];
+            if (src_id == UINT32_MAX || dst_id == UINT32_MAX) {
+                scan.ok = false;
+                return scan;
+            }
+            scan.links.push_back({gfa_id_value(src_id), gfa_id_value(dst_id),
+                                  o1, o2});
         } else {
             p = skip_line(p, end);
         }
+    }
+
+    if (scan.undeclared != 0) {
+        scan.ok = false;
     }
 
     return scan;
@@ -390,224 +706,28 @@ inline bool parse_numeric_link_at(const char* base,
     if (!parse_u32_token(p, end, dst) || p >= end || *p != '\t') return false;
     ++p;
     if (p >= end || (*p != '+' && *p != '-')) return false;
-    char o2 = *p;
+    char o2 = *p++;
+    if (p >= end || *p != '\t') return false;
+    ++p;
+    const char* overlap = p;
+    p = next_tab(p, end);
+    if (p == overlap) return false;
 
     if (src >= id_map.size() || dst >= id_map.size()) return false;
     uint32_t src_id = id_map[src];
     uint32_t dst_id = id_map[dst];
     if (src_id == UINT32_MAX || dst_id == UINT32_MAX) return false;
-    out = {src_id, dst_id, o1, o2};
+    out = {gfa_id_value(src_id), gfa_id_value(dst_id), o1, o2};
     return true;
-}
-
-inline std::vector<ChunkRange> make_line_chunks(const char* data,
-                                                size_t begin,
-                                                size_t end,
-                                                int threads,
-                                                bool force_parallel = false) {
-    size_t size = end - begin;
-    size_t workers = (threads > 1) ? (size_t)threads : 1;
-    if (!force_parallel) {
-        workers = std::min(workers, std::max<size_t>(1, size / (16 << 20)));
-    }
-    if (workers <= 1) return {{begin, end}};
-
-    std::vector<size_t> bounds(workers + 1, 0);
-    bounds[0] = begin;
-    bounds[workers] = end;
-    for (size_t i = 1; i < workers; ++i) {
-        size_t pos = begin + (size * i) / workers;
-        if (pos > begin && pos < end && data[pos - 1] != '\n') {
-            MappedScanWindow boundary(data + pos, end - pos, active_mapped_scan != nullptr);
-            pos = static_cast<size_t>(skip_line(data + pos, data + end) - data);
-        }
-        bounds[i] = pos;
-    }
-
-    std::vector<ChunkRange> ranges;
-    ranges.reserve(workers);
-    for (size_t i = 0; i < workers; ++i) {
-        if (bounds[i] < bounds[i + 1]) ranges.push_back({bounds[i], bounds[i + 1]});
-    }
-    return ranges;
-}
-
-inline std::vector<ChunkRange> make_line_chunks(const char* data,
-                                                size_t size,
-                                                int threads,
-                                                bool force_parallel = false) {
-    return make_line_chunks(data, 0, size, threads, force_parallel);
-}
-
-inline ChunkScan scan_segments_and_count_links(const char* base, ChunkRange range) {
-    ChunkScan out;
-    const char* p = base + range.begin;
-    const char* end = base + range.end;
-
-    while (p < end) {
-        const char* line = p;
-        if (*p == 'S' && p + 1 < end && p[1] == '\t') {
-            p += 2;
-            const char* s = p;
-            p = next_tab(p, end);
-            uint32_t len = (uint32_t)(p - s);
-            if (len > 0) {
-                out.segments.push_back({s, len});
-                out.last_segment_offset = (size_t)(line - base);
-            }
-            p = skip_line(p, end);
-        } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
-            p += 2;
-            p = next_tab(p, end);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            p = next_tab(p, end);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            ++out.link_count;
-            size_t off = (size_t)(line - base);
-            if (off < out.first_link_offset) out.first_link_offset = off;
-            p = skip_line(p, end);
-        } else {
-            p = skip_line(p, end);
-        }
-    }
-
-    return out;
-}
-
-inline size_t fill_links_from_chunk(const char* base,
-                                    ChunkRange range,
-                                    const NameMap& names,
-                                    BiLink* out_links,
-                                    std::atomic<bool>& missing_name) {
-    size_t written = 0;
-    const char* p = base + range.begin;
-    const char* end = base + range.end;
-
-    while (p < end) {
-        if (*p == 'L' && p + 1 < end && p[1] == '\t') {
-            p += 2;
-            const char* fs = p; p = next_tab(p, end);
-            uint32_t fl = (uint32_t)(p - fs);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            char o1 = *p; p++;
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            const char* ts = p; p = next_tab(p, end);
-            uint32_t tl = (uint32_t)(p - ts);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            char o2 = *p;
-
-            uint32_t uid = names.find({fs, fl});
-            uint32_t vid = names.find({ts, tl});
-            if (uid == UINT32_MAX || vid == UINT32_MAX) {
-                missing_name.store(true, std::memory_order_relaxed);
-            } else {
-                out_links[written] = {uid, vid, o1, o2};
-            }
-            ++written;
-            p = skip_line(p, end);
-        } else {
-            p = skip_line(p, end);
-        }
-    }
-
-    return written;
-}
-
-inline size_t count_links_in_chunk(const char* base,
-                                   ChunkRange range,
-                                   std::atomic<bool>& saw_late_segment) {
-    size_t count = 0;
-    const char* p = base + range.begin;
-    const char* end = base + range.end;
-
-    while (p < end) {
-        if (*p == 'S' && p + 1 < end && p[1] == '\t') {
-            saw_late_segment.store(true, std::memory_order_relaxed);
-            p = skip_line(p, end);
-        } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
-            p += 2;
-            p = next_tab(p, end);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            p = next_tab(p, end);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            ++count;
-            p = skip_line(p, end);
-        } else {
-            p = skip_line(p, end);
-        }
-    }
-
-    return count;
-}
-
-inline void parse_links_to_vector(const char* base,
-                                  ChunkRange range,
-                                  const NameMap& names,
-                                  std::vector<BiLink>& out_links,
-                                  std::atomic<bool>& missing_name,
-                                  std::atomic<bool>& saw_late_segment) {
-    out_links.reserve(std::max<size_t>(1024, (range.end - range.begin) / 32));
-    const char* p = base + range.begin;
-    const char* end = base + range.end;
-
-    while (p < end) {
-        if (*p == 'S' && p + 1 < end && p[1] == '\t') {
-            saw_late_segment.store(true, std::memory_order_relaxed);
-            p = skip_line(p, end);
-        } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
-            p += 2;
-            const char* fs = p; p = next_tab(p, end);
-            uint32_t fl = (uint32_t)(p - fs);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            char o1 = *p; p++;
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            const char* ts = p; p = next_tab(p, end);
-            uint32_t tl = (uint32_t)(p - ts);
-            if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
-            p++;
-            if (p >= end) { p = skip_line(p, end); continue; }
-            char o2 = *p;
-
-            uint32_t uid = names.find({fs, fl});
-            uint32_t vid = names.find({ts, tl});
-            if (uid == UINT32_MAX || vid == UINT32_MAX) {
-                missing_name.store(true, std::memory_order_relaxed);
-            } else {
-                out_links.push_back({uid, vid, o1, o2});
-            }
-            p = skip_line(p, end);
-        } else {
-            p = skip_line(p, end);
-        }
-    }
 }
 
 struct ParseState {
     NameMap  names;
     uint32_t next_id = 0;
+    size_t undeclared = 0;
     std::vector<BiLink> links;
+    std::vector<std::uint64_t> node_bp_lengths;
+    std::vector<std::uint8_t> node_bp_length_known;
 
     ParseState() { names.init(1 << 20); }
 
@@ -620,35 +740,122 @@ struct ParseState {
                 p += 2;
                 const char* s = p;
                 p = next_tab(p, end);
-                if ((uint32_t)(p - s) > 0) {
-                    auto [id, nw] = names.get_or_insert({s, (uint32_t)(p-s)}, next_id);
-                    if (nw) next_id++;
+                const StringView name{s, static_cast<std::uint32_t>(p - s)};
+                if (!valid_gfa_segment_name(name)) {
+                    throw std::runtime_error("GFA segment record has an empty name");
                 }
+                const auto entry = names.get_or_insert(
+                    name, next_id, true);
+                if (entry.already_declared) {
+                    throw std::runtime_error("duplicate GFA segment name");
+                }
+                if (entry.inserted) {
+                    ++next_id;
+                    node_bp_lengths.push_back(0);
+                    node_bp_length_known.push_back(0);
+                    require_gfa_legacy_capacity(
+                        next_id, links.size(), "assigning segment ids");
+                } else {
+                    --undeclared;
+                }
+                const char* sequence = p;
+                std::uint64_t sequence_length = 0;
+                bool sequence_known = false;
+                if (sequence < end && *sequence == '\t') {
+                    ++sequence;
+                    const char* sequence_end = next_tab(sequence, end);
+                    if (sequence_end != sequence && *sequence != '*') {
+                        sequence_length =
+                            static_cast<std::uint64_t>(sequence_end - sequence);
+                        sequence_known = true;
+                    }
+                }
+                if (entry.id >= node_bp_lengths.size())
+                    node_bp_lengths.resize(static_cast<std::size_t>(entry.id) + 1u, 0);
+                if (entry.id >= node_bp_length_known.size())
+                    node_bp_length_known.resize(static_cast<std::size_t>(entry.id) + 1u, 0);
+                node_bp_lengths[entry.id] = sequence_length;
+                node_bp_length_known[entry.id] = sequence_known ? 1u : 0u;
                 p = skip_line(p, end);
             }
             else if (*p == 'L' && p+1 < end && p[1] == '\t') {
+                const char* record = p;
                 p += 2;
+                const auto append_relaxed_link = [&]() {
+                    RelaxedLinkFields fields;
+                    if (!parse_space_separated_link(record, end, fields)) {
+                        throw std::runtime_error("invalid GFA link record");
+                    }
+
+                    const auto source = intern_link_endpoint(fields.source);
+                    const auto target = intern_link_endpoint(fields.target);
+                    require_more_gfa_links_fit_legacy(next_id, links.size());
+                    links.push_back({source.id, target.id,
+                                     fields.source_orientation,
+                                     fields.target_orientation});
+                    p = skip_line(p, end);
+                };
+
                 const char* fs = p; p = next_tab(p, end);
                 uint32_t fl = (uint32_t)(p - fs);
-                if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
+                if (fl == 0 || p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
                 p++;
+                if (p >= end || (*p != '+' && *p != '-')) {
+                    if (looks_like_relaxed_endpoint_field({fs, fl})) {
+                        append_relaxed_link();
+                        continue;
+                    }
+                    throw std::runtime_error("invalid GFA link orientation");
+                }
                 char o1 = *p; p++;
-                if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
+                if (p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
                 p++;
                 const char* ts = p; p = next_tab(p, end);
                 uint32_t tl = (uint32_t)(p - ts);
-                if (p >= end || *p != '\t') { p = skip_line(p, end); continue; }
+                if (tl == 0 || p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
+                if (!valid_gfa_segment_name({fs, fl}) ||
+                    !valid_gfa_segment_name({ts, tl})) {
+                    if (looks_like_relaxed_endpoint_field({fs, fl}) ||
+                        looks_like_relaxed_endpoint_field({ts, tl})) {
+                        append_relaxed_link();
+                        continue;
+                    }
+                    throw std::runtime_error("invalid GFA segment name");
+                }
                 p++;
-                char o2 = *p;
+                if (p >= end || (*p != '+' && *p != '-')) {
+                    if (looks_like_relaxed_endpoint_field({ts, tl})) {
+                        append_relaxed_link();
+                        continue;
+                    }
+                    throw std::runtime_error("invalid GFA link orientation");
+                }
+                char o2 = *p++;
+                if (p >= end || *p != '\t') {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
+                ++p;
+                const char* overlap = p;
+                p = next_tab(p, end);
+                if (p == overlap) {
+                    throw std::runtime_error("incomplete GFA link record");
+                }
 
-                auto [uid, un] = names.get_or_insert({fs, fl}, next_id);
-                if (un) next_id++;
-                auto [vid, vn] = names.get_or_insert({ts, tl}, next_id);
-                if (vn) next_id++;
+                const auto source = intern_link_endpoint({fs, fl});
+                const auto target = intern_link_endpoint({ts, tl});
 
-                require_more_gfa_links_fit_u32(links.size());
-                links.push_back({uid, vid, o1, o2});
+                require_more_gfa_links_fit_legacy(next_id, links.size());
+                links.push_back({source.id, target.id, o1, o2});
                 p = skip_line(p, end);
+            }
+            else if (*p == 'S' || *p == 'L') {
+                throw std::runtime_error("invalid GFA record delimiter");
             }
             else {
                 p = skip_line(p, end);
@@ -657,27 +864,58 @@ struct ParseState {
     }
 
     BiGraph finish() {
+        if (undeclared != 0) {
+            throw std::runtime_error("GFA link references an undefined segment");
+        }
+        require_gfa_legacy_capacity(next_id, links.size(), "finalizing graph");
         BiGraph bg;
         bg.n_nodes    = next_id;
         bg.node_names = names.to_names();
+        bg.node_bp_lengths = std::move(node_bp_lengths);
+        bg.node_bp_length_known = std::move(node_bp_length_known);
         bg.links      = std::move(links);
         return bg;
+    }
+
+private:
+    NameMap::Lookup intern_link_endpoint(StringView name) {
+        const auto entry = names.get_or_insert(name, next_id);
+        if (entry.inserted) {
+            ++next_id;
+            require_gfa_legacy_capacity(
+                next_id, links.size(), "assigning segment ids");
+            ++undeclared;
+        }
+        return entry;
     }
 };
 
 
 inline bool has_pigz() {
-    static int cached = -1;
-    if (cached < 0)
-        cached = (system("pigz --version >/dev/null 2>&1") == 0) ? 1 : 0;
-    return cached == 1;
+    // Static init is thread safe, so parallel gzip reads are fine
+    static const bool available =
+        std::system("pigz --version >/dev/null 2>&1") == 0;
+    return available;
+}
+
+inline std::string shell_quote(const std::string& value) {
+    std::string quoted;
+    quoted.reserve(value.size() + 2);
+    quoted.push_back('\'');
+    for (char c : value) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted.push_back(c);
+    }
+    quoted.push_back('\'');
+    return quoted;
 }
 
 inline std::string decompress_cmd(const std::string& path, int threads) {
     int decomp_threads = std::max(1, threads - 1);  // reserve 1 for parser
     if (decomp_threads > 1 && has_pigz())
-        return "pigz -dc -p " + std::to_string(decomp_threads) + " '" + path + "'";
-    return "gzip -dc '" + path + "'";
+        return "pigz -dc -p " + std::to_string(decomp_threads) + " -- " +
+               shell_quote(path);
+    return "gzip -dc -- " + shell_quote(path);
 }
 
 
@@ -696,8 +934,20 @@ inline void enlarge_pipe(FILE* pipe, size_t target = 1 << 20) {
 class GFAParser {
 public:
     static BiGraph parse_file(const std::string& path, int threads = 1) {
-        bool gz = (path.size() >= 3 && path.compare(path.size()-3, 3, ".gz") == 0) ||
-                  (path.size() >= 4 && path.compare(path.size()-4, 4, ".bgz") == 0);
+        const auto ends_with_case_insensitive = [](const std::string& value,
+                                                   const char* suffix) {
+            const std::size_t length = std::strlen(suffix);
+            if (value.size() < length) return false;
+            for (std::size_t i = 0; i < length; ++i) {
+                const auto left = static_cast<unsigned char>(
+                    value[value.size() - length + i]);
+                const auto right = static_cast<unsigned char>(suffix[i]);
+                if (std::tolower(left) != std::tolower(right)) return false;
+            }
+            return true;
+        };
+        bool gz = ends_with_case_insensitive(path, ".gz") ||
+                  ends_with_case_insensitive(path, ".bgz");
         return gz ? parse_gz(path, threads) : parse_mmap(path, threads);
     }
 
@@ -709,174 +959,39 @@ private:
         return state.finish();
     }
 
-    static BiGraph parse_buffer_parallel(const char* data,
-                                         size_t size,
-                                         int threads,
-                                         bool force_parallel) {
-        gfa_detail::NameMap names;
-        size_t estimated_segments = std::max<size_t>(1 << 20, size / 140);
-        if (estimated_segments > std::numeric_limits<uint32_t>::max()) {
-            estimated_segments = std::numeric_limits<uint32_t>::max();
-        }
-        names.init((uint32_t)estimated_segments);
-
-        const char* p = data;
-        const char* end = data + size;
-        uint32_t next_id = 0;
-        size_t link_begin = size;
-
-        while (p < end) {
-            const char* line = p;
-            if (*p == 'S' && p + 1 < end && p[1] == '\t') {
-                p += 2;
-                const char* s = p;
-                p = gfa_detail::next_tab(p, end);
-                uint32_t len = (uint32_t)(p - s);
-                if (len > 0) {
-                    auto [id, is_new] = names.get_or_insert({s, len}, next_id);
-                    (void)id;
-                    if (is_new) ++next_id;
-                }
-                p = gfa_detail::skip_line(p, end);
-            } else if (*p == 'L' && p + 1 < end && p[1] == '\t') {
-                link_begin = (size_t)(line - data);
-                break;
-            } else {
-                p = gfa_detail::skip_line(p, end);
-            }
-        }
-
-        if (link_begin == size) {
-            BiGraph bg;
-            bg.n_nodes = next_id;
-            bg.node_names = names.to_names();
-            return bg;
-        }
-
-        auto ranges = gfa_detail::make_line_chunks(
-            data, link_begin, size, threads, force_parallel);
-        if (ranges.size() <= 1) return parse_buffer_serial(data, size);
-
-        std::atomic<bool> saw_late_segment{false};
-        std::atomic<bool> missing_name{false};
-        std::vector<std::vector<BiLink>> chunk_links(ranges.size());
-        std::vector<std::thread> workers;
-        workers.reserve(ranges.size());
-        const bool mapped_input = gfa_detail::active_mapped_scan != nullptr;
-        for (size_t i = 0; i < ranges.size(); ++i) {
-            workers.emplace_back([&, i]() {
-                gfa_detail::MappedScanWindow window(data + ranges[i].begin,
-                    ranges[i].end - ranges[i].begin, mapped_input);
-                gfa_detail::parse_links_to_vector(
-                    data, ranges[i], names, chunk_links[i],
-                    missing_name, saw_late_segment);
-            });
-        }
-        for (auto& th : workers) th.join();
-
-        if (saw_late_segment.load(std::memory_order_relaxed) ||
-            missing_name.load(std::memory_order_relaxed)) {
-            return parse_buffer_serial(data, size);
-        }
-
-        size_t link_count = 0;
-        for (const auto& local : chunk_links) {
-            link_count += local.size();
-            if (link_count > static_cast<size_t>(UINT32_MAX)) {
-                gfa_detail::throw_gfa_u32_limit("storing parallel-parsed links");
-            }
-        }
-
-        std::vector<BiLink> links;
-        links.reserve(link_count);
-        for (auto& local : chunk_links) {
-            links.insert(links.end(),
-                         std::make_move_iterator(local.begin()),
-                         std::make_move_iterator(local.end()));
-            std::vector<BiLink>().swap(local);
-        }
-        std::vector<std::vector<BiLink>>().swap(chunk_links);
-
-        BiGraph bg;
-        bg.n_nodes = next_id;
-        bg.node_names = names.to_names();
-        bg.links = std::move(links);
-        return bg;
-    }
-
     static BiGraph parse_buffer_numeric_dense(const char* data,
                                               size_t size,
                                               int threads) {
         gfa_detail::NumericScan scan = gfa_detail::scan_numeric_gfa_in_serial_order(data, size);
         if (!scan.ok) {
             std::vector<size_t>().swap(scan.link_offsets);
+            std::vector<BiLink>().swap(scan.links);
             std::vector<uint32_t>().swap(scan.id_map);
             std::vector<gfa_detail::SegmentRef>().swap(scan.name_refs);
+            std::vector<std::uint64_t>().swap(scan.numeric_names);
             return parse_buffer_serial(data, size);
         }
 
-        std::vector<BiLink> links(scan.link_offsets.size());
-        const char* end = data + size;
-        std::atomic<bool> ok{true};
-        size_t workers = (threads > 1) ? static_cast<size_t>(threads) : 1;
-        workers = std::min(workers, std::max<size_t>(1, links.size() / (1 << 20)));
-
-        if (workers <= 1) {
-            gfa_detail::MappedScanWindow window(data, size, gfa_detail::active_mapped_scan != nullptr);
-            for (size_t i = 0; i < scan.link_offsets.size(); ++i) {
-                if (!gfa_detail::parse_numeric_link_at(
-                        data, end, scan.link_offsets[i], scan.id_map, links[i])) {
-                    ok.store(false, std::memory_order_relaxed);
-                    break;
-                }
-                if ((i & 16383u) == 0) window.advance(data + scan.link_offsets[i]);
-            }
-        } else {
-            std::vector<std::thread> pool;
-            pool.reserve(workers);
-            const bool mapped_input = gfa_detail::active_mapped_scan != nullptr;
-            for (size_t w = 0; w < workers; ++w) {
-                size_t begin = (scan.link_offsets.size() * w) / workers;
-                size_t finish = (scan.link_offsets.size() * (w + 1)) / workers;
-                pool.emplace_back([&, begin, finish]() {
-                    const size_t first = scan.link_offsets[begin];
-                    const size_t last = finish < scan.link_offsets.size()
-                        ? scan.link_offsets[finish] : size;
-                    gfa_detail::MappedScanWindow window(data + first, last - first, mapped_input);
-                    for (size_t i = begin; i < finish; ++i) {
-                        if (!gfa_detail::parse_numeric_link_at(
-                                data, end, scan.link_offsets[i], scan.id_map, links[i])) {
-                            ok.store(false, std::memory_order_relaxed);
-                            break;
-                        }
-                        if ((i & 16383u) == 0) window.advance(data + scan.link_offsets[i]);
-                    }
-                });
-            }
-            for (auto& th : pool) th.join();
-        }
-
+        std::vector<BiLink> links = std::move(scan.links);
         std::vector<size_t>().swap(scan.link_offsets);
-        if (!ok.load(std::memory_order_relaxed)) {
-            std::vector<BiLink>().swap(links);
-            std::vector<uint32_t>().swap(scan.id_map);
-            std::vector<gfa_detail::SegmentRef>().swap(scan.name_refs);
-            return parse_buffer_serial(data, size);
-        }
 
         BiGraph bg;
         bg.n_nodes = scan.n_nodes;
-        bg.node_names.resize(scan.n_nodes);
-        {
-            gfa_detail::MappedScanWindow window(data, size, gfa_detail::active_mapped_scan != nullptr);
+        bg.node_bp_lengths = std::move(scan.node_bp_lengths);
+        bg.node_bp_length_known = std::move(scan.node_bp_length_known);
+        if (scan.numeric_names.size() == scan.n_nodes) {
+            bg.numeric_node_names = std::move(scan.numeric_names);
+            bg.numeric_node_name_valid.assign(scan.n_nodes, 1u);
+        } else {
+            bg.node_names.resize(scan.n_nodes);
             for (uint32_t i = 0; i < scan.n_nodes; ++i) {
                 const auto& ref = scan.name_refs[i];
                 bg.node_names[i] = std::string(ref.ptr, ref.len);
-                if ((i & 16383u) == 0) window.advance(ref.ptr);
             }
         }
         std::vector<uint32_t>().swap(scan.id_map);
         std::vector<gfa_detail::SegmentRef>().swap(scan.name_refs);
+        std::vector<std::uint64_t>().swap(scan.numeric_names);
         bg.links = std::move(links);
         return bg;
     }
@@ -893,32 +1008,23 @@ private:
         madvise(m, sz, MADV_SEQUENTIAL);
 
         const char* data = (const char*)m;
-        BiGraph bg;
         gfa_detail::MappedScanWindow window(data, sz, true);
-        const char* parallel_env = std::getenv("BF_GFA_PAR_PARSE");
-        const char* numeric_env = std::getenv("BF_GFA_NUMERIC_PARSE");
-        bool force_serial = parallel_env && std::string(parallel_env) == "0";
-        bool force_parallel = parallel_env && std::string(parallel_env) == "1";
-        bool disable_numeric_parse = numeric_env && std::string(numeric_env) == "0";
-        bool numeric_parse = !disable_numeric_parse;
-        if (!force_serial && numeric_parse) {
-            bg = parse_buffer_numeric_dense(data, sz, threads);
-        } else if (!force_serial && force_parallel && threads > 1) {
-            bg = parse_buffer_parallel(data, sz, threads, force_parallel);
-        } else {
-            bg = parse_buffer_serial(data, sz);
-        }
-
+        try {
+        BiGraph bg = parse_buffer_numeric_dense(data, sz, threads);
         munmap(m, sz);
         close(fd);
         return bg;
+        } catch (...) {
+            munmap(m, sz);
+            close(fd);
+            throw;
+        }
     }
 
     static constexpr size_t CHUNK = 4 << 20;
 
     static BiGraph parse_gz(const std::string& path, int threads) {
         std::string cmd = gfa_detail::decompress_cmd(path, threads);
-        fprintf(stderr, "[gfa_parser] decompressor: %s\n", cmd.c_str());
         FILE* pipe = popen(cmd.c_str(), "r");
         if (!pipe) throw std::runtime_error("Cannot decompress " + path);
 
@@ -929,6 +1035,7 @@ private:
         std::vector<char> buf(CHUNK + (1 << 20));
         size_t leftover = 0;
 
+        try {
         while (true) {
             size_t space = buf.size() - leftover;
             if (space < CHUNK) {
@@ -939,7 +1046,12 @@ private:
             size_t nread = fread(buf.data() + leftover, 1, CHUNK, pipe);
             size_t total = leftover + nread;
 
-            if (total == 0) break;
+                if (total == 0) {
+                    if (std::ferror(pipe)) {
+                        throw std::runtime_error("Cannot read decompressed GFA input");
+                    }
+                    break;
+                }
 
             bool eof = (nread < CHUNK);
 
@@ -960,8 +1072,15 @@ private:
                 }
             }
         }
-
+        } catch (...) {
         pclose(pipe);
+            throw;
+        }
+
+        const int status = pclose(pipe);
+        if (status != 0) {
+            throw std::runtime_error("Cannot decompress " + path);
+        }
         return state.finish();
     }
 };

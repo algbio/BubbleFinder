@@ -19,6 +19,7 @@ For genome and pangenome graphs in GFA or GBZ format, BubbleFinder can:
 - Find **superbubbles** ([Onodera et al., 2013](#ref-onodera2013)), **snarls** and **ultrabubbles** ([Paten et al., 2017](#ref-paten2017)) efficiently using algorithms we developed.
 - Find **d-bubbles**, a type of variation site we defined using dominator trees ([Sena et al., forthcoming](#ref-dominator-bubbles)).
 - Export ultrabubble nesting hierarchies and SPQR-tree decompositions.
+- Save the SPQR trees of a graph in a `.spqri` index. See [Index files](#index-files).
 
 ### Choosing a bubble type
 
@@ -44,6 +45,7 @@ BubbleFinder has been tested on real and synthetic graphs (see [Validation](../.
 - [Commands overview](#commands-overview)
 - [Running BubbleFinder](#running-bubblefinder)
   - [Input data](#input-data)
+  - [Index files](#index-files)
   - [Command-line options](#command-line-options)
 - [Output format](#output-format)
 - [References](#references)
@@ -217,6 +219,15 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 Each segment has two states, `a+` and `a-`, representing its two sequence orientations. In bidirected mode, a GFA link `L a + b - 0M` gives `a+ → b-` and its reverse-complement arc `b+ → a-`.
 
 With automatic format detection, `superbubbles --directed` follows only the direction written in each GFA link record. To read the GFA as bidirected while reporting oriented endpoints, use `superbubbles --directed --gfa`.
+
+### Index files
+
+Use `spqr-tree` with an output name ending in `.spqri` to save an index. Pass the index to `snarls` in place of the graph.
+
+```bash
+./BubbleFinder spqr-tree -g graph.gfa -o graph.spqri
+./BubbleFinder snarls -g graph.spqri -o snarls.txt
+```
 
 ### Command-line options
 
