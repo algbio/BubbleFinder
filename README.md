@@ -22,6 +22,7 @@ For genome and pangenome graphs in GFA or GBZ format, BubbleFinder can:
 - Find **d-bubbles**, a type of variation site we defined using dominator trees ([Sena et al., forthcoming](#ref-dominator-bubbles)).
 - Classify bubbles by the haplotypes that traverse them: **isobubbles** and **allobubbles**, together called **haplobubbles**. See [Haplobubbles](#haplobubbles).
 - Export ultrabubble nesting hierarchies and SPQR-tree decompositions.
+- Save the SPQR trees of a graph in a `.spqri` index, so later runs skip that work. See [Index files](#index-files).
 
 ### Choosing a bubble type
 
