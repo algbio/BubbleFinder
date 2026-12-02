@@ -512,8 +512,8 @@ static void usage(const char *prog, int exitCode)
         { "d-bubbles",
           "Dominator bubbles in bidirected GFA / GBZ graphs; -T includes trivial bubbles." },
         { "spqri-create",
-          "Build a partitioned outer-v4 index with source identity and durable publication; "
-          "DIRSPQR is included by default and adds construction time and file size" },
+          "Build a .spqri index of the graph that the bubble commands "
+          "can read with -g instead of the graph" },
         { "spqri-certificate",
           "Load a binary .spqri and certify its stored SPQR decomposition" },
         { "dirspqr-tree-certificate",
@@ -535,12 +535,6 @@ static void usage(const char *prog, int exitCode)
         { "-o", "<file|directory>",
           "Output file; isobubbles/allobubbles/haplobubbles/all directories publish isobubbles.tsv/allobubbles.tsv/haplobubbles.tsv/bubbles.tsv" },
         { "-j", "<threads>", "Number of threads" },
-        { "--progress-sidecar", "<file>", "Atomic live SPQR progress sidecar" },
-        { "--progress-work", "", "Sample scoped build work counters (spqri-create only)" },
-        { "--watchdog-mode", "<pilot|measured>", "Predeclared watchdog policy mode" },
-        { "--watchdog-ceiling-seconds", "<seconds>", "Predeclared absolute watchdog ceiling" },
-        { "--pilot-policy-sha256", "<sha256>", "Frozen pilot policy receipt for measured runs" },
-        { "--source-sha256", "<sha256>", "Expected source identity for spqri-create" },
         { "--spqri-macro-cache", "<on|off>",
           "Write the optional .spqri macro-tree/core-SPQR cache section (default: off)" },
         { "--directed-spqr-view", nullptr,
@@ -1013,6 +1007,7 @@ void readArgs(int argc, char **argv)
         C.directedSuperbubbles = false;
         C.spCompressMode = Context::SpCompressMode::On;
         C.explicitBinarySpqriOutput = true;
+        C.spqrHaplotypes = true;
     }
     else if (cmd == "spqr-index")
     {
@@ -1331,6 +1326,10 @@ void readArgs(int argc, char **argv)
         {
             C.spqrHaplotypes = true;
         }
+        else if (s == "--no-spqr-haplotypes")
+        {
+            C.spqrHaplotypes = false;
+        }
         else if (s == "--force-partitioned-spqri")
         {
             C.forcePartitionedSpqri = true;
@@ -1496,16 +1495,25 @@ void readArgs(int argc, char **argv)
         std::cerr << "Error: --progress-work requires spqri-create.\n";
         std::exit(1);
     }
-    if (C.explicitBinarySpqriOutput)
+    if (C.explicitBinarySpqriOutput && !C.spqrProgressSidecarPath.empty())
     {
-        if (C.spqrProgressSidecarPath.empty() || !C.spqrWatchdogModeExplicit ||
-            !C.spqrWatchdogCeilingExplicit ||
+        if (!C.spqrWatchdogModeExplicit || !C.spqrWatchdogCeilingExplicit ||
             !validSha256(C.spqriSourceSha256))
         {
-            std::cerr << "Error: spqri-create requires --progress-sidecar, an explicit "
+            std::cerr << "Error: spqri-create --progress-sidecar also requires an explicit "
                          "watchdog mode/ceiling, and --source-sha256.\n";
             std::exit(1);
         }
+    }
+    if (C.explicitBinarySpqriOutput && C.spqrProgressSidecarPath.empty() &&
+        (g_spqri_progress_work || C.spqrWatchdogModeExplicit ||
+         C.spqrWatchdogCeilingExplicit || !C.spqriSourceSha256.empty() ||
+         !C.spqrPilotPolicySha256.empty()))
+    {
+        std::cerr << "Error: --progress-work, --watchdog-mode, --watchdog-ceiling-seconds, "
+                     "--pilot-policy-sha256 and --source-sha256 only go with "
+                     "spqri-create --progress-sidecar.\n";
+        std::exit(1);
     }
     if (C.spqrWatchdogMode == "measured" && !validSha256(C.spqrPilotPolicySha256))
     {
@@ -1809,7 +1817,8 @@ void readArgs(int argc, char **argv)
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
     initializeStatsProgress = g_spqr_stats;
 #endif
-    if (C.explicitBinarySpqriOutput || initializeStatsProgress)
+    if ((C.explicitBinarySpqriOutput && !C.spqrProgressSidecarPath.empty()) ||
+        initializeStatsProgress)
     {
         const bool statsProgress = initializeStatsProgress &&
                                    !C.explicitBinarySpqriOutput;
@@ -26579,7 +26588,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
 
             if (directBinaryIndex)
             {
-                if (C.explicitBinarySpqriOutput && !g_spqr_command_live_progress)
+                if (C.explicitBinarySpqriOutput && !C.spqrProgressSidecarPath.empty() &&
+                    !g_spqr_command_live_progress)
                     throw std::runtime_error("spqri-create live progress was not initialized");
                 if (g_spqr_command_live_progress)
                     g_spqr_command_live_progress->set_phase(

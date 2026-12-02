@@ -22,6 +22,7 @@ For genome and pangenome graphs in GFA or GBZ format, BubbleFinder can:
 - Find **d-bubbles**, a type of variation site we defined using dominator trees ([Sena et al., forthcoming](#ref-dominator-bubbles)).
 - Classify bubbles by the haplotypes that traverse them: **isobubbles** and **allobubbles**, together called **haplobubbles**. See [Haplobubbles](#haplobubbles).
 - Export ultrabubble nesting hierarchies and SPQR-tree decompositions.
+- Save the SPQR trees of a graph in a `.spqri` index, so later runs skip that work. See [Index files](#index-files).
 
 ### Choosing a bubble type
 
@@ -50,6 +51,7 @@ BubbleFinder has been tested on real and synthetic graphs (see [Validation](../.
 - [Commands overview](#commands-overview)
 - [Running BubbleFinder](#running-bubblefinder)
   - [Input data](#input-data)
+  - [Index files](#index-files)
   - [Command-line options](#command-line-options)
 - [Output format](#output-format)
 - [References](#references)
@@ -203,6 +205,7 @@ Options: `--endpoint-haplotypes`, `--minimality`, `--expand-pairs` (see [Command
 | `spqr-tree` | GFA / GBZ only | `.spqr` v0.4 | connected components + BC-tree + SPQR decomposition |
 | `d-bubbles` | bidirected GFA / GBZ | oriented incidences | d-bubbles |
 | `haplobubbles`, `isobubbles`, `allobubbles`, `all` | GFA with P/W lines, or GBZ | oriented incidences, in a tab-separated table | see [Haplobubbles](#haplobubbles) |
+| `spqri-create` | GFA / GBZ | `.spqri` index | see [Index files](#index-files) |
 
 The bubble commands exclude trivial bubbles by default. Use `-T` to include them.
 
@@ -223,6 +226,7 @@ Available commands:
 - `spqr-tree` output the connected components, BC-tree and SPQR decomposition in `.spqr` v0.4 format
 - `d-bubbles` find d-bubbles (see [docs/d-bubbles.md](docs/d-bubbles.md))
 - `haplobubbles`, `isobubbles`, `allobubbles`, `all` find bubbles and classify them by haplotypes (see [Haplobubbles](#haplobubbles))
+- `spqri-create` build a `.spqri` index that the commands above can read instead of the graph (see [Index files](#index-files))
 
 ### Input data
 
@@ -231,6 +235,7 @@ Available commands:
 | `.gfa` / `.gfa1` | GFA1 | Graphical Fragment Assembly format |
 | `.gbz` | GBZ | vg/gbwtgraph binary format. Topology-only loading is used by default |
 | `.graph` | BubbleFinder text | Simple directed edge list (see below) |
+| `.spqri` | BubbleFinder index | Built from a graph by `spqri-create` (see [Index files](#index-files)) |
 
 BubbleFinder `.graph` text format:
 - first line: two integers `n` (number of node IDs) and `m` (number of directed edges)
@@ -247,6 +252,18 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 Each segment has two states, `a+` and `a-`, representing its two sequence orientations. In bidirected mode, a GFA link `L a + b - 0M` gives `a+ → b-` and its reverse-complement arc `b+ → a-`.
 
 With automatic format detection, `superbubbles --directed` follows only the direction written in each GFA link record. To read the GFA as bidirected while reporting oriented endpoints, use `superbubbles --directed --gfa`.
+
+### Index files
+
+A `.spqri` index stores the SPQR trees of a graph. Build it once with `spqri-create`; later runs then read it with `-g` instead of the graph and skip that work.
+
+```text
+./BubbleFinder spqri-create -g graph.gfa -o graph.spqri
+./BubbleFinder snarls       -g graph.spqri -o snarls.txt
+./BubbleFinder haplobubbles -g graph.spqri -o haplobubbles.tsv
+```
+
+`snarls`, `superbubbles`, `haplobubbles`, `isobubbles`, `allobubbles` and `all` read an index and write the same output as from the graph. `ultrabubbles`, `d-bubbles` and `spqr-tree` need the graph itself.
 
 ### Command-line options
 

@@ -3436,7 +3436,7 @@ namespace bfcore::spqri_fast_verify
                        options.gfa.string(), "-o", direct_path.string(), "-j",
                        std::to_string(options.threads), "--progress-sidecar", sidecar_path.string(),
                        "--watchdog-mode", "pilot", "--watchdog-ceiling-seconds", "259200",
-                       "--source-sha256", options.source_sha256});
+                       "--source-sha256", options.source_sha256, "--no-spqr-haplotypes"});
             const ContainerInspection direct_container = inspect_container(direct_path);
 
             // Each call loads and frees one index, so both are never in memory at once

@@ -979,8 +979,8 @@ namespace bubblefinder::stats
                          "--source-sha256",
                          q->source_sha_,
                          q->directed_ == "on" ? "--directed-spqr-view" : "--no-directed-spqr-view"};
-        if (q->profile_ != "topology")
-            q->arguments_.push_back("--spqr-haplotypes");
+        q->arguments_.push_back(q->profile_ != "topology" ? "--spqr-haplotypes"
+                                                          : "--no-spqr-haplotypes");
         if (mode == "measured")
             q->arguments_.insert(q->arguments_.end(),
                                  {"--pilot-policy-sha256", values.at("--pilot-policy-sha256")});
