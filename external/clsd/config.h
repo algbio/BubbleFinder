@@ -27,6 +27,8 @@ struct supertree {
 	Vertex* exit;
 };
 
+void deletetree(supertree*);
+
 class Config {
 private:
     std::vector<orderElement> orders;

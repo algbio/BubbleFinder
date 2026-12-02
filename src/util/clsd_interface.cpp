@@ -1,4 +1,5 @@
 #include "clsd_interface.hpp"
+#include "nested_tree.hpp"
 
 #include <array>
 #include <string>
@@ -15,15 +16,49 @@ static inline int infer_n_from_edges(const std::vector<std::pair<int,int>>& edge
     return mx + 1;
 }
 
-static ClsdTree clone_tree(const supertree* t) {
-    ClsdTree r;
-    r.entrance = std::stoi(t->entrance->getID());
-    r.exit     = std::stoi(t->exit->getID());
-    r.children.reserve(t->childreen.size());
-    for (auto* c : t->childreen) {
-        r.children.push_back(clone_tree(c));
+ClsdTree::ClsdTree(const ClsdTree& other)
+    : entrance(other.entrance), exit(other.exit)
+{
+    nested_tree::copy_children(other, *this);
+}
+
+ClsdTree& ClsdTree::operator=(ClsdTree other)
+{
+    swap(other);
+    return *this;
+}
+
+ClsdTree::~ClsdTree()
+{
+    nested_tree::clear_children(*this);
+}
+
+void ClsdTree::swap(ClsdTree& other) noexcept
+{
+    nested_tree::swap_members(*this, other);
+}
+
+static ClsdTree clone_tree(const supertree* source)
+{
+    ClsdTree result(std::stoi(source->entrance->getID()),
+                    std::stoi(source->exit->getID()));
+    struct Frame { const supertree* source; ClsdTree* target; };
+    std::vector<Frame> stack{{source, &result}};
+    while (!stack.empty()) {
+        const Frame frame = stack.back();
+        stack.pop_back();
+        frame.target->children.reserve(frame.source->childreen.size());
+        for (const supertree* child : frame.source->childreen) {
+            frame.target->children.emplace_back(
+                std::stoi(child->entrance->getID()),
+                std::stoi(child->exit->getID()));
+        }
+        for (std::size_t index = 0; index != frame.source->childreen.size(); ++index) {
+            stack.push_back({frame.source->childreen[index],
+                             &frame.target->children[index]});
+        }
     }
-    return r;
+    return result;
 }
 
 std::vector<std::pair<int,int>>
@@ -127,10 +162,14 @@ compute_weak_superbubbles_from_edges(
     }
 
     if (out_trees != nullptr) {
-        const auto& roots = conf.getTrees();
+        auto roots = conf.getTrees();
+        struct Guard {
+            std::vector<supertree*>& roots;
+            ~Guard() { for (supertree* root : roots) deletetree(root); }
+        } guard{roots};
         out_trees->reserve(roots.size());
-        for (auto* rt : roots) {
-            out_trees->push_back(clone_tree(rt));
+        for (const supertree* root : roots) {
+            out_trees->push_back(clone_tree(root));
         }
     }
 

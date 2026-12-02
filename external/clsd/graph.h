@@ -16,6 +16,7 @@ class Neighbor {
 		Vertex** start;
 		Vertex** stop;
 	public:
+		Neighbor();
 		void init(Vertex**);
 		Vertex** begin();
 		Vertex** end();
@@ -34,6 +35,13 @@ class Vertex {
 		long unsigned int counter;
 		
 	public:
+		Vertex() = default;
+		Vertex(const Vertex&) = delete;
+		Vertex& operator=(const Vertex&) = delete;
+		Vertex(Vertex&&) = delete;
+		Vertex& operator=(Vertex&&) = delete;
+		~Vertex();
+
 		//status
 		short stat;
 		bool entrance;

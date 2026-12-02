@@ -23,7 +23,47 @@ Context::Context()
 {
 }
 
-Context& ctx() {
+namespace {
+
+Context *&currentContext()
+{
     static Context instance;
-    return instance;
+    static Context *current = &instance;
+    return current;
+}
+
+Context *&threadContext()
+{
+    thread_local Context *current = nullptr;
+    return current;
+}
+
+}
+
+Context& ctx()
+{
+    Context *local = threadContext();
+    return local ? *local : *currentContext();
+}
+
+ContextOverride::ContextOverride(Context &context)
+    : previous(currentContext())
+{
+    currentContext() = &context;
+}
+
+ContextOverride::~ContextOverride()
+{
+    currentContext() = previous;
+}
+
+ThreadContextOverride::ThreadContextOverride(Context &context)
+    : previous(threadContext())
+{
+    threadContext() = &context;
+}
+
+ThreadContextOverride::~ThreadContextOverride()
+{
+    threadContext() = previous;
 }

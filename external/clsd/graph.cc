@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+Neighbor::Neighbor() : start(nullptr), stop(nullptr) {}
+
 Vertex** Neighbor::begin() {
 	return start;
 }
@@ -36,7 +38,14 @@ const short Vertex::SCCFin = 10;
 
 
 //init
+Vertex::~Vertex() {
+	delete[] pre.begin();
+	delete[] suc.begin();
+}
+
 void Vertex::init(std::pair<std::string, long unsigned int*> ele) {
+	delete[] pre.begin();
+	delete[] suc.begin();
 	id = ele.first;
 	suc.init( new Vertex*[ele.second[1]]);
 	pre.init( new Vertex*[ele.second[2]]);
@@ -251,6 +260,7 @@ std::vector<Vertex> readEdgeList( Config& conf ) {
 			vs[1] = line.substr(pos+1, pos2-pos-1);
 			if ( !univertex[vs[0]].insert(vs[1]).second) {
 				multiedges++;
+				delete[] vs;
 			}
 			else {
 				//save edge
@@ -302,6 +312,7 @@ std::vector<Vertex> readEdgeList( Config& conf ) {
 		long unsigned int t = str2int[e[1]][0];
 		vertices[t].addPre(&vertices[s]);
 		vertices[s].addSuc(&vertices[t]);
+		delete[] e;
 	}
 	
 	for (Vertex& ele: vertices) {
@@ -309,7 +320,7 @@ std::vector<Vertex> readEdgeList( Config& conf ) {
 	}
 	
 	for(auto& p : str2int) {
-		delete p.second;
+		delete[] p.second;
 	}
 	
 	return vertices;

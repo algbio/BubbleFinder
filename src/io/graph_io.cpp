@@ -16,6 +16,8 @@
 #include "gbz_parser.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <array>
 #include <fstream>
 #include <limits>
 #include <unordered_set>
@@ -23,11 +25,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <cstdio>
-#include <cstdint>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <charconv>
+#include <fcntl.h>
 #include <unistd.h>
 #include <atomic>
 #include <iostream>
@@ -39,6 +43,302 @@
 using namespace spqr_compat;
 
 namespace GraphIO {
+
+namespace {
+
+struct IndexedU64
+{
+    std::uint64_t key = 0;
+    std::size_t input_index = 0;
+};
+
+class FlatU64Set
+{
+public:
+    void reserve(std::size_t expected)
+    {
+        if (expected == 0u) return;
+        if (expected > (std::numeric_limits<std::size_t>::max() - 6u) / 10u) {
+            throw std::overflow_error("numeric snarl-pair set is too large");
+        }
+        const std::size_t needed = (expected * 10u + 6u) / 7u;
+        std::size_t capacity = 16u;
+        while (capacity < needed) {
+            if (capacity > (std::numeric_limits<std::size_t>::max() >> 1u)) {
+                throw std::overflow_error("numeric snarl-pair set is too large");
+            }
+            capacity <<= 1u;
+        }
+        rehash(capacity);
+    }
+
+    bool insert(std::uint64_t key)
+    {
+        if (keys_.empty()) rehash(16u);
+        if (size_ + 1u > keys_.size() * 7u / 10u) rehash(keys_.size() << 1u);
+        std::size_t slot = hash(key) & (keys_.size() - 1u);
+        while (occupied(slot)) {
+            if (keys_[slot] == key) return false;
+            slot = (slot + 1u) & (keys_.size() - 1u);
+        }
+        keys_[slot] = key;
+        set_occupied(slot);
+        ++size_;
+        return true;
+    }
+
+    bool contains(std::uint64_t key) const noexcept
+    {
+        if (keys_.empty()) return false;
+        std::size_t slot = hash(key) & (keys_.size() - 1u);
+        while (occupied(slot)) {
+            if (keys_[slot] == key) return true;
+            slot = (slot + 1u) & (keys_.size() - 1u);
+        }
+        return false;
+    }
+
+    bool empty() const noexcept { return size_ == 0u; }
+
+    void release()
+    {
+        std::vector<std::uint64_t>().swap(keys_);
+        std::vector<std::uint64_t>().swap(occupied_);
+        size_ = 0;
+    }
+
+private:
+    static std::size_t hash(std::uint64_t value) noexcept
+    {
+        value += 0x9e3779b97f4a7c15ULL;
+        value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+        value = (value ^ (value >> 27u)) * 0x94d049bb133111ebULL;
+        value ^= value >> 31u;
+        return static_cast<std::size_t>(value);
+    }
+
+    bool occupied(std::size_t slot) const noexcept
+    {
+        return (occupied_[slot >> 6u] & (std::uint64_t{1} << (slot & 63u))) != 0u;
+    }
+    void set_occupied(std::size_t slot) noexcept
+    {
+        occupied_[slot >> 6u] |= std::uint64_t{1} << (slot & 63u);
+    }
+
+    void rehash(std::size_t capacity)
+    {
+        std::vector<std::uint64_t> old_keys = std::move(keys_);
+        std::vector<std::uint64_t> old_occupied = std::move(occupied_);
+        keys_.assign(capacity, 0u);
+        occupied_.assign((capacity + 63u) / 64u, 0u);
+        const std::size_t old_size = size_;
+        size_ = 0u;
+        for (std::size_t slot = 0; slot < old_keys.size(); ++slot) {
+            if ((old_occupied[slot >> 6u] &
+                 (std::uint64_t{1} << (slot & 63u))) != 0u) {
+                insert(old_keys[slot]);
+            }
+        }
+        if (size_ != old_size) {
+            throw std::runtime_error("numeric snarl-pair rehash lost an entry");
+        }
+    }
+
+    std::vector<std::uint64_t> keys_;
+    std::vector<std::uint64_t> occupied_;
+    std::size_t size_ = 0u;
+};
+
+// Keep the input position with each key, so no binary search per edge later
+bool markRepeatedU64Keys(std::vector<IndexedU64>& values,
+                         std::vector<std::uint8_t>& repeated,
+                         std::uint32_t requested_threads)
+{
+    repeated.assign(values.size(), 0);
+    if (values.size() < 2) return false;
+
+    constexpr std::size_t radix_size = 256;
+    using Counts = std::array<std::size_t, radix_size>;
+
+    const std::size_t workers =
+        requested_threads > 1 && values.size() > 100000
+            ? std::min<std::size_t>(requested_threads, values.size())
+            : 1;
+    std::vector<IndexedU64> scratch(values.size());
+    std::vector<Counts> counts(workers);
+    std::vector<Counts> offsets(workers);
+
+    for (unsigned shift = 0; shift != 64; shift += 8) {
+        std::fill(counts.begin(), counts.end(), Counts{});
+
+        #pragma omp parallel for schedule(static) if(workers > 1)
+        for (std::int64_t worker_i = 0;
+             worker_i < static_cast<std::int64_t>(workers); ++worker_i) {
+            const std::size_t worker = static_cast<std::size_t>(worker_i);
+            const std::size_t begin = values.size() * worker / workers;
+            const std::size_t end = values.size() * (worker + 1) / workers;
+            Counts& local = counts[worker];
+            for (std::size_t i = begin; i < end; ++i) {
+                ++local[(values[i].key >> shift) & 0xffu];
+            }
+        }
+
+        std::size_t next = 0;
+        for (std::size_t digit = 0; digit < radix_size; ++digit) {
+            for (std::size_t worker = 0; worker < workers; ++worker) {
+                offsets[worker][digit] = next;
+                next += counts[worker][digit];
+            }
+        }
+
+        #pragma omp parallel for schedule(static) if(workers > 1)
+        for (std::int64_t worker_i = 0;
+             worker_i < static_cast<std::int64_t>(workers); ++worker_i) {
+            const std::size_t worker = static_cast<std::size_t>(worker_i);
+            const std::size_t begin = values.size() * worker / workers;
+            const std::size_t end = values.size() * (worker + 1) / workers;
+            Counts positions = offsets[worker];
+            for (std::size_t i = begin; i < end; ++i) {
+                const std::size_t digit = (values[i].key >> shift) & 0xffu;
+                scratch[positions[digit]++] = values[i];
+            }
+        }
+        values.swap(scratch);
+    }
+
+    bool any = false;
+    for (std::size_t begin = 0; begin < values.size();) {
+        std::size_t end = begin + 1;
+        while (end < values.size() && values[end].key == values[begin].key) ++end;
+        if (end - begin > 1) {
+            any = true;
+            for (std::size_t i = begin; i < end; ++i) {
+                repeated[values[i].input_index] = 1;
+            }
+        }
+        begin = end;
+    }
+    if (!any) repeated.clear();
+    return any;
+}
+
+void radixSortU64(std::vector<std::uint64_t>& values,
+                  std::uint32_t requested_threads)
+{
+    if (values.size() < 2) return;
+    constexpr std::size_t radix_size = 256;
+    using Counts = std::array<std::size_t, radix_size>;
+    const std::size_t workers =
+        requested_threads > 1 && values.size() > 100000
+            ? std::min<std::size_t>(requested_threads, values.size())
+            : 1;
+    std::vector<std::uint64_t> scratch(values.size());
+    std::vector<Counts> counts(workers);
+    std::vector<Counts> offsets(workers);
+
+    for (unsigned shift = 0; shift != 64; shift += 8) {
+        std::fill(counts.begin(), counts.end(), Counts{});
+        #pragma omp parallel for schedule(static) if(workers > 1)
+        for (std::int64_t worker_i = 0;
+             worker_i < static_cast<std::int64_t>(workers); ++worker_i) {
+            const std::size_t worker = static_cast<std::size_t>(worker_i);
+            const std::size_t begin = values.size() * worker / workers;
+            const std::size_t end = values.size() * (worker + 1) / workers;
+            Counts& local = counts[worker];
+            for (std::size_t i = begin; i < end; ++i) {
+                ++local[(values[i] >> shift) & 0xffu];
+            }
+        }
+
+        std::size_t next = 0;
+        for (std::size_t digit = 0; digit < radix_size; ++digit) {
+            for (std::size_t worker = 0; worker < workers; ++worker) {
+                offsets[worker][digit] = next;
+                next += counts[worker][digit];
+            }
+        }
+
+        #pragma omp parallel for schedule(static) if(workers > 1)
+        for (std::int64_t worker_i = 0;
+             worker_i < static_cast<std::int64_t>(workers); ++worker_i) {
+            const std::size_t worker = static_cast<std::size_t>(worker_i);
+            const std::size_t begin = values.size() * worker / workers;
+            const std::size_t end = values.size() * (worker + 1) / workers;
+            Counts positions = offsets[worker];
+            for (std::size_t i = begin; i < end; ++i) {
+                const std::size_t digit = (values[i] >> shift) & 0xffu;
+                scratch[positions[digit]++] = values[i];
+            }
+        }
+        values.swap(scratch);
+    }
+}
+
+bool buildRepeatedU64KeySet(std::vector<std::uint64_t>& values,
+                            FlatU64Set& repeated_keys,
+                            std::uint32_t requested_threads)
+{
+    if (values.size() < 2) {
+        std::vector<std::uint64_t>().swap(values);
+        return false;
+    }
+    radixSortU64(values, requested_threads);
+
+    std::size_t repeated_key_count = 0;
+    for (std::size_t begin = 0; begin < values.size();) {
+        std::size_t end = begin + 1;
+        while (end < values.size() && values[end] == values[begin]) ++end;
+        if (end - begin > 1) ++repeated_key_count;
+        begin = end;
+    }
+    if (repeated_key_count == 0) {
+        std::vector<std::uint64_t>().swap(values);
+        return false;
+    }
+
+    repeated_keys.reserve(repeated_key_count);
+    for (std::size_t begin = 0; begin < values.size();) {
+        std::size_t end = begin + 1;
+        while (end < values.size() && values[end] == values[begin]) ++end;
+        if (end - begin > 1) repeated_keys.insert(values[begin]);
+        begin = end;
+    }
+    std::vector<std::uint64_t>().swap(values);
+    return true;
+}
+
+template <typename KeyAt>
+bool markRepeatedU64KeysByIndex(std::size_t count,
+                                KeyAt key_at,
+                                std::vector<std::uint8_t>& repeated,
+                                std::uint32_t requested_threads)
+{
+    repeated.clear();
+    if (count < 2) return false;
+
+    std::vector<std::uint64_t> keys(count);
+    #pragma omp parallel for schedule(static) if(requested_threads > 1 && count > 100000)
+    for (std::int64_t i_i = 0; i_i < static_cast<std::int64_t>(count); ++i_i) {
+        const std::size_t i = static_cast<std::size_t>(i_i);
+        keys[i] = key_at(i);
+    }
+
+    FlatU64Set duplicate_keys;
+    if (!buildRepeatedU64KeySet(keys, duplicate_keys, requested_threads)) {
+        return false;
+    }
+
+    repeated.assign(count, 0);
+    #pragma omp parallel for schedule(static) if(requested_threads > 1 && count > 100000)
+    for (std::int64_t i_i = 0; i_i < static_cast<std::int64_t>(count); ++i_i) {
+        const std::size_t i = static_cast<std::size_t>(i_i);
+        repeated[i] = duplicate_keys.contains(key_at(i)) ? 1u : 0u;
+    }
+    return true;
+}
+
+}
 
 void readStandard()
 {
@@ -216,7 +516,8 @@ void clearCompactNodeNameTables(Context &C)
     C.nodeNamesByIndex.clear();
     C.nodeNumericNamesByIndex.clear();
     C.nodeNumericNameValidByIndex.clear();
-    C.sparseNodeNamesByIndex.clear();
+    C.sparseNodeNameOrdinalByIndex.clear();
+    C.sparseNodeNames.clear();
     C.isTrashNodeByIndex.clear();
 }
 
@@ -224,6 +525,8 @@ void clearNodeNameTables(Context &C)
 {
     C.node2name.clear();
     C.name2node.clear();
+    C.nodeBpLengthsByIndex.clear();
+    C.segmentBpLengthsByName.clear();
     clearCompactNodeNameTables(C);
 }
 
@@ -253,7 +556,6 @@ void ensureStringNodeNames(BiGraph& bg)
     std::vector<std::pair<uint32_t, std::string>>().swap(bg.string_node_names);
 }
 
-bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal);
 std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
                                    std::uint32_t ordinal);
 bool spqrIndexHasIdentityGraphOrdinals(const spqr_index::IndexedSpqrTree &index);
@@ -282,34 +584,10 @@ std::string biGraphNodeName(const BiGraph& bg, uint32_t i)
             return item.first < value;
         });
     if (it != bg.string_node_names.end() && it->first == i) {
-        if (isGeneratedSpqrTrashName(it->second, i)) return "_trash";
+        if (spqr_generated_name::is_trash_name(it->second, i)) return "_trash";
         return it->second;
     }
     return std::to_string(i);
-}
-
-bool isGeneratedSpqrTrashName(const std::string &name, uint32_t graphOrdinal)
-{
-    if (name.rfind("__BF__", 0) != 0) return false;
-    const std::string suffix = "N" + std::to_string(graphOrdinal);
-    if (name.size() >= suffix.size() &&
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        return true;
-    }
-
-    std::size_t n_pos = std::string::npos;
-    for (std::size_t i = 6; i < name.size(); ++i) {
-        if (name[i] == 'N') {
-            n_pos = i;
-            break;
-        }
-        if (name[i] != '_') return false;
-    }
-    if (n_pos == std::string::npos || n_pos + 1 == name.size()) return false;
-    for (std::size_t i = n_pos + 1; i < name.size(); ++i) {
-        if (name[i] < '0' || name[i] > '9') return false;
-    }
-    return true;
 }
 
 bool useCompactSnarlNameTables(const Context &C)
@@ -348,7 +626,8 @@ bool useCompactSuperbubbleNameTables(const Context &C,
 {
     if (C.bubbleType != Context::BubbleType::SPQR_TREE_ONLY ||
         C.outputPath.empty() ||
-        !spqr_index::detail::ends_with(C.outputPath, ".spqri")) {
+        !spqr_index::detail::ends_with_case_insensitive(
+            C.outputPath, ".spqri")) {
         return false;
     }
     if (!spqr_index::graph_profile_matches_oriented_double(C.spqrTreeView,
@@ -383,9 +662,31 @@ void ensureCompactNodeSlot(Context &C, spqr_compat::node v)
     if (!C.nodeNumericNameValidByIndex.empty() && idx >= C.nodeNumericNameValidByIndex.size()) {
         C.nodeNumericNameValidByIndex.resize(idx + 1, 0);
     }
+    if (!C.sparseNodeNameOrdinalByIndex.empty() &&
+        idx >= C.sparseNodeNameOrdinalByIndex.size()) {
+        C.sparseNodeNameOrdinalByIndex.resize(idx + 1, Context::noSparseNodeName);
+    }
     if (idx >= C.isTrashNodeByIndex.size()) {
         C.isTrashNodeByIndex.resize(idx + 1, 0);
     }
+}
+
+void setCompactSparseNodeName(Context &C, spqr_compat::node v, std::string name)
+{
+    ensureCompactNodeSlot(C, v);
+    const size_t idx = static_cast<size_t>(v.idx);
+    if (idx >= C.sparseNodeNameOrdinalByIndex.size()) {
+        C.sparseNodeNameOrdinalByIndex.resize(idx + 1, Context::noSparseNodeName);
+    }
+    std::uint32_t &ordinal = C.sparseNodeNameOrdinalByIndex[idx];
+    if (ordinal != Context::noSparseNodeName) return;
+    ordinal = graph_index::require_spqr_count_size(
+        C.sparseNodeNames.size(), "compact sparse node name count");
+    C.sparseNodeNames.emplace_back(std::move(name));
+    if (idx < C.nodeNumericNameValidByIndex.size()) {
+        C.nodeNumericNameValidByIndex[idx] = 0;
+    }
+    C.isTrashNodeByIndex[idx] = 0;
 }
 
 void setCompactNodeName(Context &C, spqr_compat::node v, std::string name)
@@ -439,7 +740,9 @@ void setCompactTrashNode(Context &C, spqr_compat::node v)
     C.isTrashNodeByIndex[idx] = 1;
 }
 
-std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) {
+spqr_compat::node createNodesBase(BiGraph& bg,
+                                  size_t extra_nodes,
+                                  std::vector<spqr_compat::node>* id2node_out) {
     auto &C = ctx();
     const size_t node_storage_size = graph_index::checked_add_size(
         static_cast<size_t>(bg.n_nodes), extra_nodes, "input graph node storage");
@@ -449,22 +752,48 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
             static_cast<size_t>(C.G.numberOfNodes()), node_storage_size,
             "SPQR graph node count"),
         "SPQR graph node count");
-    std::vector<spqr_compat::node> id2node(bg.n_nodes);
-    const bool compact_names = useCompactSnarlNameTables(C);
+    if (id2node_out != nullptr) id2node_out->resize(bg.n_nodes);
     const bool bg_has_numeric_names =
         bg.numeric_node_names.size() == bg.n_nodes &&
         bg.numeric_node_name_valid.size() == bg.n_nodes;
+    const bool bg_has_complete_numeric_names =
+        bg_has_numeric_names &&
+        bg.string_node_names.empty() &&
+        std::all_of(bg.numeric_node_name_valid.begin(),
+                    bg.numeric_node_name_valid.end(),
+                    [](std::uint8_t v) { return v != 0u; });
+    const bool compact_names_requested = useCompactSnarlNameTables(C);
+    const bool compact_names =
+        compact_names_requested &&
+        (C.bubbleType != Context::BubbleType::SPQR_TREE_ONLY ||
+         bg_has_complete_numeric_names);
     const bool build_name_index =
+        !compact_names &&
         !(C.bubbleType == Context::BubbleType::SNARL && C.includeTrivial);
     if (build_name_index) {
         C.name2node.reserve(bg.n_nodes);
     }
+    const bool complete_numeric_without_sparse =
+        bg_has_complete_numeric_names && bg.string_node_names.empty();
+    const bool needs_node_bp_lengths =
+        !bg.node_bp_lengths.empty() || !C.segmentBpLengthsByName.empty();
+    bool moved_complete_numeric_names = false;
     if (compact_names) {
         clearCompactNodeNameTables(C);
         if (bg_has_numeric_names) {
-            C.nodeNumericNamesByIndex.resize(node_storage_size);
-            C.nodeNumericNameValidByIndex.resize(node_storage_size, 0);
-            C.sparseNodeNamesByIndex.reserve(bg.string_node_names.size());
+            if (complete_numeric_without_sparse) {
+                C.nodeNumericNamesByIndex = std::move(bg.numeric_node_names);
+                C.nodeNumericNamesByIndex.resize(node_storage_size, 0);
+                C.nodeNumericNameValidByIndex = std::move(bg.numeric_node_name_valid);
+                C.nodeNumericNameValidByIndex.resize(node_storage_size, 0);
+                moved_complete_numeric_names = true;
+            } else {
+                C.nodeNumericNamesByIndex.resize(node_storage_size);
+                C.nodeNumericNameValidByIndex.resize(node_storage_size, 0);
+                C.sparseNodeNameOrdinalByIndex.assign(
+                    node_storage_size, Context::noSparseNodeName);
+                C.sparseNodeNames.reserve(bg.string_node_names.size());
+            }
         } else {
             C.nodeNamesByIndex.resize(node_storage_size);
         }
@@ -472,25 +801,42 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
     } else {
         C.node2name.reserve(node_storage_size);
     }
+    if (needs_node_bp_lengths) C.nodeBpLengthsByIndex.resize(node_storage_size, 0);
     spqr_compat::node first = C.G.newNodes(bg.n_nodes);
-    for (uint32_t i = 0; i < bg.n_nodes; ++i) {
-        spqr_compat::node v(first.index() + i);
-        id2node[i] = v;
-        if (compact_names) {
-            if (bg_has_numeric_names) {
-                if (bg.numeric_node_name_valid[i]) {
-                    setCompactNumericNodeName(C, v, bg.numeric_node_names[i]);
+    const bool skip_per_node_setup =
+        moved_complete_numeric_names && id2node_out == nullptr && !needs_node_bp_lengths;
+    if (!skip_per_node_setup) {
+        for (uint32_t i = 0; i < bg.n_nodes; ++i) {
+            spqr_compat::node v(first.index() + i);
+            if (id2node_out != nullptr) (*id2node_out)[i] = v;
+            if (needs_node_bp_lengths) {
+                if (i < bg.node_bp_lengths.size())
+                    C.nodeBpLengthsByIndex[i] = bg.node_bp_lengths[i];
+                if (C.nodeBpLengthsByIndex[i] == 0) {
+                    std::string name = biGraphNodeName(bg, i);
+                    if (!name.empty() && (name.back() == '+' || name.back() == '-'))
+                        name.pop_back();
+                    const auto length = C.segmentBpLengthsByName.find(name);
+                    if (length != C.segmentBpLengthsByName.end())
+                        C.nodeBpLengthsByIndex[i] = length->second;
+                }
+            }
+            if (compact_names) {
+                if (bg_has_numeric_names) {
+                    if (!moved_complete_numeric_names && bg.numeric_node_name_valid[i]) {
+                        setCompactNumericNodeName(C, v, bg.numeric_node_names[i]);
+                    }
+                } else {
+                    setCompactNodeName(C, v, std::move(bg.node_names[i]));
                 }
             } else {
-                setCompactNodeName(C, v, std::move(bg.node_names[i]));
-            }
-        } else {
-            std::string name = bg_has_numeric_names
-                ? biGraphNodeName(bg, i)
-                : std::move(bg.node_names[i]);
-            auto it = C.node2name.emplace(v, std::move(name)).first;
-            if (build_name_index) {
-                C.name2node.emplace(it->second, v);
+                std::string name = bg_has_numeric_names
+                    ? biGraphNodeName(bg, i)
+                    : std::move(bg.node_names[i]);
+                auto it = C.node2name.emplace(v, std::move(name)).first;
+                if (build_name_index) {
+                    C.name2node.emplace(it->second, v);
+                }
             }
         }
     }
@@ -498,97 +844,140 @@ std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) 
         for (auto &item : bg.string_node_names) {
             spqr_compat::node v(first.index() + item.first);
             if (item.second == "_trash" ||
-                isGeneratedSpqrTrashName(item.second, item.first)) {
+                spqr_generated_name::is_trash_name(item.second, item.first)) {
                 setCompactTrashNode(C, v);
             } else {
-                C.sparseNodeNamesByIndex.emplace(static_cast<uint32_t>(v.idx),
-                                                 std::move(item.second));
+                setCompactSparseNodeName(C, v, std::move(item.second));
             }
         }
     }
     std::vector<std::string>().swap(bg.node_names);
+    std::vector<std::uint64_t>().swap(bg.node_bp_lengths);
     std::vector<uint64_t>().swap(bg.numeric_node_names);
     std::vector<uint8_t>().swap(bg.numeric_node_name_valid);
     std::vector<std::pair<uint32_t, std::string>>().swap(bg.string_node_names);
+    return first;
+}
+
+std::vector<spqr_compat::node> createNodes(BiGraph& bg, size_t extra_nodes = 0) {
+    std::vector<spqr_compat::node> id2node;
+    (void)createNodesBase(bg, extra_nodes, &id2node);
     return id2node;
 }
 
 
-void buildSnarlGraph(BiGraph& bg) {
+struct SnarlInputLink
+{
+    std::uint32_t src = 0;
+    std::uint32_t dst = 0;
+    char orient_src = '+';
+    char orient_dst = '+';
+};
+
+// A link from a side back to itself (`L v - v +`) joins nothing, so no snarl changes
+inline bool snarlSameSideSelfLoop(std::uint32_t src, std::uint32_t dst,
+                                  char orient_src, char orient_dst)
+{
+    return src == dst && charToType(orient_src) == charToType(flipSign(orient_dst));
+}
+
+inline bool snarlProperSelfLoop(std::uint32_t src, std::uint32_t dst,
+                                char orient_src, char orient_dst)
+{
+    return src == dst && charToType(orient_src) != charToType(flipSign(orient_dst));
+}
+
+template <typename LinkAt, typename ReleaseLinks>
+void buildSnarlGraphFromCanonicalLinks(BiGraph& bg,
+                              std::size_t link_count,
+                              LinkAt link_at,
+                              ReleaseLinks release_links,
+                              bool subdivide_proper_self_loops) {
     auto &C = ctx();
+    const bool debugSnarlGraphBuild = false;
+    std::chrono::high_resolution_clock::time_point snarlGraphPhaseT0{};
+    auto logSnarlGraphPhase = [&](const char* phase) {
+        if (!debugSnarlGraphBuild) return;
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - snarlGraphPhaseT0).count();
+        snarlGraphPhaseT0 = t1;
+        std::cerr << "[snarl-graph-build] phase=" << phase
+                  << " ms=" << (static_cast<double>(us) / 1000.0)
+                  << " links=" << link_count
+                  << " graph_nodes=" << C.G.numberOfNodes()
+                  << " graph_edges=" << C.G.numberOfEdges()
+                  << "\n";
+    };
+    C.snarlGraphNoNonLoopMultiedges = false;
     auto encodePair = [](uint32_t a, uint32_t b) -> uint64_t {
         return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
     };
-    const size_t link_count = bg.links.size();
-
-    std::vector<uint64_t> pair_keys;
-    pair_keys.resize(link_count);
-    #pragma omp parallel for schedule(static) if(pair_keys.size() > 100000)
-    for (int64_t i = 0; i < static_cast<int64_t>(link_count); ++i) {
-        const size_t idx = static_cast<size_t>(i);
-        const auto& lk = bg.links[idx];
-        const uint32_t src = lk.src;
-        const uint32_t dst = lk.dst;
-        uint32_t a = std::min(src, dst), b = std::max(src, dst);
-        pair_keys[static_cast<size_t>(i)] = encodePair(a, b);
+    std::vector<uint8_t> link_is_multi;
+    markRepeatedU64KeysByIndex(
+        link_count,
+        [&](std::size_t idx) -> std::uint64_t {
+            const SnarlInputLink lk = link_at(idx);
+            const uint32_t src = lk.src;
+            const uint32_t dst = lk.dst;
+            const uint32_t a = std::min(src, dst);
+            const uint32_t b = std::max(src, dst);
+            return encodePair(a, b);
+        },
+        link_is_multi,
+        C.threads);
+    // Replace each self loop from one side of u to its other side by the path u, mid, u
+    // so the snarl code sees no loops.
+    // u then becomes a cut vertex whose two sides stay connected, so it never bounds a snarl, as the loop means
+    for (std::size_t i = 0; subdivide_proper_self_loops && i < link_count; ++i) {
+        const SnarlInputLink lk = link_at(i);
+        if (!snarlProperSelfLoop(lk.src, lk.dst, lk.orient_src, lk.orient_dst)) continue;
+        if (link_is_multi.empty()) link_is_multi.assign(link_count, 0u);
+        link_is_multi[i] = 1u;
     }
-
-#if defined(_OPENMP) && defined(__GLIBCXX__)
-    __gnu_parallel::sort(pair_keys.begin(), pair_keys.end());
-#else
-    std::sort(pair_keys.begin(), pair_keys.end());
-#endif
-    std::vector<uint64_t> multis;
-    for (size_t i = 1; i < pair_keys.size(); ++i) {
-        if (pair_keys[i] == pair_keys[i - 1] &&
-            (multis.empty() || multis.back() != pair_keys[i])) {
-            multis.push_back(pair_keys[i]);
-        }
-    }
-    std::vector<uint64_t>().swap(pair_keys);
-
-    auto is_multi = [&](uint32_t a, uint32_t b) -> bool {
-        uint32_t lo = std::min(a, b), hi = std::max(a, b);
-        return std::binary_search(multis.begin(), multis.end(), encodePair(lo, hi));
-    };
+    logSnarlGraphPhase("mark_multilinks");
 
     const size_t worker_count =
         (C.threads > 1 && link_count > 100000)
             ? std::min<size_t>(static_cast<size_t>(C.threads), link_count)
             : 1;
 
-    std::vector<uint8_t> link_is_multi;
     std::vector<size_t> chunk_multi(worker_count, 0);
+    std::vector<uint8_t> chunk_has_repeated_self_loop(worker_count, 0);
     std::vector<size_t> chunk_out_base(worker_count, 0);
     std::vector<size_t> chunk_mid_base(worker_count, 0);
 
-    if (!multis.empty()) {
-        link_is_multi.resize(link_count, 0);
+    if (!link_is_multi.empty()) {
         #pragma omp parallel for schedule(static) if(worker_count > 1)
         for (int64_t tid_i = 0; tid_i < static_cast<int64_t>(worker_count); ++tid_i) {
             const size_t tid = static_cast<size_t>(tid_i);
             const size_t begin = (link_count * tid) / worker_count;
             const size_t end = (link_count * (tid + 1)) / worker_count;
             size_t local_multi = 0;
+            bool local_has_repeated_self_loop = false;
             for (size_t i = begin; i < end; ++i) {
-                const auto& lk = bg.links[i];
-                const uint32_t src = lk.src;
-                const uint32_t dst = lk.dst;
-                const bool multi = is_multi(src, dst);
-                link_is_multi[i] = static_cast<uint8_t>(multi);
+                const SnarlInputLink lk = link_at(i);
+                const bool multi = link_is_multi[i] != 0;
                 local_multi += multi ? 1u : 0u;
+                local_has_repeated_self_loop =
+                    local_has_repeated_self_loop ||
+                    (multi ? lk.src == lk.dst : false);
             }
             chunk_multi[tid] = local_multi;
+            chunk_has_repeated_self_loop[tid] =
+                static_cast<uint8_t>(local_has_repeated_self_loop);
         }
     }
 
     size_t multi_links = 0;
+    bool has_subdivided_self_loop = false;
     size_t out_edges = 0;
     for (size_t tid = 0; tid < worker_count; ++tid) {
         const size_t begin = (link_count * tid) / worker_count;
         const size_t end = (link_count * (tid + 1)) / worker_count;
         chunk_out_base[tid] = out_edges;
         chunk_mid_base[tid] = multi_links;
+        has_subdivided_self_loop =
+            has_subdivided_self_loop || chunk_has_repeated_self_loop[tid] != 0;
         out_edges = graph_index::checked_add_size(
             out_edges,
             graph_index::checked_add_size(
@@ -598,11 +987,41 @@ void buildSnarlGraph(BiGraph& bg) {
             multi_links, chunk_multi[tid], "snarl multi-link node count");
     }
 
+    logSnarlGraphPhase("count_multilinks");
     const uint32_t multi_links_u32 =
         graph_index::require_spqr_count_size(multi_links, "snarl multi-link node count");
-    auto id2node = createNodes(bg, multi_links);
+    const spqr_compat::node first_input_node =
+        createNodesBase(bg, multi_links, nullptr);
+    const uint32_t first_input_idx = first_input_node.index();
+    if (first_input_idx != 0u) {
+        throw std::runtime_error(
+            "snarl graph materialization requires an empty target graph");
+    }
+    logSnarlGraphPhase("create_input_nodes");
+    const bool precompute_mixed_self_loop_index =
+        C.spCompressMode == Context::SpCompressMode::MacroDirect &&
+        (C.strictBubbleMode != Context::StrictBubbleMode::None || C.haplobubbleCandidateSink);
+    if (precompute_mixed_self_loop_index && C.mixedSelfLoopByNodeIndex.empty()) {
+        C.mixedSelfLoopByNodeIndex.assign(static_cast<size_t>(C.G.numberOfNodes()), 0);
+        for (size_t i = 0; i < link_count; ++i) {
+            const SnarlInputLink lk = link_at(i);
+            const bool multi = !link_is_multi.empty() && link_is_multi[i] != 0;
+            if (multi || lk.src != lk.dst) continue;
+            const EdgePartType t1 = charToType(lk.orient_src);
+            const EdgePartType t2 = charToType(flipSign(lk.orient_dst));
+            const bool mixed =
+                (t1 == EdgePartType::PLUS && t2 == EdgePartType::MINUS) ||
+                (t1 == EdgePartType::MINUS && t2 == EdgePartType::PLUS);
+            if (mixed) {
+                const size_t idx = static_cast<size_t>(first_input_idx) + lk.src;
+                if (idx < C.mixedSelfLoopByNodeIndex.size()) {
+                    C.mixedSelfLoopByNodeIndex[idx] = 1;
+                }
+            }
+        }
+    }
     spqr_compat::node first_mid = C.G.newNodes(multi_links_u32);
-    const bool compact_names = useCompactSnarlNameTables(C);
+    const bool compact_names = C.node2name.empty();
     for (size_t i = 0; i < multi_links; ++i) {
         spqr_compat::node mid(first_mid.index() + static_cast<uint32_t>(i));
         if (compact_names) {
@@ -617,6 +1036,7 @@ void buildSnarlGraph(BiGraph& bg) {
     std::vector<uint32_t> endpoints(graph_index::checked_mul_size(
         out_edges, 2u, "snarl graph endpoint array"));
     std::vector<uint8_t> edge_types(out_edges);
+    logSnarlGraphPhase("allocate_edges");
 
     #pragma omp parallel for schedule(static) if(worker_count > 1)
     for (int64_t tid_i = 0; tid_i < static_cast<int64_t>(worker_count); ++tid_i) {
@@ -627,7 +1047,7 @@ void buildSnarlGraph(BiGraph& bg) {
         size_t mid_i = chunk_mid_base[tid];
 
         for (size_t i = begin; i < end; ++i) {
-            const auto& lk = bg.links[i];
+            const SnarlInputLink lk = link_at(i);
             EdgePartType t1 = charToType(lk.orient_src);
             EdgePartType t2 = charToType(flipSign(lk.orient_dst));
             uint32_t u = lk.src;
@@ -636,28 +1056,30 @@ void buildSnarlGraph(BiGraph& bg) {
 
             const bool multi = !link_is_multi.empty() && link_is_multi[i] != 0;
             if (!multi) {
-                endpoints[2 * out_i] = id2node[u].index();
-                endpoints[2 * out_i + 1] = id2node[v].index();
+                endpoints[2 * out_i] = first_input_idx + u;
+                endpoints[2 * out_i + 1] = first_input_idx + v;
                 edge_types[out_i] = packEdgePartTypes(t1, t2);
                 ++out_i;
             } else {
                 spqr_compat::node mid(first_mid.index() + static_cast<uint32_t>(mid_i++));
-                endpoints[2 * out_i] = id2node[u].index();
+                endpoints[2 * out_i] = first_input_idx + u;
                 endpoints[2 * out_i + 1] = mid.index();
                 edge_types[out_i] = packEdgePartTypes(t1, EdgePartType::PLUS);
                 ++out_i;
 
                 endpoints[2 * out_i] = mid.index();
-                endpoints[2 * out_i + 1] = id2node[v].index();
+                endpoints[2 * out_i + 1] = first_input_idx + v;
                 edge_types[out_i] = packEdgePartTypes(EdgePartType::PLUS, t2);
                 ++out_i;
             }
         }
     }
 
+    logSnarlGraphPhase("fill_edges");
     spqr_compat::edge first_edge = out_edges == 0
                                 ? spqr_compat::edge(C.G.numberOfEdges())
                                 : C.G.newEdgesBatchFlat(endpoints.data(), out_edges_u32);
+    logSnarlGraphPhase("new_edges_batch");
     C._edge2types.init(C.G, std::make_pair(EdgePartType::NONE, EdgePartType::NONE));
     #pragma omp parallel for schedule(static) if(C.threads > 1 && edge_types.size() > 100000)
     for (int64_t i_i = 0; i_i < static_cast<int64_t>(edge_types.size()); ++i_i) {
@@ -668,11 +1090,61 @@ void buildSnarlGraph(BiGraph& bg) {
             static_cast<EdgePartType>(t & 3)
         };
     }
-    std::vector<BiLink>().swap(bg.links);
+    logSnarlGraphPhase("edge_type_init");
+    // A self loop split by a middle node gives two parallel edges between u and mid
+    C.snarlGraphNoNonLoopMultiedges = !has_subdivided_self_loop;
+    release_links();
+    logSnarlGraphPhase("release_input_links");
 }
 
-void buildUltrabubbleLightGraph(BiGraph& bg) {
+template <typename LinkAt, typename ReleaseLinks>
+void buildSnarlGraphFromLinks(BiGraph& bg,
+                              std::size_t link_count,
+                              LinkAt link_at,
+                              ReleaseLinks release_links) {
+    // Only snarl runs rewrite self loops. Commands that save the graph keep all links
+    if (ctx().bubbleType != Context::BubbleType::SNARL) {
+        buildSnarlGraphFromCanonicalLinks(bg, link_count, link_at, release_links, false);
+        return;
+    }
+    std::vector<std::size_t> kept;
+    bool dropped = false;
+    for (std::size_t i = 0; i < link_count; ++i) {
+        const SnarlInputLink lk = link_at(i);
+        if (snarlSameSideSelfLoop(lk.src, lk.dst, lk.orient_src, lk.orient_dst)) {
+            if (!dropped) {
+                kept.reserve(link_count);
+                for (std::size_t j = 0; j < i; ++j) kept.push_back(j);
+                dropped = true;
+            }
+            continue;
+        }
+        if (dropped) kept.push_back(i);
+    }
+    if (!dropped) {
+        buildSnarlGraphFromCanonicalLinks(bg, link_count, link_at, release_links, true);
+        return;
+    }
+    buildSnarlGraphFromCanonicalLinks(
+        bg, kept.size(),
+        [&](std::size_t index) -> SnarlInputLink { return link_at(kept[index]); },
+        [&]() { std::vector<std::size_t>().swap(kept); release_links(); }, true);
+}
+
+void buildSnarlGraph(BiGraph& bg) {
+    buildSnarlGraphFromLinks(
+        bg,
+        bg.links.size(),
+        [&](std::size_t index) -> SnarlInputLink {
+            const BiLink& link = bg.links[index];
+            return {link.src, link.dst, link.orient_src, link.orient_dst};
+        },
+        [&]() { std::vector<BiLink>().swap(bg.links); });
+}
+
+static void buildUltrabubbleLightGraphLegacy(BiGraph& bg) {
     auto &C = ctx();
+    C.snarlGraphNoNonLoopMultiedges = false;
     ensureStringNodeNames(bg);
     const uint32_t N = bg.n_nodes;
     C.ubNumNodes = N;
@@ -745,6 +1217,111 @@ void buildUltrabubbleLightGraph(BiGraph& bg) {
 
     logger::info("graph built: {} nodes, {} edges (CSR: {} adj entries), {} tips",
                  N, E, C.ubEdges.size(), tip_count);
+}
+
+// Sort each adjacency row on its own instead of one big global sort
+// The high bit tags the two ends of a self loop while building, and is cleared after
+static void buildUltrabubbleLightGraphLocal(BiGraph& bg)
+{
+    auto& C = ctx();
+    C.snarlGraphNoNonLoopMultiedges = false;
+    ensureStringNodeNames(bg);
+    const std::uint32_t n = bg.n_nodes;
+    const std::size_t input_arcs = graph_index::checked_mul_size(
+        bg.links.size(), 2u, "ultrabubble input incidences");
+    graph_index::require_spqr_count_size(input_arcs, "ultrabubble CSR incidences");
+    C.ubNumNodes = n;
+    C.ubNodeNames = std::move(bg.node_names);
+    C.ubOffset.assign(static_cast<std::size_t>(n) + 1u, 0u);
+    for (const auto& link : bg.links) {
+        if (link.src >= n || link.dst >= n)
+            throw std::runtime_error("ultrabubble input endpoint out of range");
+        ++C.ubOffset[static_cast<std::size_t>(link.src) + 1u];
+        ++C.ubOffset[static_cast<std::size_t>(link.dst) + 1u];
+    }
+    for (std::size_t v = 1; v <= n; ++v)
+        C.ubOffset[v] += C.ubOffset[v - 1u];
+    C.ubEdges.resize(input_arcs);
+    std::vector<std::uint32_t> counts(C.ubOffset.begin(), C.ubOffset.end());
+    for (const auto& link : bg.links) {
+        const auto first = static_cast<std::uint8_t>(charToType(link.orient_src));
+        const auto second = static_cast<std::uint8_t>(charToType(flipSign(link.orient_dst)));
+        C.ubEdges[counts[link.src]++] = {link.dst, first, second};
+        C.ubEdges[counts[link.dst]++] = {
+            link.src,
+            static_cast<std::uint8_t>(second | (link.src == link.dst ? 0x80u : 0u)),
+            first};
+    }
+    std::vector<BiLink>().swap(bg.links);
+
+    #pragma omp parallel for schedule(dynamic, 1024) num_threads(C.threads) if(C.threads > 1 && n > 100000u)
+    for (std::int64_t vi = 0; vi < static_cast<std::int64_t>(n); ++vi) {
+        const auto v = static_cast<std::uint32_t>(vi);
+        const auto begin = C.ubOffset[v];
+        const auto end = C.ubOffset[v + 1u];
+        if (begin == end) { counts[v] = 0u; continue; }
+        auto* first = C.ubEdges.data() + begin;
+        auto* last = C.ubEdges.data() + end;
+        const auto less = [v](const UBEdge& a, const UBEdge& b) {
+            if (a.neighbor != b.neighbor) return a.neighbor < b.neighbor;
+            const auto key = [v](const UBEdge& e) {
+                const bool reverse = e.neighbor < v || (e.type_self & 0x80u) != 0u;
+                const auto self = static_cast<std::uint8_t>(e.type_self & 0x7fu);
+                const auto left = reverse ? e.type_neigh : self;
+                const auto right = reverse ? self : e.type_neigh;
+                return (static_cast<unsigned>(left) << 9u) |
+                    (static_cast<unsigned>(right) << 1u) | (e.type_self >> 7u);
+            };
+            return key(a) < key(b);
+        };
+        std::sort(first, last, less);
+        const auto unique_end = std::unique(first, last,
+            [](const UBEdge& a, const UBEdge& b) {
+                return a.neighbor == b.neighbor && a.type_self == b.type_self &&
+                    a.type_neigh == b.type_neigh;
+            });
+        counts[v] = static_cast<std::uint32_t>(unique_end - first);
+    }
+
+    // Move kept rows to the front. The write index never passes the read index
+    // Tip bits are set on one thread, because vector<bool> packs many bits into one word
+    C.ubIsTip.resize(n);
+    std::uint32_t write = 0u;
+    std::size_t tip_count = 0u;
+    for (std::uint32_t v = 0; v < n; ++v) {
+        const auto begin = C.ubOffset[v];
+        const auto count = counts[v];
+        C.ubOffset[v] = write;
+        if (count != 0u && begin != write)
+            std::memmove(C.ubEdges.data() + write, C.ubEdges.data() + begin,
+                         static_cast<std::size_t>(count) * sizeof(UBEdge));
+        bool plus = false, minus = false;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto& edge = C.ubEdges[write + i];
+            edge.type_self &= 0x7fu;
+            if (edge.type_self == static_cast<std::uint8_t>(EdgePartType::PLUS)) plus = true;
+            else minus = true;
+        }
+        C.ubIsTip[v] = !(plus && minus);
+        tip_count += C.ubIsTip[v];
+        write += count;
+    }
+    C.ubOffset[n] = write;
+    C.ubEdges.resize(write);
+    // Many links can be duplicates, so free the unused space before the SPQR step
+    if (write < input_arcs / 2u)
+        std::vector<UBEdge>(C.ubEdges.begin(), C.ubEdges.end()).swap(C.ubEdges);
+    logger::info("graph built: {} nodes, {} edges (CSR: {} adj entries), {} tips",
+                 n, write / 2u, write, tip_count);
+}
+
+void buildUltrabubbleLightGraph(BiGraph& bg)
+{
+    const bool local = ctx().spqrWeakUltrabubbles &&
+        bg.links.size() <= std::numeric_limits<std::uint32_t>::max() / 2u &&
+        std::getenv("BF_LEGACY_ULTRABUBBLE_CSR") == nullptr;
+    if (local) buildUltrabubbleLightGraphLocal(bg);
+    else buildUltrabubbleLightGraphLegacy(bg);
 }
 
 bool tryBuildUltrabubbleLightGraphDirectlyFromSpqrIndex(
@@ -878,6 +1455,7 @@ bool tryBuildUltrabubbleLightGraphDirectlyFromSpqrIndex(
 
 void buildSuperbubbleGraph(BiGraph& bg, bool directed_only) {
     auto &C = ctx();
+    C.snarlGraphNoNonLoopMultiedges = false;
     const bool compact_names = useCompactSuperbubbleNameTables(C, bg, directed_only);
     if (!compact_names) {
         ensureStringNodeNames(bg);
@@ -1038,7 +1616,9 @@ spqr_compat::node createSnarlNodesFromIdentitySpqrIndex(
     clearCompactNodeNameTables(C);
     C.nodeNumericNamesByIndex.assign(node_storage_size, 0);
     C.nodeNumericNameValidByIndex.assign(node_storage_size, 0);
-    C.sparseNodeNamesByIndex.reserve(index.graph_node_string_names.size());
+    C.sparseNodeNameOrdinalByIndex.assign(
+        node_storage_size, Context::noSparseNodeName);
+    C.sparseNodeNames.reserve(index.graph_node_string_names.size());
     C.isTrashNodeByIndex.assign(node_storage_size, 0);
 
     spqr_compat::node first = C.G.newNodes(n);
@@ -1089,11 +1669,11 @@ spqr_compat::node createSnarlNodesFromIdentitySpqrIndex(
         }
         C.nodeNumericNameValidByIndex[dst] = 0;
         if (item.second == "_trash" ||
-            isGeneratedSpqrTrashName(item.second, item.first)) {
+            spqr_generated_name::is_trash_name(item.second, item.first)) {
             C.isTrashNodeByIndex[dst] = 1;
         } else {
-            C.sparseNodeNamesByIndex.emplace(static_cast<std::uint32_t>(dst),
-                                             item.second);
+            setCompactSparseNodeName(
+                C, spqr_compat::node(static_cast<std::uint32_t>(dst)), item.second);
         }
     }
 
@@ -1143,6 +1723,23 @@ bool hasCompleteRealEdgeTypesForDirectBuild(
 {
     return hasCompleteEndpointTypesForDirectBuild(
         index.real_edge_type_pairs, edge_count, threads, true);
+}
+
+bool hasDirectSnarlBlockInputOrder(
+    const spqr_index::IndexedSpqrTree &index)
+{
+    const std::uint32_t block_count = index.block_count();
+    if (index.block_input_edge_offsets.size() !=
+            static_cast<std::size_t>(block_count) + 1u ||
+        index.block_input_edge_offsets.empty() ||
+        index.block_input_edges.size() !=
+            index.block_input_edge_local_endpoints.size()) {
+        return false;
+    }
+    return index.block_input_edge_offsets.back() <=
+           index.block_input_edges.size();
+}
+
 bool hasDirectSnarlReadySections(
     const spqr_index::IndexedSpqrTree &index,
     unsigned threads)
@@ -1172,6 +1769,185 @@ bool hasDirectSnarlReadySections(
         index, index.graph_edges.size(), threads);
 }
 
+void initializeSnarlNodesOnlyNameTablesFromSpqrIndex(
+    const spqr_index::IndexedSpqrTree &index)
+{
+    auto &C = ctx();
+    const std::uint32_t n = index.graph_node_count();
+
+    clearNodeNameTables(C);
+    C.nodeBpLengthsByIndex.assign(n, 0);
+    C.isTrashNodeByIndex.assign(n, 0);
+
+    if (useCompactSnarlNameTables(C)) {
+        if (index.has_compact_numeric_graph_node_names()) {
+            index.copy_graph_node_numeric_names(C.nodeNumericNamesByIndex);
+            if (C.nodeNumericNamesByIndex.size() != n) {
+                throw std::runtime_error(
+                    "SPQR index compact graph-node numeric name table size mismatch");
+            }
+            C.nodeNumericNameValidByIndex.assign(n, 1u);
+            if (!index.graph_node_numeric_name_valid.empty()) {
+                if (index.graph_node_numeric_name_valid.size() < n) {
+                    throw std::runtime_error(
+                        "SPQR index numeric graph-node validity table is truncated");
+                }
+                #pragma omp parallel for schedule(static) if(C.threads > 1 && n > 100000)
+                for (int64_t i_i = 0; i_i < static_cast<int64_t>(n); ++i_i) {
+                    const std::uint32_t i = static_cast<std::uint32_t>(i_i);
+                    C.nodeNumericNameValidByIndex[i] =
+                        index.graph_node_numeric_name_valid[i] != 0 ? 1u : 0u;
+                }
+            }
+            C.sparseNodeNameOrdinalByIndex.assign(
+                n, Context::noSparseNodeName);
+            C.sparseNodeNames.reserve(index.graph_node_string_names.size());
+            for (const auto &item : index.graph_node_string_names) {
+                if (item.first >= n) {
+                    throw std::runtime_error(
+                        "SPQR index sparse graph-node string name is out of range");
+                }
+                C.nodeNumericNameValidByIndex[item.first] = 0u;
+                if (item.second == "_trash" ||
+                    spqr_generated_name::is_trash_name(item.second, item.first)) {
+                    C.isTrashNodeByIndex[item.first] = 1u;
+                } else {
+                    const std::uint32_t ordinal =
+                        graph_index::require_spqr_count_size(
+                            C.sparseNodeNames.size(),
+                            "SPQR index sparse graph-node name count");
+                    C.sparseNodeNames.push_back(item.second);
+                    C.sparseNodeNameOrdinalByIndex[item.first] = ordinal;
+                }
+            }
+            return;
+        }
+
+        if (index.node_names.size() == n) {
+            C.nodeNamesByIndex.resize(n);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                std::string name = index.name(index.node_names[i]);
+                if (name == "_trash" ||
+                    spqr_generated_name::is_trash_name(name, i)) {
+                    C.isTrashNodeByIndex[i] = 1u;
+                    continue;
+                }
+                C.nodeNamesByIndex[i] = std::move(name);
+            }
+            return;
+        }
+
+        if (!index.graph_node_string_names.empty()) {
+            C.sparseNodeNameOrdinalByIndex.assign(
+                n, Context::noSparseNodeName);
+            C.sparseNodeNames.reserve(index.graph_node_string_names.size());
+            for (const auto &item : index.graph_node_string_names) {
+                if (item.first >= n) {
+                    throw std::runtime_error(
+                        "SPQR index sparse graph-node string name is out of range");
+                }
+                if (item.second == "_trash" ||
+                    spqr_generated_name::is_trash_name(item.second, item.first)) {
+                    C.isTrashNodeByIndex[item.first] = 1u;
+                } else {
+                    const std::uint32_t ordinal =
+                        graph_index::require_spqr_count_size(
+                            C.sparseNodeNames.size(),
+                            "SPQR index sparse graph-node name count");
+                    C.sparseNodeNames.push_back(item.second);
+                    C.sparseNodeNameOrdinalByIndex[item.first] = ordinal;
+                }
+            }
+        }
+    }
+}
+
+bool tryBuildSnarlNodesOnlyGraphDirectlyFromSpqrIndex(
+    spqr_index::IndexedSpqrTree &index)
+{
+    const bool debugDirect = false;
+    if (std::getenv("BF_FORCE_NODES_ONLY_INDEXED_SPQRI_SNARLS") == nullptr ||
+        std::getenv("BF_DISABLE_DIRECT_INDEXED_SPQRI_SNARLS") != nullptr) {
+        if (debugDirect) {
+            std::cerr << "[spqri-nodesonly-debug] skip flag force="
+                      << (std::getenv("BF_FORCE_NODES_ONLY_INDEXED_SPQRI_SNARLS") != nullptr)
+                      << " disabled="
+                      << (std::getenv("BF_DISABLE_DIRECT_INDEXED_SPQRI_SNARLS") != nullptr)
+                      << "\n";
+        }
+        return false;
+    }
+    if (!spqri_snarl_contract::has_verified_direct_preparation_contract())
+        return false;
+    auto &C = ctx();
+    const std::string profile =
+        spqr_index::canonical_graph_profile(index.graph_view);
+    const std::size_t graph_edge_count = index.graph_edges.size();
+
+    const bool contextOk =
+        C.bubbleType == Context::BubbleType::SNARL &&
+        C.strictBubbleMode == Context::StrictBubbleMode::None &&
+        !C.includeTrivial &&
+        !C.clsdTrees &&
+        !C.haplobubbleCandidateSink &&
+        !bfcore::native_metrics::active() &&
+        (C.spCompressMode == Context::SpCompressMode::Off ||
+         C.spCompressMode == Context::SpCompressMode::On);
+    const bool profileOk =
+        spqr_index::graph_profile_is_raw_or_parallel_subdivided(profile);
+    const bool graphEdgesOk = graph_edge_count == index.graph_edge_count();
+    const bool componentsOk = index.has_graph_components();
+    const bool blockOrderOk = hasDirectSnarlBlockInputOrder(index);
+    const bool edgeTypesOk = hasCompleteGraphEdgeTypesForDirectBuild(
+        index, graph_edge_count, C.threads);
+    if (!contextOk || !profileOk || !graphEdgesOk || !componentsOk ||
+        !blockOrderOk || !edgeTypesOk) {
+        if (debugDirect) {
+            std::cerr << "[spqri-nodesonly-debug] reject"
+                      << " context=" << contextOk
+                      << " profile=" << profile << "/" << profileOk
+                      << " graph_edges=" << graph_edge_count
+                      << " graph_edge_count=" << index.graph_edge_count()
+                      << " graphEdgesOk=" << graphEdgesOk
+                      << " components=" << componentsOk
+                      << " component_records=" << index.graph_components.size()
+                      << " component_nodes=" << index.graph_component_nodes.size()
+                      << " component_edges=" << index.graph_component_edges.size()
+                      << " blockOrder=" << blockOrderOk
+                      << " block_offsets=" << index.block_input_edge_offsets.size()
+                      << " block_edges=" << index.block_input_edges.size()
+                      << " block_local_endpoints=" << index.block_input_edge_local_endpoints.size()
+                      << " edgeTypes=" << edgeTypesOk
+                      << " edge_type_pairs=" << index.graph_edge_type_pairs.size()
+                      << "\n";
+        }
+        return false;
+    }
+
+    const std::uint32_t graph_node_count = index.graph_node_count();
+    if (!graph_index::fits_packed_endpoint_id(
+            static_cast<std::uint64_t>(graph_node_count))) {
+        if (debugDirect) {
+            std::cerr << "[spqri-nodesonly-debug] reject packed-endpoint-limit nodes="
+                      << graph_node_count << "\n";
+        }
+        return false;
+    }
+
+    initializeSnarlNodesOnlyNameTablesFromSpqrIndex(index);
+    const spqr_compat::node first = C.G.newNodes(graph_node_count);
+    if (first.index() != 0u) {
+        throw std::runtime_error(
+            "SPQR-index direct snarl nodes-only input requires an empty target graph");
+    }
+    C._edge2types.init(C.G, std::make_pair(EdgePartType::NONE, EdgePartType::NONE));
+    C.directSpqrInputGraphUsesIndexNames = true;
+    C.directSpqrInputGraphEdgesMaterialized = false;
+    C.directSpqrGraphEdgeTypePairs = index.graph_edge_type_pairs;
+    std::cerr << "[spqri-direct] loaded snarl nodes-only graph context "
+              << graph_node_count << " nodes, "
+              << graph_edge_count << " indexed graph edges\n";
+    return true;
 }
 
 bool addExactGraphEdgesFromSpqrIndex(
@@ -1270,7 +2046,7 @@ bool tryBuildExactGraphDirectlyFromSpqrIndex(spqr_index::IndexedSpqrTree &index)
 
     spqr_compat::node first_node = createSnarlNodesFromIdentitySpqrIndex(index, 0);
     return addExactGraphEdgesFromSpqrIndex(
-        index, edge_records, graph_node_count, first_node, true);
+        index, edge_records, graph_node_count, first_node, false);
 }
 
 std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
@@ -1283,7 +2059,7 @@ std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
 
     if (index.node_names.size() == n) {
         std::string name = index.name(index.node_names[ordinal]);
-        if (isGeneratedSpqrTrashName(name, ordinal)) return "_trash";
+        if (spqr_generated_name::is_trash_name(name, ordinal)) return "_trash";
         return name;
     }
 
@@ -1314,7 +2090,7 @@ std::string spqrIndexGraphNodeName(const spqr_index::IndexedSpqrTree &index,
             return std::to_string(numeric);
         }
         if (has_sparse_string) {
-            if (isGeneratedSpqrTrashName(sparse_string->second, ordinal)) return "_trash";
+            if (spqr_generated_name::is_trash_name(sparse_string->second, ordinal)) return "_trash";
             return sparse_string->second;
         }
     }
@@ -1384,8 +2160,7 @@ bool tryBuildNamedExactGraphDirectlyFromSpqrIndex(
         edge_records,
         graph_node_count,
         first_node,
-        C.bubbleType == Context::BubbleType::SNARL &&
-            C.spCompressMode == Context::SpCompressMode::MacroDirect);
+        false);
 }
 
 bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
@@ -1408,6 +2183,17 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
             return false;
     } else if (!hasCompleteRealEdgeTypesForDirectBuild(index, link_count, C.threads)) {
         return false;
+    }
+    // Self loops need the special snarl handling, so send them down the generic path
+    {
+        const spqr_index::GraphEdgeRecord *records = use_graph_edges
+            ? graph_edge_records.data()
+            : (index.has_compact_real_edge_endpoints() ? index.real_edge_endpoints.data() : nullptr);
+        for (std::size_t i = 0; i < link_count; ++i) {
+            const spqr_index::GraphEdgeRecord edge = records != nullptr
+                ? records[i] : index.real_edge_endpoint_at(static_cast<std::uint32_t>(i));
+            if (edge.src == edge.dst) return false;
+        }
     }
 
     const std::uint32_t graph_node_count = index.graph_node_count();
@@ -1436,7 +2222,7 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
     const bool use_multi_flags =
         use_graph_edges &&
         index.graph_edge_multi_flags.size() == link_count;
-    std::vector<std::uint64_t> pair_keys;
+    std::vector<IndexedU64> pair_keys;
     if (!use_multi_flags) pair_keys.resize(link_count);
     #pragma omp parallel for schedule(static) if(C.threads > 1 && link_count > 100000)
     for (int64_t i_i = 0; i_i < static_cast<int64_t>(link_count); ++i_i) {
@@ -1450,41 +2236,23 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
         }
         const std::uint32_t a = std::min(src, dst);
         const std::uint32_t b = std::max(src, dst);
-        if (!use_multi_flags) pair_keys[i] = encodePair(a, b);
+        if (!use_multi_flags) pair_keys[i] = {encodePair(a, b), i};
     }
     if (invalid_edge.load(std::memory_order_relaxed)) {
         throw std::runtime_error("SPQR index real edge references a missing graph node");
     }
 
-    std::vector<std::uint64_t> multis;
+    std::vector<std::uint8_t> link_is_multi;
     if (!use_multi_flags) {
-#if defined(_OPENMP) && defined(__GLIBCXX__)
-        __gnu_parallel::sort(pair_keys.begin(), pair_keys.end());
-#else
-        std::sort(pair_keys.begin(), pair_keys.end());
-#endif
-
-        for (std::size_t i = 1; i < pair_keys.size(); ++i) {
-            if (pair_keys[i] == pair_keys[i - 1] &&
-                (multis.empty() || multis.back() != pair_keys[i])) {
-                multis.push_back(pair_keys[i]);
-            }
-        }
-        std::vector<std::uint64_t>().swap(pair_keys);
+        markRepeatedU64Keys(pair_keys, link_is_multi, C.threads);
+        std::vector<IndexedU64>().swap(pair_keys);
     }
-
-    auto is_multi = [&](std::uint32_t a, std::uint32_t b) -> bool {
-        const std::uint32_t lo = std::min(a, b);
-        const std::uint32_t hi = std::max(a, b);
-        return std::binary_search(multis.begin(), multis.end(), encodePair(lo, hi));
-    };
 
     const std::size_t worker_count =
         (C.threads > 1 && link_count > 100000)
             ? std::min<std::size_t>(static_cast<std::size_t>(C.threads), link_count)
             : 1;
 
-    std::vector<std::uint8_t> link_is_multi;
     std::vector<std::size_t> chunk_multi(worker_count, 0);
     std::vector<std::size_t> chunk_out_base(worker_count, 0);
     std::vector<std::size_t> chunk_mid_base(worker_count, 0);
@@ -1501,8 +2269,7 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
             }
             chunk_multi[tid] = local_multi;
         }
-    } else if (!multis.empty()) {
-        link_is_multi.resize(link_count, 0);
+    } else if (!link_is_multi.empty()) {
         #pragma omp parallel for schedule(static) if(worker_count > 1)
         for (int64_t tid_i = 0; tid_i < static_cast<int64_t>(worker_count); ++tid_i) {
             const std::size_t tid = static_cast<std::size_t>(tid_i);
@@ -1510,10 +2277,7 @@ bool tryBuildSnarlGraphDirectlyFromSpqrIndex(const spqr_index::IndexedSpqrTree &
             const std::size_t end = (link_count * (tid + 1)) / worker_count;
             std::size_t local_multi = 0;
             for (std::size_t i = begin; i < end; ++i) {
-                const auto edge = edge_at(i);
-                const bool multi = is_multi(edge.src, edge.dst);
-                link_is_multi[i] = static_cast<std::uint8_t>(multi);
-                local_multi += multi ? 1u : 0u;
+                local_multi += link_is_multi[i] != 0 ? 1u : 0u;
             }
             chunk_multi[tid] = local_multi;
         }
@@ -1677,11 +2441,15 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
         throw std::runtime_error("SPQR index graph node table is incomplete");
     }
 
-    std::unordered_map<std::uint32_t, std::uint32_t> ordinal_by_name;
+    std::vector<std::uint32_t> ordinal_by_name;
     if (!identity_node_names) {
-        ordinal_by_name.reserve(index.node_names.size());
+        ordinal_by_name.assign(index.strings.size(), spqr_index::invalid_id);
         for (std::uint32_t i = 0; i < index.node_names.size(); ++i) {
-            ordinal_by_name[index.node_names[i]] = i;
+            const std::uint32_t name_id = index.node_names[i];
+            if (name_id >= ordinal_by_name.size()) {
+                throw std::runtime_error("SPQR index graph node name id is out of range");
+            }
+            ordinal_by_name[name_id] = i;
         }
     }
 
@@ -1697,13 +2465,14 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
             src = edge.src;
             dst = edge.dst;
         } else {
-            const auto src_it = ordinal_by_name.find(edge.src);
-            const auto dst_it = ordinal_by_name.find(edge.dst);
-            if (src_it == ordinal_by_name.end() || dst_it == ordinal_by_name.end()) {
+            if (edge.src >= ordinal_by_name.size() ||
+                edge.dst >= ordinal_by_name.size() ||
+                ordinal_by_name[edge.src] == spqr_index::invalid_id ||
+                ordinal_by_name[edge.dst] == spqr_index::invalid_id) {
                 throw std::runtime_error("SPQR index real edge references a missing graph node");
             }
-            src = src_it->second;
-            dst = dst_it->second;
+            src = ordinal_by_name[edge.src];
+            dst = ordinal_by_name[edge.dst];
         }
 
         char src_orient = '+';
@@ -1726,6 +2495,59 @@ BiGraph buildBiGraphFromSpqrIndex(const spqr_index::IndexedSpqrTree &index)
     return bg;
 }
 
+void materializeRawReadySpqrIndexInternal(
+    const spqr_index::IndexedSpqrTree* index)
+{
+    if (!index) {
+        throw std::invalid_argument(
+            "batch-session cannot materialize a null SPQRI ready state");
+    }
+    auto& C = ctx();
+    const std::string profile =
+        spqr_index::canonical_graph_profile(index->graph_view);
+    if (!spqr_index::graph_profile_is_raw(profile)) {
+        throw std::runtime_error(
+            "batch-session require a raw SPQRI ready state; observed profile '" +
+            profile + "'");
+    }
+    if (C.bubbleType != Context::BubbleType::SNARL &&
+        C.bubbleType != Context::BubbleType::SUPERBUBBLE &&
+        C.bubbleType != Context::BubbleType::ULTRABUBBLE) {
+        throw std::invalid_argument(
+            "batch-session ready-state materialization supports only the three "
+            "topological analyses");
+    }
+
+    C.inputFormat = Context::InputFormat::SpqrIndex;
+    C.spqrIndexInputLoaded = true;
+    C.spqrIndexInputGraphView = profile;
+    C.spqrIndexHasCompleteBubbleEdgeTypes =
+        index->has_complete_bubble_edge_types();
+    C.spqrIndexBubbleEdgeTypesChecked = true;
+    C.directSpqrInputGraphUsesIndexNames = false;
+    C.directSpqrInputGraphEdgesMaterialized = true;
+    BiGraph graph = buildBiGraphFromSpqrIndex(*index);
+    switch (C.bubbleType) {
+        case Context::BubbleType::SNARL:
+            buildSnarlGraph(graph);
+            break;
+        case Context::BubbleType::SUPERBUBBLE:
+            buildSuperbubbleGraph(graph, C.directedSuperbubbles);
+            break;
+        case Context::BubbleType::ULTRABUBBLE:
+            if (C.doubledUltrabubbles) {
+                buildSuperbubbleGraph(graph, false);
+            } else {
+                buildUltrabubbleLightGraph(graph);
+            }
+            break;
+        default:
+            throw std::logic_error("unreachable batch-session topological analysis");
+    }
+    initializeGraphState();
+
+}
+
 void readSpqrIndexGraph()
 {
     auto &C = ctx();
@@ -1739,14 +2561,21 @@ void readSpqrIndexGraph()
     C.directSpqrGraphComponentEdgesIdentity = false;
 
     spqr_index::LoadOptions loadOptions;
+    const bool snarlDirectInputIndex =
+        C.bubbleType == Context::BubbleType::SNARL &&
+        (C.spCompressMode == Context::SpCompressMode::Off ||
+         C.spCompressMode == Context::SpCompressMode::On ||
+         C.spCompressMode == Context::SpCompressMode::MacroDirect);
     const bool keepDirectInputIndex =
         C.strictBubbleMode != Context::StrictBubbleMode::None ||
         C.spqrHaplotypes ||
-        (C.bubbleType == Context::BubbleType::SNARL &&
-         C.spCompressMode == Context::SpCompressMode::Off);
+        snarlDirectInputIndex;
     loadOptions.skip_graph_edge_tables_for_oriented_views =
         C.bubbleType == Context::BubbleType::SUPERBUBBLE;
-    loadOptions.skip_macro_tree_cache = true;
+    loadOptions.skip_macro_tree_cache =
+        !(C.bubbleType == Context::BubbleType::SNARL &&
+          (C.spCompressMode == Context::SpCompressMode::On ||
+           C.spCompressMode == Context::SpCompressMode::MacroDirect));
     loadOptions.graph_only =
         C.bubbleType == Context::BubbleType::SNARL &&
         !keepDirectInputIndex;
@@ -1787,8 +2616,7 @@ void readSpqrIndexGraph()
         }
     }
     C.spqrIndexInputLoaded = true;
-    C.spqrIndexInputGraphView =
-        spqr_index::canonical_graph_profile(loaded->graph_view);
+    C.spqrIndexInputGraphView = loadedProfile;
 
     const std::string view = C.spqrIndexInputGraphView;
     const std::uint64_t indexedGraphEdges =
@@ -1821,21 +2649,44 @@ void readSpqrIndexGraph()
             "this index uses profile '" + view +
             "'. Use the original graph with --spqr-index, or rebuild the cache with a compatible --spqr-profile.");
     }
-    if (spqr_index::graph_profile_is_parallel_subdivided(view) &&
+    const bool keepInputIndexForDirectSnarlBlocks =
+        C.spqrIndex == nullptr &&
+        loadOptions.graph_only &&
+        C.inputFormat == Context::InputFormat::SpqrIndex &&
         C.bubbleType == Context::BubbleType::SNARL &&
-        C.spCompressMode != Context::SpCompressMode::MacroDirect &&
-        C.spCompressMode != Context::SpCompressMode::Off) {
-        throw std::runtime_error(
-            ".spqr/.spqri endpoint-typed parallel-subdivided direct input is currently supported only by "
-            "the default snarls macro-direct mode or --sp-compress off.");
-    }
+        (C.spCompressMode == Context::SpCompressMode::On ||
+         C.spCompressMode == Context::SpCompressMode::Off) &&
+        !loaded->graph_edges.empty() &&
+        loaded->graph_edges.size() == loaded->graph_edge_count() &&
+        loaded->graph_edge_type_pairs.size() == loaded->graph_edges.size() &&
+        loaded->has_graph_components() &&
+        !loaded->block_input_edge_offsets.empty() &&
+        loaded->block_input_edge_offsets.size() ==
+            static_cast<std::size_t>(loaded->block_count()) + 1u &&
+        loaded->block_input_edges.size() ==
+            loaded->block_input_edge_local_endpoints.size();
+
+    const bool keepInputIndexForMacroCacheOn =
+        C.spqrIndex == nullptr &&
+        loadOptions.graph_only &&
+        C.inputFormat == Context::InputFormat::SpqrIndex &&
+        C.bubbleType == Context::BubbleType::SNARL &&
+        C.spCompressMode == Context::SpCompressMode::On &&
+        !loaded->macro_cache_blocks.empty();
 
     const bool dropInputIndex =
         C.spqrIndex == nullptr &&
-        loadOptions.graph_only;
+        loadOptions.graph_only &&
+        !keepInputIndexForDirectSnarlBlocks &&
+        !keepInputIndexForMacroCacheOn;
 
+    bool retainedDirectSnarlReadySections = false;
     auto dropLoadedGraphEdgeTablesIfUsed = [&]() {
-        if (!C.directSpqrInputGraphEdgesMaterialized ||
+        // Keep the edge tables if the stats export still needs them
+        if (C.statsProvenanceExport ||
+            keepInputIndexForDirectSnarlBlocks ||
+            retainedDirectSnarlReadySections ||
+            !C.directSpqrInputGraphEdgesMaterialized ||
             loaded->graph_edges.empty()) {
             return;
         }
@@ -1845,6 +2696,12 @@ void readSpqrIndexGraph()
     auto finishLoadedInput = [&]() {
         dropLoadedGraphEdgeTablesIfUsed();
         if (!C.spqrIndex && !dropInputIndex) {
+            if (C.bubbleType == Context::BubbleType::SNARL &&
+                (C.spCompressMode == Context::SpCompressMode::On ||
+                 C.spCompressMode == Context::SpCompressMode::MacroDirect) &&
+                !loaded->macro_cache_blocks.empty()) {
+                loaded->prepare_macro_cache_block_lookup();
+            }
             C.spqrIndexHasCompleteBubbleEdgeTypes =
                 loaded->has_complete_bubble_edge_types();
             C.spqrIndexBubbleEdgeTypesChecked = true;
@@ -1854,12 +2711,25 @@ void readSpqrIndexGraph()
 
     auto retainDirectGraphComponents = [&](spqr_index::IndexedSpqrTree &index,
                                            bool exact_edge_order) {
-        if (!exact_edge_order ||
-            C.bubbleType != Context::BubbleType::SNARL ||
-            !index.has_graph_components() ||
-            C.G.numberOfNodes() != index.graph_node_count() ||
-            C.G.numberOfEdges() != index.graph_edge_count()) {
+        if (C.bubbleType != Context::BubbleType::SNARL ||
+            !index.has_graph_components()) {
             return;
+        }
+        const bool graphCountsMatch =
+            exact_edge_order &&
+            C.G.numberOfNodes() == index.graph_node_count() &&
+            C.G.numberOfEdges() == index.graph_edge_count();
+        const bool snarlReadySections =
+            hasDirectSnarlReadySections(index, C.threads);
+        if (!graphCountsMatch && !snarlReadySections) {
+            return;
+        }
+        if (snarlReadySections) {
+            retainedDirectSnarlReadySections = true;
+            if (C.directSpqrGraphEdgeTypePairs.size() != index.graph_edge_record_count() &&
+                !index.graph_edge_type_pairs.empty()) {
+                C.directSpqrGraphEdgeTypePairs = index.graph_edge_type_pairs;
+            }
         }
         C.directSpqrGraphComponents = std::move(index.graph_components);
         C.directSpqrGraphComponentNodes = std::move(index.graph_component_nodes);
@@ -1869,6 +2739,14 @@ void readSpqrIndexGraph()
         C.directSpqrGraphComponentEdgesIdentity =
             index.graph_component_edges_identity;
     };
+
+    if ((std::getenv("BF_ENABLE_DIRECT_SNARL_NODES_ONLY_SPQRI") != nullptr ||
+         !loaded->snarl_ready_nodes.empty()) &&
+        tryBuildSnarlNodesOnlyGraphDirectlyFromSpqrIndex(*loaded)) {
+        retainDirectGraphComponents(*loaded, true);
+        finishLoadedInput();
+        return;
+    }
 
     if (spqr_index::graph_profile_is_parallel_subdivided(view)) {
         bool exact_graph = tryBuildExactGraphDirectlyFromSpqrIndex(*loaded);
@@ -1896,6 +2774,7 @@ void readSpqrIndexGraph()
     }
 
     if (tryBuildSnarlGraphDirectlyFromSpqrIndex(*loaded)) {
+        retainDirectGraphComponents(*loaded, true);
         finishLoadedInput();
         return;
     }
@@ -1930,6 +2809,57 @@ void readSpqrIndexGraph()
     }
 }
 
+// Store each link once with its two signs.
+void buildDominatorGraph(BiGraph& bg) {
+    auto &C = ctx();
+    ensureStringNodeNames(bg);
+
+    const uint32_t N = bg.n_nodes;
+    C.ubNumNodes = N;
+    if (bg.node_names.size() == N) {
+        C.ubNodeNames = std::move(bg.node_names);
+    } else {
+        C.ubNodeNames.resize(N);
+        for (uint32_t i = 0; i < N; ++i) C.ubNodeNames[i] = biGraphNodeName(bg, i);
+    }
+
+    C.domLinks.clear();
+    C.domLinks.reserve(bg.links.size());
+    for (auto& lk : bg.links) {
+        DomLink e{lk.src, lk.dst,
+                  (uint8_t)charToType(lk.orient_src),
+                  (uint8_t)charToType(flipSign(lk.orient_dst))};
+        if (e.u > e.v || (e.u == e.v && e.su > e.sv)) {
+            std::swap(e.u, e.v);
+            std::swap(e.su, e.sv);
+        }
+        C.domLinks.push_back(e);
+    }
+
+    {
+        std::vector<BiLink>().swap(bg.links);
+    }
+
+    auto key = [](const DomLink& e) { return std::make_tuple(e.u, e.v, e.su, e.sv); };
+    std::sort(C.domLinks.begin(), C.domLinks.end(),
+              [&](const DomLink& a, const DomLink& b) { return key(a) < key(b); });
+    C.domLinks.erase(std::unique(C.domLinks.begin(), C.domLinks.end(),
+                                 [&](const DomLink& a, const DomLink& b) { return key(a) == key(b); }),
+                     C.domLinks.end());
+
+    logger::info("dominators graph built: {} segments, {} links", N, C.domLinks.size());
+}
+
+}
+
+
+void consumeRawReadySpqrIndex(std::unique_ptr<spqr_index::IndexedSpqrTree> index)
+{
+    if (ctx().spqrIndex)
+        throw std::invalid_argument("raw analysis requires an empty destination Context");
+    // Keep the index local until its graph is ready, then attach it
+    materializeRawReadySpqrIndexInternal(index.get());
+    ctx().spqrIndex = std::move(index);
 }
 
 namespace {
@@ -2170,10 +3100,13 @@ std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
                                                  GBZParser::StreamedPathSource& streamed_source) {
     if (is_gbz) {
         const auto &C = ctx();
+        // Reuse the GBWT and path data already loaded. Never load the GBWT twice
         const bool load_haplotypes =
             C.spqrHaplotypes &&
             C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY &&
-            spqr_index::detail::ends_with(C.outputPath, ".spqri");
+            (C.retainSpqrReadyState ||
+             spqr_index::detail::ends_with_case_insensitive(
+                 C.outputPath, ".spqri"));
         logger::info("GBZ parser: reading '{}'", path);
         GBZParser::ParsedGraph parsed;
         if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
@@ -2226,27 +3159,118 @@ std::optional<gfa_wide::Graph> parse_graph_input(const std::string& path,
         }
         bg = std::get<BiGraph>(std::move(parsed));
         logger::info("GBZ parser: {} segments, {} links", bg.n_nodes, bg.links.size());
-        return bg;
+        return std::nullopt;
     }
 
     logger::info("GFA parser: reading '{}'", path);
-    auto bg = GFAParser::parse_file(path, threads);
+    const auto& C = ctx();
+    const bool direct_u32_only =
+        C.strictBubbleMode != Context::StrictBubbleMode::None;
+    if (canUseTopologyOnlyGfaParser(C, compression)) {
+        const bool direct_exact_snarl_graph =
+            compression == Context::Compression::None &&
+            C.bubbleType == Context::BubbleType::SNARL &&
+            C.strictBubbleMode == Context::StrictBubbleMode::None &&
+            !C.haplobubbleCandidateSink &&
+            C.spCompressMode == Context::SpCompressMode::On &&
+            C.spqrIndexPath.empty() && threads == 1 && C.threads == 1u &&
+            !bfcore::native_metrics::active();
+        std::vector<std::uint64_t> legacy_node_order;
+        auto graph_only = compression == Context::Compression::Gzip
+            ? gfa_wide::read_gzip(path, threads, false)
+            : direct_exact_snarl_graph
+                ? gfa_wide::read_mmap_with_legacy_order(
+                      path, legacy_node_order, 1, false)
+                : gfa_wide::read_mmap(path, threads, false);
+        logger::info("GFA parser: topology-only backend: {} segments, {} links",
+                     graph_only.node_count(), graph_only.edge_count());
+        // A graph read without paths can still need 64 bit ids. Never switch it to 32 bit ids
+        if (gfa_wide::needs_wide_ids(graph_only.node_count(), graph_only.edge_count())) {
+            if (direct_u32_only) {
+                gfa_detail::throw_gfa_u32_limit("selecting the strict topology-only backend");
+            }
+            return std::move(graph_only);
+        }
+        if (direct_exact_snarl_graph && graph_only.node_count() != 0u) {
+            const std::uint64_t nodes = graph_only.node_count();
+            const std::uint64_t edges = graph_only.edge_count();
+            // Clear this before buildSnarlGraph(), so a reused Context behaves the same
+            ctx().segmentBpLengthsByName.clear();
+            buildLegacyOrderedWideSnarlGraph(
+                std::move(graph_only), threads, std::move(legacy_node_order));
+            direct_snarl_graph_built = true;
+            logger::info(
+                "GFA parser: built legacy-equivalent snarl graph directly from "
+                "topology with exact first-occurrence order: {} segments, {} links",
+                nodes, edges);
+            return std::nullopt;
+        }
+        const bool identity_legacy_order = graph_only.legacy_node_order_identity;
+        // Use the parser's node order, not the GFA text order, so GFA and .spqri agree
+        const bool canonical_ultrabubble_order =
+            C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
+            C.spqrWeakUltrabubbles && !C.doubledUltrabubbles &&
+            !bfcore::native_metrics::active();
+        const bool compact_numeric_order =
+            !identity_legacy_order &&
+            C.strictBubbleMode != Context::StrictBubbleMode::None &&
+            graph_only.has_numeric_node_names() &&
+            graph_only.named_node_count() == graph_only.node_count();
+        if (!identity_legacy_order && !compact_numeric_order && !canonical_ultrabubble_order) {
+            legacy_node_order = compression == Context::Compression::Gzip
+                ? gfa_wide::legacy_first_occurrence_order_gzip(path, graph_only, threads)
+                : gfa_wide::legacy_first_occurrence_order_mmap(path, graph_only, threads);
+        }
+        bg = convertWideGraphToLegacyBiGraph(
+            std::move(graph_only), threads,
+            (identity_legacy_order || compact_numeric_order || canonical_ultrabubble_order)
+                ? nullptr : &legacy_node_order);
+        const char* order_message = identity_legacy_order
+            ? " with proven identity node order"
+            : canonical_ultrabubble_order
+                ? " with canonical index node order"
+            : compact_numeric_order
+                ? " with numeric compact node order"
+                : " with legacy node order";
+        logger::info("GFA parser: converted topology-only graph to legacy BiGraph{}: {} segments, {} links",
+                     order_message, bg.n_nodes, bg.links.size());
+        return std::nullopt;
+    }
+    auto wide = compression == Context::Compression::Gzip
+        ? gfa_wide::read_gzip_if_wide(path, threads, direct_u32_only,
+                                      bfcore::native_metrics::active())
+        : gfa_wide::read_mmap_if_wide(path, threads, direct_u32_only,
+                                      bfcore::native_metrics::active());
+    if (wide) {
+        logger::info("GFA parser: {} segments, {} links",
+                     wide->node_count(), wide->edge_count());
+        return wide;
+    }
+    bg = GFAParser::parse_file(path, threads);
     logger::info("GFA parser: {} segments, {} links", bg.n_nodes, bg.links.size());
-    return bg;
+    return std::nullopt;
 }
 
 }
 
-void readGFA()
+BiGraph materializeWideGraphAsLegacy(gfa_wide::Graph&& graph, int threads)
+{
+    return convertWideGraphToLegacyBiGraph(std::move(graph), threads);
+}
+
+void buildGfaGraph(BiGraph& bg)
 {
     auto &C = ctx();
     switch (C.bubbleType) {
         case Context::BubbleType::ULTRABUBBLE:
+            if (C.dominatorUltrabubbles) {
+                buildDominatorGraph(bg);
+                return;
+            }
             if (C.doubledUltrabubbles) {
                 buildSuperbubbleGraph(bg, false);
             } else {
                 buildUltrabubbleLightGraph(bg);
-                return;
             }
             break;
         case Context::BubbleType::SNARL:
@@ -2266,9 +3290,30 @@ void readGFA()
                 buildSpqrGraph(bg);
             }
             break;
+        case Context::BubbleType::D_BUBBLES:
+            buildDominatorGraph(bg);
+            return;
         default:
             break;
     }
+}
+
+void initializeGraphState()
+{
+    auto& C = ctx();
+    if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
+        return;
+    }
+
+    C.isEntry = NodeArray<bool>(C.G, false);
+    C.isExit = NodeArray<bool>(C.G, false);
+    C.inDeg = NodeArray<int>(C.G, 0);
+    C.outDeg = NodeArray<int>(C.G, 0);
+    for (edge e : C.G.edges) {
+        C.outDeg[C.G.source(e)]++;
+        C.inDeg[C.G.target(e)]++;
+    }
+}
 
 static std::optional<gfa_wide::Graph> readGfaDynamic()
 {
@@ -2400,6 +3445,15 @@ static std::optional<gfa_wide::Graph> readGfaDynamic()
 
     if (C.bubbleType != Context::BubbleType::ULTRABUBBLE || C.doubledUltrabubbles) {
     logger::info("spqr-rust graph built: {} nodes, {} edges", C.G.numberOfNodes(), C.G.numberOfEdges());
+    }
+    return std::nullopt;
+}
+
+void readGFA()
+{
+    if (readGfaDynamic()) {
+        throw std::runtime_error("wide graph input needs dynamic graph reading");
+    }
 }
 
 namespace {
@@ -2422,15 +3476,6 @@ namespace {
     std::string decompressToTempFile(const std::string &path,
                                      Context::Compression comp)
     {
-        char tmpl[] = "/tmp/bubblefinder_XXXXXX";
-        int fd = mkstemp(tmpl);
-        if (fd == -1) {
-            throw std::runtime_error("mkstemp failed when creating temp file for decompression");
-        }
-        ::close(fd);
-
-        std::string tmpPath = tmpl;
-
         std::string prog;
         switch (comp) {
             case Context::Compression::Gzip:
@@ -2444,34 +3489,58 @@ namespace {
                 break;
             case Context::Compression::None:
             default:
-                std::remove(tmpPath.c_str());
-                throw std::runtime_error("decompressToTempFile called with Compression::None");
+                throw std::runtime_error(
+                    "decompressToTempFile called with Compression::None");
         }
 
-        std::string cmd = prog + shellEscape(path);
+        const std::string pattern = secure_temp::path_pattern(
+            secure_temp::temporary_directory(), "bubblefinder_");
+        std::vector<char> tmpl(pattern.begin(), pattern.end());
+        tmpl.push_back('\0');
+        int fd = mkstemp(tmpl.data());
+        if (fd == -1) {
+            throw std::runtime_error("mkstemp failed when creating temp file for decompression");
+        }
+        std::string tmpPath = tmpl.data();
+        const int descriptor_flags = ::fcntl(fd, F_GETFD);
+        if (descriptor_flags < 0 ||
+            ::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) != 0) {
+            const int error = errno;
+            ::close(fd);
+            std::remove(tmpPath.c_str());
+            throw std::runtime_error(
+                "cannot protect temporary decompression file: " +
+                std::string(std::strerror(error)));
+        }
+        FILE *out = ::fdopen(fd, "wb");
+        if (out == nullptr) {
+            const int error = errno;
+            ::close(fd);
+                std::remove(tmpPath.c_str());
+            throw std::runtime_error(
+                "Failed to open temp file for decompression: " + tmpPath +
+                ": " + std::strerror(error));
+        }
+
+        std::string cmd = prog + "-- " + shellEscape(path);
 
         FILE *pipe = ::popen(cmd.c_str(), "r");
         if (!pipe) {
+            ::fclose(out);
             std::remove(tmpPath.c_str());
             throw std::runtime_error("Failed to run decompression command: " + prog);
         }
 
-        std::ofstream out(tmpPath, std::ios::binary);
-        if (!out) {
-            ::pclose(pipe);
-            std::remove(tmpPath.c_str());
-            throw std::runtime_error("Failed to open temp file for decompression: " + tmpPath);
-        }
-
         char buffer[1 << 16];
+        bool write_failed = false;
         while (true) {
             std::size_t n = std::fread(buffer, 1, sizeof(buffer), pipe);
-            if (n > 0) {
-                out.write(buffer, static_cast<std::streamsize>(n));
+            if (n > 0 && !write_failed) {
+                write_failed = std::fwrite(buffer, 1, n, out) != n;
             }
             if (std::ferror(pipe)) {
                 ::pclose(pipe);
-                out.close();
+                ::fclose(out);
                 std::remove(tmpPath.c_str());
                 throw std::runtime_error("Error reading from decompression pipe");
             }
@@ -2481,16 +3550,26 @@ namespace {
         }
 
         int status = ::pclose(pipe);
-        out.close();
+        const int close_status = ::fclose(out);
+        write_failed = write_failed || close_status != 0;
         if (status != 0) {
             std::remove(tmpPath.c_str());
             throw std::runtime_error("Decompression command failed: " + cmd);
+        }
+        if (write_failed) {
+            std::remove(tmpPath.c_str());
+            throw std::runtime_error(
+                "Failed while writing temp file for decompression: " + tmpPath);
         }
 
         return tmpPath;
     }
 
 }
+
+std::string decompressInputToTempFile(const std::string& path,
+                                      Context::Compression compression)
+{ return decompressToTempFile(path, compression); }
 
 static bool tryLoadGraphDegreesFromSpqrIndex(
     Context &C,
@@ -2620,7 +3699,7 @@ static bool tryLoadGraphDegreesFromSpqrIndex(
     return true;
 }
 
-void readGraph() {
+std::optional<gfa_wide::Graph> readGraphDynamic() {
     auto &C = ctx();
     TIME_BLOCK("Graph read");
 
@@ -2630,7 +3709,9 @@ void readGraph() {
     {
         readSpqrIndexGraph();
 
-        if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) return;
+        if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
+            return std::nullopt;
+        }
 
         C.isEntry = NodeArray<bool>(C.G, false);
         C.isExit= NodeArray<bool>(C.G, false);
@@ -2667,13 +3748,15 @@ void readGraph() {
             int *in_data = C.inDeg.size() == 0 ? nullptr : &*C.inDeg.begin();
             int *out_data = C.outDeg.size() == 0 ? nullptr : &*C.outDeg.begin();
             if (!loaded_spqr_degrees) {
-                if (!index.graph_edges.empty()) {
-                    const std::size_t edge_count = index.graph_edges.size();
+                if (index.graph_edge_record_count() != 0) {
+                    const std::size_t edge_count = graph_index::require_spqr_count_size(
+                        index.graph_edge_record_count(),
+                        "SPQR-index node-only graph edge count");
                     if (C.threads > 1 && edge_count > 1000000) {
                         std::atomic<bool> invalid_edge{false};
                         #pragma omp parallel for schedule(static)
                         for (int64_t i_i = 0; i_i < static_cast<int64_t>(edge_count); ++i_i) {
-                            const auto &ge = index.graph_edges[static_cast<std::size_t>(i_i)];
+                            const auto ge = index.graph_edge_record_at(static_cast<std::size_t>(i_i));
                             if (ge.src >= graph_node_count || ge.dst >= graph_node_count) {
                                 invalid_edge.store(true, std::memory_order_relaxed);
                                 continue;
@@ -2688,7 +3771,8 @@ void readGraph() {
                                 "SPQR index graph edge references a missing graph node");
                         }
                     } else {
-                        for (const auto &ge : index.graph_edges) {
+                        for (std::size_t i = 0; i < edge_count; ++i) {
+                            const auto ge = index.graph_edge_record_at(i);
                             if (ge.src >= graph_node_count || ge.dst >= graph_node_count) {
                                 throw std::runtime_error(
                                     "SPQR index graph edge references a missing graph node");
@@ -2760,38 +3844,41 @@ void readGraph() {
             C.bubbleType == Context::BubbleType::SNARL &&
             !C.directSpqrInputGraphUsesIndexNames) {
             const bool keep_for_stored_spqr =
-                C.spCompressMode == Context::SpCompressMode::Off &&
-                spqr_index::graph_profile_is_raw_or_parallel_subdivided(
-                    C.spqrIndexInputGraphView);
+                C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                (C.spCompressMode == Context::SpCompressMode::Off &&
+                 spqr_index::graph_profile_is_raw_or_parallel_subdivided(
+                     C.spqrIndexInputGraphView)) ||
+                (C.spCompressMode == Context::SpCompressMode::On &&
+                 C.spqrIndex &&
+                 !C.spqrIndex->macro_cache_blocks.empty()) ||
+                (C.spqrIndex &&
+                 (!C.spqrIndex->snarl_ready_nodes.empty() ||
+                  hasDirectSnarlReadySections(*C.spqrIndex, C.threads)));
+            
             if (!keep_for_stored_spqr) {
                 C.spqrIndex.reset();
+                
             }
         }
 
-        return;
+        return std::nullopt;
     }
 
     if (C.inputFormat == Context::InputFormat::Gfa ||
         C.inputFormat == Context::InputFormat::GfaDirected)
     {
-        readGFA();
+        if (auto wide = readGfaDynamic()) return wide;
 
-        if (C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) {
+        if ((C.bubbleType == Context::BubbleType::ULTRABUBBLE && !C.doubledUltrabubbles) ||
+            C.bubbleType == Context::BubbleType::D_BUBBLES) {
             logger::info("Graph read");
-            return;
+            return std::nullopt;
         }
 
-        C.isEntry = NodeArray<bool>(C.G, false);
-        C.isExit= NodeArray<bool>(C.G, false);
-        C.inDeg = NodeArray<int>(C.G, 0);
-        C.outDeg= NodeArray<int>(C.G, 0);
-        for (edge e : C.G.edges) {
-            C.outDeg[C.G.source(e)]++;
-            C.inDeg [C.G.target(e)]++;
-        }
+        initializeGraphState();
 
         logger::info("Graph read");
-        return;
+        return std::nullopt;
     }
 
     std::string originalPath = C.graphPath;
@@ -2814,6 +3901,9 @@ void readGraph() {
         if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
             throw std::runtime_error("Standard .graph input is not supported for spqr-tree, use GFA");
         }
+        if (C.bubbleType == Context::BubbleType::D_BUBBLES) {
+            throw std::runtime_error("d-bubbles cannot read .graph files. Use GFA or GBZ");
+        }
         readStandard();
     } catch (...) {
         if (usingTempFile) { C.graphPath = originalPath; std::remove(tempPath.c_str()); }
@@ -2822,15 +3912,16 @@ void readGraph() {
 
     if (usingTempFile) { C.graphPath = originalPath; std::remove(tempPath.c_str()); }
 
-    C.isEntry = NodeArray<bool>(C.G, false);
-    C.isExit= NodeArray<bool>(C.G, false);
-    C.inDeg = NodeArray<int>(C.G, 0);
-    C.outDeg= NodeArray<int>(C.G, 0);
-    for (edge e : C.G.edges) {
-        C.outDeg[C.G.source(e)]++;
-        C.inDeg [C.G.target(e)]++;
-    }
+    initializeGraphState();
     logger::info("Graph read");
+    return std::nullopt;
+}
+
+void readGraph()
+{
+    if (readGraphDynamic()) {
+        throw std::runtime_error("wide graph input needs dynamic graph reading");
+    }
 }
 
 
@@ -3113,7 +4204,8 @@ struct FastSnarlOutputTables {
     const std::vector<std::string>* compact_node_names = nullptr;
     const std::vector<uint64_t>* compact_numeric_node_names = nullptr;
     const std::vector<uint8_t>* compact_numeric_name_valid = nullptr;
-    const std::unordered_map<uint32_t, std::string>* sparse_node_names = nullptr;
+    const std::vector<std::uint32_t>* sparse_node_name_ordinals = nullptr;
+    const std::vector<std::string>* sparse_node_names = nullptr;
     const std::vector<uint8_t>* compact_is_trash = nullptr;
     std::vector<const std::string*> node_names;
     std::vector<uint8_t> is_trash;
@@ -3143,10 +4235,13 @@ inline const std::string* tableStringName(const FastSnarlOutputTables &t, uint32
         !(*(t.compact_node_names))[idx].empty()) {
         return &(*(t.compact_node_names))[idx];
     }
-    if (t.sparse_node_names != nullptr) {
-        auto it = t.sparse_node_names->find(idx);
-        if (it != t.sparse_node_names->end()) {
-            return &it->second;
+    if (t.sparse_node_name_ordinals != nullptr &&
+        t.sparse_node_names != nullptr &&
+        idx < t.sparse_node_name_ordinals->size()) {
+        const std::uint32_t ordinal = (*(t.sparse_node_name_ordinals))[idx];
+        if (ordinal != Context::noSparseNodeName &&
+            ordinal < t.sparse_node_names->size()) {
+            return &(*(t.sparse_node_names))[ordinal];
         }
     }
     return nullptr;
@@ -3291,8 +4386,9 @@ FastSnarlOutputTables buildFastSnarlOutputTables(Context &C, bool need_trivial_f
     if (!C.nodeNumericNameValidByIndex.empty()) {
         t.compact_numeric_name_valid = &C.nodeNumericNameValidByIndex;
     }
-    if (!C.sparseNodeNamesByIndex.empty()) {
-        t.sparse_node_names = &C.sparseNodeNamesByIndex;
+    if (!C.sparseNodeNameOrdinalByIndex.empty()) {
+        t.sparse_node_name_ordinals = &C.sparseNodeNameOrdinalByIndex;
+        t.sparse_node_names = &C.sparseNodeNames;
     }
     if (!C.isTrashNodeByIndex.empty()) {
         t.compact_is_trash = &C.isTrashNodeByIndex;
@@ -3316,6 +4412,114 @@ FastSnarlOutputTables buildFastSnarlOutputTables(Context &C, bool need_trivial_f
     }
 
     if (!need_trivial_filter) {
+        return t;
+    }
+
+    const bool useDirectIndexEdges =
+        hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(C);
+
+    if (useDirectIndexEdges) {
+        const auto &index = *C.spqrIndex;
+        const std::uint32_t node_count = index.graph_node_count();
+        if (t.unique_plus.size() < node_count) {
+            t.unique_plus.assign(node_count, -1);
+            t.unique_minus.assign(node_count, -1);
+            t.max_idx = node_count == 0 ? 0 : static_cast<size_t>(node_count - 1u);
+        }
+
+        auto canonical_writer_edge = [](std::uint32_t src, std::uint32_t dst) {
+            if (dst < src) std::swap(src, dst);
+            return std::pair<std::uint32_t, std::uint32_t>{src, dst};
+        };
+
+        const std::size_t edge_count = graph_index::require_spqr_count_size(
+            index.graph_edge_record_count(),
+            "direct SPQRI snarl writer graph edge count");
+        std::vector<std::uint32_t> trash_adj_offsets(static_cast<size_t>(node_count) + 1u, 0u);
+        for (std::size_t i = 0; i < edge_count; ++i) {
+            const auto edge = index.graph_edge_record_at(i);
+            if (edge.src >= node_count || edge.dst >= node_count) {
+                throw std::runtime_error("direct SPQRI snarl writer edge endpoint out of range");
+            }
+            const auto [src, dst] = canonical_writer_edge(edge.src, edge.dst);
+            if (tableIsTrash(t, src)) ++trash_adj_offsets[static_cast<size_t>(src) + 1u];
+            if (dst != src && tableIsTrash(t, dst)) {
+                ++trash_adj_offsets[static_cast<size_t>(dst) + 1u];
+            }
+        }
+        for (std::uint32_t i = 0; i < node_count; ++i) {
+            trash_adj_offsets[static_cast<size_t>(i) + 1u] += trash_adj_offsets[i];
+        }
+        std::vector<std::uint32_t> trash_adj(trash_adj_offsets.back(), 0u);
+        std::vector<std::uint32_t> cursor = trash_adj_offsets;
+        for (std::size_t i = 0; i < edge_count; ++i) {
+            const auto edge = index.graph_edge_record_at(i);
+            const auto [src, dst] = canonical_writer_edge(edge.src, edge.dst);
+            if (tableIsTrash(t, src)) trash_adj[cursor[src]++] = dst;
+            if (dst != src && tableIsTrash(t, dst)) {
+                trash_adj[cursor[dst]++] = src;
+            }
+        }
+
+        std::vector<std::int32_t> plus_nbr(node_count, -1);
+        std::vector<std::int32_t> minus_nbr(node_count, -1);
+        std::vector<std::uint8_t> plus_count(node_count, 0u);
+        std::vector<std::uint8_t> minus_count(node_count, 0u);
+
+        auto observe_unique = [](std::vector<std::int32_t> &nbr,
+                                 std::vector<std::uint8_t> &count,
+                                 std::uint32_t node,
+                                 std::uint32_t other) {
+            if (node >= nbr.size()) return;
+            if (count[node] == 0u) {
+                nbr[node] = static_cast<std::int32_t>(other);
+                count[node] = 1u;
+            } else if (nbr[node] != static_cast<std::int32_t>(other)) {
+                count[node] = 2u;
+            }
+        };
+
+        auto observe_final = [&](std::vector<std::int32_t> &nbr,
+                                 std::vector<std::uint8_t> &count,
+                                 std::uint32_t node,
+                                 std::uint32_t other) {
+            if (other >= node_count) return;
+            if (!tableIsTrash(t, other)) {
+                observe_unique(nbr, count, node, other);
+                return;
+            }
+            const std::uint32_t begin = trash_adj_offsets[other];
+            const std::uint32_t end = trash_adj_offsets[static_cast<size_t>(other) + 1u];
+            for (std::uint32_t p = begin; p < end; ++p) {
+                const std::uint32_t real = trash_adj[p];
+                if (real == node) continue;
+                observe_unique(nbr, count, node, real);
+            }
+        };
+
+        auto observe_side = [&](std::uint32_t node,
+                                EdgePartType side,
+                                std::uint32_t other) {
+            if (side == EdgePartType::PLUS) {
+                observe_final(plus_nbr, plus_count, node, other);
+            } else if (side == EdgePartType::MINUS) {
+                observe_final(minus_nbr, minus_count, node, other);
+            }
+        };
+
+        for (std::size_t i = 0; i < edge_count; ++i) {
+            const auto edge = index.graph_edge_record_at(i);
+            const auto types = directSpqrGraphEdgeTypesAt(C, i);
+            observe_side(edge.src, types.first, edge.dst);
+            if (edge.dst != edge.src) {
+                observe_side(edge.dst, types.second, edge.src);
+            }
+        }
+
+        for (std::uint32_t i = 0; i < node_count; ++i) {
+            if (plus_count[i] == 1u) t.unique_plus[i] = plus_nbr[i];
+            if (minus_count[i] == 1u) t.unique_minus[i] = minus_nbr[i];
+        }
         return t;
     }
 
@@ -3651,7 +4855,7 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
         cliquePairs.erase(std::unique(cliquePairs.begin(), cliquePairs.end()),
                           cliquePairs.end());
 
-        if (canCompact) {
+        if (canCompact && !standardPairExpandedSnarls) {
             bool overlaps = false;
             for (FastPairKey key : cliquePairs) {
                 if (std::binary_search(coveredPairs.begin(), coveredPairs.end(), key)) {
@@ -3677,12 +4881,8 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
         pairs.insert(pairs.end(), cliquePairs.begin(), cliquePairs.end());
     }
 
-    if (C.threads > 1 && pairs.size() > 100000) {
-#if defined(_OPENMP) && defined(__GLIBCXX__)
-        __gnu_parallel::sort(pairs.begin(), pairs.end());
-#else
-        std::sort(pairs.begin(), pairs.end());
-#endif
+    if (pairs.size() > 100000) {
+        radixSortU64(pairs, static_cast<std::uint32_t>(C.threads));
     } else {
         std::sort(pairs.begin(), pairs.end());
     }
@@ -3721,11 +4921,13 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
     buf.reserve(kIoChunkHighWater + 4096);
     buf.append(std::to_string(pair_count + outputCliques.size()));
     buf.push_back('\n');
+    flushStringBuf(out, buf);
 
     for (const auto &clique : outputCliques) {
         for (size_t i = 0; i < clique.size(); ++i) {
             if (i) buf.push_back(' ');
             appendFastEndpointKey(tables, clique[i], buf);
+            if (buf.size() >= kIoChunkHighWater) flushStringBuf(out, buf);
         }
         buf.push_back('\n');
 
@@ -3874,6 +5076,10 @@ void writeFastSnarlPairs(std::ostream &out, Context &C)
 
 }
 
+std::vector<std::pair<std::string, std::string>> compactBubbleOutputChains(
+    std::vector<std::pair<std::string, std::string>> records)
+{ return compactStringPairChains(std::move(records)); }
+
 std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
 {
     auto direct = C.node2name.find(v);
@@ -3892,8 +5098,8 @@ std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
         return C.nodeNamesByIndex[idx];
     }
 
-    auto sparse = C.sparseNodeNamesByIndex.find(idx);
-    const bool hasSparse = sparse != C.sparseNodeNamesByIndex.end();
+    const std::string* sparse = C.sparseNodeNameAt(idx);
+    const bool hasSparse = sparse != nullptr;
     const bool numericAvailable =
         idx < C.nodeNumericNamesByIndex.size() &&
         (C.nodeNumericNameValidByIndex.empty() ||
@@ -3908,7 +5114,7 @@ std::string contextGraphNodeName(const Context &C, spqr_compat::node v)
     }
 
     if (hasSparse) {
-        return sparse->second;
+        return *sparse;
     }
 
     return std::to_string(idx);
@@ -4144,13 +5350,16 @@ void appendUltrabubbleEndpoint(std::string &out,
 void writeUltrabubblesBuffered(
     std::ostream &out,
     const Context &C,
-    const std::vector<std::pair<std::uint32_t, std::uint32_t>> &pairs)
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> &pairs,
+    bool write_count)
 {
+    if (write_count) {
     std::string header;
     header.reserve(32);
     appendUInt64Decimal(header, static_cast<std::uint64_t>(pairs.size()));
     header.push_back('\n');
     flushStringBuf(out, header);
+    }
 
 #if defined(_OPENMP)
     const bool use_parallel_format = C.threads > 1 && pairs.size() > 100000;
@@ -4204,14 +5413,143 @@ void writeUltrabubblesBuffered(
     flushStringBuf(out, buf);
 }
 
-void writeSuperbubbles()
+std::pair<std::string, std::string> canonicalBidirectedBubblePair(
+    std::string first, std::string second)
+{
+    auto flip = [](std::string value) {
+        if (!value.empty() && (value.back() == '+' || value.back() == '-'))
+            value.back() = value.back() == '+' ? '-' : '+';
+        return value;
+    };
+    using Pair = std::pair<std::string, std::string>;
+    Pair direct{first, second};
+    Pair mirror{flip(second), flip(first)};
+    Pair chosen = mirror < direct ? std::move(mirror) : std::move(direct);
+    chosen.first = flip(std::move(chosen.first));
+    if (chosen.second < chosen.first) std::swap(chosen.first, chosen.second);
+    for (auto* name : {&chosen.first, &chosen.second})
+        if (!name->empty() && (name->back() == '+' || name->back() == '-'))
+            name->pop_back();
+    return chosen;
+}
+
+class BidirectedBubblePairs
+{
+public:
+    using Pair = std::pair<std::string, std::string>;
+
+    void reserve(std::size_t count)
+    {
+        pairs_.reserve(count);
+        seen_.reserve(count);
+    }
+
+    void add(std::string first, std::string second)
+            {
+        Pair chosen = canonicalBidirectedBubblePair(std::move(first), std::move(second));
+        if (chosen.first != chosen.second && seen_.insert(chosen).second) {
+            pairs_.push_back(std::move(chosen));
+                }
+            }
+
+    std::vector<Pair> take() { return std::move(pairs_); }
+
+private:
+    struct Hash {
+        std::size_t operator()(const Pair& value) const
+            {
+            const std::size_t first = std::hash<std::string>{}(value.first);
+            const std::size_t second = std::hash<std::string>{}(value.second);
+            return first ^ (second + 0x9e3779b97f4a7c15ull +
+                            (first << 6u) + (first >> 2u));
+                }
+    };
+
+    static std::string flip(std::string value)
+    {
+        if (!value.empty() && (value.back() == '+' || value.back() == '-')) {
+            value.back() = value.back() == '+' ? '-' : '+';
+            }
+        return value;
+        }
+
+    static void strip(std::string& value)
+        {
+        if (!value.empty() && (value.back() == '+' || value.back() == '-')) {
+            value.pop_back();
+                }
+            }
+
+    std::vector<Pair> pairs_;
+    std::unordered_set<Pair, Hash> seen_;
+};
+
+static void filterTrivialSelectedSuperbubbles(Context &C)
+{
+    if (C.bubbleType != Context::BubbleType::SUPERBUBBLE ||
+        C.weakSuperbubbles || C.includeTrivial || C.superbubbles.empty()) return;
+
+    // Drop trivial superbubbles from the results. One is trivial when every out edge of s goes to t
+    if (C.directSpqrInputGraphEdgesMaterialized || !C.spqrIndex) {
+        C.superbubbles.erase(std::remove_if(
+            C.superbubbles.begin(), C.superbubbles.end(), [&](const auto &pair) {
+                bool seen = false, only_target = true;
+                C.G.forEachAdj(pair.first, [&](node, edge e) {
+                    if (C.G.source(e) != pair.first) return;
+                    seen = true;
+                    if (C.G.target(e) != pair.second) only_target = false;
+                });
+                return seen && only_target;
+            }), C.superbubbles.end());
+        return;
+    }
+
+    // The index already stores the edge endpoints, so filter from it
+    // without rebuilding the graph
+    const auto &index = *C.spqrIndex;
+    const auto count = index.graph_node_count();
+    const auto none = std::numeric_limits<std::uint32_t>::max();
+    // sole[v] holds the only neighbour of v. sole[v] == v means v has several, so it cannot be in a trivial pair
+    std::vector<std::uint32_t> sole(count, none);
+    const auto add = [&](std::uint32_t source, std::uint32_t target) {
+        if (source >= count || target >= count)
+            throw std::runtime_error("superbubble output endpoint out of range");
+        auto &value = sole[source];
+        if (value == none) value = target;
+        else if (value != target) value = source;
+    };
+    if (index.graph_edge_record_count() == index.graph_edge_count()) {
+        for (std::size_t i = 0; i != index.graph_edge_record_count(); ++i) {
+            const auto e = index.graph_edge_record_at(i);
+            add(e.src, e.dst);
+        }
+    } else if (spqr_index::graph_profile_is_oriented_double(C.spqrIndexInputGraphView) &&
+               index.real_edge_count() == index.graph_edge_count()) {
+        for (std::uint32_t i = 0; i != index.real_edge_count(); ++i) {
+            const auto e = index.real_edge_endpoint_at(i);
+            add(e.src, e.dst);
+        }
+    } else {
+        throw std::runtime_error("superbubble trivial filter needs exact input endpoints");
+    }
+    C.superbubbles.erase(std::remove_if(
+        C.superbubbles.begin(), C.superbubbles.end(), [&](const auto &pair) {
+            const auto source = static_cast<std::uint32_t>(pair.first.index());
+            const auto target = static_cast<std::uint32_t>(pair.second.index());
+            if (source >= count || target >= count)
+                throw std::runtime_error("superbubble output vertex out of range");
+            return source != target && sole[source] == target;
+        }), C.superbubbles.end());
+}
+
+static std::uint64_t writeSuperbubbles(std::ostream &out, bool write_count)
 {
     auto &C = ctx();
 
     if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY)
-    {
+            {
         throw std::runtime_error("Cannot write superbubbles when bubbleType is SPQR_TREE_ONLY");
-    }
+                }
 
     if (C.bubbleType == Context::BubbleType::SNARL)
     {
@@ -4227,73 +5565,28 @@ void writeSuperbubbles()
                 }
         if (C.fastSnarlPairsEnabled)
         {
-            if (C.outputPath.empty())
-            {
-                writeFastSnarlPairs(std::cout, C);
-                if (!std::cout) {
-                    throw std::runtime_error("Error while writing snarls to standard output");
-                }
+            writeFastSnarlPairs(out, C);
+            if (!out) throw std::runtime_error("Error while writing snarls");
+            return 0;
             }
-            else
-            {
-                std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-                if (!out) {
-                    throw std::runtime_error("Failed to open output file '" +
-                                             C.outputPath + "' for writing");
-                }
-                writeFastSnarlPairs(out, C);
-                if (!out) {
-                    throw std::runtime_error("Error while writing snarls to output file '" +
-                                             C.outputPath + "'");
-                }
-            }
-            return;
-        }
 
         if (C.includeTrivial)
         {
-            if (C.outputPath.empty())
-            {
-                writeAllSnarls_buffered(std::cout, C.snarls);
-                if (!std::cout) {
-                    throw std::runtime_error("Error while writing snarls to standard output");
-                }
-            }
-            else
-            {
-                std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-                if (!out) {
-                    throw std::runtime_error("Failed to open output file '" +
-                                             C.outputPath + "' for writing");
-                }
-                writeAllSnarls_buffered(out, C.snarls);
-                if (!out) {
-                    throw std::runtime_error("Error while writing snarls to output file '" +
-                                             C.outputPath + "'");
-                }
-            }
+            writeAllSnarls_buffered(out, C.snarls);
+            if (!out) throw std::runtime_error("Error while writing snarls");
         }
         else
         {
-            struct RealNbrKey {
-                uint32_t node_idx;
-                uint8_t sign;  // 0 = PLUS, 1 = MINUS
-                bool operator==(const RealNbrKey &o) const noexcept {
-                    return node_idx == o.node_idx && sign == o.sign;
-                }
-            };
-            struct RealNbrKeyHash {
-                size_t operator()(const RealNbrKey &k) const noexcept {
-                    return (static_cast<size_t>(k.node_idx) << 1) ^ k.sign;
-                }
-            };
-            std::unordered_map<RealNbrKey, spqr_compat::node, RealNbrKeyHash> uniqueRealNbr;
-            uniqueRealNbr.reserve(C.G.numberOfNodes() * 2);
-
             size_t max_idx = 0;
             for (spqr_compat::node n : C.G.nodes) {
                 if (static_cast<size_t>(n.idx) > max_idx) max_idx = static_cast<size_t>(n.idx);
             }
+            if (max_idx > (std::numeric_limits<size_t>::max() - 2u) / 2u) {
+                throw std::overflow_error("snarl real-neighbour index is too large");
+            }
+            // Node ids are dense, so a flat table with two slots per node beats a hash map
+            constexpr uint32_t no_real_nbr = std::numeric_limits<uint32_t>::max();
+            std::vector<uint32_t> uniqueRealNbr((max_idx + 1u) * 2u, no_real_nbr);
             std::vector<bool> is_trash(max_idx + 1, false);
             for (const auto &kv : C.node2name) {
                 if (kv.second == "_trash") {
@@ -4338,8 +5631,9 @@ void writeSuperbubbles()
                         }
                     }
                 });
-                if (countPlus  == 1) uniqueRealNbr[{static_cast<uint32_t>(u.idx), 0}] = nbrPlus;
-                if (countMinus == 1) uniqueRealNbr[{static_cast<uint32_t>(u.idx), 1}] = nbrMinus;
+                const size_t base = static_cast<size_t>(u.idx) * 2u;
+                if (countPlus  == 1) uniqueRealNbr[base] = nbrPlus.idx;
+                if (countMinus == 1) uniqueRealNbr[base + 1u] = nbrMinus.idx;
             }
 
 
@@ -4406,8 +5700,25 @@ void writeSuperbubbles()
 
             std::vector<std::pair<uint32_t, uint8_t>> snarl_nodes;
 
-            std::unordered_set<uint64_t> seen_num;
-            seen_num.reserve(20'000'000);
+            FlatU64Set seen_num;
+            // Reserve only for the pairs this call can see (max 20M), but the set can still grow
+            constexpr size_t legacy_reserve_cap = 20'000'000;
+            size_t candidate_pairs = 0;
+            for (const auto& snarl : C.snarls) {
+                const size_t n = snarl.size();
+                if (n < 2u) continue;
+                const size_t remaining = legacy_reserve_cap - candidate_pairs;
+                if (n - 1u > remaining / n) {
+                    candidate_pairs = legacy_reserve_cap;
+                    break;
+                }
+                candidate_pairs += n * (n - 1u) / 2u;
+                if (candidate_pairs >= legacy_reserve_cap) {
+                    candidate_pairs = legacy_reserve_cap;
+                    break;
+                }
+            }
+            if (candidate_pairs != 0u) seen_num.reserve(candidate_pairs);
 
             struct PairHash {
                 size_t operator()(const std::pair<std::string, std::string> &p) const noexcept {
@@ -4470,14 +5781,14 @@ void writeSuperbubbles()
 
                         if (su != 255 && sv != 255) {
                             uint64_t key = pack_key(iu, su, iv, sv);
-                            if (!seen_num.insert(key).second) continue;
+                            if (!seen_num.insert(key)) continue;
 
-                            auto it_u = uniqueRealNbr.find({iu, su});
-                            if (it_u != uniqueRealNbr.end() &&
-                                static_cast<uint32_t>(it_u->second.idx) == iv) {
-                                auto it_v = uniqueRealNbr.find({iv, sv});
-                                if (it_v != uniqueRealNbr.end() &&
-                                    static_cast<uint32_t>(it_v->second.idx) == iu) {
+                            const size_t side_u = static_cast<size_t>(iu) * 2u + su;
+                            const size_t side_v = static_cast<size_t>(iv) * 2u + sv;
+                            if (side_u < uniqueRealNbr.size() &&
+                                uniqueRealNbr[side_u] == iv) {
+                                if (side_v < uniqueRealNbr.size() &&
+                                    uniqueRealNbr[side_v] == iu) {
                                     is_trivial = true;
                                 }
                             }
@@ -4487,6 +5798,10 @@ void writeSuperbubbles()
                         }
 
                         if (is_trivial) continue;
+
+                        if (bfcore::native_metrics::active()) {
+                            bfcore::native_metrics::record_scientific_pair(*pa, *pb);
+                        }
 
                         if (C.compactOutputChains) {
                             compact_pairs.emplace_back(*pa, *pb);
@@ -4502,7 +5817,7 @@ void writeSuperbubbles()
             }
 
             // Free dedup memory before writing (out_buf alone is ~340 MB).
-            std::unordered_set<uint64_t>().swap(seen_num);
+            seen_num.release();
             std::unordered_set<std::pair<std::string, std::string>, PairHash>().swap(seen_str);
             std::vector<std::pair<uint32_t, uint8_t>>().swap(snarl_nodes);
             if (C.compactOutputChains) compact_pairs = compactStringPairChains(std::move(compact_pairs));
@@ -4526,28 +5841,13 @@ void writeSuperbubbles()
                 }
             };
 
-            if (C.outputPath.empty())
-            {
-                writeStreamedOutput(std::cout);
-                if (!std::cout) {
-                    throw std::runtime_error("Error while writing snarls to standard output");
-                }
-            }
-            else
-            {
-                std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-                if (!out) {
-                    throw std::runtime_error("Failed to open output file '" +
-                                             C.outputPath + "' for writing");
-                }
                 writeStreamedOutput(out);
-                if (!out) {
-                    throw std::runtime_error("Error while writing snarls to output file '" +
-                                             C.outputPath + "'");
-                }
+            if (!out) throw std::runtime_error("Error while writing snarls");
+            if (bfcore::native_metrics::active()) {
+                bfcore::native_metrics::finish_scientific_output(pair_count);
             }
-        }
-        return;
+            }
+        return 0;
     }
 
     if (C.bubbleType == Context::BubbleType::ULTRABUBBLE)
@@ -4560,60 +5860,16 @@ void writeSuperbubbles()
         const auto &output_pairs =
             C.compactOutputChains ? compact_pairs : C.ultrabubbleIncPacked;
 
-        if (C.outputPath.empty())
-        {
-            writeUltrabubblesBuffered(std::cout, C, output_pairs);
-            if (!std::cout)
-            {
-                throw std::runtime_error("Error while writing ultrabubbles to standard output");
-            }
-        }
-        else
-        {
-            std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-            if (!out)
-            {
-                throw std::runtime_error("Failed to open output file '" +
-                                         C.outputPath + "' for writing");
-            }
-            writeUltrabubblesBuffered(out, C, output_pairs);
-            if (!out)
-            {
-                throw std::runtime_error("Error while writing ultrabubbles to output file '" +
-                                         C.outputPath + "'");
-            }
-        }
-        return;
+        writeUltrabubblesBuffered(out, C, output_pairs, write_count);
+        if (!out) throw std::runtime_error("Error while writing ultrabubbles");
+        return static_cast<std::uint64_t>(output_pairs.size());
     }
 
-    if (C.outputPath.empty())
-    {
-        if (tryWriteDirectIndexedNumericSuperbubbles(std::cout, C))
+    filterTrivialSelectedSuperbubbles(C);
+    if (write_count && tryWriteDirectIndexedNumericSuperbubbles(out, C))
         {
-            if (!std::cout)
-            {
-                throw std::runtime_error("Error while writing superbubbles to standard output");
-            }
-            return;
-        }
-    }
-    else
-    {
-        std::ofstream out(C.outputPath, std::ios::out | std::ios::binary);
-        if (!out)
-        {
-            throw std::runtime_error("Failed to open output file '" +
-                                     C.outputPath + "' for writing");
-        }
-        if (tryWriteDirectIndexedNumericSuperbubbles(out, C))
-        {
-            if (!out)
-            {
-                throw std::runtime_error("Error while writing superbubbles to output file '" +
-                                         C.outputPath + "'");
-            }
-            return;
-        }
+        if (!out) throw std::runtime_error("Error while writing superbubbles");
+        return 0;
     }
 
     std::vector<std::pair<std::string, std::string>> res;
@@ -4630,71 +5886,13 @@ void writeSuperbubbles()
          orientedSuperbubbleSpqrInput) &&
         !C.directedSuperbubbles)
     {
-        auto has_orient = [](const std::string &s)
-        {
-            return !s.empty() && (s.back() == '+' || s.back() == '-');
-        };
-        auto flip_char = [](char c)
-        { return c == '+' ? '-' : (c == '-') ? '+' : c; };
-        auto invert = [&](std::string s)
-        {
-            if (has_orient(s))
-                s.back() = flip_char(s.back());
-            return s;
-        };
-        auto strip = [&](std::string s)
-        {
-            if (has_orient(s))
-                s.pop_back();
-            return s;
-        };
-
-        auto canonical_mirror_rep = [&](const std::string &x, const std::string &y)
-        {
-            std::string xA = x, yA = y;
-            std::string xB = invert(y), yB = invert(x);
-            if (std::tie(xB, yB) < std::tie(xA, yA))
-                return std::pair<std::string, std::string>{xB, yB};
-            return std::pair<std::string, std::string>{xA, yA};
-        };
-
-        auto transform_and_unorder = [&](const std::pair<std::string, std::string> &p)
-        {
-            std::string a = invert(p.first);
-            std::string b = p.second;
-            if (b < a)
-                std::swap(a, b);
-            return std::pair<std::string, std::string>{std::move(a), std::move(b)};
-        };
-
-        auto pair_hash2 = [](const std::pair<std::string, std::string> &pr) -> std::size_t
-        {
-            std::size_t h1 = std::hash<std::string>{}(pr.first);
-            std::size_t h2 = std::hash<std::string>{}(pr.second);
-            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-        };
-        std::unordered_set<std::pair<std::string, std::string>, decltype(pair_hash2)>
-            seen2(0, pair_hash2);
-
+        BidirectedBubblePairs pairs;
         for (auto &w : C.superbubbles)
         {
-            const std::string s = contextGraphNodeName(C, w.first);
-            const std::string t = contextGraphNodeName(C, w.second);
-
-            auto rep = canonical_mirror_rep(s, t);
-            auto fin = transform_and_unorder(rep);
-
-            fin.first = strip(fin.first);
-            fin.second = strip(fin.second);
-
-            if (fin.first != fin.second)
-            {
-                if (seen2.insert(fin).second)
-                {
-                    res.emplace_back(std::move(fin));
-                }
-            }
+            pairs.add(contextGraphNodeName(C, w.first),
+                      contextGraphNodeName(C, w.second));
         }
+        res = pairs.take();
     }
     else
     {
@@ -4707,37 +5905,79 @@ void writeSuperbubbles()
 
     if (C.compactOutputChains) res = compactStringPairChains(std::move(res));
 
-    if (C.outputPath.empty())
-    {
-        std::cout << res.size() << "\n";
+    if (write_count) out << res.size() << "\n";
         for (auto &p : res)
         {
-            std::cout << p.first << " " << p.second << "\n";
+        out << p.first << " " << p.second << "\n";
         }
-        if (!std::cout)
-        {
-            throw std::runtime_error("Error while writing superbubbles to standard output");
+    if (!out) throw std::runtime_error("Error while writing superbubbles");
+    return static_cast<std::uint64_t>(res.size());
+}
+
+void writeSuperbubbles(std::ostream &out) { writeSuperbubbles(out, true); }
+
+std::uint64_t writeBubbleRecords(std::ostream &out) { return writeSuperbubbles(out, false); }
+
+std::uint64_t writeWideBubbleRecords(std::ostream &out,
+                                     const gfa_wide::Graph &graph,
+                                     std::vector<WideBubbleRecord> records,
+                                     WideBubbleOutput output_kind)
+{
+    auto endpoint_name = [&](WideBubbleEndpoint endpoint, bool with_sign) {
+        if (endpoint.node >= graph.node_count()) {
+            throw std::runtime_error("wide bubble endpoint is out of range");
+        }
+        const bool oriented = output_kind == WideBubbleOutput::OrientedDirected ||
+                              output_kind == WideBubbleOutput::OrientedBidirected;
+        std::string name = oriented
+            ? graph.oriented_node_name_string(endpoint.node)
+            : graph.node_name_string(endpoint.node);
+        if (with_sign) name.push_back(endpoint.plus ? '+' : '-');
+        return name;
+    };
+
+    std::vector<std::pair<std::string, std::string>> result;
+    const bool oriented = output_kind == WideBubbleOutput::OrientedDirected ||
+                          output_kind == WideBubbleOutput::OrientedBidirected;
+    if (output_kind == WideBubbleOutput::Bidirected ||
+        output_kind == WideBubbleOutput::OrientedBidirected) {
+        BidirectedBubblePairs pairs;
+        pairs.reserve(records.size());
+        for (const auto &record : records) {
+            pairs.add(endpoint_name(record.first, !oriented),
+                      endpoint_name(record.second, !oriented));
+        }
+        result = pairs.take();
+    } else {
+        result.reserve(records.size());
+        for (const auto &record : records) {
+            result.emplace_back(endpoint_name(record.first, !oriented),
+                                endpoint_name(record.second, !oriented));
         }
     }
-    else
-    {
-        std::ofstream out(C.outputPath);
-        if (!out)
-        {
-            throw std::runtime_error("Failed to open output file '" +
-                                     C.outputPath + "' for writing");
-        }
-        out << res.size() << "\n";
-        for (auto &p : res)
-        {
-            out << p.first << " " << p.second << "\n";
-        }
-        if (!out)
-        {
-            throw std::runtime_error("Error while writing superbubbles to output file '" +
-                                     C.outputPath + "'");
-        }
+
+    if (ctx().compactOutputChains) {
+        result = compactStringPairChains(std::move(result));
     }
+
+    for (const auto &record : result) {
+        out << record.first << ' ' << record.second << '\n';
+    }
+    if (!out) throw std::runtime_error("Error while writing wide bubbles");
+    return static_cast<std::uint64_t>(result.size());
+}
+
+void writeSuperbubbles()
+{
+    auto &C = ctx();
+    if (C.outputPath.empty()) {
+        writeSuperbubbles(std::cout);
+        return;
+    }
+
+    atomic_output::write_stream(
+        C.outputPath, "output file",
+        [&](std::ostream& out) { writeSuperbubbles(out); });
 }
 
 }

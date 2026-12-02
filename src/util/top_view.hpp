@@ -1070,6 +1070,27 @@ namespace spqr_partition_index::top_view::writer
 }
 
 // Runs queries on saved SPQR trees and writes the bubbles from memory
+namespace gfa_wide
+{
+    struct Graph;
+}
+namespace spqr_index
+{
+    class NativeStructuralReady;
+}
+namespace spqr_partition_index
+{
+    class MappedPartitionViews;
+    namespace haplotype_postings
+    {
+        class PreparedProfileView;
+    }
+    namespace top_view
+    {
+        struct TopViewData;
+    }
+}
+
 namespace haplobubble
 {
 

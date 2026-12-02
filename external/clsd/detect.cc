@@ -191,7 +191,8 @@ void detect(Vertex* start , Vertex* end, long unsigned int altPos, Config& conf 
 				while (!endstack.empty() && get_firstpos(endstack.top(),end,altPos) > get_firstpos(c, end, altPos)) {
 					Vertex* max = endstack.top()->getmaxParent();
 					endstack.pop();
-					if (!endstack.empty() && get_firstpos(endstack.top()->getmaxParent(),end,altPos) < get_firstpos(max, end, altPos) ) {
+					// A predecessor points to the entry copy of the cut vertex, not its exit copy
+					if (!endstack.empty() && endstack.top()->getmaxParent()->getPostorderPos() < max->getPostorderPos() ) {
 						endstack.top()->setmaxParent(max);
 					}
 				}
