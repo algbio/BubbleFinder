@@ -138,6 +138,10 @@ namespace bfcore::ready_state
                 throw std::runtime_error(
                     "ready state requires the complete graph-component section");
             }
+            if (index.haplotype_paths.empty() != index.haplotype_steps.empty())
+            {
+                throw std::runtime_error("ready state has an incomplete haplotype section");
+            }
         }
 
         std::uint64_t elapsed_ns(Clock::time_point t0, Clock::time_point t1)
@@ -399,7 +403,8 @@ namespace bfcore::ready_state
             throw std::logic_error("invalid partitioned native ready state");
         const auto &cert = index->certificate();
         if (!cert.structural_bindings_validated || !cert.source_transients_released ||
-            cert.serialized_index_bytes != 0 || cert.bubble_kernel_calls != 0)
+            cert.serialized_index_bytes != 0 || cert.bubble_kernel_calls != 0 ||
+            cert.include_haplotypes != window.request_.include_haplotypes)
             throw std::runtime_error("partitioned ready ownership/preparation contract");
         ReadyState state;
         state.measurement = finish_measurement(window.t0_, t1, window.current_rss_bytes_before_t0_,
@@ -436,6 +441,7 @@ namespace bfcore::ready_state
         load_options.skip_real_edge_types = false;
         load_options.graph_only = false;
         load_options.load_graph_components = true;
+        load_options.load_haplotypes = request.include_haplotypes;
         load_options.skip_macro_tree_cache = false;
         load_options.strict_linear_direct = false;
         load_options.eager_graph_node_name_lookup = false;
@@ -496,13 +502,15 @@ namespace bfcore::ready_state
                    "\"structural_validation_inside_timed_window\":true,"
                    "\"serialized_inside_timed_window\":false,\"bubble_kernel_calls\":0},"
                    "\"ready_state_contract\":{\"object_type\":\"spqr_index::NativeStructuralReady\","
-                   "\"graph_profile\":\"raw\",\"source_transients_released_before_t1\":true,"
+                   "\"graph_profile\":\"raw\",\"haplotypes_loaded\":"
+                << (c.include_haplotypes ? "true" : "false")
+                << ",\"source_transients_released_before_t1\":true,"
                    "\"structural_bindings_validated\":true},\"counts\":{\"nodes\":"
                 << c.graph_nodes << ",\"edges\":" << c.graph_edges
                 << ",\"components\":" << c.graph_components << ",\"shards\":" << c.shards
                 << ",\"blocks\":" << c.raw_blocks << ",\"tree_nodes\":" << c.raw_tree_nodes
                 << ",\"wide_components\":" << c.wide_components
-                << ",\"wide_blocks\":" << c.wide_blocks
+                << ",\"wide_blocks\":" << c.wide_blocks << ",\"profiles\":" << c.profile_count
                 << "},\"post_t1_checks\":{\"complete_ready_state_hash_computed\":false,"
                    "\"canonical_certificate_computed\":false}}\n";
             return out.str();
@@ -561,7 +569,9 @@ namespace bfcore::ready_state
                   "\"graph_profile\":\"raw\","
                   "\"runtime_indices_built\":true,"
                   "\"graph_components_loaded\":true,"
-                  "\"source_transients_released_before_t1\":"
+                  "\"haplotypes_loaded\":"
+               << (state.request.include_haplotypes ? "true" : "false")
+               << ",\"source_transients_released_before_t1\":"
                << (state.source_transients_released_before_t1 ? "true" : "false")
                << ",\"serialized_inside_timed_window\":false},"
                   "\"postcondition_storage\":\"anonymous_seekable_file_next_to_report_post_t1\","
@@ -576,6 +586,8 @@ namespace bfcore::ready_state
                << ",\"components\":" << index.component_count()
                << ",\"blocks\":" << index.block_count()
                << ",\"graph_component_records\":" << index.graph_components.size()
+               << ",\"haplotype_paths\":" << index.haplotype_paths.size()
+               << ",\"haplotype_steps\":" << index.haplotype_steps.size()
                << "}},"
                   "\"post_t1_checks\":{\"raw_profile_validated\":true,"
                   "\"complete_ready_state_hash_computed\":true,"

@@ -16,6 +16,7 @@ namespace bubblefinder::stats
     {
         std::string input, report, label;
         std::uint32_t threads = 1;
+        bool haplotypes = false;
     };
     using ReadyRunner = std::function<std::string(const ReadyRequest &)>;
     int maybe_run_ready_cli(int argc, char **argv, const ReadyRunner &run);
@@ -41,6 +42,7 @@ namespace bubblefinder::stats
     {
       public:
         static std::unique_ptr<ProductionBuildRequest> parse(int argc, char **argv);
+        static bool source_carriers_requested() noexcept;
         ~ProductionBuildRequest();
         std::vector<char *> &argv() { return argv_; }
         void finish();
@@ -65,6 +67,16 @@ namespace bubblefinder::stats
         void (*output_end)() noexcept = nullptr;
     };
     inline QueryEndpointHooks query_endpoint_hooks{};
+
+    // Optional export of all pairs expanded from cliques. An output path does not filter them
+    inline bool query_expanded_pairs = false;
+    inline bool query_expanded_pair_output_completed = false;
+    inline bool query_count_unique_pairs = false;
+    inline bool query_unique_pairs_completed = false;
+    inline std::uint64_t query_unique_pairs = 0;
+    inline std::uint64_t query_unique_count_ns = 0;
+    // Private path for endpoint_haplotypes.tsv. Empty if not requested
+    inline std::string query_endpoint_haplotypes_output;
 
     inline void query_endpoint_read_ready(const char *scope)
     {
@@ -114,7 +126,12 @@ namespace bubblefinder::stats
         QueryRequest() = default;
         std::string input_, output_, report_, analysis_, result_tmp_, report_tmp_;
         std::string compression_mode_;
+        std::string minimality_mode_;
+        std::string endpoint_haplotypes_output_, endpoint_haplotypes_tmp_;
         bool compression_collection_ = false;
+        bool expanded_pairs_ = false;
+        bool count_unique_pairs_ = false;
+        bool endpoint_haplotypes_requested_ = false;
         std::vector<std::string> locks_, arguments_;
         std::vector<char *> argv_;
         std::uint32_t threads_ = 1;

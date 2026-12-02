@@ -1517,7 +1517,7 @@ namespace haplobubble::spqr_topology::query64
             known_p_hi = old_hi;
         }
 
-        // Choose where to send the sides once for the whole search
+        // Node sides for the all command. Looked up once per receiver, not per result
         const RawTopologySink *side_sink = nullptr;
         bool side_capture = false;
         bool signed_factors(const RawTopologySink &sink) noexcept
@@ -12726,6 +12726,7 @@ namespace wide_bubbles
             }
         }
 
+        template <bool release_input>
         std::vector<Bubble> oriented_double(ComponentEdges &input, bool directed, bool weak,
                                             bool include_trivial, std::size_t threads,
                                             std::vector<Tree> *trees)
@@ -12765,7 +12766,8 @@ namespace wide_bubbles
                                     }
                                 }
                             });
-            input.release_if_owned();
+            if constexpr (release_input)
+                input.release_if_owned();
 
             std::vector<wide_clsd::Tree> clsd_trees;
             auto result = wide_clsd::detect(std::move(edges),
@@ -14297,15 +14299,22 @@ namespace wide_bubbles
         case Mode::oriented_superbubbles:
             return oriented_graph(input, include_trivial, threads, trees);
         case Mode::directed_superbubbles:
-            return oriented_double(input, true, false, include_trivial, threads, trees);
+            return oriented_double<true>(input, true, false, include_trivial, threads, trees);
         case Mode::bidirected_superbubbles:
-            return oriented_double(input, false, false, include_trivial, threads, trees);
+            return oriented_double<true>(input, false, false, include_trivial, threads, trees);
         case Mode::doubled_ultrabubbles:
-            return oriented_double(input, false, true, include_trivial, threads, trees);
+            return oriented_double<true>(input, false, true, include_trivial, threads, trees);
         case Mode::ultrabubbles:
             return light_ultrabubbles(input, include_trivial, threads, trees);
         }
         throw std::runtime_error("unknown wide bubble mode");
+    }
+
+    std::vector<Bubble> find_preserving_input(gfa_wide::Partition &partition, std::size_t component,
+                                              bool include_trivial, std::size_t threads)
+    {
+        ComponentEdges input(partition, component);
+        return oriented_double<false>(input, false, false, include_trivial, threads, nullptr);
     }
 
 }

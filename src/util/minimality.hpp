@@ -1,5 +1,6 @@
-// Finds minimal bubble pairs in SPQR trees, including blocks with 64 bit ids.
-// A pair is minimal if its region is not a chain of smaller bubbles.
+// Minimality check behind --minimality on (the default). A pair of bubble ends is kept only when the region between
+// them is not just a chain of smaller bubbles placed one after the other. It runs on all blocks, also the very big
+// ones whose ids need 64 bits.
 #pragma once
 
 #include <array>
@@ -17,11 +18,26 @@
 #include <vector>
 #include <utility>
 #include <optional>
+#include "util/top_view.hpp"
 namespace bf_private_minimality
 {
     bool query_enabled() noexcept;
     void configure_query(bool enabled);
-    // Keeps pairs only while the query runs
+    // Optional, only for the all command on an input graph. Skips storing the temporary first list
+    // of factors, but the minimality check still runs
+    class ScopedSourceMinimumCatalogue
+    {
+      public:
+        explicit ScopedSourceMinimumCatalogue(bool allowed);
+        ~ScopedSourceMinimumCatalogue();
+        ScopedSourceMinimumCatalogue(const ScopedSourceMinimumCatalogue &) = delete;
+        ScopedSourceMinimumCatalogue &operator=(const ScopedSourceMinimumCatalogue &) = delete;
+
+      private:
+        bool enabled_ = false;
+    };
+    bool source_minimum_catalogue_elision_enabled() noexcept;
+    // state shared by one query's workers only, and never kept between queries
     class ScopedQuery
     {
       public:
@@ -33,6 +49,21 @@ namespace bf_private_minimality
       private:
         bool enabled_ = false;
     };
+    // Uses the builder's name table during the TSV callback, instead of building it again
+    class ScopedCanonicalAuthority
+    {
+      public:
+        explicit ScopedCanonicalAuthority(
+            const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView &);
+        ~ScopedCanonicalAuthority();
+        ScopedCanonicalAuthority(const ScopedCanonicalAuthority &) = delete;
+        ScopedCanonicalAuthority &operator=(const ScopedCanonicalAuthority &) = delete;
+
+      private:
+        bool enabled_ = false;
+    };
+    std::optional<spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView>
+    canonical_authority();
     // With signed endpoints, combos holds the side choices of each 2 separation pair, in pair order.
     // It is empty when the block keeps these sides with its own factors
     void append_completed_pairs(std::uint64_t global_block,
@@ -49,6 +80,7 @@ namespace bf_private_minimality
         std::uint64_t, const haplobubble::TwoSepBlockCertificate &, bool prepared_plan_only = false,
         // Table of endpoint sides for this block. Needed when narrow_minimum_sides() is on
         const haplobubble::spqr_topology::SideTableView *side_table = nullptr);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> take_raw_pairs_after_join();
     // The caller must merge the pairs before the join. Merging later is allowed only
     // when the rank table is borrowed
     struct RawPairHandoff
@@ -62,6 +94,34 @@ namespace bf_private_minimality
         std::vector<std::uint8_t> combos, combos32;
     };
     RawPairHandoff take_raw_candidates_after_join(bool has_rank_authority);
+}
+
+// Makes a smaller copy of a partitioned index that only `all --minimality on` can use.
+namespace bfcore::spqri_projection
+{
+
+    inline constexpr spqr_partition_index::SectionType provenance_section_type = {
+        'A', 'L', 'L', 'M', 'I', 'N', 'P', 'R'};
+    inline constexpr spqr_partition_index::SectionType padding_section_type = {'P', 'R', 'O', 'J',
+                                                                               'P', 'A', 'D', '\0'};
+
+    struct Report
+    {
+        std::uint64_t source_bytes = 0;
+        std::uint64_t output_bytes = 0;
+        std::uint64_t omitted_payload_bytes = 0;
+        std::string source_sha256;
+        std::string provenance_json;
+    };
+
+    // Makes a smaller copy of a .spqri index without two big sections, usable only by `all --minimality on`.
+    // Never overwrites the output, so keep the original for everything else
+    Report project_all_minimal(const std::string &input, const std::string &output,
+                               const std::string &expected_source_sha256 = {});
+
+    // Returns -1 for another command, else the exit code
+    int maybe_run_cli(int argc, char **argv);
+
 }
 
 // Private sort by (first, second) only. It doesn't drop or change pairs
@@ -834,7 +894,7 @@ namespace bf_private_minimality
 
 }
 
-// Groups pairs by the tree region that contains them
+// Builds the first list of factors from the graph. No haplotype or class filter is applied here
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -4451,4 +4511,897 @@ namespace bf_private_minimality
             source, topology, block, raw_nodes, global_block, certificate, consume_rigid_cache,
             side_table, combos);
     }
+}
+
+// Adds the topology factors of this query to the pairs kept by minimality.
+// The data behind each TopViewRef must stay alive while this is used
+#include "util/all_output.hpp"
+#include <algorithm>
+#include <array>
+#include <future>
+#include <memory>
+#include <queue>
+#include <tuple>
+#include <vector>
+namespace bf_private_minimality
+{
+    namespace native_tv = spqr_partition_index::top_view;
+    class SparseNativeMinimumJoin
+    {
+        struct Factor
+        {
+            std::size_t shard;
+            std::uint64_t ordinal;
+            bool small;
+        };
+        // One lookup per pair gives its masks and, for signed output, all its sign flags ORed together
+        struct PairMasks
+        {
+            std::uint8_t topology = 0, nontrivial = 0;
+            std::uint16_t flags = 0;
+        };
+        // Fields are ordered so there is no padding (16 bytes, not 24). Sorting is still by name, factor, index
+        struct Membership
+        {
+            std::uint64_t factor;
+            haplobubble::NameId name;
+            std::uint32_t index;
+            Membership() = default;
+            Membership(haplobubble::NameId n, std::uint64_t f, std::uint32_t i)
+                : factor(f), name(n), index(i)
+            {
+            }
+            bool operator<(const Membership &other) const
+            {
+                return std::tie(name, factor, index) <
+                       std::tie(other.name, other.factor, other.index);
+            }
+        };
+        static_assert(sizeof(Membership) == 16, "minimum membership compact layout");
+        const std::vector<native_tv::TopViewRef> &views_;
+        // If set, also resolve signed snarl cliques for the isobubbles and allobubbles rows
+        bool resolve_snarls_ = false;
+        std::vector<Factor> factors_;
+        std::vector<Membership> memberships_;
+        std::vector<std::uint32_t> member_offsets_;
+        std::vector<std::uint64_t> selected_names_;
+        bool restricted_endpoints_ = false;
+        bool stable_inverse_ = false;
+        bool endpoint_requested(haplobubble::NameId name) const
+        {
+            return !restricted_endpoints_ ||
+                   (name / 64 < selected_names_.size() &&
+                    (selected_names_[name / 64] & (std::uint64_t{1} << (name % 64))));
+        }
+        struct SmallPair
+        {
+            haplobubble::NameId first, second;
+            std::uint8_t topology, nontrivial;
+            bool operator<(const SmallPair &other) const
+            {
+                return std::tie(first, second) < std::tie(other.first, other.second);
+            }
+        };
+        std::vector<SmallPair> small_pairs_;
+        static auto key(const native_tv::TopViewRef &view,
+                        const native_tv::OrientedRelationRecord &r)
+        {
+            return haplobubble::PartitionAllOrientedKey{
+                view.endpoint_rank(r.first_atom), view.endpoint_rank(r.second_atom),
+                r.first_reverse != 0, r.second_reverse != 0};
+        }
+        static void combine(std::uint8_t &topology, std::uint8_t &nontrivial, std::uint8_t t,
+                            std::uint8_t n)
+        {
+            if (!native_tv::valid_topology_masks(t, n) && t)
+                throw std::invalid_argument("sparse join invalid masks");
+            if (!t && n)
+                throw std::invalid_argument("sparse join excluded pair has nontrivial bits");
+            topology |= t;
+            nontrivial |= n;
+        }
+        auto members(haplobubble::NameId name) const
+        {
+            if (!member_offsets_.empty())
+                return std::make_pair(memberships_.begin() + member_offsets_.at(name),
+                                      memberships_.begin() +
+                                          member_offsets_.at(std::size_t(name) + 1));
+            return std::make_pair(
+                std::lower_bound(memberships_.begin(), memberships_.end(), Membership{name, 0, 0}),
+                std::upper_bound(memberships_.begin(), memberships_.end(),
+                                 Membership{name, std::numeric_limits<std::size_t>::max(),
+                                            std::numeric_limits<std::uint32_t>::max()}));
+        }
+        // Merges the sorted pairs of all index parts, so each pair is read once. One merge per worker
+        struct PairCursor
+        {
+            using Pair = std::pair<haplobubble::NameId, haplobubble::NameId>;
+            struct Entry
+            {
+                Pair key;
+                std::size_t shard;
+                std::uint64_t pos;
+            };
+            struct Later
+            {
+                bool operator()(const Entry &a, const Entry &b) const
+                {
+                    return std::tie(a.key, a.shard) > std::tie(b.key, b.shard);
+                }
+            };
+            const std::vector<native_tv::TopViewRef> &views;
+            std::priority_queue<Entry, std::vector<Entry>, Later> heap;
+            PairCursor(const std::vector<native_tv::TopViewRef> &source, Pair first) : views(source)
+            {
+                for (std::size_t shard = 0; shard < views.size(); ++shard)
+                {
+                    const auto &v = views[shard];
+                    const auto pairs = v.pair_factors();
+                    std::uint64_t lo = 0, hi = pairs.size;
+                    while (lo < hi)
+                    {
+                        const auto mid = lo + (hi - lo) / 2;
+                        const auto &p = pairs.at(mid);
+                        if (Pair{v.endpoint_rank(p.first_atom), v.endpoint_rank(p.second_atom)} <
+                            first)
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+                    if (lo < pairs.size)
+                    {
+                        const auto &p = pairs.at(lo);
+                        heap.push({{v.endpoint_rank(p.first_atom), v.endpoint_rank(p.second_atom)},
+                                   shard,
+                                   lo});
+                    }
+                }
+            }
+            PairMasks take(Pair wanted)
+            {
+                PairMasks masks;
+                while (!heap.empty() && heap.top().key <= wanted)
+                {
+                    const auto e = heap.top();
+                    heap.pop();
+                    const auto &v = views[e.shard];
+                    const auto pairs = v.pair_factors();
+                    const auto &p = pairs.at(e.pos);
+                    if (e.key == wanted)
+                    {
+                        combine(masks.topology, masks.nontrivial, p.topology_mask,
+                                p.nontrivial_mask);
+                        if (v.signed_endpoints())
+                            masks.flags = static_cast<std::uint16_t>(masks.flags | p.flags);
+                    }
+                    auto next = e.pos + 1;
+                    // If a key repeats inside one part of the index, use only its first record
+                    while (next < pairs.size)
+                    {
+                        const auto &q = pairs.at(next);
+                        const Pair k{v.endpoint_rank(q.first_atom), v.endpoint_rank(q.second_atom)};
+                        if (k != e.key)
+                        {
+                            heap.push({k, e.shard, next});
+                            break;
+                        }
+                        ++next;
+                    }
+                }
+                return masks;
+            }
+        };
+
+      public:
+        // Sign combos of one pair (a, b) as bit sets. One for separation pairs,
+        // and the snarl ones once they are known
+        struct Sides
+        {
+            std::uint8_t two_sep_combos = 0;
+            std::uint8_t snarl_present = 0;
+            std::uint8_t snarl_nontrivial = 0;
+        };
+        // Walks the pairs kept by minimality for `all`. Directed events are handled elsewhere.
+        // A kept separation pair is not always nontrivial for every bubble type
+        class PhysicalCursor
+        {
+          public:
+            PhysicalCursor(
+                const SparseNativeMinimumJoin &owner,
+                const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected,
+                std::size_t begin = 0, std::size_t end = std::numeric_limits<std::size_t>::max())
+                : owner_(owner), selected_(selected), position_(begin),
+                  end_(end == std::numeric_limits<std::size_t>::max() ? selected.size() : end)
+            {
+                if (begin > end_ || end_ > selected.size())
+                    throw std::out_of_range("physical minimum cursor interval");
+                if (!empty())
+                {
+                    pairs_ = std::make_unique<PairCursor>(owner_.views_, selected_[begin]);
+                    seek();
+                }
+            }
+            bool empty() const noexcept { return position_ == end_; }
+            const haplobubble::PartitionAllRow &value() const
+            {
+                if (empty())
+                    throw std::out_of_range("physical minimum cursor at end");
+                return current_;
+            }
+            const Sides &sides() const
+            {
+                if (empty())
+                    throw std::out_of_range("physical minimum cursor at end");
+                return sides_;
+            }
+            void advance()
+            {
+                if (empty())
+                    throw std::out_of_range("physical minimum cursor at end");
+                ++position_;
+                if (!empty())
+                    seek();
+            }
+
+          private:
+            void seek()
+            {
+                const auto pair = selected_[position_];
+                const auto masks = pairs_->take(pair);
+                sides_ = {};
+                current_ = owner_.resolve_base(
+                    pair.first, pair.second, [](haplobubble::NameId, haplobubble::NameId)
+                    { return haplobubble::StrengthClass::Unknown; }, nullptr, &masks, &sides_);
+                if (!owner_.resolve_snarls_)
+                {
+                    current_.topology_mask &= native_tv::predicate_two_sep;
+                    current_.nontrivial_topology_mask &= native_tv::predicate_two_sep;
+                }
+            }
+            const SparseNativeMinimumJoin &owner_;
+            const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected_;
+            std::unique_ptr<PairCursor> pairs_;
+            std::size_t position_ = 0;
+            std::size_t end_ = 0;
+            haplobubble::PartitionAllRow current_{};
+            Sides sides_{};
+        };
+        SparseNativeMinimumJoin(std::vector<native_tv::TopViewRef> &&) = delete;
+        explicit SparseNativeMinimumJoin(
+            const std::vector<native_tv::TopViewRef> &views, bool permit_dense_inverse = true,
+            bool permit_single_pair_s3 = true,
+            const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> *selected =
+                nullptr,
+            bool permit_stable_inverse = true,
+            std::size_t stable_scratch_limit = std::size_t{512} << 20, bool resolve_snarls = false)
+            : views_(views), resolve_snarls_(resolve_snarls)
+        {
+            if (views.empty())
+                throw std::invalid_argument("minimum join has no native views");
+            if (!views[0].valid())
+                throw std::invalid_argument("minimum join native namespace mismatch");
+            const auto names = views[0].header().canonical_name_count;
+            if (selected)
+            {
+                for (std::size_t i = 0; i < selected->size(); ++i)
+                {
+                    const auto pair = (*selected)[i];
+                    if (pair.first >= pair.second || pair.second >= names ||
+                        (i && (*selected)[i - 1] >= pair))
+                        throw std::invalid_argument(
+                            "restricted minimum inverse requires sorted unique canonical selection");
+                }
+                // Use at most 4 bytes per name entry, so a huge sparse name range does not get a full size table
+                std::uint64_t atoms = 0;
+                for (const auto &v : views)
+                {
+                    if (!v.valid())
+                        throw std::invalid_argument("minimum join native namespace mismatch");
+                    if (v.atoms().size > std::numeric_limits<std::uint64_t>::max() - atoms)
+                        throw std::invalid_argument("minimum native atom count overflow");
+                    atoms += v.atoms().size;
+                }
+                const auto words = names / 64 + (names % 64 != 0);
+                if (words <= atoms / 2)
+                {
+                    selected_names_.assign(static_cast<std::size_t>(words), 0);
+                    restricted_endpoints_ = true;
+                    for (const auto &pair : *selected)
+                        for (const auto rank : {pair.first, pair.second})
+                            selected_names_[rank / 64] |= std::uint64_t{1} << (rank % 64);
+                }
+            }
+            std::size_t specialized_occurrences = 0;
+            for (std::size_t s = 0; s < views.size(); ++s)
+            {
+                const auto &v = views[s];
+                if (!v.valid() ||
+                    v.header().canonical_name_count != views[0].header().canonical_name_count ||
+                    v.header().global_node_count != views[0].header().global_node_count ||
+                    v.header().node_namespace_fingerprint !=
+                        views[0].header().node_namespace_fingerprint)
+                    throw std::invalid_argument("minimum join native namespace mismatch");
+                for (std::uint64_t c = 0; c < v.cliques().size; ++c)
+                {
+                    const auto &factor = v.cliques().at(c);
+                    const auto id = factors_.size();
+                    // Snarl cliques with signed endpoints. The `all` mode reads them directly,
+                    // isobubbles and allobubbles are resolved here
+                    const bool signed_snarls =
+                        v.signed_endpoints() &&
+                        (factor.flags & native_tv::clique_signed_endpoints_flag);
+                    if (signed_snarls && !resolve_snarls_)
+                        continue;
+                    if (!signed_snarls && permit_single_pair_s3 && factor.endpoints_count == 3 &&
+                        factor.exceptions_count <= 3)
+                    {
+                        std::array<haplobubble::NameId, 3> ranks{};
+                        for (unsigned j = 0; j < 3; ++j)
+                            ranks[j] = v.endpoint_rank(
+                                v.clique_endpoints().at(factor.endpoints_begin + j));
+                        if (!(ranks[0] < ranks[1] && ranks[1] < ranks[2]))
+                            throw std::invalid_argument("minimum triangle rank order");
+                        if (ranks[2] >= names)
+                            throw std::invalid_argument("minimum membership rank domain");
+                        std::array<std::uint8_t, 3> masks{};
+                        masks.fill(
+                            std::uint8_t(factor.topology_mask | (factor.nontrivial_mask << 4)));
+                        for (std::uint64_t e = 0; e < factor.exceptions_count; ++e)
+                        {
+                            const auto &exception =
+                                v.clique_exceptions().at(factor.exceptions_begin + e);
+                            if (exception.first_index >= exception.second_index ||
+                                exception.second_index >= 3)
+                                throw std::invalid_argument("minimum triangle exception indices");
+                            const auto q = exception.first_index == 0
+                                               ? (exception.second_index == 1 ? 0u : 1u)
+                                               : 2u;
+                            const auto t =
+                                exception.topology_override == native_tv::topology_mask_inherit
+                                    ? factor.topology_mask
+                                    : exception.topology_override;
+                            masks[q] = std::uint8_t(t | (exception.nontrivial_mask << 4));
+                        }
+                        unsigned nonzero = 0, which = 0;
+                        for (unsigned q = 0; q < 3; ++q)
+                            if (masks[q])
+                            {
+                                ++nonzero;
+                                which = q;
+                            }
+                        if (nonzero == 1 && (masks[which] & native_tv::predicate_two_sep))
+                        {
+                            const auto a = which == 2 ? 1u : 0u, b = which == 0 ? 1u : 2u;
+                            std::uint8_t t = 0, n = 0;
+                            combine(t, n, masks[which] & 15u, masks[which] >> 4u);
+                            ++specialized_occurrences;
+                            if (endpoint_requested(ranks[a]) && endpoint_requested(ranks[b]))
+                                small_pairs_.push_back({ranks[a], ranks[b], t, n});
+                            continue;
+                        }
+                    }
+                    const auto membership_begin = memberships_.size();
+                    haplobubble::NameId previous = 0;
+                    for (std::uint32_t j = 0; j < factor.endpoints_count; ++j)
+                    {
+                        const auto rank =
+                            v.endpoint_rank(v.clique_endpoints().at(factor.endpoints_begin + j));
+                        if (rank >= names)
+                            throw std::invalid_argument("minimum membership rank domain");
+                        if (j && (signed_snarls ? rank < previous : rank <= previous))
+                            throw std::invalid_argument("minimum join unsorted canonical clique");
+                        if (endpoint_requested(rank))
+                            memberships_.emplace_back(rank, id, j);
+                        previous = rank;
+                    }
+                    if (!restricted_endpoints_ || memberships_.size() - membership_begin >= 2)
+                        factors_.push_back({s, c, false});
+                    else
+                        memberships_.erase(memberships_.begin() + membership_begin,
+                                           memberships_.end());
+                }
+                for (std::uint64_t c = 0; c < v.query_small_s3().size; ++c)
+                {
+                    const auto &small = v.query_small_s3().at(c);
+                    const auto id = factors_.size();
+                    if (!(small.ranks[0] < small.ranks[1] && small.ranks[1] < small.ranks[2]))
+                        throw std::invalid_argument("minimum join S3 ranks");
+                    if (small.ranks[2] >= names)
+                        throw std::invalid_argument("minimum membership rank domain");
+                    unsigned nonzero = 0, which = 0;
+                    for (unsigned q = 1; q <= 3; ++q)
+                        if (small.mask(q))
+                        {
+                            ++nonzero;
+                            which = q;
+                        }
+                    // These small factors give only one pair, so store it with all its masks
+                    if (permit_single_pair_s3 && nonzero == 1 &&
+                        (small.mask(which) & native_tv::predicate_two_sep))
+                    {
+                        const auto a = which == 3 ? 1u : 0u, b = which == 1 ? 1u : 2u;
+                        const auto packed = small.mask(which);
+                        std::uint8_t t = 0, n = 0;
+                        combine(t, n, packed & 15u, packed >> 4u);
+                        ++specialized_occurrences;
+                        if (endpoint_requested(small.ranks[a]) &&
+                            endpoint_requested(small.ranks[b]))
+                            small_pairs_.push_back({small.ranks[a], small.ranks[b], t, n});
+                        continue;
+                    }
+                    const auto membership_begin = memberships_.size();
+                    for (unsigned j = 0; j < 3; ++j)
+                        if (endpoint_requested(small.ranks[j]))
+                            memberships_.emplace_back(small.ranks[j], id, j);
+                    if (!restricted_endpoints_ || memberships_.size() - membership_begin >= 2)
+                        factors_.push_back({s, c, true});
+                    else
+                        memberships_.erase(memberships_.begin() + membership_begin,
+                                           memberships_.end());
+                }
+            }
+            sort_u32_pairs(small_pairs_);
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < small_pairs_.size(); ++i)
+            {
+                if (kept && small_pairs_[kept - 1].first == small_pairs_[i].first &&
+                    small_pairs_[kept - 1].second == small_pairs_[i].second)
+                    combine(small_pairs_[kept - 1].topology, small_pairs_[kept - 1].nontrivial,
+                            small_pairs_[i].topology, small_pairs_[i].nontrivial);
+                else
+                {
+                    if (kept != i)
+                        small_pairs_[kept] = small_pairs_[i];
+                    ++kept;
+                }
+            }
+            small_pairs_.resize(kept);
+            // Each triangle S node with one pair saves three 16 byte entries, but count only 24 bytes to stay safe
+            const auto extra_names = names > memberships_.size() ? names - memberships_.size() : 0;
+            const bool within_scratch_budget =
+                !extra_names || extra_names / 3 + (extra_names % 3 != 0) <= specialized_occurrences;
+            if (permit_dense_inverse && names &&
+                memberships_.size() < std::numeric_limits<std::uint32_t>::max() &&
+                names < std::numeric_limits<std::uint32_t>::max() && within_scratch_budget)
+            {
+                member_offsets_.assign(std::size_t(names) + 1, 0);
+                for (const auto &membership : memberships_)
+                {
+                    if (membership.name >= names)
+                        throw std::invalid_argument("minimum membership rank domain");
+                    ++member_offsets_[std::size_t(membership.name) + 1];
+                }
+                for (std::size_t i = 1; i < member_offsets_.size(); ++i)
+                    member_offsets_[i] += member_offsets_[i - 1];
+                auto cursor = member_offsets_;
+                // Records come in id order, so a stable scatter by name gives the same order as a sort.
+                // Big inputs or a failed allocation fall back to the in place loop below
+                std::unique_ptr<Membership[]> ordered;
+                if (permit_stable_inverse && !memberships_.empty() &&
+                    memberships_.size() <= stable_scratch_limit / sizeof(Membership))
+                {
+                    try
+                    {
+                        ordered.reset(new Membership[memberships_.size()]);
+                    }
+                    catch (const std::bad_alloc &)
+                    { /* exact in-place fallback */
+                    }
+                }
+                if (ordered)
+                {
+                    for (const auto &membership : memberships_)
+                    {
+                        const auto name = membership.name;
+                        if (cursor[name] >= member_offsets_[std::size_t(name) + 1])
+                            throw std::logic_error("minimum membership bucket overflow");
+                        ordered[cursor[name]++] = membership;
+                    }
+                    for (std::size_t name = 0; name < std::size_t(names); ++name)
+                        if (cursor[name] != member_offsets_[name + 1])
+                            throw std::logic_error("minimum membership bucket incomplete");
+                    std::copy(ordered.get(), ordered.get() + memberships_.size(),
+                              memberships_.begin());
+                    stable_inverse_ = true;
+                }
+                else
+                {
+                    // in place counting sort, so no second big array
+                    for (std::size_t name = 0; name < std::size_t(names); ++name)
+                    {
+                        while (cursor[name] < member_offsets_[name + 1])
+                        {
+                            const auto index = cursor[name], destination = memberships_[index].name;
+                            if (destination == name)
+                            {
+                                ++cursor[name];
+                                continue;
+                            }
+                            if (cursor[destination] >=
+                                member_offsets_[std::size_t(destination) + 1])
+                                throw std::logic_error("minimum membership bucket overflow");
+                            std::swap(memberships_[index], memberships_[cursor[destination]++]);
+                        }
+                        std::sort(memberships_.begin() + member_offsets_[name],
+                                  memberships_.begin() + member_offsets_[name + 1]);
+                    }
+                }
+            }
+            else
+                std::sort(memberships_.begin(), memberships_.end());
+        }
+        std::size_t membership_count() const { return memberships_.size(); }
+        bool has_selected_endpoint_inverse() const { return restricted_endpoints_; }
+        bool has_dense_inverse() const { return !member_offsets_.empty(); }
+        bool has_stable_inverse() const { return stable_inverse_; }
+        std::size_t single_pair_s3_count() const { return small_pairs_.size(); }
+        bool has_oriented_relations() const
+        {
+            for (const auto &view : views_)
+                if (view.oriented_relations().size)
+                    return true;
+            return false;
+        }
+        // Without oriented events, rows stay in pair order, so each range is written at once.
+        // Freeze the haplotype classifier before calling this from several threads
+        template <class NativeH, class Consumer>
+        void visit_unoriented_rows(
+            const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected,
+            std::size_t begin, std::size_t end, NativeH &&classify, Consumer &&consume) const
+        {
+            if (has_oriented_relations())
+                throw std::invalid_argument("minimum streaming requires no oriented events");
+            if (begin > end || end > selected.size())
+                throw std::out_of_range("minimum streaming selection interval");
+            if (begin == end)
+                return;
+            const auto names = views_.front().header().canonical_name_count;
+            // Also compare with the key before this batch, so splitting into batches can't hide bad order
+            for (auto i = begin; i < end; ++i)
+            {
+                const auto pair = selected[i];
+                if (pair.first >= pair.second || pair.second >= names ||
+                    (i && selected[i - 1] >= pair))
+                    throw std::invalid_argument(
+                        "minimum streaming selection must be sorted unique");
+            }
+            PairCursor cursor(views_, selected[begin]);
+            for (auto i = begin; i < end; ++i)
+            {
+                const auto masks = cursor.take(selected[i]);
+                consume(
+                    resolve_base(selected[i].first, selected[i].second, classify, nullptr, &masks));
+            }
+        }
+        // A pair may have its directed keys swapped, so sort the selected rows by their real keys
+        template <class NativeH>
+        std::vector<haplobubble::PartitionAllRow> resolve_ordered(
+            const std::vector<std::pair<haplobubble::NameId, haplobubble::NameId>> &selected,
+            NativeH &&classify, std::uint32_t workers = 1) const
+        {
+            // freeze the haplotype classifier before asking for workers. Each chunk writes only its own rows
+            std::vector<haplobubble::PartitionAllRow> rows(selected.size());
+            for (std::size_t i = 0; i < selected.size(); ++i)
+            {
+                if (i && selected[i - 1] >= selected[i])
+                    throw std::invalid_argument("minimum rank catalogue must be sorted unique");
+            }
+            const auto chunks =
+                std::max<std::size_t>(1, std::min<std::size_t>(std::max<std::uint32_t>(1, workers),
+                                                               selected.size() / 16384));
+            const auto fill = [&](std::size_t chunk)
+            {
+                const auto begin = selected.size() * chunk / chunks,
+                           end = selected.size() * (chunk + 1) / chunks;
+                if (begin == end)
+                    return;
+                PairCursor cursor(views_, selected[begin]);
+                for (auto i = begin; i < end; ++i)
+                {
+                    const auto masks = cursor.take(selected[i]);
+                    rows[i] = resolve_base(selected[i].first, selected[i].second, classify, nullptr,
+                                           &masks);
+                }
+            };
+            std::vector<std::future<void>> tasks;
+            tasks.reserve(chunks - 1);
+            for (std::size_t chunk = 1; chunk < chunks; ++chunk)
+                tasks.push_back(std::async(std::launch::async, fill, chunk));
+            fill(0);
+            for (auto &task : tasks)
+                task.get();
+            // walk pairs and events in order, so each directed event is read once with no binary search
+            for (const auto &view : views_)
+            {
+                const auto relations = view.oriented_relations();
+                for (std::uint64_t i = 0; i < relations.size; ++i)
+                {
+                    const auto &relation = relations.at(i);
+                    if (!relation.topology_mask)
+                        continue;
+                    const auto requested = key(view, relation);
+                    const std::pair<haplobubble::NameId, haplobubble::NameId> physical{
+                        std::min(requested.first, requested.second),
+                        std::max(requested.first, requested.second)};
+                    const auto found = std::lower_bound(selected.begin(), selected.end(), physical);
+                    if (found == selected.end() || *found != physical)
+                        continue;
+                    const auto index = static_cast<std::size_t>(found - selected.begin());
+                    if (requested == haplobubble::partition_all_oriented_key(rows[index]))
+                    {
+                        combine(rows[index].topology_mask, rows[index].nontrivial_topology_mask,
+                                relation.topology_mask, relation.nontrivial_mask);
+                    }
+                    else
+                    {
+                        rows.push_back({requested.first, requested.second, rows[index].strength,
+                                        relation.topology_mask, relation.nontrivial_mask,
+                                        haplobubble::invalid_partition_profile_id,
+                                        haplobubble::invalid_partition_profile_id,
+                                        requested.first_reverse, requested.second_reverse});
+                    }
+                }
+            }
+            const auto less = [](const auto &a, const auto &b) {
+                return haplobubble::partition_all_oriented_key(a) <
+                       haplobubble::partition_all_oriented_key(b);
+            };
+            // the base rows are already sorted, so sort only the new tail and merge
+            std::sort(rows.begin() + selected.size(), rows.end(), less);
+            std::inplace_merge(rows.begin(), rows.begin() + selected.size(), rows.end(), less);
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < rows.size(); ++i)
+            {
+                if (kept && haplobubble::partition_all_oriented_key(rows[kept - 1]) ==
+                                haplobubble::partition_all_oriented_key(rows[i]))
+                {
+                    if (rows[kept - 1].strength != rows[i].strength)
+                        throw std::logic_error("sparse minimum inconsistent H authority");
+                    combine(rows[kept - 1].topology_mask, rows[kept - 1].nontrivial_topology_mask,
+                            rows[i].topology_mask, rows[i].nontrivial_topology_mask);
+                }
+                else
+                {
+                    if (kept != i)
+                        rows[kept] = rows[i];
+                    ++kept;
+                }
+            }
+            rows.resize(kept);
+            return rows;
+        }
+
+      private:
+        template <class NativeH>
+        haplobubble::PartitionAllRow
+        resolve_base(haplobubble::NameId a, haplobubble::NameId b, NativeH &&classify,
+                     std::uint64_t *positions = nullptr, const PairMasks *pair_masks = nullptr,
+                     Sides *sides = nullptr) const
+        {
+            if (a >= b || b >= views_[0].header().canonical_name_count)
+                throw std::invalid_argument("minimum join physical canonical pair");
+            if (!endpoint_requested(a) || !endpoint_requested(b))
+                throw std::invalid_argument("minimum inverse endpoint outside requested selection");
+            std::uint8_t topology = 0, nontrivial = 0;
+            auto small = small_pairs_.begin();
+            if (positions)
+            {
+                auto &pos = positions[views_.size()];
+                while (pos < small_pairs_.size() &&
+                       std::pair{small_pairs_[pos].first, small_pairs_[pos].second} <
+                           std::pair{a, b})
+                    ++pos;
+                small = small_pairs_.begin() + pos;
+            }
+            else
+                small = std::lower_bound(small_pairs_.begin(), small_pairs_.end(),
+                                         SmallPair{a, b, 0, 0});
+            if (small != small_pairs_.end() && small->first == a && small->second == b)
+                combine(topology, nontrivial, small->topology, small->nontrivial);
+            const auto pair_sides = [&](std::uint16_t flags)
+            {
+                if (!sides)
+                    return;
+                sides->two_sep_combos |= static_cast<std::uint8_t>((flags >> 8u) & 15u);
+                sides->snarl_present |= static_cast<std::uint8_t>(flags & 15u);
+                sides->snarl_nontrivial |= static_cast<std::uint8_t>((flags >> 4u) & 15u);
+            };
+            if (pair_masks)
+            {
+                combine(topology, nontrivial, pair_masks->topology, pair_masks->nontrivial);
+                pair_sides(pair_masks->flags);
+            }
+            else
+                for (std::size_t shard = 0; shard < views_.size(); ++shard)
+                {
+                    const auto &v = views_[shard];
+                    const auto pairs = v.pair_factors();
+                    std::uint64_t lo = 0, hi = pairs.size;
+                    if (positions)
+                    {
+                        lo = positions[shard];
+                        while (lo < hi)
+                        {
+                            const auto &p = pairs.at(lo);
+                            if (std::pair{v.endpoint_rank(p.first_atom),
+                                          v.endpoint_rank(p.second_atom)} >= std::pair{a, b})
+                                break;
+                            ++lo;
+                        }
+                        positions[shard] = lo;
+                    }
+                    else
+                    {
+                        while (lo < hi)
+                        {
+                            const auto mid = lo + (hi - lo) / 2;
+                            const auto &p = pairs.at(mid);
+                            if (std::pair{v.endpoint_rank(p.first_atom),
+                                          v.endpoint_rank(p.second_atom)} < std::pair{a, b})
+                                lo = mid + 1;
+                            else
+                                hi = mid;
+                        }
+                    }
+                    if (lo < pairs.size)
+                    {
+                        const auto &p = pairs.at(lo);
+                        if (v.endpoint_rank(p.first_atom) == a &&
+                            v.endpoint_rank(p.second_atom) == b)
+                        {
+                            combine(topology, nontrivial, p.topology_mask, p.nontrivial_mask);
+                            if (v.signed_endpoints())
+                                pair_sides(p.flags);
+                        }
+                    }
+                }
+            const auto left = members(a), right = members(b);
+            const bool use_left = left.second - left.first <= right.second - right.first;
+            const auto sparse = use_left ? left : right, other = use_left ? right : left;
+            for (auto m = sparse.first; m != sparse.second; ++m)
+            {
+                const auto id = m->factor;
+                // A clique can hold both sides of the same node, so every match of the other name gives a pair
+                for (auto found = std::lower_bound(other.first, other.second,
+                                                   Membership{use_left ? b : a, id, 0});
+                     found != other.second && found->factor == id; ++found)
+                {
+                    const auto i = use_left ? m->index : found->index;
+                    const auto j = use_left ? found->index : m->index;
+                    const auto &f = factors_[id];
+                    const auto &v = views_[f.shard];
+                    if (f.small)
+                    {
+                        const auto &small = v.query_small_s3().at(f.ordinal);
+                        const auto q = i == 0 ? (j == 1 ? 1u : 2u) : 3u;
+                        const auto packed = small.mask(q);
+                        combine(topology, nontrivial, packed & 15u, packed >> 4u);
+                    }
+                    else
+                    {
+                        const auto &clique = v.cliques().at(f.ordinal);
+                        auto t = clique.topology_mask, n = clique.nontrivial_mask;
+                        std::uint64_t lo = 0, hi = clique.exceptions_count;
+                        while (lo < hi)
+                        {
+                            const auto mid = lo + (hi - lo) / 2;
+                            const auto &e = v.clique_exceptions().at(clique.exceptions_begin + mid);
+                            if (std::pair{e.first_index, e.second_index} < std::pair{i, j})
+                                lo = mid + 1;
+                            else
+                                hi = mid;
+                        }
+                        if (lo < clique.exceptions_count)
+                        {
+                            const auto &e = v.clique_exceptions().at(clique.exceptions_begin + lo);
+                            if (e.first_index == i && e.second_index == j)
+                            {
+                                t = e.topology_override == native_tv::topology_mask_inherit
+                                        ? t
+                                        : e.topology_override;
+                                n = e.nontrivial_mask;
+                            }
+                        }
+                        // a full exclusion drops only this occurrence, another factor may still keep the pair
+                        combine(topology, nontrivial, t, n);
+                        // With signed output, the clique's endpoint signs give the sides of the pair
+                        if (sides && t && v.signed_endpoints())
+                        {
+                            const auto signs = v.clique_endpoint_signs();
+                            if (clique.flags & native_tv::clique_two_sep_ports_flag)
+                            {
+                                bool side_only = false;
+                                if (lo < clique.exceptions_count)
+                                {
+                                    const auto &e =
+                                        v.clique_exceptions().at(clique.exceptions_begin + lo);
+                                    side_only = e.first_index == i && e.second_index == j &&
+                                                e.flags == native_tv::exception_side_only_flag;
+                                }
+                                if (!side_only)
+                                    sides->two_sep_combos |=
+                                        haplobubble::signed_endpoints::port_combos(
+                                            signs.at(clique.endpoints_begin + i),
+                                            signs.at(clique.endpoints_begin + j));
+                            }
+                            else if (clique.flags & native_tv::clique_signed_endpoints_flag)
+                            {
+                                const auto bit = haplobubble::signed_endpoints::combo_bit(
+                                    signs.at(clique.endpoints_begin + i) != 0u,
+                                    signs.at(clique.endpoints_begin + j) != 0u);
+                                if (t & native_tv::predicate_snarl)
+                                    sides->snarl_present |= bit;
+                                if (n & native_tv::predicate_snarl)
+                                    sides->snarl_nontrivial |= bit;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!(topology & native_tv::predicate_two_sep))
+                throw std::invalid_argument(
+                    "minimum candidate absent from native initial catalogue output");
+            constexpr auto oriented = static_cast<std::uint8_t>(native_tv::predicate_superbubble |
+                                                                native_tv::predicate_ultrabubble);
+            topology &= static_cast<std::uint8_t>(~oriented);
+            nontrivial &= static_cast<std::uint8_t>(~oriented);
+            const auto strength = classify(a, b);
+            return {a, b, strength, topology, nontrivial};
+        }
+
+      public:
+        template <class NativeH>
+        std::vector<haplobubble::PartitionAllRow>
+        resolve(haplobubble::NameId a, haplobubble::NameId b, NativeH &&classify) const
+        {
+            const auto base = resolve_base(a, b, classify);
+            const auto strength = base.strength;
+            std::vector<haplobubble::PartitionAllRow> result{base};
+            for (unsigned swapped = 0; swapped < 2; ++swapped)
+                for (unsigned signs = 0; signs < 4; ++signs)
+                {
+                    const haplobubble::PartitionAllOrientedKey requested{
+                        swapped ? b : a, swapped ? a : b, bool(signs & 1), bool(signs & 2)};
+                    std::uint8_t t = 0, n = 0;
+                    for (const auto &v : views_)
+                    {
+                        const auto relations = v.oriented_relations();
+                        std::uint64_t lo = 0, hi = relations.size;
+                        while (lo < hi)
+                        {
+                            const auto mid = lo + (hi - lo) / 2;
+                            if (key(v, relations.at(mid)) < requested)
+                                lo = mid + 1;
+                            else
+                                hi = mid;
+                        }
+                        if (lo < relations.size)
+                        {
+                            const auto &r = relations.at(lo);
+                            if (key(v, r) == requested)
+                                combine(t, n, r.topology_mask, r.nontrivial_mask);
+                        }
+                    }
+                    if (!t)
+                        continue; // never add missing reverse complement events
+                    if (requested == haplobubble::partition_all_oriented_key(base))
+                    {
+                        result[0].topology_mask |= t;
+                        result[0].nontrivial_topology_mask |= n;
+                    }
+                    else
+                        result.push_back({requested.first, requested.second, strength, t, n,
+                                          haplobubble::invalid_partition_profile_id,
+                                          haplobubble::invalid_partition_profile_id,
+                                          requested.first_reverse, requested.second_reverse});
+                }
+            std::sort(result.begin(), result.end(),
+                      [](const auto &x, const auto &y)
+                      {
+                          return haplobubble::partition_all_oriented_key(x) <
+                                 haplobubble::partition_all_oriented_key(y);
+                      });
+            return result;
+        }
+    };
 }

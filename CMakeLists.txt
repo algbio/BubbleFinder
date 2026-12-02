@@ -103,14 +103,17 @@ add_library(spqr_partition_index STATIC
     src/util/spqr_partition_index.cpp
     src/util/spqr_partition_views.cpp
     src/util/top_view_writer.cpp
-    src/util/top_view_names.cpp
+    src/util/index_haplotypes.cpp
+    src/util/haplotype_postings.cpp
+    src/util/spqr_partition_embedded_gbwt.cpp
     src/util/spqr64_index_reader.cpp)
 target_include_directories(spqr_partition_index
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust/include)
 add_library(sbio OBJECT
     src/io/graph_io.cpp
-    src/io/partitioned_input.cpp)
+    src/io/partitioned_input.cpp
+    src/io/gbz_partitioned_source.cpp)
 target_include_directories(sbio
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/src
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/io)
@@ -215,6 +218,8 @@ add_executable(BubbleFinder
     src/util/clsd_interface.cpp
     src/util/spqr64_bubbles.cpp
     src/util/spqri_builder.cpp
+    src/util/haplobubble_paths.cpp
+    src/util/haplobubble_pairs.cpp
     src/util/ready_state.cpp
     external/clsd/graph.cc
     external/clsd/dfs.cc
@@ -223,6 +228,18 @@ add_executable(BubbleFinder
     external/clsd/config.cc)
 
 target_include_directories(BubbleFinder PRIVATE src)
+
+# Dataset-neutral value/evidence algorithms shared by stats export producers.
+# This library has no solver or Context dependency and changes no query ABI.
+add_library(bf_stats_provenance STATIC
+    src/stats/provenance/provenance.cpp
+    src/util/stable_sha256.cpp)
+target_include_directories(bf_stats_provenance PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(bf_stats_provenance PUBLIC ${CRYPTO_TARGET} Threads::Threads)
+target_link_libraries(BubbleFinder PRIVATE bf_stats_provenance)
+# Biological source evidence uses the same strict parser, not a second identity
+# implementation. Public linkage also covers standalone partitioned readers.
+target_link_libraries(spqr_partition_index PUBLIC bf_stats_provenance)
 
 find_program(CARGO cargo REQUIRED)
 set(SPQR_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/spqr-rust")
@@ -413,6 +430,7 @@ set(BUBBLEFINDER_ALL_TOPOLOGY_SOURCES
     src/util/all_topology.cpp
     src/util/spqr_bubbles.cpp
     src/util/spqr_partition_topology_overlay.cpp
+    src/util/all_output.cpp
     src/util/top_view_reload.cpp
     src/util/two_separations.cpp)
 add_library(bubblefinder_all_topology OBJECT
@@ -421,7 +439,7 @@ target_include_directories(bubblefinder_all_topology PRIVATE
     src external/spqr-rust/include)
 target_link_libraries(bubblefinder_all_topology PRIVATE ${CRYPTO_TARGET})
 
-# Link the structural bubble searches.
+# Figure 2 haplobubble benchmark kernels.
 target_sources(BubbleFinder PRIVATE
     $<TARGET_OBJECTS:bubblefinder_all_topology>
     src/util/run_reports.cpp

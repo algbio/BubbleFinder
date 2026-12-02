@@ -1,5 +1,7 @@
-// Reads and writes the tables in a .spqri file and handles their compression.
-// Loads only the tables needed for each kind of query.
+// Private members of the SPQR index class. File formats, compression, records and the code that reads and
+// writes the stored columns.
+
+// Code for the SPQR index class that gives access to nodes, names and lookup tables.
 bool runtime_indices_ready = false;
 bool block_node_hash_lookup_ready = false;
 bool graph_node_name_lookup_ready = false;
@@ -25,6 +27,7 @@ struct SectionLoadPlan
     bool macro_tree_cache = true;
     bool graph_edge_tables = true;
     bool graph_components = false;
+    bool haplotypes = false;
     bool snarl_ready = false;
     bool eager_graph_node_name_lookup = false;
     bool eager_block_hash_lookup = false;
@@ -385,6 +388,7 @@ SectionLoadPlan build_section_load_plan(const LoadOptions &options) const
     plan.macro_tree_cache = !options.skip_macro_tree_cache;
     plan.graph_edge_tables = load_graph_edge_tables;
     plan.graph_components = options.load_graph_components;
+    plan.haplotypes = options.load_haplotypes;
     plan.snarl_ready = options.load_snarl_ready;
     const bool eager_lookup_allowed = eager_lookup_view_matches(options.eager_lookup_view_filter);
     plan.eager_graph_node_name_lookup =
@@ -663,6 +667,7 @@ void populate_block_tree_edge_counts()
 //   [section header + table pointer]
 //   [SPQR sections]
 //   [graph edges and components]
+//   [haplotype paths, optional]
 //   [chunk directory, optional]
 //   [section table]
 
@@ -677,7 +682,8 @@ enum Magic : std::uint32_t
     zstd_chunk_table_magic = 0x3154435au,
     zstd_chunk_directory_magic = 0x3144435au,
     graph_edge_tables_magic = 0x31544747u,
-    graph_components_magic = 0x31504347u
+    graph_components_magic = 0x31504347u,
+    haplotypes_magic = 0x31504148u
 };
 
 enum SectionId : std::uint32_t
@@ -710,7 +716,7 @@ enum SectionId : std::uint32_t
     section_id_block_input_edges = 129u,
     section_id_block_input_edge_orientations = 130u,
     section_id_block_input_edge_local_endpoints = 131u,
-    section_id_skipped_paths = 132u,
+    section_id_haplotypes = 132u,
     section_id_snarl_ready = 133u
 };
 
@@ -2746,8 +2752,7 @@ static bool is_current_strict_linear_section_id(std::uint32_t id) noexcept
     case section_id_block_input_edges:
     case section_id_block_input_edge_orientations:
     case section_id_block_input_edge_local_endpoints:
-    // Accept the optional path section without reading it
-    case section_id_skipped_paths:
+    case section_id_haplotypes:
     case section_id_snarl_ready:
         return true;
     default:
@@ -3436,6 +3441,10 @@ static_assert(direct_record_size<SnarlReadyCutRecord, 32u>,
               "SnarlReadyCutRecord must remain a 32-byte direct-readable record");
 static_assert(direct_record_size<SnarlReadyCutIncidenceRecord, 8u>,
               "SnarlReadyCutIncidenceRecord must remain an eight-byte direct-readable record");
+static_assert(direct_record_size<HaplotypePathRecord, 48u>,
+              "HaplotypePathRecord must remain a compact direct-readable record");
+static_assert(direct_record_size<HaplotypeStepRecord, 8u>,
+              "HaplotypeStepRecord must remain an eight-byte direct-readable record");
 static_assert(direct_record_size<SlimBlockRecord, 32u>,
               "SlimBlockRecord must remain a 32-byte direct-readable record");
 static_assert(direct_record_size<SlimVirtualEdgeRecord, 16u>,
@@ -4514,6 +4523,223 @@ static IndexedSpqrTree load_graph_components_section_from_file(const std::string
         path, section, "columnar SPQR graph-component section", selected_zstd_chunk_prefetch(4),
         [&](std::istream &section_in)
         { tmp.read_graph_components_binary(section_in, path, expected_nodes, expected_edges); },
+        offset_bias);
+    return tmp;
+}
+
+// haplotype path names use a local string table, and steps stay in one flat list like this
+//
+//   [small header][local strings][path records][step records]
+//
+// a path record keeps begin/end offsets into the step records
+
+void write_haplotypes_binary(std::ostream &out, const NodeRemapTable &node_remap) const
+{
+    detail::write_scalar<std::uint32_t>(out, haplotypes_magic);
+    detail::write_scalar<std::uint32_t>(out, 1u);
+    detail::write_scalar<std::uint64_t>(out, 0u);
+    detail::write_scalar<std::uint64_t>(out, graph_node_count());
+    detail::write_scalar<std::uint64_t>(out, static_cast<std::uint64_t>(haplotype_paths.size()));
+    detail::write_scalar<std::uint64_t>(out, static_cast<std::uint64_t>(haplotype_steps.size()));
+
+    std::unordered_map<std::uint32_t, std::uint32_t> local_by_global;
+    local_by_global.reserve(
+        graph_index::checked_mul_size(haplotype_paths.size(), 3u, "SPQR haplotype string map"));
+    std::vector<std::uint32_t> local_global_ids;
+    local_global_ids.reserve(local_by_global.bucket_count());
+    auto to_local_string = [&](std::uint32_t global) -> std::uint32_t
+    {
+        if (global == invalid_id)
+            return invalid_id;
+        if (global >= strings.size())
+        {
+            throw std::runtime_error("SPQR haplotype metadata string id out of range");
+        }
+        auto inserted = local_by_global.emplace(
+            global, graph_index::require_spqr_count_size(local_global_ids.size(),
+                                                         "SPQR haplotype local string table"));
+        if (inserted.second)
+            local_global_ids.push_back(global);
+        return inserted.first->second;
+    };
+
+    std::vector<HaplotypePathRecord> local_paths;
+    local_paths.reserve(haplotype_paths.size());
+    for (const auto &path_rec : haplotype_paths)
+    {
+        if (path_rec.step_begin > path_rec.step_end || path_rec.step_end > haplotype_steps.size() ||
+            path_rec.sense > 2u)
+        {
+            throw std::runtime_error("SPQR haplotype path record is invalid");
+        }
+        HaplotypePathRecord out_rec = path_rec;
+        out_rec.name = to_local_string(path_rec.name);
+        out_rec.sample = to_local_string(path_rec.sample);
+        out_rec.locus = to_local_string(path_rec.locus);
+        local_paths.push_back(out_rec);
+    }
+
+    detail::write_scalar<std::uint64_t>(out, static_cast<std::uint64_t>(local_global_ids.size()));
+    for (std::uint32_t global : local_global_ids)
+    {
+        detail::write_string(out, strings[global]);
+    }
+
+    write_trivial_vector64(out, local_paths);
+
+    detail::write_scalar<std::uint64_t>(out, static_cast<std::uint64_t>(haplotype_steps.size()));
+    constexpr std::size_t target_bytes = 4ull * 1024ull * 1024ull;
+    const std::size_t records_per_chunk =
+        std::max<std::size_t>(1, target_bytes / sizeof(HaplotypeStepRecord));
+    if (!node_remap.identity && haplotype_steps.size() >= records_per_chunk * 2u &&
+        spqri_chunk_worker_count() > 1u)
+    {
+        write_prepared_record_chunks<HaplotypeStepRecord>(
+            out, haplotype_steps.size(), records_per_chunk,
+            [&](std::size_t begin, std::size_t end)
+            {
+                std::vector<HaplotypeStepRecord> records;
+                records.reserve(end - begin);
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    HaplotypeStepRecord rec = haplotype_steps[i];
+                    if (rec.is_reverse > 1u)
+                    {
+                        throw std::runtime_error("SPQR haplotype step orientation is invalid");
+                    }
+                    rec.node =
+                        remap_graph_node_id(node_remap, rec.node, "haplotype path step node");
+                    records.push_back(rec);
+                }
+                return records;
+            });
+        return;
+    }
+    std::vector<HaplotypeStepRecord> buffer;
+    buffer.reserve(records_per_chunk);
+    for (std::size_t base = 0; base < haplotype_steps.size();)
+    {
+        const std::size_t n =
+            std::min<std::size_t>(records_per_chunk, haplotype_steps.size() - base);
+        buffer.clear();
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            HaplotypeStepRecord rec = haplotype_steps[base + i];
+            if (rec.is_reverse > 1u)
+            {
+                throw std::runtime_error("SPQR haplotype step orientation is invalid");
+            }
+            rec.node = remap_graph_node_id(node_remap, rec.node, "haplotype path step node");
+            buffer.push_back(rec);
+        }
+        write_raw_bytes(out, buffer.data(), buffer.size() * sizeof(HaplotypeStepRecord));
+        base += n;
+    }
+}
+
+void read_haplotypes_binary(std::istream &in, const std::string &path, std::uint32_t expected_nodes,
+                            bool preserve_local_string_ids = false)
+{
+    const std::uint32_t magic = detail::read_scalar<std::uint32_t>(in, "haplotype section magic");
+    if (magic != haplotypes_magic)
+    {
+        throw std::runtime_error("invalid binary SPQR haplotype section in " + path);
+    }
+    const std::uint32_t version =
+        detail::read_scalar<std::uint32_t>(in, "haplotype section version");
+    if (version != 1u)
+    {
+        throw std::runtime_error("unsupported binary SPQR haplotype section version in " + path);
+    }
+    (void)detail::read_scalar<std::uint64_t>(in, "haplotype section flags");
+    const std::uint32_t node_count = graph_index::require_spqr_count(
+        detail::read_scalar<std::uint64_t>(in, "haplotype graph node count"),
+        "haplotype graph node count");
+    if (node_count != expected_nodes)
+    {
+        throw std::runtime_error("binary SPQR haplotype graph node count mismatch in " + path);
+    }
+    const std::uint64_t expected_paths =
+        detail::read_scalar<std::uint64_t>(in, "haplotype path count");
+    const std::uint64_t expected_steps =
+        detail::read_scalar<std::uint64_t>(in, "haplotype step count");
+
+    const std::uint32_t local_string_count = read_count(in, "haplotype local string count");
+    std::vector<std::uint32_t> local_to_global;
+    if (preserve_local_string_ids)
+    {
+        strings.reserve(local_string_count);
+    }
+    else
+    {
+        local_to_global.reserve(local_string_count);
+    }
+    for (std::uint32_t i = 0; i < local_string_count; ++i)
+    {
+        std::string value = detail::read_string(in, "haplotype metadata string");
+        if (preserve_local_string_ids)
+        {
+            strings.push_back(std::move(value));
+        }
+        else
+        {
+            local_to_global.push_back(intern(value));
+        }
+    }
+
+    read_trivial_vector64(in, haplotype_paths, "haplotype path records");
+    if (static_cast<std::uint64_t>(haplotype_paths.size()) != expected_paths)
+    {
+        throw std::runtime_error("binary SPQR haplotype path count mismatch in " + path);
+    }
+    auto map_local_string = [&](std::uint32_t local) -> std::uint32_t
+    {
+        if (local == invalid_id)
+            return invalid_id;
+        if (local >= local_string_count)
+        {
+            throw std::runtime_error("binary SPQR haplotype string id out of range in " + path);
+        }
+        return preserve_local_string_ids ? local : local_to_global[local];
+    };
+    for (auto &path_rec : haplotype_paths)
+    {
+        if (path_rec.step_begin > path_rec.step_end || path_rec.step_end > expected_steps ||
+            path_rec.sense > 2u || (path_rec.flags & ~haplotype_path_known_flags) != 0u)
+        {
+            throw std::runtime_error("binary SPQR haplotype path range is invalid in " + path);
+        }
+        path_rec.name = map_local_string(path_rec.name);
+        path_rec.sample = map_local_string(path_rec.sample);
+        path_rec.locus = map_local_string(path_rec.locus);
+    }
+
+    read_trivial_vector64(in, haplotype_steps, "haplotype step records");
+    if (static_cast<std::uint64_t>(haplotype_steps.size()) != expected_steps)
+    {
+        throw std::runtime_error("binary SPQR haplotype step count mismatch in " + path);
+    }
+    for (const auto &step : haplotype_steps)
+    {
+        if (step.node >= expected_nodes || step.is_reverse > 1u)
+        {
+            throw std::runtime_error("binary SPQR haplotype step is invalid in " + path);
+        }
+    }
+}
+
+static IndexedSpqrTree load_haplotypes_section_from_file(const std::string &path,
+                                                         const SectionEntryDisk &section,
+                                                         std::uint32_t expected_nodes,
+                                                         bool preserve_local_string_ids = false,
+                                                         std::uint64_t offset_bias = 0)
+{
+    IndexedSpqrTree tmp;
+    read_section_payload_from_file(
+        path, section, "columnar SPQR haplotype path section", selected_zstd_chunk_prefetch(4),
+        [&](std::istream &section_in) {
+            tmp.read_haplotypes_binary(section_in, path, expected_nodes, preserve_local_string_ids);
+        },
         offset_bias);
     return tmp;
 }
@@ -6524,6 +6750,14 @@ void write_columnar_sectioned_runtime_binary(std::ostream &out) const
             &chunk_directory));
     }
 
+    if (!haplotype_paths.empty() && !haplotype_steps.empty())
+    {
+        sections.push_back(write_section_payload_with_codec(
+            out, section_id_haplotypes, "columnar SPQR haplotype path section",
+            selected_columnar_section_codec(codec, false), [&](std::ostream &section_out)
+            { write_haplotypes_binary(section_out, shared_node_remap); }, &chunk_directory));
+    }
+
     if (!chunk_directory.empty())
     {
         sections.push_back(write_section_payload_with_codec(
@@ -6552,6 +6786,7 @@ void write_columnar_sectioned_runtime_binary(std::ostream &out) const
 //       |-- SPQR arrays
 //       |-- graph edges, endpoint types and multi-edge flags
 //       |-- graph components, if requested
+//       `-- haplotype paths, if requested
 
 void read_columnar_runtime_binary(const std::string &path,
                                   const std::vector<SectionEntryDisk> &sections,
@@ -6704,6 +6939,20 @@ void read_columnar_runtime_binary(const std::string &path,
             });
     }
 
+    std::future<IndexedSpqrTree> haplotypes_future;
+    const SectionEntryDisk *haplotypes_section = find_section(sections, section_id_haplotypes);
+    if (plan.haplotypes && haplotypes_section != nullptr)
+    {
+        const SectionEntryDisk section = *haplotypes_section;
+        haplotypes_future = schedule_section_task(
+            [path, section, expected_graph_nodes, offset_bias,
+             preserve_local_string_ids = options.strict_linear_direct]()
+            {
+                return load_haplotypes_section_from_file(path, section, expected_graph_nodes,
+                                                         preserve_local_string_ids, offset_bias);
+            });
+    }
+
     std::future<IndexedSpqrTree> snarl_ready_future;
     const SectionEntryDisk *snarl_ready_section = find_section(sections, section_id_snarl_ready);
     if (plan.snarl_ready && snarl_ready_section != nullptr)
@@ -6779,6 +7028,62 @@ void read_columnar_runtime_binary(const std::string &path,
             std::move(snarl_ready_tmp.snarl_ready_block_input_edge_local_endpoints);
         snarl_ready_cuts = std::move(snarl_ready_tmp.snarl_ready_cuts);
         snarl_ready_cut_incidences = std::move(snarl_ready_tmp.snarl_ready_cut_incidences);
+    };
+
+    auto load_requested_haplotypes = [&]()
+    {
+        if (!haplotypes_future.valid())
+            return;
+        IndexedSpqrTree haplotypes_tmp = haplotypes_future.get();
+        const std::size_t local_string_count = haplotypes_tmp.strings.size();
+        const std::size_t string_base = strings.size();
+        if (options.strict_linear_direct)
+        {
+            if (string_base > static_cast<std::size_t>(invalid_id) ||
+                local_string_count > static_cast<std::size_t>(invalid_id) - string_base)
+            {
+                throw std::runtime_error("columnar SPQR haplotype metadata string table exceeds "
+                                         "the 32-bit index range in " +
+                                         path);
+            }
+            strings.reserve(string_base + local_string_count);
+            for (std::string &value : haplotypes_tmp.strings)
+            {
+                strings.push_back(std::move(value));
+            }
+        }
+        std::vector<std::uint32_t> string_remap;
+        if (!options.strict_linear_direct)
+        {
+            string_remap.reserve(local_string_count);
+            for (const std::string &value : haplotypes_tmp.strings)
+            {
+                string_remap.push_back(intern(value));
+            }
+        }
+        auto remap_string = [&](std::uint32_t old) -> std::uint32_t
+        {
+            if (old == invalid_id)
+                return invalid_id;
+            if (old >= local_string_count)
+            {
+                throw std::runtime_error(
+                    "columnar SPQR haplotype metadata string out of range in " + path);
+            }
+            if (options.strict_linear_direct)
+            {
+                return static_cast<std::uint32_t>(string_base + static_cast<std::size_t>(old));
+            }
+            return string_remap[old];
+        };
+        for (auto &rec : haplotypes_tmp.haplotype_paths)
+        {
+            rec.name = remap_string(rec.name);
+            rec.sample = remap_string(rec.sample);
+            rec.locus = remap_string(rec.locus);
+        }
+        haplotype_paths = std::move(haplotypes_tmp.haplotype_paths);
+        haplotype_steps = std::move(haplotypes_tmp.haplotype_steps);
     };
 
     auto take_graph_node_names = [&](IndexedSpqrTree &tmp)
@@ -6890,6 +7195,7 @@ void read_columnar_runtime_binary(const std::string &path,
         runtime_indices_ready = true;
         load_requested_graph_node_lookup();
         load_requested_snarl_ready();
+        load_requested_haplotypes();
         apply_eager_load_plan_indexes(plan);
         return;
     }
@@ -7462,6 +7768,7 @@ void read_columnar_runtime_binary(const std::string &path,
     runtime_indices_ready = true;
     load_requested_graph_node_lookup();
     load_requested_snarl_ready();
+    load_requested_haplotypes();
     apply_eager_load_plan_indexes(plan);
 }
 

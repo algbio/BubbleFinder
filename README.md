@@ -9,17 +9,19 @@
 **BubbleFinder** identifies potential sites of genetic variation in pangenome graphs. In these graphs, nodes represent DNA sequences and links connect them. For example, the paths in region (a) share the same flanking sequences, `u` and `v`, and differ only at one base: A or G.
 
 <p align="center">
-  <img src="docs/bubble-examples.svg" width="1000" alt="A single pangenome graph with an ultrabubble/snarl (a), a snarl containing a loop (b), and a d-bubble with an extra link (c).">
+  <img src="docs/bubble-examples.svg" width="1000" alt="A single pangenome graph with an ultrabubble/snarl that is an isobubble (a), a snarl containing a loop that is an allobubble (b), and a d-bubble with an extra link (c). Colored dots show the haplotypes that go through each boundary node.">
 </p>
 
 Arrow-shaped nodes show sequence orientation. A path can follow links in either direction, but must leave each node through the opposite end from which it entered.
+
+The colored dots are haplotypes, the paths given in the input (P or W lines of a GFA, or the haplotypes of a GBZ). A dot above a node means that this haplotype goes through it. The blue and orange haplotypes go through the whole graph. The green one starts inside (b), so it goes through `w` and `x` but not `v`. In (a), `u` and `v` have the same haplotypes, so (a) is an **isobubble**. In (b), `v` and `w` have different haplotypes, so (b) is an **allobubble**. See [Haplobubbles](#haplobubbles).
 
 For genome and pangenome graphs in GFA or GBZ format, BubbleFinder can:
 
 - Find **superbubbles** ([Onodera et al., 2013](#ref-onodera2013)), **snarls** and **ultrabubbles** ([Paten et al., 2017](#ref-paten2017)) efficiently using algorithms we developed.
 - Find **d-bubbles**, a type of variation site we defined using dominator trees ([Sena et al., forthcoming](#ref-dominator-bubbles)).
+- Classify bubbles by the haplotypes that traverse them: **isobubbles** and **allobubbles**, together called **haplobubbles**. See [Haplobubbles](#haplobubbles).
 - Export ultrabubble nesting hierarchies and SPQR-tree decompositions.
-- Save the SPQR trees of a graph in a `.spqri` index. See [Index files](#index-files).
 
 ### Choosing a bubble type
 
@@ -29,6 +31,9 @@ For genome and pangenome graphs in GFA or GBZ format, BubbleFinder can:
 | `snarls` | Regions that also allow loops or branches ending inside them (b). |
 | `d-bubbles` | Regions that allow links between internal nodes and nodes outside their boundaries (c). See [details](docs/d-bubbles.md). |
 | `superbubbles` | Regions with one entrance, one exit and no internal loops in a directed sequence graph. |
+| `haplobubbles` | Bubbles of any of the types above whose two ends are traversed by haplotypes, classified as isobubbles or allobubbles. See [Haplobubbles](#haplobubbles). |
+| `isobubbles` | Bubbles whose two ends are traversed by exactly the same haplotypes. |
+| `allobubbles` | Bubbles whose two ends are both traversed, but by different haplotypes. |
 
 See [Quickstart](#quickstart) for installation and an example.
 
@@ -45,9 +50,9 @@ BubbleFinder has been tested on real and synthetic graphs (see [Validation](../.
 - [Commands overview](#commands-overview)
 - [Running BubbleFinder](#running-bubblefinder)
   - [Input data](#input-data)
-  - [Index files](#index-files)
   - [Command-line options](#command-line-options)
 - [Output format](#output-format)
+- [Haplobubbles](#haplobubbles)
 - [References](#references)
 
 **Additional resources (Wiki):**
@@ -176,6 +181,7 @@ D-bubbles use reciprocal immediate dominators in the augmented doubled graph. Th
 | `ultrabubbles` | bidirected GFA / GBZ | oriented incidences | four methods. See [Ultrabubble methods](#ultrabubble-methods) |
 | `spqr-tree` | GFA / GBZ only | `.spqr` v0.4 | connected components + BC-tree + SPQR decomposition |
 | `d-bubbles` | bidirected GFA / GBZ | oriented incidences | d-bubbles |
+| `haplobubbles`, `isobubbles`, `allobubbles`, `all` | GFA with P/W lines, or GBZ | oriented incidences, in a tab-separated table | see [Haplobubbles](#haplobubbles) |
 
 The bubble commands exclude trivial bubbles by default. Use `-T` to include them.
 
@@ -195,6 +201,7 @@ Available commands:
 - `ultrabubbles` find ultrabubbles (see [Ultrabubble methods](#ultrabubble-methods) for all methods and output options)
 - `spqr-tree` output the connected components, BC-tree and SPQR decomposition in `.spqr` v0.4 format
 - `d-bubbles` find d-bubbles (see [docs/d-bubbles.md](docs/d-bubbles.md))
+- `haplobubbles`, `isobubbles`, `allobubbles`, `all` find bubbles and classify them by haplotypes (see [Haplobubbles](#haplobubbles))
 
 ### Input data
 
@@ -220,15 +227,6 @@ Each segment has two states, `a+` and `a-`, representing its two sequence orient
 
 With automatic format detection, `superbubbles --directed` follows only the direction written in each GFA link record. To read the GFA as bidirected while reporting oriented endpoints, use `superbubbles --directed --gfa`.
 
-### Index files
-
-Use `spqr-tree` with an output name ending in `.spqri` to save an index. Pass the index to `snarls` in place of the graph.
-
-```bash
-./BubbleFinder spqr-tree -g graph.gfa -o graph.spqri
-./BubbleFinder snarls -g graph.spqri -o snarls.txt
-```
-
 ### Command-line options
 
 | Option | Description |
@@ -243,11 +241,12 @@ Use `spqr-tree` with an output name ending in `.spqri` to save an index. Pass th
 | `--doubled` | Use doubled-graph algorithm for `ultrabubbles` (higher RAM use) |
 | `--d-bubbles` | Find ultrabubbles by filtering d-bubbles (for `ultrabubbles`) |
 | `--spqr-weak-superbubbles` | Use the SPQR method to find ultrabubbles |
-| `--sp-compress <mode>` | Snarls SPQR compression mode: `macro-direct` (default), `on`, `off`, or `instrument` |
+| `--sp-compress <mode>` | SPQR compression mode: `on` (default), `off`, or `macro-direct` |
 | `-T`, `--include-trivial` | Include trivial bubbles in output |
+| `--endpoint-haplotypes` | Write the haplotypes passing through each end (haplobubble commands, see [Haplobubbles](#haplotypes-at-each-end)) |
+| `--minimality <on\|off>` | Keep only minimal bubbles (`on`, default) or every bubble (`off`) (haplobubble commands) |
 | `--compact-output-chains` | Compact compatible endpoint pairs into chains (see [Output format](#output-format)) |
 | `--clsd-trees <file>` | Write ultrabubble hierarchy to `<file>` (`ultrabubbles` only) |
-| `--report-json <file>` | Write JSON metrics report |
 | `-m <bytes>` | Stack size in bytes |
 | `-h`, `--help` | Show help and exit |
 
@@ -285,7 +284,7 @@ a+ d- f+ g-
 - `g+ k-` → single bubble `{g+, k-}`.
 - `a+ d- f+ g-` → all bubbles: `{a+, d-}`, `{a+, f+}`, `{a+, g-}`, `{d-, f+}`, `{d-, g-}`, `{f+, g-}`.
 
-**Without `-T`** (default): cliques are expanded, trivial bubbles filtered, each line contains exactly two oriented incidences.
+**Without `-T`** (default): trivial pairs are excluded without expanding the cliques. A clique that contains a trivial pair is written as several smaller cliques, so a line can still contain more than two oriented incidences. The lines can overlap; together they cover exactly the non-trivial snarls.
 
 </details>
 
@@ -380,6 +379,148 @@ H v0.4 https://github.com/sebschmi/SPQR-tree-file-format
 For details on line types and semantics, refer to the specification repository.
 
 </details>
+
+---
+
+## Haplobubbles
+
+A **haplobubble** is a bubble whose two ends are both traversed by haplotypes. The haplotypes at the two ends tell two kinds apart:
+
+- an **isobubble**: exactly the same haplotypes pass through both ends;
+- an **allobubble**: both ends are traversed, but not by the same haplotypes (for example, one starts, ends or breaks inside the region).
+
+For an end `x`, `H(x)` is the set of haplotypes that visit `x` at least once. A bubble with ends `a` and `b` is an isobubble when `H(a) = H(b)` (non-empty). It is an allobubble when both sets are non-empty and differ. If one set is empty, it is not a haplobubble: only `all` reports it, as `unknown`.
+
+Haplobubbles are looked for among all snarls, superbubbles, ultrabubbles and 2-separations. One table covers every bubble type.
+
+### Running
+
+```text
+./BubbleFinder haplobubbles -g graph.gfa -o haplobubbles.tsv
+./BubbleFinder isobubbles   -g graph.gfa -o isobubbles.tsv
+./BubbleFinder allobubbles  -g graph.gfa -o allobubbles.tsv
+```
+
+| Command | Rows written |
+|---|---|
+| `haplobubbles` | isobubbles and allobubbles, in one table |
+| `isobubbles` | isobubbles only |
+| `allobubbles` | allobubbles only |
+| `all` | every bubble, including those with an `unknown` haplotype class |
+
+Haplotypes come from the **P-lines and W-lines** of a GFA file, or from the haplotypes stored in a GBZ file. A GFA without paths gives no haplobubble: every bubble is `unknown`.
+
+Options specific to these commands:
+
+| Option | Description |
+|---|---|
+| `--endpoint-haplotypes` | Also write the haplotypes passing through each end (see [below](#haplotypes-at-each-end)) |
+| `--minimality <on\|off>` | `on` (default): drop a bubble that is only a chain of two smaller consecutive bubbles. `off`: keep every bubble |
+| `-T`, `--include-trivial` | Include trivial bubbles |
+| `--expand-pairs` | Write one `pair` row per bubble instead of grouped rows (can be much larger) |
+
+### Reading the output
+
+The output is a tab-separated table: a header line, then six columns.
+
+| Column | Meaning |
+|---|---|
+| `factor_type` | How the row lists its bubbles: `pair`, `bipartite`, `clique` (see below) |
+| `left_signed` | One end, or a comma-separated list of ends |
+| `right_signed` | The other end, or a list of ends (empty for `clique`) |
+| `topology_class` | The bubble types of the pair, comma-separated: `snarl`, `superbubble`, `ultrabubble`, `2sep` |
+| `haplotype_class` | `isobubble`, `allobubble`, or `unknown` (only with `all`) |
+| `represented_pairs` | The number of bubbles (pairs of ends) the row stands for |
+
+**Ends.** An end is a segment with a side, as in the `snarls` output. `a+` or `a-` is the side of `a` that faces into the bubble. The two sides of one segment are never paired.
+
+**Bubble types.** `snarl`, `superbubble` and `ultrabubble` have their usual meaning. `2sep` marks two ends that cut the graph into separate parts (a 2-separation); such a pair is not always a snarl. A row lists every type that holds for the same pair with the same sides, e.g. `snarl,2sep,ultrabubble`. Superbubbles have a direction, from source to sink, so each is written twice: `a+ -> b-` and its reverse complement `b- -> a+`. The second row carries only `superbubble`.
+
+**Grouped rows.** When many ends pair with each other, one row can stand for several bubbles. This keeps the output small:
+
+| `factor_type` | Bubbles represented |
+|---|---|
+| `pair` | the single pair `left_signed`–`right_signed` |
+| `bipartite` | every end of `left_signed` with every end of `right_signed` |
+| `clique` | every two different ends of `left_signed` (`right_signed` is empty) |
+
+For one bubble per row, use `--expand-pairs`.
+
+**Example.** Three haplotypes go through two SNP-like bubbles in a row, `u -> x|y -> v` and `v -> p|q -> w`. `hap3` stops at `v`:
+
+```text
+S	u	A
+S	x	C
+S	y	G
+S	v	T
+S	p	A
+S	q	C
+S	w	G
+L	u	+	x	+	0M
+L	u	+	y	+	0M
+L	x	+	v	+	0M
+L	y	+	v	+	0M
+L	v	+	p	+	0M
+L	v	+	q	+	0M
+L	p	+	w	+	0M
+L	q	+	w	+	0M
+P	hap1	u+,x+,v+,p+,w+	*
+P	hap2	u+,y+,v+,q+,w+	*
+P	hap3	u+,x+,v+	*
+```
+
+`./BubbleFinder haplobubbles -g example.gfa -o example.tsv` writes:
+
+```text
+factor_type	left_signed	right_signed	topology_class	haplotype_class	represented_pairs
+pair	p+	q+	snarl,2sep	allobubble	1
+pair	p-	q-	snarl,2sep	allobubble	1
+pair	u+	v-	snarl,2sep,superbubble,ultrabubble	isobubble	1
+pair	v-	u+	superbubble	isobubble	1
+pair	v+	w-	snarl,2sep,superbubble,ultrabubble	allobubble	1
+pair	w-	v+	superbubble	allobubble	1
+pair	x+	y+	snarl,2sep	allobubble	1
+pair	x-	y-	snarl,2sep	allobubble	1
+```
+
+- `u+ v-` is the first bubble. All three haplotypes pass through `u` and `v`, so it is an **isobubble**. It is a snarl, an ultrabubble, a 2-separation and a superbubble from `u` to `v`. The next row is the same superbubble, read the other way.
+- `v+ w-` is the second one. `hap3` passes through `v` but not `w`: an **allobubble**.
+- `x+ y+`, `x- y-`, `p+ q+` and `p- q-` are the snarls formed by the two alleles of each bubble.
+- Minimality is on by default. With `--minimality off`, the 2-separations that are only chains of smaller bubbles are written too (four more `bipartite` and `clique` rows on this graph).
+
+`isobubbles` would write only the two `isobubble` rows, and `allobubbles` the six others. `all` writes the same table, plus `unknown` rows when some ends are visited by no haplotype.
+
+Rows come in no particular order.
+
+### Haplotypes at each end
+
+`--endpoint-haplotypes` writes a second file next to the table, `X.endpoint_haplotypes.tsv` for `-o X.tsv`. It lists the haplotypes that pass through each end. For the example above:
+
+```text
+#haplotypes	3
+#haplotype	0	hap1
+#haplotype	1	hap2
+#haplotype	2	hap3
+segment	haplotypes
+p	0
+q	1
+u	all
+v	all
+w	0-1
+x	0,2
+y	1
+```
+
+- The first line gives the number of haplotypes `N`. Then come one line per haplotype, with its number (0 to N-1) and its name, and the header `segment	haplotypes`.
+- Each segment used as an end appears once. Its haplotypes are ranges of numbers (`0-41,43-89`, `3,17,52`), `all` if every haplotype passes through it, `-` if none does.
+- A haplotype is a P-line, or all W-lines of one sample and haplotype number (named `sample#haplotype`); in a GBZ file, one sample and phase (named `sample#phase`).
+- Comparing the sets of two ends gives back the `haplotype_class` column.
+- With no haplotypes in the graph, the file holds only the line `#haplotypes	0` and the header.
+
+### Changes to the outputs
+
+- `haplobubbles`, `isobubbles`, `allobubbles` and `all` are new commands. They write the table above, with its header line, not the plain-text output of the other commands (an integer `N`, then `N` lines).
+- `snarls` without `-T` no longer expands its cliques into pairs. A line can still list more than two incidences; together, the lines cover exactly the non-trivial snarls. See [Snarls](#output-format).
 
 ---
 

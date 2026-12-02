@@ -1,5 +1,6 @@
-// Keeps the SPQR and graph tables in memory.
-// Builds lookups for finding nodes and blocks without scanning those tables.
+// Members of the SPQR index class that hold it in memory, build its lookup tables and load or save it.
+
+// Data kept in RAM for one index. Most vectors are flat.
 
 std::string format_version;
 std::string format_url;
@@ -66,6 +67,11 @@ std::uint64_t bubble_edge_type_count_hint = 0;
 std::uint64_t graph_edge_count_hint = 0;
 spqr_partition_index::topology_view::MappedTopologyEdgeColumn borrowed_graph_edge_records{};
 std::uint64_t borrowed_graph_edge_record_count = 0;
+
+// Optional haplotype data. Every path uses a range in the shared step list.
+//   haplotype_paths[i] -> haplotype_steps[step_begin ... step_end)
+std::vector<HaplotypePathRecord> haplotype_paths;
+std::vector<HaplotypeStepRecord> haplotype_steps;
 
 std::vector<std::uint32_t> block_to_tree_nodes;
 std::vector<std::uint32_t> block_input_edge_offsets;

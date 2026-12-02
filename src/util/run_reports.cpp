@@ -1643,6 +1643,7 @@ namespace bfcore::native_metrics
             std::uint64_t logical_records = 0;
             std::uint64_t unitig_records = 0;
             std::uint64_t physical_edge_records = 0;
+            std::uint64_t path_records = 0;
         };
 
         constexpr std::size_t kPairDigestBytes = 32u;
@@ -1801,6 +1802,9 @@ namespace bfcore::native_metrics
                 case 'E':
                     category = &physical_edge_records_;
                     break;
+                case 'P':
+                    category = &path_records_;
+                    break;
                 default:
                     throw std::invalid_argument(
                         "compression-statistics source record has an unknown category");
@@ -1877,13 +1881,14 @@ namespace bfcore::native_metrics
                 }
                 finished_ = true;
                 receipt_ = {digest_.finish_hex(),   bytes_,       records_, unitig_records_,
-                            physical_edge_records_};
+                            physical_edge_records_, path_records_};
                 return receipt_;
             }
 
             std::uint64_t records() const noexcept { return records_; }
             std::uint64_t unitig_records() const noexcept { return unitig_records_; }
             std::uint64_t physical_edge_records() const noexcept { return physical_edge_records_; }
+            std::uint64_t path_records() const noexcept { return path_records_; }
             bool record_open() const noexcept { return record_open_; }
 
           private:
@@ -1914,6 +1919,7 @@ namespace bfcore::native_metrics
             std::uint64_t records_ = 0;
             std::uint64_t unitig_records_ = 0;
             std::uint64_t physical_edge_records_ = 0;
+            std::uint64_t path_records_ = 0;
             std::uint64_t record_remaining_ = 0;
             char record_category_ = 0;
             bool record_started_ = false;
@@ -1935,6 +1941,7 @@ namespace bfcore::native_metrics
             digest.update_u64_be(source.logical_records);
             digest.update_u64_be(source.unitig_records);
             digest.update_u64_be(source.physical_edge_records);
+            digest.update_u64_be(source.path_records);
             digest.update_framed(input_sha256);
             digest.update_framed(binary_sha256);
             return digest.finish_hex();
@@ -2925,7 +2932,7 @@ namespace bfcore::native_metrics
         }
         if (!is_canonical_sha256(options.input_sha256) ||
             !is_canonical_sha256(options.binary_sha256))
-            throw std::invalid_argument("stats compression: invalid input or binary SHA-256");
+            throw std::invalid_argument("stats compression: invalid provenance SHA-256");
         state = State{};
         state.active = true;
         state.mode = options.mode;
@@ -2951,6 +2958,42 @@ namespace bfcore::native_metrics
         state.source_certificate->append(record);
     }
 
+    void begin_source_record(char category, std::uint64_t canonical_bytes)
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        require_active();
+        if (state.raw_finished || state.solve_started)
+        {
+            throw std::logic_error(
+                "compression-statistics source record arrived after raw topology finalization");
+        }
+        state.source_certificate->begin_record(category, canonical_bytes);
+    }
+
+    void append_source_record_bytes(std::string_view canonical_bytes)
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        require_active();
+        if (state.raw_finished || state.solve_started)
+        {
+            throw std::logic_error(
+                "compression-statistics source record arrived after raw topology finalization");
+        }
+        state.source_certificate->append_record_bytes(canonical_bytes);
+    }
+
+    void finish_source_record()
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        require_active();
+        if (state.raw_finished || state.solve_started)
+        {
+            throw std::logic_error(
+                "compression-statistics source record arrived after raw topology finalization");
+        }
+        state.source_certificate->finish_record();
+    }
+
     void finish_raw_topology(RawTopologySummary summary)
     {
         std::lock_guard<std::mutex> lock(state_mutex);
@@ -2968,7 +3011,9 @@ namespace bfcore::native_metrics
         }
         const bool source_count_valid =
             summary.source_record_count >= summary.unitig_count &&
-            summary.source_record_count - summary.unitig_count == summary.graph_input_edges;
+            summary.source_record_count - summary.unitig_count >= summary.graph_input_edges &&
+            summary.source_record_count - summary.unitig_count - summary.graph_input_edges ==
+                summary.path_count;
         const bool bp_status_valid =
             summary.bp_lengths_complete
                 ? (summary.bp_per_unitig.size() == summary.unitig_count &&
@@ -2987,7 +3032,8 @@ namespace bfcore::native_metrics
             !source_count_valid || state.source_certificate->record_open() ||
             summary.source_record_count != state.source_certificate->records() ||
             summary.unitig_count != state.source_certificate->unitig_records() ||
-            summary.graph_input_edges != state.source_certificate->physical_edge_records())
+            summary.graph_input_edges != state.source_certificate->physical_edge_records() ||
+            summary.path_count != state.source_certificate->path_records())
         {
             throw std::invalid_argument(
                 "compression-statistics raw topology conservation proof is incomplete");
@@ -3190,7 +3236,8 @@ namespace bfcore::native_metrics
             const StreamingSourceCertificateReceipt source = state.source_certificate->finish();
             if (source.logical_records != state.raw.source_record_count ||
                 source.unitig_records != state.raw.unitig_count ||
-                source.physical_edge_records != state.raw.graph_input_edges)
+                source.physical_edge_records != state.raw.graph_input_edges ||
+                source.path_records != state.raw.path_count)
             {
                 throw std::logic_error(
                     "compression-statistics streaming source certificate changed at publication");
@@ -3324,6 +3371,22 @@ namespace bfcore::native_metrics
                 ",";
             document +=
                 "\"unknown_unitig_count\":" + std::to_string(state.raw.unknown_unitig_count) + ",";
+            document += "\"input_path_count\":" + std::to_string(state.raw.path_count) + ",";
+            document +=
+                "\"gbwt_lf_cache_hits\":" + std::to_string(state.raw.gbwt_lf_cache_hits) + ",";
+            document +=
+                "\"gbwt_lf_cache_misses\":" + std::to_string(state.raw.gbwt_lf_cache_misses) + ",";
+            document +=
+                "\"gbwt_lf_cache_bytes\":" + std::to_string(state.raw.gbwt_lf_cache_bytes) + ",";
+            document += "\"gbwt_lf_cache_slot_bytes\":" +
+                        std::to_string(state.raw.gbwt_lf_cache_slot_bytes) + ",";
+            document +=
+                "\"gbwt_lf_run_window_hits\":" + std::to_string(state.raw.gbwt_lf_run_window_hits) +
+                ",";
+            document += "\"gbwt_lf_run_window_misses\":" +
+                        std::to_string(state.raw.gbwt_lf_run_window_misses) + ",";
+            document += "\"gbwt_second_load_elided\":" +
+                        std::string(state.raw.gbwt_second_load_elided ? "true" : "false") + ",";
             document += "\"macro_count\":" + std::to_string(state.macro_count) + ",";
             document += "\"series_reductions\":" + std::to_string(state.series_reductions) + ",";
             document +=
@@ -3386,12 +3449,13 @@ namespace bfcore::native_metrics
                 "\"legacy_logical_records\":" + std::to_string(source.logical_records) + ",";
             document +=
                 "\"category_records\":{\"unitigs\":" + std::to_string(source.unitig_records) +
-                ",\"physical_edges\":" + std::to_string(source.physical_edge_records) + "},";
+                ",\"physical_edges\":" + std::to_string(source.physical_edge_records) +
+                ",\"paths\":" + std::to_string(source.path_records) + "},";
             document += "\"input_sha256\":" + quote(state.input_sha256) + ",";
             document += "\"binary_sha256\":" + quote(state.binary_sha256) + ",";
             document += "\"certificate_sha256\":" + quote(source_binding_sha256) + ",";
             document +=
-                "\"representation\":\"oriented_unitigs_and_physical_edges\",";
+                "\"representation\":\"canonical_oriented_unitigs_physical_edges_and_paths\",";
             document +=
                 "\"unitig_definition\":\"maximal_non_branching_path_in_oriented_link_graph\",";
             document += "\"reverse_complement_equivalence\":true,";
@@ -3572,6 +3636,108 @@ namespace bfcore::metrics_topology
                 digits.data(), static_cast<std::size_t>(converted.ptr - digits.data())));
         }
 
+        std::size_t decimal_size(std::uint64_t value)
+        {
+            std::size_t result = 1u;
+            while (value >= 10u)
+            {
+                value /= 10u;
+                ++result;
+            }
+            return result;
+        }
+
+        std::uint64_t framed_size(std::size_t bytes, const char *what)
+        {
+            if (bytes > std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
+            {
+                throw std::overflow_error(what);
+            }
+            return static_cast<std::uint64_t>(bytes) + sizeof(std::uint64_t);
+        }
+
+        std::uint64_t number_framed_size(std::uint64_t value)
+        {
+            return sizeof(std::uint64_t) + decimal_size(value);
+        }
+
+        class BoundedSourceRecord
+        {
+          public:
+            static constexpr std::size_t buffer_bytes = 4u * 1024u * 1024u;
+
+            BoundedSourceRecord(char category, std::uint64_t canonical_bytes)
+            {
+                buffer_.reserve(buffer_bytes);
+                native_metrics::begin_source_record(category, canonical_bytes);
+            }
+
+            BoundedSourceRecord(const BoundedSourceRecord &) = delete;
+            BoundedSourceRecord &operator=(const BoundedSourceRecord &) = delete;
+
+            void append(std::string_view bytes)
+            {
+                while (!bytes.empty())
+                {
+                    if (buffer_.size() == buffer_bytes)
+                        flush();
+                    const std::size_t available = buffer_bytes - buffer_.size();
+                    const std::size_t count = std::min(available, bytes.size());
+                    buffer_.insert(buffer_.end(), bytes.begin(), bytes.begin() + count);
+                    bytes.remove_prefix(count);
+                }
+            }
+
+            void field(std::string_view value)
+            {
+                std::array<char, sizeof(std::uint64_t)> length{};
+                const std::uint64_t bytes = static_cast<std::uint64_t>(value.size());
+                for (std::size_t index = 0; index < length.size(); ++index)
+                {
+                    length[index] = static_cast<char>(
+                        (bytes >> static_cast<unsigned>(56u - index * 8u)) & 0xffu);
+                }
+                append(std::string_view(length.data(), length.size()));
+                append(value);
+            }
+
+            void number(std::uint64_t value)
+            {
+                std::array<char, 20> digits{};
+                const auto converted =
+                    std::to_chars(digits.data(), digits.data() + digits.size(), value);
+                if (converted.ec != std::errc{})
+                {
+                    throw std::runtime_error("compression-statistics integer serialization failed");
+                }
+                field(std::string_view(digits.data(),
+                                       static_cast<std::size_t>(converted.ptr - digits.data())));
+            }
+
+            void finish()
+            {
+                if (finished_)
+                    throw std::logic_error(
+                        "compression-statistics streamed source record finished twice");
+                flush();
+                native_metrics::finish_source_record();
+                finished_ = true;
+            }
+
+          private:
+            void flush()
+            {
+                if (buffer_.empty())
+                    return;
+                native_metrics::append_source_record_bytes(
+                    std::string_view(buffer_.data(), buffer_.size()));
+                buffer_.clear();
+            }
+
+            std::vector<char> buffer_;
+            bool finished_ = false;
+        };
+
         std::array<std::uint8_t, 32> decode_sha256(std::string_view hex)
         {
             if (hex.size() != 64u)
@@ -3654,6 +3820,7 @@ namespace bfcore::metrics_topology
             explicit BiView(const BiGraph &graph) : graph_(graph) {}
             std::uint64_t nodes() const { return graph_.n_nodes; }
             std::uint64_t edges() const { return graph_.links.size(); }
+            std::uint64_t paths() const { return graph_.haplotype_paths.size(); }
 
             EdgeView edge(std::uint64_t ordinal) const
             {
@@ -3756,6 +3923,24 @@ namespace bfcore::metrics_topology
                 return true;
             }
 
+            const BiHaplotypePath &path(std::uint64_t ordinal) const
+            {
+                return graph_.haplotype_paths.at(
+                    as_size(ordinal, "compression-statistics path id overflow"));
+            }
+            std::uint64_t step_node(std::uint64_t ordinal) const
+            {
+                return graph_.haplotype_steps
+                    .at(as_size(ordinal, "compression-statistics step id overflow"))
+                    .node;
+            }
+            bool step_reverse(std::uint64_t ordinal) const
+            {
+                return graph_.haplotype_steps
+                           .at(as_size(ordinal, "compression-statistics step id overflow"))
+                           .is_reverse != 0;
+            }
+
           private:
             const BiGraph &graph_;
         };
@@ -3766,6 +3951,7 @@ namespace bfcore::metrics_topology
             explicit WideView(const gfa_wide::Graph &graph) : graph_(graph) {}
             std::uint64_t nodes() const { return graph_.node_count(); }
             std::uint64_t edges() const { return graph_.edge_count(); }
+            std::uint64_t paths() const { return graph_.haplotype_paths.size(); }
 
             EdgeView edge(std::uint64_t ordinal) const
             {
@@ -3816,9 +4002,39 @@ namespace bfcore::metrics_topology
                 length = graph_.node_bp_lengths[index];
                 return true;
             }
+            const gfa_wide::HaplotypePath &path(std::uint64_t ordinal) const
+            {
+                return graph_.haplotype_paths.at(
+                    as_size(ordinal, "compression-statistics wide path id overflow"));
+            }
+            std::uint64_t step_node(std::uint64_t ordinal) const
+            {
+                return graph_.haplotype_steps
+                    .nodes[as_size(ordinal, "compression-statistics wide step id overflow")];
+            }
+            bool step_reverse(std::uint64_t ordinal) const
+            {
+                return graph_.haplotype_steps.reverse.at(
+                           as_size(ordinal, "compression-statistics wide step id overflow")) != 0;
+            }
+
           private:
             const gfa_wide::Graph &graph_;
         };
+
+        template <class Path> void append_path_metadata(std::string &record, const Path &path)
+        {
+            field(record, std::string_view(&path.kind, 1));
+            field(record, path.name);
+            field(record, path.sample);
+            field(record, path.locus);
+            field(record, path.metadata);
+            number_field(record, path.haplotype);
+            number_field(record, path.phase_block);
+            number_field(record, path.sense);
+            number_field(record, path.range_begin);
+            number_field(record, path.range_end);
+        }
 
         template <class View>
         void append_node_length(std::string &record, const View &graph, std::uint64_t node)
@@ -3830,10 +4046,92 @@ namespace bfcore::metrics_topology
                 field(record, "*");
         }
 
+        void add_record_size(std::uint64_t &total, std::uint64_t bytes)
+        {
+            total = add_checked(total, bytes,
+                                "compression-statistics streamed source record size overflow");
+        }
+
+        template <class View>
+        std::uint64_t node_name_framed_size(const View &graph, std::uint64_t node)
+        {
+            const NodeNameRef name = graph.node_name_ref(node);
+            return name.numeric ? number_framed_size(name.number)
+                                : framed_size(name.text.size(),
+                                              "compression-statistics node name is too large");
+        }
+
+        template <class View>
+        void write_node_name(BoundedSourceRecord &record, const View &graph, std::uint64_t node)
+        {
+            const NodeNameRef name = graph.node_name_ref(node);
+            if (name.numeric)
+                record.number(name.number);
+            else
+                record.field(name.text);
+        }
+
+        template <class View>
+        std::uint64_t node_length_framed_size(const View &graph, std::uint64_t node)
+        {
+            std::uint64_t length = 0;
+            return graph.node_length(node, length)
+                       ? number_framed_size(length)
+                       : framed_size(1u,
+                                     "compression-statistics missing-length marker is too large");
+        }
+
+        template <class View>
+        void write_node_length(BoundedSourceRecord &record, const View &graph, std::uint64_t node)
+        {
+            std::uint64_t length = 0;
+            if (graph.node_length(node, length))
+                record.number(length);
+            else
+                record.field("*");
+        }
+
+        std::uint64_t path_metadata_size(const StreamedHaplotypePath &path)
+        {
+            std::uint64_t result = 0;
+            add_record_size(result,
+                            framed_size(1u, "compression-statistics path kind is too large"));
+            add_record_size(result, framed_size(path.name.size(),
+                                                "compression-statistics path name is too large"));
+            add_record_size(result, framed_size(path.sample.size(),
+                                                "compression-statistics sample name is too large"));
+            add_record_size(result, framed_size(path.locus.size(),
+                                                "compression-statistics locus name is too large"));
+            add_record_size(result,
+                            framed_size(path.metadata.size(),
+                                        "compression-statistics path metadata is too large"));
+            add_record_size(result, number_framed_size(path.haplotype));
+            add_record_size(result, number_framed_size(path.phase_block));
+            add_record_size(result, number_framed_size(path.sense));
+            add_record_size(result, number_framed_size(path.range_begin));
+            add_record_size(result, number_framed_size(path.range_end));
+            return result;
+        }
+
+        void write_path_metadata(BoundedSourceRecord &record, const StreamedHaplotypePath &path)
+        {
+            record.field(std::string_view(&path.kind, 1u));
+            record.field(path.name);
+            record.field(path.sample);
+            record.field(path.locus);
+            record.field(path.metadata);
+            record.number(path.haplotype);
+            record.number(path.phase_block);
+            record.number(path.sense);
+            record.number(path.range_begin);
+            record.number(path.range_end);
+        }
+
         // Unitigs use oriented handles, and parallel links count once for the degree
         template <class View>
         void
-        observe_oriented_unitigs(const View &graph, std::ostream *unitig_output = nullptr, bool include_paths = false)
+        observe_oriented_unitigs(const View &graph, const StreamedHaplotypeProducer *streamed_paths,
+                                 std::ostream *unitig_output = nullptr, bool include_paths = false)
         {
             struct ArcKey
             {
@@ -3850,6 +4148,11 @@ namespace bfcore::metrics_topology
                 std::size_t handle_count = 0;
                 bool cyclic = false;
                 std::array<std::uint8_t, 32> identity{};
+            };
+            struct CompactTransition
+            {
+                std::uint32_t target = 0;
+                std::uint32_t id = 0;
             };
 
             const Clock::time_point started = Clock::now();
@@ -3928,6 +4231,24 @@ namespace bfcore::metrics_topology
                 return static_cast<std::size_t>(arc_hash(key) % arc_slots.size());
 #endif
             };
+            const auto find_arc = [&](const ArcKey &key)
+            {
+                if (arc_slots.empty())
+                    return invalid;
+                std::size_t slot = initial_arc_slot(key);
+                for (std::size_t probes = 0; probes != arc_slots.size(); ++probes)
+                {
+                    const std::uint64_t encoded = arc_slots[slot];
+                    if (encoded == 0u)
+                        return invalid;
+                    const std::uint64_t arc_id = encoded - 1u;
+                    if (arcs[as_size(arc_id, "compression-statistics arc id overflow")] == key)
+                        return arc_id;
+                    if (++slot == arc_slots.size())
+                        slot = 0u;
+                }
+                return invalid;
+            };
             const auto add_arc = [&](std::uint64_t from, std::uint64_t to)
             {
                 const ArcKey key{from, to};
@@ -3998,7 +4319,52 @@ namespace bfcore::metrics_topology
                 }
             }
 
-            std::vector<std::uint64_t>().swap(arc_slots);
+            // After removing duplicates, keep hash entries only for nodes that really branch
+            std::size_t branching_arcs = 0;
+            for (const ArcKey &arc : arcs)
+            {
+                if (outdegree[as_size(arc.from, "compression-statistics handle id overflow")] != 1u)
+                {
+                    ++branching_arcs;
+                }
+            }
+            const std::size_t branch_extra = branching_arcs / 3u + (branching_arcs % 3u != 0u);
+            if (branching_arcs > std::numeric_limits<std::size_t>::max() - branch_extra)
+            {
+                throw std::overflow_error(
+                    "compression-statistics branch arc index capacity overflow");
+            }
+            const std::size_t branch_slot_count = branching_arcs + branch_extra;
+            std::vector<std::uint64_t> branch_slots(branch_slot_count, 0u);
+            const auto branch_initial_slot = [&](const ArcKey &key) noexcept
+            {
+#if defined(__SIZEOF_INT128__)
+                return static_cast<std::size_t>(
+                    (static_cast<unsigned __int128>(arc_hash(key)) * branch_slots.size()) >> 64u);
+#else
+                return static_cast<std::size_t>(arc_hash(key) % branch_slots.size());
+#endif
+            };
+            if (!branch_slots.empty())
+            {
+                for (std::uint64_t arc_id = 0; arc_id < arcs.size(); ++arc_id)
+                {
+                    const ArcKey &arc =
+                        arcs[as_size(arc_id, "compression-statistics arc id overflow")];
+                    if (outdegree[as_size(arc.from, "compression-statistics handle id overflow")] ==
+                        1u)
+                        continue;
+                    std::size_t slot = branch_initial_slot(arc);
+                    while (branch_slots[slot] != 0u)
+                    {
+                        if (++slot == branch_slots.size())
+                            slot = 0u;
+                    }
+                    branch_slots[slot] = arc_id + 1u;
+                }
+            }
+            arc_slots.swap(branch_slots);
+            std::vector<std::uint64_t>().swap(branch_slots);
 
             // Unitigs live for the whole pass, so keep all their handles in one pool
             std::vector<std::uint64_t> unitig_handles;
@@ -4403,10 +4769,10 @@ namespace bfcore::metrics_topology
             {
                 if (!*unitig_output)
                     throw std::runtime_error("unitig table output failed");
-                return;
+                return; // only the unitig table in this mode, no haplotype path walk
             }
 
-            // Free the unitig data before writing the graph edges.
+            // Unitig records are written, so free their memory before opening the GBZ paths
             std::vector<Unitig>().swap(unitigs);
             std::vector<std::uint64_t>().swap(unitig_handles);
             std::vector<std::uint64_t>().swap(distinct_stamp);
@@ -4429,6 +4795,283 @@ namespace bfcore::metrics_topology
 
             std::string().swap(edge_record);
 
+            // When handles fit in 32 bits, use one u64 per handle and one u32 pair per branching arc
+            // instead of the big arc tables. Bigger graphs keep the full tables
+            std::vector<CompactTransition> compact_branch_arcs;
+            const bool compact_transition_index =
+                handle_count <= std::numeric_limits<std::uint32_t>::max() &&
+                arcs.size() <= std::numeric_limits<std::uint32_t>::max() &&
+                branching_arcs <= std::numeric_limits<std::uint32_t>::max();
+            if (compact_transition_index)
+            {
+                std::vector<std::uint32_t> branch_counts(handle_count, 0u);
+                for (const ArcKey &arc : arcs)
+                {
+                    const std::size_t from =
+                        as_size(arc.from, "compression-statistics handle id overflow");
+                    if (outdegree[from] <= 1u)
+                        continue;
+                    if (branch_counts[from] == std::numeric_limits<std::uint32_t>::max())
+                    {
+                        throw std::overflow_error(
+                            "compression-statistics branching degree exceeds compact storage");
+                    }
+                    ++branch_counts[from];
+                }
+
+                std::uint64_t branch_begin = 0;
+                for (std::size_t handle = 0; handle < handle_count; ++handle)
+                {
+                    if (outdegree[handle] == 0u)
+                    {
+                        single_out[handle] = invalid;
+                        continue;
+                    }
+                    if (outdegree[handle] == 1u)
+                    {
+                        const std::uint64_t arc_id = single_out[handle];
+                        if (arc_id >= arcs.size())
+                        {
+                            throw std::runtime_error(
+                                "compression-statistics one-out handle lacks its unique arc");
+                        }
+                        const ArcKey &arc =
+                            arcs[as_size(arc_id, "compression-statistics arc id overflow")];
+                        if (arc.from != handle ||
+                            arc.to > std::numeric_limits<std::uint32_t>::max())
+                        {
+                            throw std::runtime_error(
+                                "compression-statistics compact one-out transition is invalid");
+                        }
+                        single_out[handle] = (arc_id << 32u) | static_cast<std::uint32_t>(arc.to);
+                        continue;
+                    }
+                    const std::uint32_t count = branch_counts[handle];
+                    if (count < 2u || branch_begin > std::numeric_limits<std::uint32_t>::max())
+                    {
+                        throw std::runtime_error(
+                            "compression-statistics compact branching range is invalid");
+                    }
+                    single_out[handle] = (static_cast<std::uint64_t>(count) << 32u) |
+                                         static_cast<std::uint32_t>(branch_begin);
+                    branch_begin =
+                        add_checked(branch_begin, count,
+                                    "compression-statistics compact branch index overflow");
+                }
+                if (branch_begin != branching_arcs ||
+                    branch_begin > std::numeric_limits<std::uint32_t>::max())
+                {
+                    throw std::runtime_error("compression-statistics compact branch count changed");
+                }
+                compact_branch_arcs.resize(
+                    as_size(branch_begin,
+                            "compression-statistics compact branch index does not fit memory"));
+                std::fill(branch_counts.begin(), branch_counts.end(), 0u);
+                for (std::uint64_t arc_id = 0; arc_id < arcs.size(); ++arc_id)
+                {
+                    const ArcKey &arc =
+                        arcs[as_size(arc_id, "compression-statistics arc id overflow")];
+                    const std::size_t from =
+                        as_size(arc.from, "compression-statistics handle id overflow");
+                    if (outdegree[from] <= 1u)
+                        continue;
+                    const std::uint64_t packed = single_out[from];
+                    const std::uint32_t begin = static_cast<std::uint32_t>(packed);
+                    const std::uint32_t offset = branch_counts[from]++;
+                    const std::size_t position = static_cast<std::size_t>(begin) + offset;
+                    if (position >= compact_branch_arcs.size() ||
+                        arc.to > std::numeric_limits<std::uint32_t>::max())
+                    {
+                        throw std::runtime_error(
+                            "compression-statistics compact branch scatter is invalid");
+                    }
+                    compact_branch_arcs[position] = {static_cast<std::uint32_t>(arc.to),
+                                                     static_cast<std::uint32_t>(arc_id)};
+                }
+                std::vector<std::uint32_t>().swap(branch_counts);
+                std::vector<ArcKey>().swap(arcs);
+                std::vector<std::uint64_t>().swap(arc_slots);
+            }
+
+            const auto transition_id = [&](std::uint64_t from, std::uint64_t to)
+            {
+                const std::size_t from_index =
+                    as_size(from, "compression-statistics handle id overflow");
+                if (from_index >= outdegree.size() || to >= handle_count)
+                {
+                    throw std::runtime_error(
+                        "compression-statistics P/W/GBZ transition has a handle outside the source graph");
+                }
+                if (compact_transition_index)
+                {
+                    const std::uint64_t packed = single_out[from_index];
+                    if (outdegree[from_index] == 1u)
+                    {
+                        if (packed == invalid || static_cast<std::uint32_t>(packed) != to)
+                        {
+                            throw std::runtime_error(
+                                "compression-statistics P/W/GBZ transition has no oriented source edge");
+                        }
+                        return packed >> 32u;
+                    }
+                    if (outdegree[from_index] > 1u)
+                    {
+                        const std::size_t begin = static_cast<std::uint32_t>(packed);
+                        const std::size_t count = static_cast<std::uint32_t>(packed >> 32u);
+                        if (begin > compact_branch_arcs.size() ||
+                            count > compact_branch_arcs.size() - begin)
+                        {
+                            throw std::runtime_error(
+                                "compression-statistics compact branch range is corrupt");
+                        }
+                        for (std::size_t index = begin; index < begin + count; ++index)
+                        {
+                            const CompactTransition &arc = compact_branch_arcs[index];
+                            if (arc.target == to)
+                                return static_cast<std::uint64_t>(arc.id);
+                        }
+                    }
+                    throw std::runtime_error(
+                        "compression-statistics P/W/GBZ transition has no oriented source edge");
+                }
+                if (outdegree[from_index] == 1u)
+                {
+                    const std::uint64_t arc_id = single_out[from_index];
+                    if (arc_id != invalid)
+                    {
+                        const ArcKey &arc =
+                            arcs[as_size(arc_id, "compression-statistics arc id overflow")];
+                        if (arc.from == from && arc.to == to)
+                            return arc_id;
+                    }
+                    throw std::runtime_error(
+                        "compression-statistics P/W/GBZ transition has no oriented source edge");
+                }
+                const std::uint64_t arc_id = find_arc({from, to});
+                if (arc_id == invalid)
+                {
+                    throw std::runtime_error(
+                        "compression-statistics P/W/GBZ transition has no oriented source edge");
+                }
+                return arc_id;
+            };
+
+            const auto emit_path = [&](const StreamedHaplotypePath &path)
+            {
+                const std::uint64_t path_id = summary.path_count;
+                if (path.input_ordinal != path_id)
+                {
+                    throw std::runtime_error(
+                        "compression-statistics streamed paths are not in source order");
+                }
+                const std::uint64_t step_count = static_cast<std::uint64_t>(path.handles.size());
+                gfa_wide::PackedEdgeIndices transition_ids;
+                if (path.handles.size() > 1u)
+                    transition_ids.reserve(path.handles.size() - 1u);
+
+                std::uint64_t record_bytes = 1u;
+                add_record_size(record_bytes, number_framed_size(path_id));
+                add_record_size(record_bytes, path_metadata_size(path));
+                add_record_size(record_bytes, number_framed_size(step_count));
+                for (const std::uint64_t handle : path.handles)
+                {
+                    if (handle >= handle_count)
+                    {
+                        throw std::runtime_error(
+                            "compression-statistics path step is outside the source graph");
+                    }
+                    const std::uint64_t node = handle >> 1u;
+                    add_record_size(record_bytes, node_name_framed_size(graph, node));
+                    add_record_size(record_bytes, number_framed_size(handle & 1u));
+                    add_record_size(record_bytes, node_length_framed_size(graph, node));
+                }
+                const std::uint64_t transition_count = step_count == 0u ? 0u : step_count - 1u;
+                add_record_size(record_bytes, number_framed_size(transition_count));
+                if (step_count > 1u)
+                {
+                    std::uint64_t previous = path.handles.front();
+                    for (std::size_t step = 1u; step < path.handles.size(); ++step)
+                    {
+                        const std::uint64_t current = path.handles[step];
+                        const std::uint64_t id = transition_id(previous, current);
+                        transition_ids.push_back(id);
+                        add_record_size(record_bytes, number_framed_size(id));
+                        previous = current;
+                    }
+                }
+
+                BoundedSourceRecord record('P', record_bytes);
+                record.append(std::string_view("P", 1u));
+                record.number(path_id);
+                write_path_metadata(record, path);
+                record.number(step_count);
+                for (const std::uint64_t handle : path.handles)
+                {
+                    const std::uint64_t node = handle >> 1u;
+                    write_node_name(record, graph, node);
+                    record.number(handle & 1u);
+                    write_node_length(record, graph, node);
+                }
+                record.number(transition_count);
+                for (std::size_t index = 0; index < transition_ids.size(); ++index)
+                {
+                    record.number(transition_ids[index]);
+                }
+                record.finish();
+                ++summary.source_record_count;
+                ++summary.path_count;
+            };
+
+            if (streamed_paths != nullptr)
+            {
+                const StreamedHaplotypeStats path_stats = (*streamed_paths)(emit_path);
+                summary.gbwt_lf_cache_hits = path_stats.lf_cache_hits;
+                summary.gbwt_lf_cache_misses = path_stats.lf_cache_misses;
+                summary.gbwt_lf_cache_bytes = path_stats.lf_cache_bytes;
+                summary.gbwt_lf_cache_slot_bytes = path_stats.lf_cache_slot_bytes;
+                summary.gbwt_lf_run_window_hits = path_stats.lf_run_window_hits;
+                summary.gbwt_lf_run_window_misses = path_stats.lf_run_window_misses;
+                summary.gbwt_second_load_elided = path_stats.second_gbwt_load_elided;
+            }
+            else
+            {
+                for (std::uint64_t path_id = 0; path_id < graph.paths(); ++path_id)
+                {
+                    const auto &source = graph.path(path_id);
+                    if (source.step_begin > source.step_end)
+                    {
+                        throw std::runtime_error(
+                            "compression-statistics path has an inverted step range");
+                    }
+                    StreamedHaplotypePath path;
+                    path.kind = source.kind;
+                    path.input_ordinal = path_id;
+                    path.name = source.name;
+                    path.sample = source.sample;
+                    path.locus = source.locus;
+                    path.metadata = source.metadata;
+                    path.haplotype = source.haplotype;
+                    path.phase_block = source.phase_block;
+                    path.sense = source.sense;
+                    path.range_begin = source.range_begin;
+                    path.range_end = source.range_end;
+                    const std::uint64_t step_count = source.step_end - source.step_begin;
+                    path.handles.reserve(
+                        as_size(step_count, "compression-statistics path step count overflow"));
+                    for (std::uint64_t step = source.step_begin; step < source.step_end; ++step)
+                    {
+                        const std::uint64_t node = graph.step_node(step);
+                        if (node >= node_count)
+                        {
+                            throw std::runtime_error(
+                                "compression-statistics path step is outside the source graph");
+                        }
+                        path.handles.push_back(node * 2u + (graph.step_reverse(step) ? 1u : 0u));
+                    }
+                    emit_path(path);
+                }
+            }
+
             summary.decomposition_ns = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started)
                     .count());
@@ -4439,19 +5082,27 @@ namespace bfcore::metrics_topology
 
     void record(const BiGraph &graph)
     {
-        observe_oriented_unitigs(BiView(graph));
+        observe_oriented_unitigs(BiView(graph), nullptr);
     }
     void write_unitigs(const gfa_wide::Graph &graph, std::ostream &out, bool include_paths)
     {
-        observe_oriented_unitigs(WideView(graph), &out, include_paths);
+        observe_oriented_unitigs(WideView(graph), nullptr, &out, include_paths);
     }
     void write_unitigs(const BiGraph &graph, std::ostream &out, bool include_paths)
     {
-        observe_oriented_unitigs(BiView(graph), &out, include_paths);
+        observe_oriented_unitigs(BiView(graph), nullptr, &out, include_paths);
     }
     void record(const gfa_wide::Graph &graph)
     {
-        observe_oriented_unitigs(WideView(graph));
+        observe_oriented_unitigs(WideView(graph), nullptr);
+    }
+    void record(const BiGraph &graph, const StreamedHaplotypeProducer &paths)
+    {
+        observe_oriented_unitigs(BiView(graph), &paths);
+    }
+    void record(const gfa_wide::Graph &graph, const StreamedHaplotypeProducer &paths)
+    {
+        observe_oriented_unitigs(WideView(graph), &paths);
     }
 
 }

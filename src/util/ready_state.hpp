@@ -37,6 +37,7 @@ namespace bfcore::ready_state
         InputFormat input_format = InputFormat::Gfa;
         // Generic stats callers get the format from the input, not a dataset ID
         bool generic_contract = false;
+        bool include_haplotypes = true;
         // Only generic stats may set this
         bool allow_partitioned_native = false;
     };
@@ -104,7 +105,7 @@ namespace bfcore::ready_state
     ReadyState finish_native_partitioned(std::unique_ptr<spqr_index::NativeStructuralReady> index,
                                          NativeBuildWindow window);
 
-    // Loads the index with graph components and SPQR data.
+    // Loads the index with graph components, haplotypes and all standard sections
     ReadyState load_spqri(ReadyStateRequest request);
 
     // Hash the whole state while streaming it, then write the result file. Never overwrites a file.

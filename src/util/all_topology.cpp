@@ -1,5 +1,5 @@
-// Walks SPQR trees to find several types of bubbles in each block.
-// Shares the walk and counts the work done on each tree.
+// One pass over all blocks of an index that finds every bubble type at once, for the all command, with the
+// metrics of each bubble.
 
 #include <algorithm>
 #include <atomic>
@@ -7,14 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -23,14 +26,18 @@
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_bubbles.hpp"
 #include "util/query_memory_profile.hpp"
+#include "util/spqr_partition_topology_overlay.hpp"
 #include "util/spqr_topology_types.hpp"
 
+// Runs all bubble searches (snarl, 2 separation pair, superbubble, ultrabubble) over the
+// mapped index and collects the results.
 namespace haplobubble::spqr_topology
 {
     namespace
     {
 
         namespace spqrv = spqr_partition_index::spqr_view;
+        namespace splitv = spqr_partition_index::split_view;
         namespace topov = spqr_partition_index::topology_view;
 
         struct EmptyCombinedState
@@ -120,6 +127,102 @@ namespace haplobubble::spqr_topology
                       << " call=" << call << " parent=" << parent << " child=" << child
                       << " seconds=" << seconds << '\n';
         }
+
+        class CapturedSignedUltrabubbleSink final : public SignedRawUltrabubbleSink
+        {
+          public:
+            explicit CapturedSignedUltrabubbleSink(
+                std::vector<SignedRawUltrabubbleEvent> &events) noexcept
+                : events_(events)
+            {
+            }
+
+            void push(const SignedRawUltrabubbleEvent &event) override { events_.push_back(event); }
+
+          private:
+            std::vector<SignedRawUltrabubbleEvent> &events_;
+        };
+
+        class CapturedDirectedSuperbubbleSink final : public DirectedRawSuperbubbleSink
+        {
+          public:
+            explicit CapturedDirectedSuperbubbleSink(
+                std::vector<DirectedRawSuperbubbleEvent> &events) noexcept
+                : events_(events)
+            {
+            }
+
+            void push(const DirectedRawSuperbubbleEvent &event) override
+            {
+                events_.push_back(event);
+            }
+
+          private:
+            std::vector<DirectedRawSuperbubbleEvent> &events_;
+        };
+
+        struct CapturedTwoSepShard
+        {
+            std::vector<CanonicalTwoSepOccurrence> pairs;
+            std::vector<CanonicalTwoSepCliqueFactor> cliques;
+        };
+
+        class CapturedCanonicalTwoSepSink final : public CanonicalTwoSepSink
+        {
+          public:
+            explicit CapturedCanonicalTwoSepSink(CapturedTwoSepShard &factors) noexcept
+                : factors_(factors)
+            {
+            }
+
+            void push(const CanonicalTwoSepOccurrence &occurrence) override
+            {
+                if (occurrence.key.lo >= occurrence.key.hi)
+                {
+                    fail("captured 2sep pair");
+                }
+                factors_.pairs.push_back(occurrence);
+            }
+
+            void push_clique(const CanonicalTwoSepCliqueView &clique) override
+            {
+                constexpr std::uint8_t two_sep_mask = static_cast<std::uint8_t>(TopologyTwoSep);
+                const RawTopologyCliqueView raw{clique.endpoints,
+                                                clique.endpoint_count,
+                                                two_sep_mask,
+                                                two_sep_mask,
+                                                0u,
+                                                clique.block,
+                                                clique.full_exclusions,
+                                                clique.full_exclusion_count};
+                if (!is_valid(raw))
+                {
+                    fail("captured 2sep clique");
+                }
+                CanonicalTwoSepCliqueFactor owned;
+                owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
+                if (clique.full_exclusion_count != 0u)
+                {
+                    owned.full_exclusions.assign(clique.full_exclusions,
+                                                 clique.full_exclusions +
+                                                     clique.full_exclusion_count);
+                }
+                owned.block = clique.block;
+                owned.tree_node = clique.tree_node;
+                factors_.cliques.push_back(std::move(owned));
+            }
+
+          private:
+            CapturedTwoSepShard &factors_;
+        };
+
+        struct CapturedTwoSepCounts
+        {
+            std::uint64_t pair_factors = 0u;
+            std::uint64_t clique_factors = 0u;
+            std::uint64_t clique_endpoints = 0u;
+            std::uint64_t clique_exceptions = 0u;
+        };
 
         struct TwoSepArcSlot
         {
@@ -1188,6 +1291,184 @@ namespace haplobubble::spqr_topology
             double reroot_ultrabubble_seconds_ = 0.0;
         };
 
+        struct WorkerPersistent
+        {
+            SnarlWorkspace snarl;
+            UltrabubbleBlockWorkspace ultrabubble;
+            SuperbubbleWorkspace superbubble;
+            TwoSepInternalFactorScratch two_sep_internal;
+            AllTopologyMetrics metrics{};
+            TwoSepFactorCertificate two_sep{};
+            SpqrTopologyCertificate raw_trees{};
+            SpqrTopologyCertificate split_trees{};
+            SpqrTopologyCertificate non_tree{};
+            std::uint64_t accepted_ultrabubble_events = 0u;
+            std::uint64_t accepted_superbubble_events = 0u;
+
+            void reset_counters()
+            {
+                metrics = {};
+                two_sep = {};
+                raw_trees = {};
+                split_trees = {};
+                non_tree = {};
+                accepted_ultrabubble_events = 0u;
+                accepted_superbubble_events = 0u;
+            }
+
+            std::uint64_t scratch_bytes() const
+            {
+                std::uint64_t total = snarl.scratch_bytes();
+                checked_add(total, ultrabubble.scratch_bytes(),
+                            "worker ultrabubble scratch overflow");
+                checked_add(
+                    total,
+                    checked_size(superbubble.scratch_bytes(), "worker superbubble scratch width"),
+                    "worker superbubble scratch overflow");
+                checked_add(total, two_sep_internal.scratch_bytes(),
+                            "worker 2sep internal scratch overflow");
+                return total;
+            }
+        };
+
+        struct BoundShard
+        {
+            spqr_partition_index::MappedPartitionViews::ShardViews raw;
+            splitv::SplitView split;
+            std::uint64_t global_block_begin = 0u;
+            std::uint64_t global_component_begin = 0u;
+        };
+
+        void validate_source_profile(const spqr_partition_index::MappedPartitionViews &mapped)
+        {
+            bool saw_profile = false;
+            for (const auto &section : mapped.index().sections())
+            {
+                if (section.descriptor.type == spqr_partition_index::graph_profile_section_type)
+                {
+                    if (saw_profile)
+                        fail("duplicate graph profile");
+                    saw_profile = true;
+                    const auto payload = mapped.index().section_payload(section);
+                    if (payload.size != 3u || payload.data == nullptr ||
+                        std::memcmp(payload.data, "raw", 3u) != 0)
+                    {
+                        fail("all requires raw graph profile");
+                    }
+                }
+                if (section.descriptor.type == spqr_partition_index::oriented_shards_section_type)
+                {
+                    fail("all does not accept oriented shard selection");
+                }
+            }
+        }
+
+        std::vector<BoundShard>
+        bind_all_shards_once(const spqr_partition_index::MappedPartitionViews &mapped,
+                             std::uint64_t raw_nodes, AllTopologyCertificate &certificate,
+                             bool split_requested)
+        {
+            validate_source_profile(mapped);
+            std::vector<BoundShard> result;
+            result.reserve(static_cast<std::size_t>(mapped.shard_count()));
+            std::uint64_t block_prefix = 0u;
+            std::uint64_t component_prefix = 0u;
+            std::uint64_t split_components = 0u;
+            std::uint64_t split_blocks = 0u;
+            spqr_partition_index::detail::MappingUniquenessWorkspace mapping_seen;
+
+            for (std::uint64_t shard_index = 0u; shard_index != mapped.shard_count(); ++shard_index)
+            {
+                BoundShard bound;
+                bound.raw = mapped.bind_shard(shard_index);
+                if (!bound.raw.valid())
+                    fail("raw shard binding");
+                const auto &descriptor = bound.raw.shard->descriptor;
+                const auto &topology_header = bound.raw.topology.header();
+                if (topology_header.shard_index != shard_index ||
+                    topology_header.node_count != descriptor.counts.nodes ||
+                    topology_header.edge_count != descriptor.counts.edges ||
+                    topology_header.component_count != descriptor.counts.components ||
+                    topology_header.block_count != descriptor.counts.blocks ||
+                    bound.raw.spqr.tree_blocks().size != descriptor.counts.blocks ||
+                    bound.raw.spqr.header().tree_block_count != descriptor.counts.blocks)
+                {
+                    fail("raw shard catalogue");
+                }
+                const auto topology_nodes = bound.raw.topology.nodes();
+                const auto topology_components = bound.raw.topology.components();
+                const auto topology_blocks = bound.raw.topology.blocks();
+                if (topology_nodes.size != topology_header.node_count ||
+                    topology_components.size != topology_header.component_count ||
+                    topology_blocks.size != topology_header.block_count)
+                {
+                    fail("raw shard column widths");
+                }
+                const bool identity_mapping = bound.raw.shard->identity_mapping;
+                if (identity_mapping)
+                {
+                    if (topology_nodes.size > raw_nodes)
+                    {
+                        fail("raw identity shard mapping is outside global graph");
+                    }
+                }
+                else
+                {
+                    mapping_seen.reset(topology_nodes.size, raw_nodes);
+                }
+                for (std::uint64_t local = 0u; local != topology_nodes.size; ++local)
+                {
+                    const std::uint64_t global = bound.raw.topology.global_node(local);
+                    if (global >= raw_nodes)
+                    {
+                        fail("raw shard mapping is outside global graph");
+                    }
+                    if (!identity_mapping && !mapping_seen.insert(global))
+                    {
+                        fail("raw shard mapping is not injective");
+                    }
+                }
+
+                if (split_requested)
+                {
+                    bound.split = splitv::bind_dir_spqr_for_shard(
+                        mapped.index(), shard_index, bound.raw.topology,
+                        splitv::GraphProfile::oriented_bidirected, false);
+                }
+                bound.global_block_begin = block_prefix;
+                bound.global_component_begin = component_prefix;
+                checked_add(block_prefix, descriptor.counts.blocks,
+                            "global raw block prefix overflow");
+                checked_add(component_prefix, descriptor.counts.components,
+                            "global raw component prefix overflow");
+                if (split_requested)
+                {
+                    checked_add(split_components, bound.split.header().component_count,
+                                "split component counter overflow");
+                    checked_add(split_blocks, bound.split.header().block_count,
+                                "split block counter overflow");
+                }
+                result.push_back(std::move(bound));
+            }
+
+            if (static_cast<std::uint64_t>(result.size()) != mapped.shard_count())
+            {
+                fail("raw strict shard coverage");
+            }
+
+            const auto &global = mapped.index().global_counts();
+            if (block_prefix != global.blocks || component_prefix > global.components)
+            {
+                fail("outer-v4 global catalogue counts");
+            }
+            certificate.shards = mapped.shard_count();
+            certificate.raw_components = component_prefix;
+            certificate.raw_blocks = block_prefix;
+            certificate.split_components = split_components;
+            certificate.split_blocks = split_blocks;
+            return result;
+        }
+
         // Signed separation pair sides read the snarl side table, so the snarl code runs first
         std::uint8_t borrowed_node_type(const void *tree, std::uint32_t node)
         {
@@ -1299,6 +1580,30 @@ namespace haplobubble::spqr_topology
                 adapter.reroot_begin = ProfileClock::now();
             return coverage;
         }
+
+        class WorkspaceUseGuard
+        {
+          public:
+            WorkspaceUseGuard(bool &active, std::mutex &mutex) : active_(active), mutex_(mutex)
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                if (active_)
+                {
+                    throw std::logic_error("all-topology workspace is already active");
+                }
+                active_ = true;
+            }
+
+            ~WorkspaceUseGuard()
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                active_ = false;
+            }
+
+          private:
+            bool &active_;
+            std::mutex &mutex_;
+        };
 
     }
 
@@ -1880,4 +2185,75 @@ namespace haplobubble::spqr_topology
         return result;
     }
 
+    struct AllTopologyWorkspace::Impl
+    {
+        explicit Impl(std::uint32_t requested_workers) : workers(requested_workers)
+        {
+            if (workers == 0u)
+            {
+                throw std::invalid_argument("all-topology workspace requires at least one worker");
+            }
+            persistent.reserve(workers);
+            for (std::uint32_t worker = 0u; worker != workers; ++worker)
+            {
+                persistent.push_back(std::make_unique<WorkerPersistent>());
+            }
+        }
+
+        std::uint32_t workers = 0u;
+        std::vector<std::unique_ptr<WorkerPersistent>> persistent;
+        std::unique_ptr<AllTopologyWorkspacePool<EmptyCombinedState>> pool;
+        std::mutex active_mutex;
+        bool active = false;
+    };
+
+    AllTopologyWorkspace::AllTopologyWorkspace(std::uint32_t workers)
+        : impl_(std::make_unique<Impl>(workers))
+    {
+    }
+
+    AllTopologyWorkspace::~AllTopologyWorkspace() = default;
+    AllTopologyWorkspace::AllTopologyWorkspace(AllTopologyWorkspace &&) noexcept = default;
+    AllTopologyWorkspace &
+    AllTopologyWorkspace::operator=(AllTopologyWorkspace &&) noexcept = default;
+
+    void validate_mapped_shard_bindings(const spqr_partition_index::MappedPartitionViews &mapped,
+                                        bool require_dir_spqr)
+    {
+        const std::uint64_t raw_nodes = mapped.index().global_counts().nodes;
+        if (raw_nodes == 0u || mapped.shard_count() == 0u)
+        {
+            fail("empty raw graph or shard catalogue");
+        }
+        AllTopologyCertificate certificate;
+        const std::vector<BoundShard> shards =
+            bind_all_shards_once(mapped, raw_nodes, certificate, false);
+        if (!require_dir_spqr)
+            return;
+        for (std::uint64_t shard_index = 0u; shard_index != shards.size(); ++shard_index)
+        {
+            (void)splitv::bind_dir_spqr_tree_for_shard(
+                mapped.index(), shard_index, splitv::GraphProfile::oriented_bidirected, false);
+        }
+    }
+
+}
+
+// Computes the counts of each block for the all command and adds them up, with overflow checks.
+namespace haplobubble
+{
+    namespace spqr_topology
+    {
+        namespace
+        {
+
+            [[noreturn]] void topology_fail(const char *detail)
+            {
+                throw std::runtime_error(
+                    std::string("invalid partitioned all-topology execution: ") + detail);
+            }
+
+        }
+
+    }
 }

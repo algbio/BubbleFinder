@@ -1,4 +1,3 @@
-// Holds the graph, options and bubble results for one run.
 #pragma once
 
 #include "util/spqr_rust_all.hpp"
@@ -42,6 +41,31 @@ struct DomLink
     uint8_t su;
     uint8_t sv;
 };
+
+struct InputHaplotypeStep
+{
+    std::uint32_t node = 0;
+    std::uint8_t is_reverse = 0;
+};
+
+struct InputHaplotypePath
+{
+    char kind = 'P';
+    std::uint64_t input_ordinal = 0;
+    std::string name;
+    std::string sample;
+    std::string locus;
+    std::string metadata;
+    std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
+    std::uint8_t sense = 0;
+    std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t step_begin = 0;
+    std::uint64_t step_end = 0;
+    bool eligible = true;
+};
+
 
 struct Context
 {
@@ -87,6 +111,15 @@ struct Context
         MacroDirect
     };
 
+    enum class StrictBubbleMode
+    {
+        None,
+        Iso,  // isobubbles command
+        Allo,  // allobubbles command
+        All,
+        Haplo    // haplobubbles: isobubbles and allobubbles in one TSV
+    };
+
     struct PairHash
     {
         std::size_t operator()(const std::pair<int, int> &p) const
@@ -123,8 +156,10 @@ struct Context
     // It stores trees, never bubble results. --no-directed-spqr-view keeps only the plain tree
     bool buildDirectedSpqrView = true;
     bool buildDirectedSpqrViewExplicit = false;
+    bool spqrHaplotypes = false;
     bool forcePartitionedSpqri = false;
     bool blockShardContext = false;
+    bool haplobubbleCandidateSink = false;
     unsigned partitionedSpqriWorkers = 0;
     std::unique_ptr<spqr_index::IndexedSpqrTree> spqrIndex;
     bool spqrIndexBubbleEdgeTypesChecked = false;
@@ -168,11 +203,16 @@ struct Context
     std::string clsdTreesPath;
 
     bool includeTrivial = false;
+    // all/isobubbles/allobubbles also write endpoint_haplotypes.tsv (off by default)
+    bool endpointHaplotypes = false;
     bool compactOutputChains = false;
     bool spqrWeakUltrabubbles = false;
     bool weakSuperbubbles = false;
     // Set only for buildSnarlGraph() output. Parallel links are already split
     bool snarlGraphNoNonLoopMultiedges = false;
+    StrictBubbleMode strictBubbleMode = StrictBubbleMode::None;
+    bool allIncludeSuperbubbles = false;
+    bool allIncludeUltrabubbles = false;
 
     SpCompressMode spCompressMode = SpCompressMode::Off;
 
@@ -187,6 +227,8 @@ struct Context
     std::unordered_map<std::string, spqr_compat::node> name2node;
     std::unordered_map<spqr_compat::node, std::string> node2name;
     std::vector<std::string> nodeNamesByIndex;
+    std::vector<std::uint64_t> nodeBpLengthsByIndex;
+    std::unordered_map<std::string, std::uint64_t> segmentBpLengthsByName;
     std::vector<std::uint64_t> nodeNumericNamesByIndex;
     std::vector<std::uint8_t> nodeNumericNameValidByIndex;
     static constexpr std::uint32_t noSparseNodeName =
@@ -194,6 +236,8 @@ struct Context
     std::vector<std::uint32_t> sparseNodeNameOrdinalByIndex;
     std::vector<std::string> sparseNodeNames;
     std::vector<std::uint8_t> isTrashNodeByIndex;
+    std::vector<InputHaplotypePath> inputHaplotypePaths;
+    std::vector<InputHaplotypeStep> inputHaplotypeSteps;
 
     std::once_flag mixedSelfLoopIndexOnce;
     std::vector<std::uint8_t> mixedSelfLoopByNodeIndex;
@@ -242,8 +286,17 @@ struct Context
     std::unordered_set<std::vector<std::string>, VectorStringHash, VectorStringEqual> snarls;
 
     bool fastSnarlPairsEnabled = false;
+    // Stats export setting for this run only. Never saved in an index
+    bool statsProvenanceExport = false;
+    bool statsBuildCompleteMacroCache = false;
+    bool statsProvenanceSolverEntered = false;
+    std::uint64_t statsProvenanceLoadedBlocks = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> statsProvenanceRawPairs;
+    bool fastTwoSepPairsEnabled = false;
     std::vector<std::uint64_t> fastSnarlPairs;
     std::vector<std::vector<std::uint32_t>> fastSnarlCliques;
+    std::vector<std::uint64_t> fastTwoSepPairs;
+    bool fastTwoSepPairsSortedUnique = true;
 
     std::vector<spqr_compat::node> nodeByGlobalId;
 

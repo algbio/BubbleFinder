@@ -1,23 +1,29 @@
-// Finds pairs of nodes whose removal splits a block and groups pairs by tree region.
-// Reads SPQR trees with 32 bit or 64 bit node ids.
+// Two separations of each block, the pairs of nodes whose removal splits it, and the pieces they split it into.
+// They are written in one fixed order so that two runs give the same output, also for 64 bit blocks.
 
 #include <algorithm>
 #include <array>
-#include <cstdint>
+#include <charconv>
 #include <cstdlib>
-#include <functional>
+#include <cstring>
 #include <limits>
-#include <memory>
+#include <numeric>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "util/all_topology.hpp"
 #include "spqr_rust_wrapper.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/haplobubble.hpp"
 #include "util/spqr_partition_index.hpp"
+#include "util/safe_files.hpp"
 
 // Finds the 2 separation pairs, grouped into factors, in a partitioned SPQR index.
 namespace haplobubble
@@ -25,6 +31,7 @@ namespace haplobubble
     namespace
     {
 
+        using spqr_partition_index::MappedPartitionViews;
         namespace spqrv = spqr_partition_index::spqr_view;
         namespace topov = spqr_partition_index::topology_view;
 
@@ -62,6 +69,23 @@ namespace haplobubble
             if (block.node_end < block.node_begin)
                 fail("topology block node range");
             return block.node_end - block.node_begin;
+        }
+
+        template <class Column>
+        void validate_prefix(const Column &offsets, std::uint64_t payload, const char *detail)
+        {
+            if (offsets.size == 0 || offsets.data == nullptr || offsets.at(0) != 0 ||
+                offsets.at(offsets.size - 1u) != payload)
+            {
+                require_generic_columns();
+            }
+            for (std::uint64_t i = 1; i != offsets.size; ++i)
+            {
+                if (offsets.at(i - 1u) > offsets.at(i) || offsets.at(i) > payload)
+                {
+                    fail(detail);
+                }
+            }
         }
 
         GenericSpqrEdge mapped_edge_at(const void *state, std::uint64_t index)
@@ -198,6 +222,250 @@ namespace haplobubble
         return projection;
     }
 
+    // Collects the 2 separation pairs of a partitioned index and sorts them by node name.
+    namespace
+    {
+
+        constexpr std::uint8_t allowed_topology_mask = static_cast<std::uint8_t>(
+            TopologySnarl | TopologySuperbubble | TopologyUltrabubble | TopologyTwoSep);
+
+        [[noreturn]] void canonical_fail(const char *detail)
+        {
+            throw std::runtime_error(
+                std::string("invalid partitioned canonical two-separation view: ") + detail);
+        }
+
+        template <class Value, class KeyOf>
+        void stable_radix_u64(std::vector<Value> &values, std::vector<Value> &scratch,
+                              const KeyOf &key_of)
+        {
+            std::array<std::size_t, 256> counts{};
+            std::array<std::size_t, 256> offsets{};
+            for (unsigned pass = 0; pass != 8; ++pass)
+            {
+                counts.fill(0);
+                const unsigned shift = pass * 8u;
+                for (const Value &value : values)
+                {
+                    ++counts[static_cast<std::uint8_t>(key_of(value) >> shift)];
+                }
+                std::size_t next = 0;
+                for (std::size_t byte = 0; byte != counts.size(); ++byte)
+                {
+                    offsets[byte] = next;
+                    next += counts[byte];
+                }
+                for (const Value &value : values)
+                {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(key_of(value) >> shift);
+                    scratch[offsets[byte]++] = value;
+                }
+                values.swap(scratch);
+            }
+        }
+
+        template <class Value, class KeyOf>
+        void stable_radix_u32(std::vector<Value> &values, std::vector<Value> &scratch,
+                              const KeyOf &key_of)
+        {
+            std::array<std::size_t, 256> counts{};
+            std::array<std::size_t, 256> offsets{};
+            for (unsigned pass = 0; pass != 4; ++pass)
+            {
+                counts.fill(0);
+                const unsigned shift = pass * 8u;
+                for (const Value &value : values)
+                {
+                    ++counts[static_cast<std::uint8_t>(key_of(value) >> shift)];
+                }
+                std::size_t next = 0;
+                for (std::size_t byte = 0; byte != counts.size(); ++byte)
+                {
+                    offsets[byte] = next;
+                    next += counts[byte];
+                }
+                for (const Value &value : values)
+                {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(key_of(value) >> shift);
+                    scratch[offsets[byte]++] = value;
+                }
+                values.swap(scratch);
+            }
+        }
+
+        template <class RawFactor> void radix_sort_raw(std::vector<RawFactor> &values)
+        {
+            if (values.size() < 2u)
+                return;
+            std::vector<RawFactor> scratch(values.size());
+            stable_radix_u64(values, scratch, [](const RawFactor &value) { return value.key.hi; });
+            stable_radix_u64(values, scratch, [](const RawFactor &value) { return value.key.lo; });
+        }
+
+        struct NamePair
+        {
+            std::uint32_t first = 0;
+            std::uint32_t second = 0;
+            std::uint8_t topology_mask = 0;
+            std::uint8_t nontrivial_topology_mask = 0;
+            bool raw_universe_pair = false;
+        };
+
+        struct RawNameBinding
+        {
+            std::uint32_t canonical_name = 0;
+            std::uint64_t raw_ordinal = 0;
+        };
+
+    }
+
+    struct PartitionCanonicalTwoSepCollector::RawCliqueIndex
+    {
+        struct Incidence
+        {
+            std::uint64_t factor = 0;
+            std::uint64_t endpoint_index = 0;
+        };
+        struct ExclusionKey
+        {
+            std::uint64_t factor = 0;
+            std::uint64_t first_index = 0;
+            std::uint64_t second_index = 0;
+
+            bool operator==(const ExclusionKey &other) const noexcept
+            {
+                return factor == other.factor && first_index == other.first_index &&
+                       second_index == other.second_index;
+            }
+        };
+        struct ExclusionHash
+        {
+            std::size_t operator()(const ExclusionKey &key) const noexcept
+            {
+                std::uint64_t value = key.factor * UINT64_C(0x9e3779b97f4a7c15);
+                value ^=
+                    key.first_index + UINT64_C(0x517cc1b727220a95) + (value << 6u) + (value >> 2u);
+                value ^=
+                    key.second_index + UINT64_C(0x94d049bb133111eb) + (value << 6u) + (value >> 2u);
+                return static_cast<std::size_t>(value ^ (value >> 32u));
+            }
+        };
+
+        std::vector<std::uint64_t> endpoints;
+        std::vector<std::uint64_t> offsets;
+        std::vector<Incidence> incidences;
+        std::unordered_map<std::uint64_t, std::uint64_t> endpoint_to_group;
+        std::unordered_set<ExclusionKey, ExclusionHash> exclusions;
+
+        bool contains(std::uint64_t lo, std::uint64_t hi) const
+        {
+            const auto first_group = endpoint_to_group.find(lo);
+            const auto second_group = endpoint_to_group.find(hi);
+            if (first_group == endpoint_to_group.end() || second_group == endpoint_to_group.end())
+            {
+                return false;
+            }
+            std::uint64_t left = offsets[first_group->second];
+            const std::uint64_t left_end = offsets[first_group->second + 1u];
+            std::uint64_t right = offsets[second_group->second];
+            const std::uint64_t right_end = offsets[second_group->second + 1u];
+            while (left != left_end && right != right_end)
+            {
+                const Incidence &a = incidences[left];
+                const Incidence &b = incidences[right];
+                if (a.factor < b.factor)
+                {
+                    ++left;
+                }
+                else if (b.factor < a.factor)
+                {
+                    ++right;
+                }
+                else
+                {
+                    std::uint64_t first_index = a.endpoint_index;
+                    std::uint64_t second_index = b.endpoint_index;
+                    if (second_index < first_index)
+                        std::swap(first_index, second_index);
+                    if (exclusions.find({a.factor, first_index, second_index}) == exclusions.end())
+                    {
+                        return true;
+                    }
+                    ++left;
+                    ++right;
+                }
+            }
+            return false;
+        }
+    };
+
+    PartitionCanonicalTwoSepCollector::PartitionCanonicalTwoSepCollector() = default;
+    PartitionCanonicalTwoSepCollector::~PartitionCanonicalTwoSepCollector() = default;
+    PartitionCanonicalTwoSepCollector::PartitionCanonicalTwoSepCollector(
+        PartitionCanonicalTwoSepCollector &&) noexcept = default;
+    PartitionCanonicalTwoSepCollector &PartitionCanonicalTwoSepCollector::operator=(
+        PartitionCanonicalTwoSepCollector &&) noexcept = default;
+
+    void PartitionCanonicalTwoSepCollector::push(const CanonicalTwoSepOccurrence &occurrence)
+    {
+        if (raw_sealed_ || finished_)
+        {
+            throw std::logic_error("partitioned canonical two-separation collector is sealed");
+        }
+        if (occurrence.key.lo >= occurrence.key.hi)
+        {
+            canonical_fail("raw key is not canonical");
+        }
+        factors_.push_back({occurrence.key, TopologyTwoSep, TopologyTwoSep});
+    }
+
+    void PartitionCanonicalTwoSepCollector::push_clique(const CanonicalTwoSepCliqueView &clique)
+    {
+        if (raw_sealed_ || finished_)
+        {
+            throw std::logic_error("partitioned canonical two-separation collector is sealed");
+        }
+        if (clique.endpoint_count < 3u || clique.endpoints == nullptr ||
+            clique.full_exclusion_count > clique.endpoint_count ||
+            (clique.full_exclusion_count != 0u && clique.full_exclusions == nullptr))
+        {
+            canonical_fail("raw universe clique shape");
+        }
+        CanonicalTwoSepCliqueFactor owned;
+        owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
+        if (clique.full_exclusion_count != 0u)
+        {
+            owned.full_exclusions.assign(clique.full_exclusions,
+                                         clique.full_exclusions + clique.full_exclusion_count);
+        }
+        owned.block = clique.block;
+        owned.tree_node = clique.tree_node;
+        for (std::size_t i = 0; i != owned.endpoints.size(); ++i)
+        {
+            if (i != 0u && owned.endpoints[i - 1u] >= owned.endpoints[i])
+            {
+                canonical_fail("raw universe clique endpoint order");
+            }
+        }
+        for (std::size_t i = 0; i != owned.full_exclusions.size(); ++i)
+        {
+            const auto &exception = owned.full_exclusions[i];
+            if (exception.first_index >= exception.second_index ||
+                exception.second_index >= owned.endpoints.size() ||
+                exception.topology_mask_override != 0u ||
+                exception.nontrivial_topology_mask != 0u ||
+                !spqr_topology::has_zero_reserved_bytes(exception) ||
+                (i != 0u &&
+                 (owned.full_exclusions[i - 1u].first_index > exception.first_index ||
+                  (owned.full_exclusions[i - 1u].first_index == exception.first_index &&
+                   owned.full_exclusions[i - 1u].second_index >= exception.second_index))))
+            {
+                canonical_fail("raw universe clique full exclusion");
+            }
+        }
+        raw_universe_cliques_.push_back(std::move(owned));
+    }
+
     // Finds the 2 separation pairs of SPQR trees, grouped into factors (one clique row stands
     // for many pairs), and checks them.
     namespace
@@ -207,6 +475,35 @@ namespace haplobubble
         {
             throw std::runtime_error(std::string("invalid generic SPQR two-separation view: ") +
                                      detail);
+        }
+
+        template <class KeyOf>
+        void factor_stable_radix_u64(std::vector<CanonicalTwoSepKey> &values,
+                                     std::vector<CanonicalTwoSepKey> &scratch, const KeyOf &key_of)
+        {
+            std::array<std::size_t, 256> counts{};
+            std::array<std::size_t, 256> offsets{};
+            for (unsigned pass = 0; pass != 8; ++pass)
+            {
+                counts.fill(0);
+                const unsigned shift = pass * 8u;
+                for (const CanonicalTwoSepKey &value : values)
+                {
+                    ++counts[static_cast<std::uint8_t>(key_of(value) >> shift)];
+                }
+                std::size_t next = 0;
+                for (std::size_t byte = 0; byte != counts.size(); ++byte)
+                {
+                    offsets[byte] = next;
+                    next += counts[byte];
+                }
+                for (const CanonicalTwoSepKey &value : values)
+                {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(key_of(value) >> shift);
+                    scratch[offsets[byte]++] = value;
+                }
+                values.swap(scratch);
+            }
         }
 
         template <class T, class KeyOf>
@@ -738,6 +1035,66 @@ namespace haplobubble
         result.s_clique_exception_count = clique.full_exclusion_count;
         result.s_clique_full_exclusion_count = clique.full_exclusion_count;
         return result;
+    }
+
+    void CanonicalTwoSepVectorCollector::push(const CanonicalTwoSepOccurrence &occurrence)
+    {
+        if (sealed_)
+        {
+            throw std::logic_error("raw two-separation collector is sealed");
+        }
+        if (occurrence.key.lo >= occurrence.key.hi)
+        {
+            throw std::runtime_error("raw two-separation key is not canonical");
+        }
+        keys_.push_back(occurrence.key);
+    }
+
+    void CanonicalTwoSepVectorCollector::push_clique(const CanonicalTwoSepCliqueView &clique)
+    {
+        if (sealed_)
+        {
+            throw std::logic_error("raw two-separation collector is sealed");
+        }
+        if (clique.endpoint_count < 2u || clique.endpoints == nullptr ||
+            clique.full_exclusion_count > clique.endpoint_count ||
+            (clique.full_exclusion_count != 0 && clique.full_exclusions == nullptr))
+        {
+            throw std::runtime_error("invalid raw two-separation clique");
+        }
+        CanonicalTwoSepCliqueFactor owned;
+        owned.endpoints.assign(clique.endpoints, clique.endpoints + clique.endpoint_count);
+        if (clique.full_exclusion_count != 0)
+        {
+            owned.full_exclusions.assign(clique.full_exclusions,
+                                         clique.full_exclusions + clique.full_exclusion_count);
+        }
+        owned.block = clique.block;
+        owned.tree_node = clique.tree_node;
+        for (std::size_t i = 0; i != owned.endpoints.size(); ++i)
+        {
+            if (i != 0 && owned.endpoints[i - 1u] >= owned.endpoints[i])
+            {
+                throw std::runtime_error(
+                    "raw two-separation clique endpoints are not sorted unique");
+            }
+        }
+        for (std::size_t i = 0; i != owned.full_exclusions.size(); ++i)
+        {
+            const auto &exception = owned.full_exclusions[i];
+            if (exception.first_index >= exception.second_index ||
+                exception.second_index >= owned.endpoints.size() ||
+                exception.topology_mask_override != 0 || exception.nontrivial_topology_mask != 0 ||
+                !spqr_topology::has_zero_reserved_bytes(exception) ||
+                (i != 0 &&
+                 (owned.full_exclusions[i - 1u].first_index > exception.first_index ||
+                  (owned.full_exclusions[i - 1u].first_index == exception.first_index &&
+                   owned.full_exclusions[i - 1u].second_index >= exception.second_index))))
+            {
+                throw std::runtime_error("invalid raw two-separation clique full exclusion");
+            }
+        }
+        cliques_.push_back(std::move(owned));
     }
 
 }

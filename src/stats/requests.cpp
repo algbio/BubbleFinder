@@ -1,4 +1,4 @@
-// Parses requests for graph, index and bubble statistics.
+// Command line for the stats requests. It prepares the index and runs the haplotype analyses.
 #include "stats/requests.hpp"
 #include "stats/commands.hpp"
 #include "util/mem_time.hpp"
@@ -6,6 +6,7 @@
 #include "util/safe_files.hpp"
 #include "util/top_view.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/index_haplotypes.hpp"
 #include <algorithm>
 #include <iterator>
 #include <map>
@@ -400,9 +401,18 @@ namespace bubblefinder::stats
         if (help(argc, argv))
         {
             std::cout
-                << "Usage: BubbleFinder stats ready -g INPUT -o REPORT.json [-j N]\n"
+                << "Usage: BubbleFinder stats session -g INPUT.gfa|INDEX.spqri --analyses all,isobubbles,allobubbles,snarls,superbubbles,ultrabubbles --output-dir DIR [-j N] [-T]\n"
+                   "Retained form: one native or mmap structural owner, fresh queries, actual TSV output; SPQR ultrabubbles.\n"
+                   "snarls -T in retained form is not qualified and is rejected.\n"
+                   "       BubbleFinder stats ready -g INPUT -o REPORT.json [-j N] [--profile topology|haplotypes] [--label TEXT]\n"
                    "       BubbleFinder stats session --source SOURCE --index INDEX.spqri -o REPORT.json [-j N]\n"
-                   "       BubbleFinder stats session -g INPUT --analyses snarls,superbubbles,ultrabubbles --output-dir DIR [-j N]\n";
+                   "               [--profile topology|haplotypes] [--order source,index|index,source] [--repetitions N] [--label TEXT]\n"
+                   "Measures a retained raw monolithic IndexedSpqrTree, with optional haplotypes.\n"
+                   "Session prepares each route N times consecutively in the same process (default 1), releasing each state before the next.\n"
+                   "This is not an analysis bundle and does not reuse a state between bubble queries.\n"
+                   "No index is published/reloaded. Postcondition hashing uses an anonymous disk spool beside the report.\n"
+                   "For partitioned indexes use stats index.\n"
+                   "Preparation times exclude certificate/hash/report work; the report also records total elapsed time.\n";
             return 0;
         }
         ReadyRequest request;
@@ -437,8 +447,9 @@ namespace bubblefinder::stats
             else if (key == "--profile")
             {
                 const auto profile = value(i, argc, argv);
-                if (profile != "topology")
-                    throw std::runtime_error("stats profile must be topology");
+                if (profile != "topology" && profile != "haplotypes")
+                    throw std::runtime_error("stats: profile must be topology or haplotypes");
+                request.haplotypes = profile == "haplotypes";
             }
             else
                 throw std::runtime_error("stats " + command + ": unknown option " + key);
@@ -478,7 +489,7 @@ namespace bubblefinder::stats
                 << std::setprecision(17)
                 << "{\"schema\":\"bubblefinder-stats-preparation/1\",\"completed\":true,\"mode\":"
                 << quote(command)
-                << ",\"profile\":" << quote("topology")
+                << ",\"profile\":" << quote(request.haplotypes ? "haplotypes" : "topology")
                 << ",\"process_id\":" << ::getpid() << ",\"repetitions_per_route\":" << repetitions
                 << ",\"total_before_publication_s\":" << total
                 << ",\"postcondition_work_in_total\":true,\"reuses_state_between_queries\":false,\"measurements\":[";
@@ -500,6 +511,13 @@ namespace bubblefinder::stats
         return 0;
     }
 
+    // Analyses that classify pairs by haplotypes
+    static bool haplotype_class_analysis(const std::string &analysis)
+    {
+        return analysis == "all" || analysis == "isobubbles" || analysis == "allobubbles" ||
+               analysis == "haplobubbles";
+    }
+
     std::unique_ptr<QueryRequest> QueryRequest::parse(int argc, char **argv)
     {
         if (argc < 3 || std::string(argv[1]) != "stats" || std::string(argv[2]) != "query")
@@ -507,9 +525,18 @@ namespace bubblefinder::stats
         if (help(argc, argv))
         {
             std::cout
-                << "Usage: BubbleFinder stats query --analysis snarls|superbubbles|ultrabubbles\n"
+                << "Usage: BubbleFinder stats query --analysis all|isobubbles|allobubbles|haplobubbles|snarls|superbubbles|ultrabubbles\n"
                    "       -g INPUT -o OUTPUT.tsv --report REPORT.json [-j N] [-T] [--sp-compress on|off|macro-direct]\n"
-                   "       [--directed] [--spqr]\n";
+                   "       [--directed] [--spqr]\n"
+                   "       [--minimality on|off] (all/isobubbles/allobubbles/haplobubbles; default: on)\n"
+                   "       [--expand-pairs] [--count-unique-pairs] (all/isobubbles/allobubbles/haplobubbles only)\n"
+                   "       [--endpoint-haplotypes] (all/isobubbles/allobubbles/haplobubbles: also write OUTPUT's endpoint_haplotypes.tsv side file)\n"
+                   "Exact counting preserves compact TSV output; its additional traversal is timed explicitly.\n"
+                   "Explicit export uses the same predicates without a pair count limit.\n"
+                   "Minimality keeps pairs with at least one admitted region lacking an exact series decomposition; it is independent of haplotype class and native snarl minimality.\n"
+                   "Minimality on supports --expand-pairs; --count-unique-pairs needs --minimality off.\n"
+                   "Runs the normal command in this process, including preparation and real TSV output.\n"
+                   "Writes no bubbles to the input index. Outputs must not exist. No retained-session claim.\n";
             return std::unique_ptr<QueryRequest>(new QueryRequest);
         }
         auto q = std::unique_ptr<QueryRequest>(new QueryRequest);
@@ -530,7 +557,12 @@ namespace bubblefinder::stats
                 q->report_ = value(i, argc, argv);
             else if (key == "-j")
                 q->threads_ = threads(value(i, argc, argv));
-
+            else if (key == "--expand-pairs")
+                q->expanded_pairs_ = true;
+            else if (key == "--count-unique-pairs")
+                q->count_unique_pairs_ = true;
+            else if (key == "--endpoint-haplotypes")
+                q->endpoint_haplotypes_requested_ = true;
             else if (key == "--include-trivial")
                 extra.push_back("-T");
             else if (key == "--directed" || key == "--spqr")
@@ -543,26 +575,66 @@ namespace bubblefinder::stats
                 q->compression_mode_ = mode;
                 extra.insert(extra.end(), {key, mode});
             }
-
+            else if (key == "--minimality")
+            {
+                const auto mode = value(i, argc, argv);
+                if (mode != "on" && mode != "off")
+                    throw std::runtime_error("stats query: --minimality must be on or off");
+                q->minimality_mode_ = mode;
+                extra.insert(extra.end(), {key, mode});
+            }
             else
                 throw std::runtime_error("stats query: unknown option " + key);
         }
-        const std::set<std::string> analyses{"snarls", "superbubbles", "ultrabubbles"};
+        const std::set<std::string> analyses{"all",          "isobubbles", "allobubbles",
+                                             "haplobubbles", "snarls",     "superbubbles",
+                                             "ultrabubbles"};
         if (!analyses.count(q->analysis_))
             throw std::runtime_error("stats query: unknown or missing analysis");
+        if (q->minimality_mode_ == "on" && !haplotype_class_analysis(q->analysis_))
+            throw std::runtime_error(
+                "stats query: --minimality on requires all/isobubbles/allobubbles/haplobubbles");
+        // Turn --minimality on by default for these analyses, and pass the flag on so the run reports it
+        if (q->minimality_mode_.empty() && haplotype_class_analysis(q->analysis_))
+        {
+            q->minimality_mode_ = "on";
+            extra.insert(extra.end(), {"--minimality", "on"});
+        }
+        if (q->minimality_mode_ == "on" && q->count_unique_pairs_)
+            throw std::runtime_error(
+                std::string(
+                    "stats query: --count-unique-pairs reads the full structural universe; pass --minimality off") +
+                (seen.count("--minimality") ? "" : " (minimality is on by default)"));
+        if ((q->expanded_pairs_ || q->count_unique_pairs_) &&
+            !haplotype_class_analysis(q->analysis_))
+            throw std::runtime_error(
+                "stats query: explicit pairs require all/isobubbles/allobubbles/haplobubbles");
+        if (q->endpoint_haplotypes_requested_ && !haplotype_class_analysis(q->analysis_))
+            throw std::runtime_error(
+                "stats query: --endpoint-haplotypes requires all/isobubbles/allobubbles/haplobubbles");
         if (seen.count("--directed") && q->analysis_ != "superbubbles")
             throw std::runtime_error("stats query: --directed requires superbubbles");
         if (seen.count("--spqr") && q->analysis_ != "ultrabubbles")
             throw std::runtime_error("stats query: --spqr requires ultrabubbles");
         std::vector<std::string> outputs{q->output_, q->report_};
-
+        if (q->endpoint_haplotypes_requested_)
+        {
+            q->endpoint_haplotypes_output_ =
+                haplobubble::endpoint_haplotypes_path(q->output_, false);
+            outputs.push_back(q->endpoint_haplotypes_output_);
+        }
         reserve({q->input_}, outputs, q->locks_);
         q->input_ = fs::absolute(q->input_).lexically_normal().string();
         q->output_ = fs::absolute(q->output_).lexically_normal().string();
         q->report_ = fs::absolute(q->report_).lexically_normal().string();
         q->result_tmp_ = temporary(q->output_);
         q->report_tmp_ = temporary(q->report_);
-
+        if (!q->endpoint_haplotypes_output_.empty())
+        {
+            q->endpoint_haplotypes_output_ =
+                fs::absolute(q->endpoint_haplotypes_output_).lexically_normal().string();
+            q->endpoint_haplotypes_tmp_ = temporary(q->endpoint_haplotypes_output_);
+        }
         q->arguments_ = {argv[0], q->analysis_,   "-g", q->input_,
                          "-o",    q->result_tmp_, "-j", std::to_string(q->threads_)};
         q->arguments_.insert(q->arguments_.end(), extra.begin(), extra.end());
@@ -585,6 +657,12 @@ namespace bubblefinder::stats
                 }) != 0)
             throw std::runtime_error("stats query: cannot register output cleanup");
         active_query = q.get();
+        query_count_unique_pairs = q->count_unique_pairs_;
+        query_unique_pairs_completed = false;
+        query_unique_pairs = query_unique_count_ns = 0;
+        query_endpoint_haplotypes_output = q->endpoint_haplotypes_tmp_;
+        query_expanded_pairs = q->expanded_pairs_;
+        query_expanded_pair_output_completed = false;
         if (q->analysis_ == "snarls")
         {
             query_endpoint_hooks = {&QueryRequest::endpoint_read_ready,
@@ -601,13 +679,19 @@ namespace bubblefinder::stats
         if (active_query == this)
         {
             query_endpoint_hooks = {};
+            query_count_unique_pairs = query_unique_pairs_completed = false;
+            query_unique_pairs = query_unique_count_ns = 0;
+            query_endpoint_haplotypes_output.clear();
+            query_expanded_pairs = false;
+            query_expanded_pair_output_completed = false;
             active_query = nullptr;
         }
         if (!result_tmp_.empty())
             ::unlink(result_tmp_.c_str());
         if (!report_tmp_.empty())
             ::unlink(report_tmp_.c_str());
-
+        if (!endpoint_haplotypes_tmp_.empty())
+            ::unlink(endpoint_haplotypes_tmp_.c_str());
         cleanup(locks_);
     }
 
@@ -654,19 +738,43 @@ namespace bubblefinder::stats
     {
         if (arguments_.empty())
             return;
-
+        if (expanded_pairs_ && !query_expanded_pair_output_completed)
+            throw std::runtime_error(
+                "stats query: selected route does not support exact expanded pair export");
+        if (count_unique_pairs_ && !query_unique_pairs_completed)
+            throw std::runtime_error(
+                "stats query: selected route did not produce its exact unique-pair count");
+        // A written side file always has its header, so empty means not written
+        if (!endpoint_haplotypes_tmp_.empty() && fs::file_size(endpoint_haplotypes_tmp_) == 0u)
+            throw std::runtime_error(
+                "stats query: selected route did not write endpoint_haplotypes.tsv");
         const auto stop = Clock::now();
         const auto bytes = fs::file_size(result_tmp_);
         std::ostringstream json;
         json << std::setprecision(17)
              << "{\"schema\":\"bubblefinder-stats-query/2\",\"completed\":true,\"analysis\":"
              << quote(analysis_) << ",\"input\":" << quote(input_)
-             << ",\"output\":" << quote(output_) << ",\"threads\":" << threads_;
-
+             << ",\"output\":" << quote(output_) << ",\"threads\":" << threads_
+             << ",\"pair_output\":"
+             << quote(expanded_pairs_ ? "explicit-oriented-unique" : "factorized");
+        if (!minimality_mode_.empty())
+            json << ",\"minimality\":" << quote(minimality_mode_);
+        if (haplotype_class_analysis(analysis_))
+            json << ",\"endpoint_haplotypes_requested\":"
+                 << (endpoint_haplotypes_requested_ ? "true" : "false");
+        if (analysis_ == "all" && minimality_mode_ == "on")
+            json << ",\"selected_universe\":\"structural-minima-union-native-families-all/v2\"";
         json << ",\"metrics\":{\"query_time_s\":"
              << std::chrono::duration<double>(stop - start_).count()
              << ",\"peak_rss_bytes\":" << memtime::peakRSSBytes() << ",\"output_bytes\":" << bytes;
-
+        if (count_unique_pairs_)
+        {
+            json
+                << ",\"output_unique_boundary_pairs\":" << query_unique_pairs
+                << ",\"unique_pair_count_time_s\":" << (query_unique_count_ns / 1e9)
+                << ",\"unique_pair_count_basis\":\"native-final-oriented-keys-after-selection-and-trivial-filter\""
+                   ",\"unique_pair_count_included_in_query_time\":true";
+        }
         if (endpoint_output_finished_)
         {
             const auto seconds = [](auto begin, auto end)
@@ -683,7 +791,9 @@ namespace bubblefinder::stats
                  << ",\"post_output_before_report_s\":" << seconds(output_end_, stop);
         }
         json << '}';
-
+        if (!endpoint_haplotypes_output_.empty())
+            json << ",\"endpoint_haplotypes\":{\"path\":" << quote(endpoint_haplotypes_output_)
+                 << ",\"bytes\":" << fs::file_size(endpoint_haplotypes_tmp_) << '}';
         json << ",\"endpoint_phases\":{\"schema\":\"bubblefinder-endpoint-phases/1\",\"available\":"
              << (endpoint_output_finished_ ? "true" : "false");
         if (endpoint_output_finished_)
@@ -718,7 +828,19 @@ namespace bubblefinder::stats
         if (!report)
             throw std::runtime_error("stats query: cannot finish report");
         missing(report_);
-        publish(result_tmp_, output_);
+        // Put the endpoint haplotypes file in place first, and remove it again if writing the TSV fails
+        if (!endpoint_haplotypes_output_.empty())
+            publish(endpoint_haplotypes_tmp_, endpoint_haplotypes_output_);
+        try
+        {
+            publish(result_tmp_, output_);
+        }
+        catch (...)
+        {
+            if (!endpoint_haplotypes_output_.empty())
+                ::unlink(endpoint_haplotypes_output_.c_str());
+            throw;
+        }
         publish(report_tmp_, report_);
         cleanup(locks_);
     }
@@ -774,8 +896,12 @@ namespace bubblefinder::stats
             throw std::invalid_argument(
                 "stats build partitioned requires uncompressed GFA or native GBZ");
         q->profile_ = values.at("--profile");
-        if (q->profile_ != "topology")
-            throw std::invalid_argument("stats build profile must be topology");
+        if (q->profile_ != "topology" && q->profile_ != "haplotypes" && q->profile_ != "carriers")
+            throw std::invalid_argument(
+                "stats build partitioned profile requires topology, haplotypes or carriers");
+        if (extension == ".gbz" && q->profile_ != "haplotypes")
+            throw std::invalid_argument(
+                "stats build: native GBZ constructor always retains haplotypes; topology-only is unsupported");
         q->directed_ = values.at("--directed-spqr-view");
         if (q->directed_ != "on" && q->directed_ != "off")
             throw std::invalid_argument("stats build: directed-spqr-view requires on or off");
@@ -853,7 +979,8 @@ namespace bubblefinder::stats
                          "--source-sha256",
                          q->source_sha_,
                          q->directed_ == "on" ? "--directed-spqr-view" : "--no-directed-spqr-view"};
-
+        if (q->profile_ != "topology")
+            q->arguments_.push_back("--spqr-haplotypes");
         if (mode == "measured")
             q->arguments_.insert(q->arguments_.end(),
                                  {"--pilot-policy-sha256", values.at("--pilot-policy-sha256")});
@@ -891,6 +1018,11 @@ namespace bubblefinder::stats
         ::rmdir(stage_.c_str());
     }
 
+    bool ProductionBuildRequest::source_carriers_requested() noexcept
+    {
+        return active_build != nullptr && active_build->profile_ == "carriers";
+    }
+
     void ProductionBuildRequest::finish()
     {
         const auto constructor_stop = Clock::now();
@@ -909,7 +1041,7 @@ namespace bubblefinder::stats
             throw std::runtime_error("stats build: unreadable progress report");
         spqr_partition_index::MappedOuterV4Index index(staged_index_);
         std::ostringstream sections;
-        bool first = true;
+        bool first = true, happosts = false;
         for (const auto &entry : index.sections())
         {
             auto type = std::string(entry.descriptor.type.data(), entry.descriptor.type.size());
@@ -918,11 +1050,45 @@ namespace bubblefinder::stats
             if (type == "TOPVIEW")
                 throw std::runtime_error(
                     "stats build: persistent index unexpectedly contains TOPVIEW");
+            happosts |= type == "HAPPOSTS";
             if (!first)
                 sections << ',';
             first = false;
             sections << "{\"type\":" << quote(type) << ",\"bytes\":" << entry.descriptor.size
                      << '}';
+        }
+        if (profile_ != "topology" && !happosts)
+            throw std::runtime_error(
+                "stats build: requested haplotype postings section is missing");
+        const auto *carrier =
+            index.find_unique_section(spqr_partition_index::source_carrier_metadata_section_type);
+        const bool has_carriers = profile_ == "carriers";
+        if ((carrier != nullptr) != has_carriers)
+            throw std::runtime_error(
+                "stats build: biological evidence presence differs from request");
+        if (has_carriers)
+        {
+            const auto payload = index.section_payload(*carrier);
+            if (payload.size < 160 || std::memcmp(payload.data, "BFCARR01", 8) != 0 ||
+                spqr_partition_index::MappedOuterV4Index::read_u32(payload, 8,
+                                                                   "CARRMETA version") != 1 ||
+                spqr_partition_index::MappedOuterV4Index::read_u32(payload, 12, "CARRMETA flags") !=
+                    0 ||
+                spqr_partition_index::MappedOuterV4Index::read_u32(payload, 152,
+                                                                   "CARRMETA semantics") != 1)
+                throw std::runtime_error("stats build: invalid biological evidence header");
+            constexpr char hex[] = "0123456789abcdef";
+            std::string actual;
+            actual.reserve(64);
+            for (std::uint64_t i = 56; i < 88; ++i)
+            {
+                const auto byte = payload.at(i);
+                actual.push_back(hex[byte >> 4]);
+                actual.push_back(hex[byte & 15]);
+            }
+            if (actual != source_sha_)
+                throw std::runtime_error(
+                    "stats build: strict source SHA256 differs from caller binding");
         }
         const auto bytes = index.file_size();
         index.close();
@@ -936,6 +1102,13 @@ namespace bubblefinder::stats
             << quote(profile_)
             << ",\"directed_spqr_view_requested\":" << (directed_ == "on" ? "true" : "false")
             << ",\"source\":" << quote(input_) << ",\"source_sha256\":" << quote(source_sha_)
+            << ",\"source_sha256_verified\":" << (has_carriers ? "true" : "false")
+            << ",\"source_binding\":"
+            << quote(
+                   has_carriers
+                       ? "strict-reference-source-reader-sha256;wide-and-strict-stat-identity-stable"
+                       : "caller-declared-hash;stat-identity-stable")
+            << ",\"biological_carrier_evidence\":" << (has_carriers ? "true" : "false")
             << ",\"output\":" << quote(output_) << ",\"progress\":" << quote(progress_)
             << ",\"artifact_bytes\":" << bytes << ",\"threads\":" << threads_
             << ",\"max_component_workers\":" << std::min<std::uint32_t>(8, threads_)

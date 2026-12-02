@@ -1,5 +1,7 @@
-// Reads node names, graph links and SPQR trees from a mapped .spqri file.
-// Queries can read the parts they need without copying the whole index.
+// Reads the parts of a .spqri file in place with mmap, without copying them into memory. This keeps memory low on
+// big graphs, because a query reads only the parts it needs. There are views for the node names, the topology, the
+// SPQR trees, the graph with both orientations of each node and the compressed SPQR trees, and a walk that visits a
+// tree from a chosen root.
 #pragma once
 
 #include <algorithm>
@@ -4739,7 +4741,7 @@ namespace spqr_partition_index
 }
 
 // Reads the directed graph (both orientations of each node) from a mapped file
-// Reads blocks and SPQR trees for both orientations of each node
+// Holds only the graph, blocks, degrees and SPQR trees. No bubble or haplotype data
 namespace spqr_partition_index::split_view
 {
 

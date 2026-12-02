@@ -1,5 +1,5 @@
-// Finds snarls, superbubbles and ultrabubbles in each block.
-// Uses the SPQR tree to check the sides of each pair.
+// Finds snarls, superbubbles and ultrabubbles with the SPQR tree of each block, and the cycle checks this needs.
+// Haplobubbles are not searched here. They are bubble pairs found here, sorted later with the haplotype paths.
 
 #include <algorithm>
 #include <array>
@@ -1613,7 +1613,7 @@ namespace haplobubble::spqr_topology
             known_p_hi = old_hi;
         }
 
-        // Choose where to send the sides once for the whole search
+        // Where node sides go for the ALL output. Set once per output, not per pair
         const RawTopologySink *side_sink = nullptr;
         bool side_capture = false;
         bool signed_factors(const RawTopologySink &sink) noexcept

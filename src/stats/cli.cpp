@@ -1,5 +1,4 @@
-// Counts graph nodes, links, components and blocks.
-// Can write the blocks so SPQR runs can read them directly.
+// Command line for the graph and block stats commands. Reads a graph and writes stats files.
 #include "stats/commands.hpp"
 #include "stats/local_nodes.hpp"
 #include "io/partitioned_input.hpp"
@@ -58,7 +57,7 @@ namespace bubblefinder::stats
                    "  ready   Measure preparation of a retained monolithic SPQR state.\n"
                    "  session Measure source/index preparation in explicit order (not a query bundle).\n"
                    "  query   Run a normal bubble analysis with TSV and JSON metrics.\n"
-                   "  export  Write indexed nodes or an SPQR tree as JSONL.\n"
+                   "  export  Export indexed nodes or haplotype profiles as JSONL.\n"
                    "Use stats COMMAND --help for options. Outputs must not exist.\n"
                    "Build stores structural indexes, never bubble answers; query/export compute requested results.\n"
                    "Graph counts preserve parallel links and self-loops; exported blocks omit self-loops.\n";
@@ -285,14 +284,14 @@ namespace bubblefinder::stats
         {
             const auto ext = fs::path(o.input).extension().string();
             if (ext == ".gfa")
-                return gfa_wide::read_mmap(o.input, o.threads);
+                return gfa_wide::read_mmap(o.input, o.threads, false);
             if (ext == ".gz" && fs::path(o.input).stem().extension() == ".gfa")
-                return gfa_wide::read_gzip(o.input, o.threads);
+                return gfa_wide::read_gzip(o.input, o.threads, false);
             if (ext != ".gbz")
                 throw std::runtime_error(
                     "stats graph accepts .gfa, .gfa.gz or .gbz source files; indexes are excluded");
             auto parsed =
-                GBZParser::parse_dynamic_file(o.input, static_cast<int>(o.threads));
+                GBZParser::parse_dynamic_file(o.input, static_cast<int>(o.threads), false, false);
             if (auto *wide = std::get_if<gfa_wide::Graph>(&parsed))
                 return std::move(*wide);
             auto &legacy = std::get<BiGraph>(parsed);

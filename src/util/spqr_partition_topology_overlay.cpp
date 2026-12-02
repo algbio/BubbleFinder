@@ -710,4 +710,27 @@ namespace haplobubble
         return result;
     }
 
+    namespace
+    {
+
+        constexpr NameId invalid_canonical_name = std::numeric_limits<NameId>::max();
+
+        struct MappedCliqueException
+        {
+            NameId first = 0;
+            NameId second = 0;
+            std::uint8_t topology_mask = 0;
+            std::uint8_t nontrivial_topology_mask = 0;
+        };
+
+        struct FlatCanonicalException
+        {
+            std::uint64_t key = 0;
+            std::uint64_t clique_index = 0;
+            std::uint8_t topology_mask = 0;
+            std::uint8_t nontrivial_topology_mask = 0;
+        };
+
+    }
+
 }

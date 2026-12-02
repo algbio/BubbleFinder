@@ -1,5 +1,5 @@
-// Builds a .spqri index from a graph, one block at a time.
-// Only the part being built needs its SPQR trees in memory.
+// Builds a partitioned .spqri index from a graph, one block at a time so memory stays low, and stores the haplotype
+// paths when the input has them.
 #pragma once
 
 #include <cstddef>
@@ -17,6 +17,7 @@
 #include "io/partitioned_input.hpp"
 #include "util/spqr_partition_index.hpp"
 #include "util/spqr_bubbles.hpp"
+#include "util/index_haplotypes.hpp"
 #include "util/top_view.hpp"
 #include "util/spqr64_index_reader.hpp"
 #include "util/all_topology.hpp"
@@ -31,6 +32,10 @@ namespace bfcore::spqr_live
 
 namespace spqr_partition_index
 {
+    namespace logical_haplotypes
+    {
+        struct LogicalHaplotypePartition;
+    }
     namespace spqr_view
     {
         class BorrowedSpqrTree;
@@ -46,6 +51,7 @@ namespace spqr_partition_index
     namespace top_view::writer
     {
         class CanonicalNameNamespaceStorage;
+        class ValidatedCanonicalNameNamespaceView;
     }
 }
 
@@ -79,14 +85,31 @@ namespace spqr_index
         bool previous_;
     };
 
+    // Set before workers start, restored after they all finish
+    class ScopedMacroSnarlRunner final
+    {
+      public:
+        // Keep the lookup table unless the snarl runner says it does not need it
+        explicit ScopedMacroSnarlRunner(haplobubble::spqr_topology::MacroSnarlRunner runner,
+                                        bool requires_core_owner_index = true);
+        ~ScopedMacroSnarlRunner();
+        ScopedMacroSnarlRunner(const ScopedMacroSnarlRunner &) = delete;
+        ScopedMacroSnarlRunner &operator=(const ScopedMacroSnarlRunner &) = delete;
+
+      private:
+        haplobubble::spqr_topology::MacroSnarlRunner previous_;
+        bool previous_requires_core_owner_index_;
+    };
+
     struct NativeStructuralReadyRequest
     {
         std::string input_path;
         // Only its parent folder is used, for temp files. Nothing is written to this path
         std::string scratch_anchor_path;
         std::uint32_t threads = 1u;
+        bool include_haplotypes = false;
         bool include_directed = false;
-        // Keep the graph data needed to write the index.
+        // Test switch to keep source paths and profile data for later serialization
         bool retain_serialization_state = false;
         // Allow components with 64 bit ids. They are saved without the directed SPQR data
         bool allow_wide_components = false;
@@ -106,11 +129,14 @@ namespace spqr_index
         std::uint64_t directed_blocks = 0u;
         std::uint64_t directed_tree_nodes = 0u;
         std::uint64_t canonical_names = 0u;
+        std::uint64_t profile_count = 0u;
+        std::uint64_t eligible_groups = 0u;
         std::uint64_t raw_observer_calls = 0u;
         std::uint64_t wide_components = 0u;
         std::uint64_t wide_blocks = 0u;
         // Components with 64 bit ids skip the optional directed SPQR data, as spqri-create does
         std::uint64_t directed_omitted_wide_components = 0u;
+        bool include_haplotypes = false;
         bool include_directed = false;
         bool structural_bindings_validated = false;
         bool source_transients_released = false;
@@ -135,6 +161,7 @@ namespace spqr_index
         void write_partitioned(const std::string &path, std::uint32_t threads) const;
         const NativeStructuralReadyCertificate &certificate() const;
         const gfa_wide::Graph &graph_names() const;
+        const spqr_partition_index::haplotype_postings::PreparedProfileView &profiles() const;
         const spqr_partition_index::top_view::writer::CanonicalNameNamespaceStorage &
         canonical_names() const;
         std::size_t shard_count() const;
@@ -371,6 +398,17 @@ namespace spqr_index
                                       haplobubble::spqr_topology::RawTopologySink &sink,
                                       std::uint32_t threads);
 
+    spqr_partition_index::top_view::TopViewData compute_wide_top_view_component(
+        PreparedWideQueryComponent &component,
+        const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView &names,
+        std::uint64_t shard_index, std::uint32_t workers);
+
+    // Takes the component and frees it before the factor buffers are finalized
+    spqr_partition_index::top_view::TopViewData compute_wide_top_view_component(
+        std::unique_ptr<PreparedWideQueryComponent> component,
+        const spqr_partition_index::top_view::writer::ValidatedCanonicalNameNamespaceView &names,
+        std::uint64_t shard_index, std::uint32_t workers);
+
     std::vector<std::uint8_t> build_component_fragment(const gfa_wide::Graph &graph,
                                                        const gfa_wide::Partition &partition,
                                                        std::size_t component, std::uint32_t threads,
@@ -383,34 +421,80 @@ namespace spqr_index
                                  std::uint32_t max_component_workers = 0,
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
                                  bool build_dir_spqr = false,
-                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr);
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr,
+                                 bool build_top_view = false);
 
     // Optional phase tracking for prepartitioned input
     void build_partitioned_spqri(gfa_wide::Graph &graph, gfa_wide::Partition &partition,
                                  const std::string &output_path, std::uint32_t threads,
                                  std::uint32_t max_component_workers, std::string_view profile,
                                  bool macro_tree_cache, bool build_dir_spqr,
-                                 const DirSpqrSuperbubbleHook *dir_sb_hook,
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook, bool build_top_view,
                                  bfcore::spqr_live::Writer *progress);
 
     void build_partitioned_spqri(gfa_wide::Graph &graph, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
                                  bool build_dir_spqr = false,
-                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr);
+                                 const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr,
+                                 bool build_top_view = false);
 
     void build_partitioned_spqri(const std::string &gfa_path, const std::string &output_path,
                                  std::uint32_t threads, std::uint32_t max_component_workers = 0,
                                  std::string_view profile = "raw", bool macro_tree_cache = false,
-                                 bool build_dir_spqr = false,
+                                 bool retain_source_metadata = false, bool build_dir_spqr = false,
                                  const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr,
+                                 bool build_top_view = false,
                                  bfcore::spqr_live::Writer *progress = nullptr);
+
+    // Optional. Also saves the haplotype path data
+    // Costs one more read of the source and more peak memory. Needs the profile "raw"
+    void build_partitioned_spqri_with_source_carriers(
+        const std::string &gfa_path, const std::string &output_path, std::uint32_t threads,
+        std::uint32_t max_component_workers = 0, std::string_view profile = "raw",
+        bool macro_tree_cache = false, bool build_dir_spqr = false,
+        const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr, bool build_top_view = false,
+        bfcore::spqr_live::Writer *progress = nullptr);
+
+    // Builds a temporary index when a command runs straight on GFA. Saving a .spqri uses the full builder
+    void build_transient_top_view_spqri(const std::string &gfa_path, const std::string &output_path,
+                                        std::uint32_t threads,
+                                        std::uint32_t max_component_workers = 0,
+                                        std::string_view profile = "raw",
+                                        bool macro_tree_cache = false,
+                                        bool retain_source_metadata = false);
+
+    // The callback may use the graph names, results and profiles only during the call
+    using TransientTopViewConsumer =
+        std::function<void(const gfa_wide::Graph &,
+                           const spqr_partition_index::haplotype_postings::PreparedProfileView &,
+                           const std::vector<spqr_partition_index::top_view::TopViewData> &)>;
+
+    // Optional query hook, run before the SPQR build, so keep only what you need later
+    using TransientLogicalHaplotypeConsumer = std::function<void(
+        const gfa_wide::Graph &,
+        const spqr_partition_index::logical_haplotypes::LogicalHaplotypePartition &)>;
+
+    void build_transient_top_view_in_memory(
+        const std::string &gfa_path, const std::string &descriptor_path, std::uint32_t threads,
+        std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
+        bool retain_source_metadata, const TransientTopViewConsumer &consumer,
+        // Query only, called when there are no haplotypes. Not used when saving
+        const std::function<void()> &empty_haplotype_consumer = {});
+
+    void build_transient_top_view_in_memory(
+        const std::string &gfa_path, const std::string &descriptor_path, std::uint32_t threads,
+        std::uint32_t max_component_workers, std::string_view profile, bool macro_tree_cache,
+        bool retain_source_metadata, const TransientTopViewConsumer &consumer,
+        const std::function<void()> &empty_haplotype_consumer,
+        const TransientLogicalHaplotypeConsumer &logical_haplotype_consumer);
 
     void build_partitioned_gbz_spqri(const std::string &gbz_path, const std::string &output_path,
                                      std::uint32_t threads, std::uint32_t max_component_workers = 0,
                                      std::string_view profile = "raw",
                                      bool macro_tree_cache = false, bool build_dir_spqr = false,
                                      const DirSpqrSuperbubbleHook *dir_sb_hook = nullptr,
+                                     bool build_top_view = false,
                                      bfcore::spqr_live::Writer *progress = nullptr);
 
     WideSnarlBlocks build_wide_snarl_blocks(gfa_wide::Graph &graph, gfa_wide::Partition &partition,

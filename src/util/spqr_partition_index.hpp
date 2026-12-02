@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iosfwd>
@@ -15,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 // A small file format that holds the parts of a partitioned .spqri
@@ -856,6 +859,150 @@ namespace spqr_generated_name
         return true;
     }
 
+}
+
+// Puts numeric names in sorted text order.
+namespace haplobubble::detail
+{
+    // numbers in [base, base+count) in decimal text order. Skips prefixes outside the range
+    inline void append_numeric_name_order(std::uint64_t base, std::uint64_t count,
+                                          std::vector<std::uint64_t> &order)
+    {
+        if (!count)
+            return;
+        const auto max = std::numeric_limits<std::uint64_t>::max();
+        if (base > max - (count - 1u))
+            throw std::overflow_error("numeric name range");
+        const auto last = base + count - 1u;
+        const auto intersects = [&](std::uint64_t prefix)
+        {
+            auto lo = prefix, hi = prefix;
+            while (lo <= last)
+            {
+                if (hi >= base)
+                    return true;
+                if (lo > last / 10u)
+                    break;
+                lo *= 10u;
+                hi = hi > (max - 9u) / 10u ? max : hi * 10u + 9u;
+            }
+            return false;
+        };
+        const auto visit = [&](const auto &self, std::uint64_t prefix) -> void
+        {
+            if (!intersects(prefix))
+                return;
+            if (prefix >= base)
+                order.push_back(prefix - base);
+            if (prefix > last / 10u)
+                return;
+            const auto child = prefix * 10u;
+            const auto digits = std::min<std::uint64_t>(9u, last - child);
+            for (std::uint64_t d = 0u; d <= digits; ++d)
+                self(self, child + d);
+        };
+        if (!base)
+            order.push_back(0u);
+        for (std::uint64_t digit = 1u; digit <= 9u; ++digit)
+            visit(visit, digit);
+    }
+
+    // Sorts names fast, using a cached first 8 bytes of each name.
+    inline std::uint64_t canonical_name_prefix(std::string_view name) noexcept
+    {
+        std::uint64_t key = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            key = (key << 8u) | (i < name.size() ? static_cast<unsigned char>(name[i]) : 0u);
+        return key;
+    }
+
+    // Compare the cached prefix first, and equal prefixes use the full comparator
+    template <class Prefix, class Less>
+    void sort_cached_name_order(std::vector<std::uint64_t> &order, unsigned workers, Prefix prefix,
+                                Less less)
+    {
+        const auto n = order.size();
+        if (n < 4096u)
+        {
+            std::sort(order.begin(), order.end(), less);
+            return;
+        }
+        std::vector<std::uint64_t> keys(n), scratch(n);
+        for (std::size_t i = 0; i < n; ++i)
+            keys[i] = prefix(i);
+        for (unsigned shift = 0; shift < 64; shift += 8)
+        {
+            std::array<std::size_t, 256> offsets{};
+            for (auto raw : order)
+                ++offsets[(keys[raw] >> shift) & 255u];
+            if (std::find(offsets.begin(), offsets.end(), n) != offsets.end())
+                continue;
+            std::size_t total = 0;
+            for (auto &count : offsets)
+            {
+                const auto old = count;
+                count = total;
+                total += old;
+            }
+            for (auto raw : order)
+                scratch[offsets[(keys[raw] >> shift) & 255u]++] = raw;
+            order.swap(scratch);
+        }
+        std::vector<std::uint64_t>().swap(scratch);
+        workers = std::max(1u, workers);
+        const auto lanes = static_cast<unsigned>(
+            std::min<std::size_t>(workers, std::max<std::size_t>(1, n / 65536u)));
+        std::vector<std::size_t> boundaries(lanes + 1u);
+        boundaries.back() = n;
+        // Find all boundaries before sorting, so workers never race on the order
+        for (unsigned lane = 1; lane < lanes; ++lane)
+        {
+            const auto target = n * lane / lanes;
+            const auto key = keys[order[target]];
+            boundaries[lane] = std::upper_bound(order.begin() + target, order.end(), key,
+                                                [&](std::uint64_t value, std::uint64_t raw)
+                                                { return value < keys[raw]; }) -
+                               order.begin();
+        }
+        std::vector<std::exception_ptr> failures(lanes);
+        const auto run = [&](unsigned lane)
+        {
+            try
+            {
+                for (auto begin = boundaries[lane]; begin < boundaries[lane + 1];)
+                {
+                    auto end = begin + 1;
+                    while (end < boundaries[lane + 1] && keys[order[end]] == keys[order[begin]])
+                        ++end;
+                    if (end - begin > 1)
+                        std::sort(order.begin() + begin, order.begin() + end, less);
+                    begin = end;
+                }
+            }
+            catch (...)
+            {
+                failures[lane] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> threads;
+        try
+        {
+            for (unsigned lane = 1; lane < lanes; ++lane)
+                threads.emplace_back(run, lane);
+            run(0);
+        }
+        catch (...)
+        {
+            for (auto &thread : threads)
+                thread.join();
+            throw;
+        }
+        for (auto &thread : threads)
+            thread.join();
+        for (auto &failure : failures)
+            if (failure)
+                std::rethrow_exception(failure);
+    }
 }
 
 // Fast rank/unrank for decimal names base..base+N-1 (base 0 or 1) in byte order, like

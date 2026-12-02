@@ -1,5 +1,5 @@
-// Finds bubble types in the blocks of an index and records their ends.
-// A two separation is a pair of nodes whose removal splits a block.
+// One pass over all blocks of an index that finds every bubble type at once, for the all command. It also gives the
+// metrics of each bubble and the two separations, the pairs of nodes whose removal splits a block.
 #pragma once
 
 #include <algorithm>
@@ -14,12 +14,447 @@
 #include <utility>
 #include <vector>
 
+#include "util/spqr_partition_topology_overlay.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_topology_types.hpp"
 #include "util/haplobubble.hpp"
 #include "util/spqr_bubbles.hpp"
 #include "spqr64_index_reader.hpp"
 #include "spqr_rust_wrapper.hpp"
+
+// Counters for a run of the all command, kept in one small struct.
+namespace haplobubble
+{
+
+    struct PartitionTopologyOverlayCertificate;
+    struct PartitionRawTopologyOverlayCertificate;
+
+    namespace spqr_topology
+    {
+
+        struct SpqrTopologyCertificate;
+
+        // Counters for the `all` analysis. A run either reloads the index or builds it from source, never both
+        struct AllTopologyMetrics
+        {
+            // Counts logical steps, not OS read calls
+            std::uint64_t source_read_count = 0;
+            std::uint64_t source_parse_count = 0;
+
+            std::uint64_t raw_spqr_build_count = 0;
+            std::uint64_t raw_spqr_bind_count = 0;
+            std::uint64_t raw_tree_count = 0;
+            std::uint64_t raw_spqr_postorder_sweep_count = 0;
+            std::uint64_t raw_spqr_preorder_sweep_count = 0;
+
+            std::uint64_t split_spqr_build_count = 0;
+            std::uint64_t split_spqr_bind_count = 0;
+            std::uint64_t split_tree_count = 0;
+            std::uint64_t split_spqr_postorder_sweep_count = 0;
+            std::uint64_t split_spqr_preorder_sweep_count = 0;
+
+            std::uint64_t snarl_replay_count = 0;
+            std::uint64_t superbubble_replay_count = 0;
+            std::uint64_t ultrabubble_replay_count = 0;
+
+            // Count stored records, so a clique counts once and not once per pair
+            std::uint64_t raw_occurrence_count = 0;
+            std::uint64_t reduced_occurrence_count = 0;
+            std::uint64_t overlay_reduction_record_count = 0;
+            std::uint64_t universe_projection_record_count = 0;
+
+            std::uint64_t raw_pair_factor_count = 0;
+            std::uint64_t raw_clique_factor_count = 0;
+            std::uint64_t raw_clique_endpoint_count = 0;
+            std::uint64_t raw_clique_exception_count = 0;
+            std::uint64_t raw_clique_full_exclusion_count = 0;
+            std::uint64_t reduced_pair_factor_count = 0;
+            std::uint64_t reduced_clique_factor_count = 0;
+            std::uint64_t reduced_clique_endpoint_count = 0;
+            std::uint64_t reduced_clique_exception_count = 0;
+            std::uint64_t reduced_clique_full_exclusion_count = 0;
+
+            std::uint64_t matched_universe_pair_factor_count = 0;
+            std::uint64_t outside_universe_pair_factor_count = 0;
+            std::uint64_t preserved_clique_factor_count = 0;
+            std::uint64_t preserved_clique_endpoint_count = 0;
+            std::uint64_t preserved_clique_exception_count = 0;
+            std::uint64_t preserved_clique_full_exclusion_count = 0;
+            std::uint64_t dropped_clique_factor_count = 0;
+            std::uint64_t dropped_clique_endpoint_count = 0;
+            std::uint64_t dropped_clique_exception_count = 0;
+            std::uint64_t dropped_clique_full_exclusion_count = 0;
+            // Despite the name, this counts the pairs that were created, not pairs inside a clique
+            std::uint64_t created_universe_occurrence_count = 0;
+
+            // Peak values, not limits. peak_scratch_bytes is the total for all workers
+            std::uint64_t peak_scratch_bytes = 0;
+            std::uint64_t peak_workers = 0;
+
+            // Merge each worker's counters once it stops. Workers only count events and peaks
+            void merge_worker(const AllTopologyMetrics &worker);
+
+            // Merges one tree walking worker after its thread joins. It may only hold walk counts, factors and peaks
+            void merge_worker_traversals(const AllTopologyMetrics &worker);
+
+            void observe_workspace(std::uint64_t workers, std::uint64_t scratch_bytes) noexcept;
+
+            // Checks the summary of one walk over the SPQR trees, then adds its trees and factors to the totals
+            void record_raw_tree(const SpqrTopologyCertificate &certificate);
+            void record_split_tree(const SpqrTopologyCertificate &certificate);
+
+            // Count factors made outside an SPQR tree (at a cut node, trivial, or a whole block)
+            void record_non_tree_factors(std::uint64_t pair_factors, std::uint64_t clique_factors,
+                                         std::uint64_t clique_endpoints,
+                                         std::uint64_t clique_exceptions);
+
+            // Check the counts after reduction against the totals before it, then store them. Call once
+            void record_overlay_reduction(const PartitionTopologyOverlayCertificate &certificate);
+
+            void
+            record_universe_projection(const PartitionRawTopologyOverlayCertificate &certificate);
+
+            // Fails unless the input was read once, each tree was walked once in each direction,
+            // nothing was run twice and no pairs were created
+            void validate(bool split_requested) const;
+        };
+
+    }
+}
+
+// Scratch memory each worker thread reuses when the all command computes topology classes
+namespace haplobubble::spqr_topology
+{
+
+    // Keeps prefix and suffix sums in child order, so all_except() costs one combine per call
+    template <class State> class AllExceptChildWorkspace
+    {
+      public:
+        AllExceptChildWorkspace() = default;
+        AllExceptChildWorkspace(const AllExceptChildWorkspace &) = delete;
+        AllExceptChildWorkspace &operator=(const AllExceptChildWorkspace &) = delete;
+        AllExceptChildWorkspace(AllExceptChildWorkspace &&) noexcept = default;
+        AllExceptChildWorkspace &operator=(AllExceptChildWorkspace &&) noexcept = default;
+
+        void reserve_children(std::size_t child_count)
+        {
+            const std::size_t slots = checked_slots(child_count);
+            prefix_.reserve(slots);
+            suffix_.reserve(slots);
+        }
+
+        // combine is applied in child order and need not be commutative
+        template <class ChildStateAt, class Combine>
+        void build(std::size_t child_count, const State &identity, ChildStateAt &&child_state_at,
+                   Combine &&combine)
+        {
+            const std::size_t slots = checked_slots(child_count);
+            built_ = false;
+            child_count_ = 0;
+            prefix_.clear();
+            suffix_.clear();
+            prefix_.reserve(slots);
+            suffix_.reserve(slots);
+
+            auto &&state_at = child_state_at;
+            auto &&operation = combine;
+            prefix_.push_back(identity);
+            for (std::size_t child = 0; child != child_count; ++child)
+            {
+                prefix_.push_back(operation(prefix_.back(), state_at(child)));
+            }
+
+            // Suffixes are stored backwards so they can be built with push_back()
+            suffix_.push_back(identity);
+            for (std::size_t child = child_count; child != 0u; --child)
+            {
+                const std::size_t index = child - 1u;
+                suffix_.push_back(operation(state_at(index), suffix_.back()));
+            }
+            child_count_ = child_count;
+            built_ = true;
+        }
+
+        template <class Combine> State all_except(std::size_t child_index, Combine &&combine) const
+        {
+            require_built();
+            if (child_index >= child_count_)
+            {
+                throw std::out_of_range("all-except-child index is outside the built workspace");
+            }
+            auto &&operation = combine;
+            const std::size_t following_children = child_count_ - child_index - 1u;
+            return operation(prefix_[child_index], suffix_[following_children]);
+        }
+
+        const State &all_children() const
+        {
+            require_built();
+            return prefix_.back();
+        }
+
+        void clear() noexcept
+        {
+            prefix_.clear();
+            suffix_.clear();
+            child_count_ = 0;
+            built_ = false;
+        }
+
+        bool built() const noexcept { return built_; }
+        std::size_t child_count() const noexcept { return child_count_; }
+
+        std::uint64_t scratch_bytes() const
+        {
+            const std::uint64_t prefix_bytes = capacity_bytes(prefix_);
+            const std::uint64_t suffix_bytes = capacity_bytes(suffix_);
+            if (suffix_bytes > std::numeric_limits<std::uint64_t>::max() - prefix_bytes)
+            {
+                throw std::overflow_error("all-except-child scratch byte count overflow");
+            }
+            return prefix_bytes + suffix_bytes;
+        }
+
+      private:
+        static std::size_t checked_slots(std::size_t child_count)
+        {
+            if (child_count == std::numeric_limits<std::size_t>::max())
+            {
+                throw std::length_error("all-except-child workspace exceeds addressable size");
+            }
+            return child_count + 1u;
+        }
+
+        static std::uint64_t capacity_bytes(const std::vector<State> &values)
+        {
+            const std::uint64_t capacity = static_cast<std::uint64_t>(values.capacity());
+            if (capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(State))
+            {
+                throw std::overflow_error("all-except-child scratch byte count overflow");
+            }
+            return capacity * sizeof(State);
+        }
+
+        void require_built() const
+        {
+            if (!built_)
+            {
+                throw std::logic_error("all-except-child workspace has not been built");
+            }
+        }
+
+        std::vector<State> prefix_;
+        std::vector<State> suffix_;
+        std::size_t child_count_ = 0;
+        bool built_ = false;
+    };
+
+    namespace all_topology_workspace_detail
+    {
+
+        inline std::uint64_t add_scratch_bytes(std::uint64_t first, std::uint64_t second)
+        {
+            if (second > std::numeric_limits<std::uint64_t>::max() - first)
+            {
+                throw std::overflow_error("all-topology scratch byte count overflow");
+            }
+            return first + second;
+        }
+
+        template <class Value> std::uint64_t vector_capacity_bytes(std::size_t capacity)
+        {
+            const std::uint64_t converted = static_cast<std::uint64_t>(capacity);
+            if (converted > std::numeric_limits<std::uint64_t>::max() / sizeof(Value))
+            {
+                throw std::overflow_error("all-topology scratch byte count overflow");
+            }
+            return converted * sizeof(Value);
+        }
+
+        inline std::uint64_t worker_count(std::size_t count)
+        {
+            if constexpr (std::numeric_limits<std::size_t>::max() >
+                          std::numeric_limits<std::uint64_t>::max())
+            {
+                if (count > std::numeric_limits<std::uint64_t>::max())
+                {
+                    throw std::length_error("all-topology worker count exceeds u64");
+                }
+            }
+            return static_cast<std::uint64_t>(count);
+        }
+
+    }
+
+    template <class State> class AllTopologyWorkspacePool;
+
+    // Buffers for one worker. Not thread safe, so only its own thread may use it
+    template <class State> class AllTopologyWorkerScratch
+    {
+      public:
+        explicit AllTopologyWorkerScratch(std::uint64_t raw_nodes) : overlay_collector_(raw_nodes)
+        {
+        }
+
+        AllTopologyWorkerScratch(const AllTopologyWorkerScratch &) = delete;
+        AllTopologyWorkerScratch &operator=(const AllTopologyWorkerScratch &) = delete;
+        AllTopologyWorkerScratch(AllTopologyWorkerScratch &&) noexcept = default;
+        AllTopologyWorkerScratch &operator=(AllTopologyWorkerScratch &&) noexcept = default;
+
+        SpqrRerootWorkspace<State> &reroot() noexcept { return reroot_; }
+        const SpqrRerootWorkspace<State> &reroot() const noexcept { return reroot_; }
+
+        AllExceptChildWorkspace<State> &all_except() noexcept { return all_except_; }
+        const AllExceptChildWorkspace<State> &all_except() const noexcept { return all_except_; }
+
+        RawTopologySink &sink() noexcept { return overlay_collector_; }
+
+        void reserve_tree_nodes(std::size_t node_count) { reroot_.reserve_nodes(node_count); }
+        void reserve_children(std::size_t child_count)
+        {
+            all_except_.reserve_children(child_count);
+        }
+        void clear_tree_local() noexcept { all_except_.clear(); }
+
+        std::uint64_t structural_scratch_bytes() const
+        {
+            using all_topology_workspace_detail::add_scratch_bytes;
+            using all_topology_workspace_detail::vector_capacity_bytes;
+            return add_scratch_bytes(vector_capacity_bytes<State>(reroot_.capacity()),
+                                     all_except_.scratch_bytes());
+        }
+
+        std::uint64_t overlay_scratch_bytes() const noexcept
+        {
+            return overlay_collector_.scratch_bytes();
+        }
+
+        std::uint64_t scratch_bytes() const
+        {
+            return all_topology_workspace_detail::add_scratch_bytes(structural_scratch_bytes(),
+                                                                    overlay_scratch_bytes());
+        }
+
+      private:
+        friend class AllTopologyWorkspacePool<State>;
+
+        SpqrRerootWorkspace<State> reroot_;
+        AllExceptChildWorkspace<State> all_except_;
+        PartitionTopologyOverlayCollector overlay_collector_;
+    };
+
+    // Merges the workers' results in worker id order into one, then reduces once
+    template <class State> class AllTopologyWorkspacePool
+    {
+      public:
+        AllTopologyWorkspacePool(std::size_t worker_count, std::uint64_t raw_nodes)
+            : raw_nodes_(raw_nodes)
+        {
+            if (worker_count == 0u)
+            {
+                throw std::invalid_argument("all-topology workspace pool requires a worker");
+            }
+            workers_.reserve(worker_count);
+            for (std::size_t worker = 0; worker != worker_count; ++worker)
+            {
+                workers_.emplace_back(raw_nodes_);
+            }
+        }
+
+        AllTopologyWorkspacePool(const AllTopologyWorkspacePool &) = delete;
+        AllTopologyWorkspacePool &operator=(const AllTopologyWorkspacePool &) = delete;
+        AllTopologyWorkspacePool(AllTopologyWorkspacePool &&) noexcept = default;
+        AllTopologyWorkspacePool &operator=(AllTopologyWorkspacePool &&) noexcept = default;
+
+        std::size_t size() const noexcept { return workers_.size(); }
+
+        AllTopologyWorkerScratch<State> &worker(std::size_t worker_id)
+        {
+            return workers_.at(worker_id);
+        }
+        const AllTopologyWorkerScratch<State> &worker(std::size_t worker_id) const
+        {
+            return workers_.at(worker_id);
+        }
+
+        std::uint64_t scratch_bytes() const
+        {
+            std::uint64_t total = 0;
+            for (const auto &workspace : workers_)
+            {
+                total = all_topology_workspace_detail::add_scratch_bytes(total,
+                                                                         workspace.scratch_bytes());
+            }
+            return total;
+        }
+
+        ReducedPartitionTopologyOverlay
+        reduce_overlays(AllTopologyMetrics &metrics,
+                        std::uint64_t retained_external_scratch_bytes = 0u)
+        {
+            if (reduction_started_)
+            {
+                throw std::logic_error("all-topology worker overlays were already reduced");
+            }
+            reduction_started_ = true;
+
+            const std::uint64_t worker_total =
+                all_topology_workspace_detail::worker_count(workers_.size());
+            const auto observe_peak = [&](std::uint64_t internal_scratch_bytes)
+            {
+                metrics.observe_workspace(
+                    worker_total, all_topology_workspace_detail::add_scratch_bytes(
+                                      internal_scratch_bytes, retained_external_scratch_bytes));
+            };
+            observe_peak(scratch_bytes());
+
+            PartitionTopologyOverlayCollector master(raw_nodes_);
+            for (std::size_t worker_id = 0; worker_id != workers_.size(); ++worker_id)
+            {
+                auto &workspace = workers_[worker_id];
+                const std::uint64_t pool_before = scratch_bytes();
+                const std::uint64_t master_before = master.scratch_bytes();
+                master.absorb_raw(std::move(workspace.overlay_collector_));
+                const std::uint64_t master_after = master.scratch_bytes();
+
+                // Estimate the peak memory as all worker buffers before the merge plus the old and new main buffer
+                std::uint64_t conservative_peak_bytes =
+                    all_topology_workspace_detail::add_scratch_bytes(pool_before, master_before);
+                conservative_peak_bytes = all_topology_workspace_detail::add_scratch_bytes(
+                    conservative_peak_bytes, master_after);
+                observe_peak(conservative_peak_bytes);
+            }
+
+            observe_peak(all_topology_workspace_detail::add_scratch_bytes(
+                scratch_bytes(), master.estimated_finish_peak_bytes()));
+            ReducedPartitionTopologyOverlay result = master.finish();
+            metrics.record_overlay_reduction(result.certificate());
+            observe_peak(all_topology_workspace_detail::add_scratch_bytes(scratch_bytes(),
+                                                                          master.scratch_bytes()));
+            return result;
+        }
+
+      private:
+        std::uint64_t raw_nodes_ = 0;
+        std::vector<AllTopologyWorkerScratch<State>> workers_;
+        bool reduction_started_ = false;
+    };
+
+}
+
+// Builds the TSV of the all command and frees the node lengths early to save memory.
+namespace spqr_index::private_detail
+{
+
+    // Only for the code that writes the `all` TSV. Other callers can't add hooks here
+    bool all_topology_tsv_can_release_source_node_lengths() noexcept;
+
+    std::uint64_t build_all_topology_tsv_with_released_source_node_lengths(
+        const std::string &gfa_path, const std::string &descriptor_path,
+        const std::string &output_path, std::uint32_t threads, std::uint32_t max_component_workers,
+        bool macro_tree_cache, bool include_trivial);
+
+}
 
 // Types and helpers for the 2 separation pairs of an SPQR tree, grouped into factors
 // (one clique row stands for many pairs).
@@ -144,13 +579,22 @@ namespace haplobubble
         std::uint64_t side_exclusion_count = 0;
     };
 
+    struct CanonicalTwoSepCliqueFactor
+    {
+        std::vector<std::uint64_t> endpoints;
+        std::vector<spqr_topology::RawTopologyCliqueException> full_exclusions;
+        std::uint64_t block = 0;
+        std::uint32_t tree_node = 0;
+    };
+
     class CanonicalTwoSepSink
     {
       public:
         virtual ~CanonicalTwoSepSink() = default;
         virtual void push(const CanonicalTwoSepOccurrence &occurrence) = 0;
         virtual void push_clique(const CanonicalTwoSepCliqueView &clique);
-        // A receiver can also ask for the sides of each separation pair
+        // True if the receiver wants the sides of each separation pair.
+        // Only the all command on a partitioned index does
         virtual bool wants_signed_endpoints() const noexcept { return false; }
         // Optional fast path for a triangle S leaf, used only by the compression stats.
         // Returns false, with nothing changed, if not supported
@@ -272,6 +716,71 @@ namespace haplobubble
         std::uint64_t block_ = 0;
     };
 
+    struct RawTwoSepUniverseCertificate
+    {
+        std::uint32_t factorizer_version = 2;
+        std::uint64_t blocks_expected = 0;
+        std::uint64_t blocks_visited = 0;
+        std::uint64_t blocks_trivial = 0;
+        std::uint64_t blocks_factorized = 0;
+        std::uint64_t tree_nodes = 0;
+        std::uint64_t expected_tree_edges = 0;
+        std::uint64_t real_incidences = 0;
+        std::uint64_t virtual_incidences = 0;
+        std::uint64_t raw_occurrences = 0;
+        std::uint64_t raw_p_pair_factor_count = 0;
+        std::uint64_t raw_global_unique = 0;
+        std::uint64_t raw_duplicate_occurrences = 0;
+        std::uint64_t invalid_occurrences = 0;
+        std::uint64_t raw_clique_factor_count = 0;
+        std::uint64_t raw_clique_endpoint_count = 0;
+        std::uint64_t raw_clique_exception_count = 0;
+        std::uint64_t raw_clique_full_exclusion_count = 0;
+        std::uint64_t reduced_clique_factor_count = 0;
+        std::uint64_t reduced_clique_endpoint_count = 0;
+        std::uint64_t reduced_clique_exception_count = 0;
+        std::uint64_t reduced_clique_full_exclusion_count = 0;
+        std::array<std::uint8_t, 32> raw_global_sha256{};
+    };
+
+    class RawTwoSepUniverse
+    {
+      public:
+        using const_iterator = std::vector<CanonicalTwoSepKey>::const_iterator;
+
+        const_iterator begin() const noexcept { return keys_.begin(); }
+        const_iterator end() const noexcept { return keys_.end(); }
+        bool empty() const noexcept { return keys_.empty(); }
+        std::size_t size() const noexcept { return keys_.size(); }
+        const CanonicalTwoSepKey &at(std::size_t index) const { return keys_.at(index); }
+        const std::vector<CanonicalTwoSepCliqueFactor> &cliques() const noexcept
+        {
+            return cliques_;
+        }
+        const RawTwoSepUniverseCertificate &certificate() const noexcept { return certificate_; }
+
+      private:
+        friend class CanonicalTwoSepVectorCollector;
+        std::vector<CanonicalTwoSepKey> keys_;
+        std::vector<CanonicalTwoSepCliqueFactor> cliques_;
+        RawTwoSepUniverseCertificate certificate_{};
+    };
+
+    class CanonicalTwoSepVectorCollector final : public CanonicalTwoSepSink
+    {
+      public:
+        void push(const CanonicalTwoSepOccurrence &occurrence) override;
+        void push_clique(const CanonicalTwoSepCliqueView &clique) override;
+        void absorb(const TwoSepBlockCertificate &certificate);
+        RawTwoSepUniverse finish(std::uint64_t expected_blocks, std::uint64_t raw_nodes);
+
+      private:
+        std::vector<CanonicalTwoSepKey> keys_;
+        std::vector<CanonicalTwoSepCliqueFactor> cliques_;
+        RawTwoSepUniverseCertificate certificate_{};
+        bool sealed_ = false;
+    };
+
     // Finds the 2 separation pairs, grouped into factors, in a saved partitioned index
     // without copying the tree.
 
@@ -300,12 +809,108 @@ namespace haplobubble
         const spqr_partition_index::topology_view::TopologyBlockRecord &block,
         std::uint64_t raw_nodes, OuterProjectionStorage &storage);
 
+    // Counts tree edge pairs, P pole pairs and S cliques separately
+    // emitted_occurrences counts only tree edge pairs, so add the P pairs for the total
+    struct TwoSepFactorCertificate
+    {
+        std::uint32_t adapter_version = 2;
+        std::uint64_t raw_nodes = 0;
+        std::uint64_t shards_expected = 0;
+        std::uint64_t shards_visited = 0;
+        std::uint64_t blocks_expected = 0;
+        std::uint64_t blocks_visited = 0;
+        std::uint64_t blocks_trivial = 0;
+        std::uint64_t blocks_factorized = 0;
+        std::uint64_t tree_nodes = 0;
+        std::uint64_t expected_tree_edges = 0;
+        std::uint64_t real_incidences = 0;
+        std::uint64_t virtual_incidences = 0;
+        std::uint64_t reciprocal_pairs = 0;
+        std::uint64_t emitted_occurrences = 0;
+        std::uint64_t s_nodes = 0;
+        std::uint64_t p_nodes = 0;
+        std::uint64_t r_nodes = 0;
+        std::uint64_t p_pair_factors = 0;
+        std::uint64_t s_clique_factors = 0;
+        std::uint64_t s_clique_endpoints = 0;
+        std::uint64_t s_clique_exception_count = 0;
+        std::uint64_t s_clique_full_exclusion_count = 0;
+    };
+
+    // Visits every shard and block (needs the full index). Checks run before output
+    TwoSepFactorCertificate
+    collect_mapped_partitioned_two_sep(const spqr_partition_index::MappedPartitionViews &mapped,
+                                       std::uint64_t raw_nodes, CanonicalTwoSepSink &sink);
+
 }
 
 // Finds every bubble type on an .spqri index split into parts, in one pass
 namespace haplobubble::spqr_topology
 {
 
+    inline constexpr std::uint32_t all_topology_orchestrator_version = 3u;
+
+    inline constexpr std::uint8_t mapped_topology_supported_mask = static_cast<std::uint8_t>(
+        TopologySnarl | TopologyTwoSep | TopologySuperbubble | TopologyUltrabubble);
+
+    // Fields named *_global_raw_ordinal and the ultrabubble endpoints use ids of the whole graph.
+    // Other ids are local to the index part given by shard_index. The inner event lives only during the call
+    struct MappedSignedUltrabubbleEvent
+    {
+        std::uint64_t shard_index = 0u;
+        SignedRawUltrabubbleEvent event{};
+    };
+
+    class MappedSignedUltrabubbleSink
+    {
+      public:
+        virtual ~MappedSignedUltrabubbleSink() = default;
+        virtual void push(const MappedSignedUltrabubbleEvent &event) = 0;
+    };
+
+    struct MappedDirectedRawSuperbubbleEvent
+    {
+        std::uint64_t shard_index = 0u;
+        DirectedRawSuperbubbleEvent event{};
+    };
+
+    class MappedDirectedRawSuperbubbleSink
+    {
+      public:
+        virtual ~MappedDirectedRawSuperbubbleSink() = default;
+        virtual void push(const MappedDirectedRawSuperbubbleEvent &event) = 0;
+    };
+
+    // Each output needs its algorithm bit set. Ultrabubbles also need snarls, and separation pairs need two_sep_sink
+    struct MappedTopologyRequest
+    {
+        std::uint8_t requested_topology_mask = 0u;
+        CanonicalTwoSepSink *two_sep_sink = nullptr;
+        MappedSignedUltrabubbleSink *ultrabubble_sink = nullptr;
+        MappedDirectedRawSuperbubbleSink *superbubble_sink = nullptr;
+    };
+
+    struct AllTopologyCertificate
+    {
+        std::uint32_t orchestrator_version = all_topology_orchestrator_version;
+        std::uint32_t workers = 0;
+        std::uint64_t shards = 0;
+        std::uint64_t raw_components = 0;
+        std::uint64_t raw_blocks = 0;
+        std::uint64_t split_components = 0;
+        std::uint8_t requested_topology_mask = 0u;
+        std::uint8_t reserved[3]{};
+        std::uint64_t signed_ultrabubble_events = 0u;
+        std::uint64_t directed_superbubble_events = 0u;
+        std::uint64_t split_blocks = 0;
+        TwoSepFactorCertificate two_sep_factors{};
+        SpqrTopologyCertificate raw_tree_totals{};
+        SpqrTopologyCertificate split_tree_totals{};
+        SpqrTopologyCertificate non_tree_totals{};
+        AllTopologyMetrics metrics{};
+    };
+
+    struct AllTopologyResult;
     class SnarlWorkspace;
 
     // Faster snarl solver. Returns false before any output if it cannot handle the block.
@@ -427,9 +1032,259 @@ namespace haplobubble::spqr_topology
         const IntraRawOutputs *intra = nullptr, bool concurrent_policies = true,
         MacroSnarlRunner macro_snarl_runner = nullptr);
 
+    // one scratch and factor buffer per worker, reuse only after the last call returns
+    class AllTopologyWorkspace
+    {
+      public:
+        explicit AllTopologyWorkspace(std::uint32_t workers);
+        ~AllTopologyWorkspace();
+
+        AllTopologyWorkspace(const AllTopologyWorkspace &) = delete;
+        AllTopologyWorkspace &operator=(const AllTopologyWorkspace &) = delete;
+        AllTopologyWorkspace(AllTopologyWorkspace &&) noexcept;
+        AllTopologyWorkspace &operator=(AllTopologyWorkspace &&) noexcept;
+
+        std::uint32_t worker_count() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+
+        friend struct AllTopologyResult;
+        friend AllTopologyResult
+        collect_mapped_all_topologies(const spqr_partition_index::MappedPartitionViews &,
+                                      CanonicalTwoSepSink &, AllTopologyWorkspace &);
+        friend AllTopologyResult
+        collect_mapped_topologies(const spqr_partition_index::MappedPartitionViews &,
+                                  const MappedTopologyRequest &, AllTopologyWorkspace &);
+    };
+
+    // Topology data merged from all workers. The caller moves it into the final merge
+    struct AllTopologyResult
+    {
+        AllTopologyCertificate certificate{};
+        ReducedPartitionTopologyOverlay topology_overlay{};
+    };
+
+    // Fails if a full or nontrivial mask is set only by ultrabubbles. Must run before the merge
+    void validate_all_topology_overlay(const ReducedPartitionTopologyOverlay &overlay);
+
+    // Each index part is opened once and each tree walked once for all chosen algorithms.
+    // Output follows part order, only after all checks pass. Cliques are not expanded
+    AllTopologyResult
+    collect_mapped_topologies(const spqr_partition_index::MappedPartitionViews &mapped,
+                              const MappedTopologyRequest &request,
+                              AllTopologyWorkspace &workspace);
+
+    // Checks the node mapping of each index part and, if asked, its directed SPQR data. Does nothing else
+    void validate_mapped_shard_bindings(const spqr_partition_index::MappedPartitionViews &mapped,
+                                        bool require_dir_spqr);
+
+    AllTopologyResult
+    collect_mapped_all_topologies(const spqr_partition_index::MappedPartitionViews &mapped,
+                                  CanonicalTwoSepSink &universe_sink,
+                                  AllTopologyWorkspace &workspace);
+
 }
 
-// Each sign gives the side of a node at one end of a bubble
+// Finds the 2 separation pairs, grouped into factors, in a mapped partitioned index.
+namespace haplobubble
+{
+
+    struct CanonicalPartitionTwoSepCertificate
+    {
+        std::uint32_t canonicalizer_version = 2;
+        std::uint64_t raw_nodes = 0;
+        std::uint64_t raw_occurrences = 0;
+        std::uint64_t raw_global_unique = 0;
+        std::uint64_t raw_duplicate_occurrences = 0;
+        std::uint64_t referenced_raw_nodes = 0;
+        std::uint64_t canonical_name_count = 0;
+        std::uint64_t aliased_raw_nodes = 0;
+        std::uint64_t canonical_name_pairs = 0;
+        std::uint64_t canonical_raw_universe_pair_count = 0;
+        std::uint64_t name_alias_collapses = 0;
+        std::uint64_t canonical_self_pairs = 0;
+        std::uint64_t raw_universe_clique_factor_count = 0;
+        std::uint64_t raw_universe_clique_endpoint_count = 0;
+        std::uint64_t raw_universe_clique_full_exclusion_count = 0;
+        std::uint64_t canonical_universe_clique_factor_count = 0;
+        std::uint64_t canonical_universe_clique_endpoint_count = 0;
+        std::uint64_t canonical_universe_clique_full_exclusion_count = 0;
+        std::uint64_t canonical_factor_pair_occurrences = 0;
+        std::uint64_t dropped_empty_universe_clique_factor_count = 0;
+        std::array<std::uint8_t, 32> canonical_name_sha256{};
+    };
+
+    struct PartitionRawTopologyOverlayCertificate
+    {
+        std::uint32_t merge_version = 0;
+        std::uint64_t raw_pair_factor_count = 0;
+        std::uint64_t reduced_pair_factor_count = 0;
+        std::uint64_t duplicate_pair_factor_count = 0;
+        std::uint64_t matched_pair_factor_count = 0;
+        std::uint64_t outside_universe_pair_factor_count = 0;
+        std::uint64_t raw_clique_factor_count = 0;
+        std::uint64_t raw_clique_endpoint_count = 0;
+        std::uint64_t raw_clique_exception_count = 0;
+        std::uint64_t raw_clique_full_exclusion_count = 0;
+        std::uint64_t reduced_clique_factor_count = 0;
+        std::uint64_t reduced_clique_endpoint_count = 0;
+        std::uint64_t reduced_clique_exception_count = 0;
+        std::uint64_t reduced_clique_full_exclusion_count = 0;
+        std::uint64_t duplicate_clique_factor_count = 0;
+        std::uint64_t duplicate_clique_endpoint_count = 0;
+        std::uint64_t duplicate_clique_exception_count = 0;
+        std::uint64_t duplicate_clique_full_exclusion_count = 0;
+        std::uint64_t preserved_clique_factor_count = 0;
+        std::uint64_t preserved_clique_endpoint_count = 0;
+        std::uint64_t preserved_clique_exception_count = 0;
+        std::uint64_t preserved_clique_full_exclusion_count = 0;
+        std::uint64_t dropped_clique_full_exclusion_count = 0;
+    };
+
+    struct CanonicalRawOrdinalSpan
+    {
+        const std::uint64_t *data = nullptr;
+        std::uint64_t size = 0;
+
+        std::uint64_t at(std::uint64_t index) const;
+    };
+
+    struct CanonicalPartitionTwoSepFullExclusion
+    {
+        NameId first = 0;
+        NameId second = 0;
+    };
+
+    struct CanonicalPartitionTwoSepClique
+    {
+        std::vector<NameId> endpoints;
+        std::vector<CanonicalPartitionTwoSepFullExclusion> full_exclusions;
+        std::uint64_t factor_id = 0;
+        std::uint64_t source_block = 0;
+        std::uint32_t source_tree_node = 0;
+    };
+
+    struct CanonicalTwoSepVisitCertificate
+    {
+        std::uint32_t visitor_version = 2;
+        std::uint64_t explicit_pair_occurrences = 0;
+        std::uint64_t clique_factor_count = 0;
+        std::uint64_t clique_pair_occurrences = 0;
+        std::uint64_t full_exclusions_skipped = 0;
+        std::uint64_t duplicate_pair_occurrences = 0;
+        std::uint64_t unique_pairs = 0;
+        std::uint64_t peak_heap_entries = 0;
+    };
+
+    class CanonicalTwoSepPairSink
+    {
+      public:
+        virtual ~CanonicalTwoSepPairSink() = default;
+        virtual void push(const CompactIdPair &pair) = 0;
+    };
+
+    class CanonicalPartitionTwoSep
+    {
+      public:
+        const CompactIdCandidates &candidates() const noexcept { return candidates_; }
+        const CanonicalPartitionTwoSepCertificate &certificate() const noexcept
+        {
+            return certificate_;
+        }
+        const PartitionRawTopologyOverlayCertificate &overlay_certificate() const noexcept
+        {
+            return overlay_certificate_;
+        }
+        const std::vector<CanonicalPartitionTopologyClique> &topology_cliques() const noexcept
+        {
+            return topology_overlay_.cliques();
+        }
+        const std::vector<CanonicalPartitionTwoSepClique> &universe_cliques() const noexcept
+        {
+            return universe_cliques_;
+        }
+        const CanonicalPartitionTopologyOverlayCertificate &
+        topology_overlay_certificate() const noexcept
+        {
+            return topology_overlay_.certificate();
+        }
+
+        CanonicalRawOrdinalSpan raw_ordinals(NameId canonical_name) const;
+        CanonicalTwoSepVisitCertificate visit_pairs(CanonicalTwoSepPairSink &sink) const;
+        CanonicalTopologyMaskMatch resolve_topology(NameId first, NameId second) const;
+
+      private:
+        friend class PartitionCanonicalTwoSepCollector;
+
+        CompactIdCandidates candidates_;
+        CanonicalPartitionTwoSepCertificate certificate_{};
+        PartitionRawTopologyOverlayCertificate overlay_certificate_{};
+        // Same order as candidates_.names. A copy in memory, not pointing into the mapped file
+        std::vector<std::uint64_t> raw_name_offsets_;
+        std::vector<std::uint64_t> raw_name_ordinals_;
+        std::vector<CanonicalPartitionTwoSepClique> universe_cliques_;
+        CanonicalPartitionTopologyOverlay topology_overlay_;
+    };
+
+    // Radix sorts the found pairs and joins them in O(n + k).
+    // Cliques (groups where every pair qualifies) are not expanded into pairs
+    class PartitionCanonicalTwoSepCollector final : public CanonicalTwoSepSink
+    {
+      public:
+        PartitionCanonicalTwoSepCollector();
+        ~PartitionCanonicalTwoSepCollector() override;
+        PartitionCanonicalTwoSepCollector(PartitionCanonicalTwoSepCollector &&) noexcept;
+        PartitionCanonicalTwoSepCollector &operator=(PartitionCanonicalTwoSepCollector &&) noexcept;
+        void push(const CanonicalTwoSepOccurrence &occurrence) override;
+        void push_clique(const CanonicalTwoSepCliqueView &clique) override;
+
+        void seal_raw(const TwoSepFactorCertificate &factors);
+
+        PartitionRawTopologyOverlayCertificate
+        merge_raw_overlay(ReducedPartitionTopologyOverlay &&overlay);
+
+        // Marks one node pair. Reloading saved `all` results never calls it
+        bool mark_raw(CanonicalTwoSepKey key, std::uint8_t topology_mask,
+                      std::uint8_t nontrivial_topology_mask);
+
+        CanonicalPartitionTwoSep
+        finish(const spqr_partition_index::MappedGlobalNodeNamesView &names);
+
+      private:
+        struct RawFactor
+        {
+            CanonicalTwoSepKey key{};
+            std::uint8_t topology_mask = TopologyTwoSep;
+            std::uint8_t nontrivial_topology_mask = TopologyTwoSep;
+            bool raw_universe_pair = true;
+        };
+
+        struct RawCliqueIndex;
+        void build_raw_clique_index();
+
+        std::vector<RawFactor> factors_;
+        std::vector<CanonicalTwoSepCliqueFactor> raw_universe_cliques_;
+        std::vector<ReducedRawTopologyClique> raw_overlay_cliques_;
+        std::unique_ptr<RawCliqueIndex> raw_clique_index_;
+        std::uint64_t raw_universe_pair_unique_ = 0;
+        TwoSepFactorCertificate factor_certificate_{};
+        PartitionRawTopologyOverlayCertificate overlay_certificate_{};
+        bool raw_sealed_ = false;
+        bool raw_overlay_merged_ = false;
+        bool finished_ = false;
+    };
+
+    // Collects only separation pairs, for isobubbles and allobubbles. `all` merges the other data itself
+    CanonicalPartitionTwoSep collect_mapped_partitioned_canonical_two_sep(
+        const spqr_partition_index::MappedPartitionViews &mapped,
+        const spqr_partition_index::MappedGlobalNodeNamesView &names, std::uint64_t raw_nodes);
+
+}
+
+// Signed endpoints for the all, isobubbles and allobubbles TSV output
+// Each endpoint gets its node side as a sign, as in the `snarls` command
 namespace haplobubble::signed_endpoints
 {
 
@@ -564,6 +1419,23 @@ namespace haplobubble::signed_endpoints
     // of the id, so ids must be < 2^60
     inline constexpr unsigned raw_side_shift = 60u;
     inline constexpr std::uint64_t raw_value_mask = (std::uint64_t{1} << raw_side_shift) - 1u;
+
+    // Set by the pair exports, which want pairs without signs. The ALL TSV always has signs
+    inline std::atomic<unsigned> g_bare_fact_scopes{0u};
+
+    inline bool bare_facts_requested() noexcept
+    {
+        return g_bare_fact_scopes.load(std::memory_order_acquire) != 0u;
+    }
+
+    class BareFactScope
+    {
+      public:
+        BareFactScope() noexcept { g_bare_fact_scopes.fetch_add(1u, std::memory_order_acq_rel); }
+        ~BareFactScope() { g_bare_fact_scopes.fetch_sub(1u, std::memory_order_acq_rel); }
+        BareFactScope(const BareFactScope &) = delete;
+        BareFactScope &operator=(const BareFactScope &) = delete;
+    };
 
     // For signed queries, sides are read only for the chosen minimum pairs, from the block side table
     inline std::atomic<unsigned> g_query64_minimum_side_scopes{0u};

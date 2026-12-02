@@ -1,5 +1,5 @@
-// Lists what a .spqri file stores and exports selected parts of it.
-// Also runs several bubble searches without opening the index again.
+// The stats commands that report on a .spqri index. index writes a JSON summary of it, and the other commands time
+// the steps that prepare a query.
 
 #include <algorithm>
 #include <array>
@@ -38,6 +38,7 @@
 
 #include "stats/commands.hpp"
 #include "util/spqr_partition_views.hpp"
+#include "util/index_haplotypes.hpp"
 #include "stats/haplotype_commands.hpp"
 #include "stats/current_rss_monitor.hpp"
 #include "util/mem_time.hpp"
@@ -71,18 +72,27 @@ namespace bubblefinder::stats
             {
                 std::cout
                     << "Usage: BubbleFinder stats index -g INPUT.spqri -o REPORT.json "
-                       "[--profile topology]\n"
-                       "List the sections and counts stored in the index.\n";
+                       "[--profile topology|haplotypes]\n"
+                       "Inventory an existing outer-v4 partitioned index using mmap.\n"
+                       "topology reports stored counts/sections; it does not certify topology.\n"
+                       "haplotypes additionally requires and shallow-binds haplotype postings.\n"
+                       "Opening and view binding are timed separately; no solver or TOPVIEW construction.\n";
             }
             else
             {
                 std::cout
                     << "Usage: BubbleFinder stats export -g INPUT.spqri -o RECORDS.jsonl "
-                       "--records nodes|structure\n"
-                       "nodes writes the names and numbers of nodes in the index.\n"
-                       "structure writes a block and its SPQR tree. Choose --shard N --block N or --select example.\n";
+                       "--records nodes|profiles|structure\n"
+                       "structure requires --shard N --block N, or --select example.\n"
+                       "It exports the full chosen raw block, skeleton twins and reduction references.\n"
+                       "nodes exports raw global ordinals, names, and optional haplotype postings profile IDs.\n"
+                       "profiles exports the haplotype postings dictionary with eligible-haplotype ordinal IDs.\n"
+                       "IDs are local to this index, not sample names or physical path IDs.\n"
+                       "This is not a regions, variants, sequences, or traversal export.\n";
             }
-            std::cout << "Use a partitioned index and a path that does not exist.\n";
+            std::cout
+                << "Only outer-v4 partitioned indexes are supported. Outputs must not exist.\n"
+                   "No deep validation or input fingerprint recomputation is performed.\n";
         }
 
         Options parse(int argc, char **argv)
@@ -136,10 +146,11 @@ namespace bubblefinder::stats
             }
             if (o.input.empty() || o.output.empty())
                 throw std::runtime_error("stats: -g INPUT and -o OUTPUT are required");
-            if (o.command == "index" && o.profile != "topology")
-                throw std::runtime_error("stats index accepts only the topology profile");
-            if (o.command == "export" && o.records != "nodes" && o.records != "structure")
-                throw std::runtime_error("stats export requires --records nodes or --records structure");
+            if (o.command == "index" && o.profile != "topology" && o.profile != "haplotypes")
+                throw std::runtime_error("stats index: --profile must be topology or haplotypes");
+            if (o.command == "export" && o.records != "nodes" && o.records != "profiles" &&
+                o.records != "structure")
+                throw std::runtime_error("stats export: --records nodes or profiles is required");
             if (o.records == "structure")
             {
                 if (o.example ? (seen.count("--shard") || seen.count("--block"))
@@ -299,6 +310,7 @@ namespace bubblefinder::stats
         struct Bindings
         {
             std::optional<spi::MappedGlobalNodeNamesView> names;
+            std::optional<spi::haplotype_postings::View> haplotypes;
         };
 
         Bindings bind(const spi::MappedOuterV4Index &index, const Options &o)
@@ -309,6 +321,14 @@ namespace bubblefinder::stats
                 result.names.emplace(index.section_payload(*section));
                 if (result.names->count() != index.global_counts().nodes)
                     throw std::runtime_error("stats: GLOBNAME/global node count mismatch");
+            }
+            if (o.profile == "haplotypes" || o.command == "export")
+            {
+                if (index.find_unique_section(spi::haplotype_postings_section_type))
+                    result.haplotypes.emplace(spi::haplotype_postings::bind_unique(index));
+                else if (o.profile == "haplotypes" || o.records == "profiles")
+                    throw std::runtime_error(
+                        "stats: requested operation requires a haplotype postings section");
             }
             if (o.records == "nodes" && !result.names)
                 throw std::runtime_error(
@@ -321,6 +341,7 @@ namespace bubblefinder::stats
             out << "{\"outer_directory_and_shard_envelopes\":true,"
                    "\"globname_shallow_bound\":"
                 << (b.names ? "true" : "false")
+                << ",\"happosts_shallow_bound\":" << (b.haplotypes ? "true" : "false")
                 << ",\"deep_validation\":false,\"fingerprints_recomputed\":false,"
                    "\"cross_section_fingerprints_verified\":false,"
                    "\"name_aliases_certified\":false,\"topology_semantics_verified\":false,"
@@ -338,6 +359,21 @@ namespace bubblefinder::stats
             static constexpr Description descriptions[] = {
                 {"GLOBNAME", "global raw ordinal to source node name",
                  "required by named structural queries", "[]", "versioned direct name columns"},
+                {"NAMESIDX", "canonical name permutation and inverse aliases",
+                 "optional acceleration; no bubble results", "[\"GLOBNAME\",\"HAPPOSTS\"]",
+                 "fixed-width ranks and alias offsets; implicit singleton aliases supported"},
+                {"GLOBHAPS", "physical source paths and oriented steps",
+                 "source evidence for haplotype index construction", "[\"GLOBNAME\"]",
+                 "versioned path/step columns or embedded GBWT representation"},
+                {"HAPPOSTS", "node to eligible-haplotype profile and profile dictionary",
+                 "required by boundary haplotype classification", "[\"GLOBNAME\",\"GLOBHAPS\"]",
+                 "versioned profile encodings; no bubble classifications"},
+                {"CARRMETA", "sample and haplotype identities for physical source paths",
+                 "optional biological source evidence", "[\"GLOBNAME\",\"GLOBHAPS\"]",
+                 "versioned source metadata bound by fingerprints"},
+                {"HAPGBWT", "embedded GBWT haplotype paths",
+                 "optional alternative path representation", "[\"GLOBNAME\",\"GLOBHAPS\"]",
+                 "GBWT simple-sds; internal compression, not an outer codec"},
                 {"SPQRVIEW", "complete raw SPQR trees, skeletons, twins and mappings",
                  "required by raw structural queries", "[\"shard envelope\",\"TOPOLOGY\"]",
                  "versioned block catalogue; static, snapshot or indexed compact representation"},
@@ -440,6 +476,29 @@ namespace bubblefinder::stats
                 out << "{\"count\":" << b.names->count()
                     << ",\"source_version\":" << b.names->source_version()
                     << ",\"raw_ordinals_preserved\":true}";
+            out << ",\"haplotypes\":";
+            if (!b.haplotypes)
+                out << "null";
+            else
+            {
+                const auto &c = b.haplotypes->counts();
+                const auto &h = b.haplotypes->header();
+                out << "{\"counts_source\":\"stored_happosts_header\",\"graph_nodes\":"
+                    << c.graph_nodes << ",\"physical_records\":" << c.physical_records
+                    << ",\"source_steps\":" << c.source_steps
+                    << ",\"logical_groups\":" << c.logical_groups
+                    << ",\"eligible_groups\":" << c.eligible_groups
+                    << ",\"excluded_groups\":" << c.excluded_groups
+                    << ",\"profile_count\":" << c.profile_count
+                    << ",\"words_per_profile\":" << c.words_per_profile
+                    << ",\"canonical_names\":" << c.canonical_names
+                    << ",\"aliased_ordinals\":" << c.aliased_ordinals
+                    << ",\"grouping_policy\":" << h.grouping_policy
+                    << ",\"eligibility_policy\":" << h.eligibility_policy
+                    << ",\"name_policy\":" << h.name_policy
+                    << ",\"globhaps_version\":" << h.globhaps_version
+                    << ",\"stored_flags\":" << h.flags << '}';
+            }
             out << ",\"storage_contract\":{\"schema\":\"partitioned-section-description/1\","
                    "\"source\":\"native section headers and structural reader bindings\","
                    "\"outer_directory\":\"type[8], offset[u64], size[u64]\","
@@ -450,13 +509,18 @@ namespace bubblefinder::stats
                    "\"inventory_views_bound\":[\"outer directory and shard envelopes\"";
             if (b.names)
                 out << ",\"GLOBNAME\"";
+            if (b.haplotypes)
+                out << ",\"HAPPOSTS\"";
             out << "]},\"analysis_section_contracts\":{"
                    "\"scope\":\"current default raw outer-v4 query routes; excludes legacy/environment overrides and alternate algorithms\","
                    "\"basis\":\"native reader bindings, not page-fault measurements\","
+                   "\"all\":{\"required\":[\"GLOBNAME\",\"HAPPOSTS\",\"SPQRVIEW\",\"TOPOLOGY\"],\"optional\":[\"NAMESIDX\",\"GRAPHVIE\"]},"
+                   "\"isobubbles\":{\"same_as\":\"all\"},\"allobubbles\":{\"same_as\":\"all\"},"
                    "\"snarls\":{\"required\":[\"GLOBNAME\",\"SPQRVIEW\",\"TOPOLOGY\"]},"
                    "\"ultrabubbles_spqr\":{\"required\":[\"GLOBNAME\",\"SPQRVIEW\",\"TOPOLOGY\"]},"
-                   "\"superbubbles\":{\"required\":[\"GLOBNAME\",\"DIRSPQR\",\"TOPOLOGY\"]},"
-                   "\"not_consumed_by_these_queries\":[\"TOPVIEW\"],"
+                   "\"superbubbles\":{\"required\":[\"GLOBNAME\",\"DIRSPQR\",\"TOPOLOGY\"],"
+                   "\"optional_ranked_output_pair\":[\"NAMESIDX\",\"HAPPOSTS\"]},"
+                   "\"not_consumed_by_these_queries\":[\"TOPVIEW\",\"GLOBHAPS\",\"HAPGBWT\",\"CARRMETA\"],"
                    "\"outer_directory_and_shard_envelopes\":\"read for every route\","
                    "\"mapped_file_is_not_fully_loaded\":true}}\n";
         }
@@ -732,18 +796,73 @@ namespace bubblefinder::stats
             quoted(out, o.records);
             out << ",\"input\":";
             quoted(out, o.input);
-            out << ",\"node_id_space\":\"raw_global_ordinal_u64\",\"validation\":";
+            out << ",\"node_id_space\":\"raw_global_ordinal_u64\","
+                   "\"haplotype_id_space\":\"happosts_eligible_group_ordinal\","
+                   "\"biological_names_exported\":false,\"haplotype_profiles_available\":"
+                << (b.haplotypes ? "true" : "false") << ",\"validation\":";
             validation(out, b);
-            out << ",\"record_access_validation\":\"name_access\"}\n";
-            for (std::uint64_t node = 0; node < index.global_counts().nodes; ++node)
+            if (b.haplotypes)
             {
-                const auto name = b.names->name(node);
-                out << "{\"record_type\":\"node\",\"ordinal\":" << node << ",\"name\":";
-                if (name.is_numeric())
-                    quoted(out, std::to_string(name.numeric_value()));
-                else
-                    quoted(out, name.string_view_value());
-                out << "}\n";
+                out << ",\"profile_count\":" << b.haplotypes->counts().profile_count
+                    << ",\"eligible_haplotype_count\":" << b.haplotypes->counts().eligible_groups
+                    << ",\"grouping_policy\":" << b.haplotypes->header().grouping_policy;
+            }
+            out << ",\"record_access_validation\":";
+            quoted(out, o.records == "nodes" ? "name_access_and_profile_id_bounds"
+                                             : "profile_cardinality_and_bitmap_high_bits");
+            out << "}\n";
+            if (o.records == "nodes")
+            {
+                for (std::uint64_t node = 0; node < index.global_counts().nodes; ++node)
+                {
+                    const auto name = b.names->name(node);
+                    out << "{\"record_type\":\"node\",\"ordinal\":" << node << ",\"name\":";
+                    if (name.is_numeric())
+                        quoted(out, std::to_string(name.numeric_value()));
+                    else
+                        quoted(out, name.string_view_value());
+                    out << ",\"profile_id\":";
+                    if (b.haplotypes)
+                        out << b.haplotypes->profile_id(node);
+                    else
+                        out << "null";
+                    out << "}\n";
+                }
+            }
+            else
+            {
+                const auto &view = *b.haplotypes;
+                for (std::uint64_t id = 0; id < view.counts().profile_count; ++id)
+                {
+                    if (id > std::numeric_limits<std::uint32_t>::max())
+                        throw std::runtime_error(
+                            "stats export profiles: profile ID exceeds the haplotype postings API width");
+                    const auto presence =
+                        view.profile_presence(static_cast<std::uint32_t>(id)).present_paths;
+                    out << "{\"record_type\":\"profile\",\"profile_id\":" << id
+                        << ",\"cardinality\":" << presence.size << ",\"haplotype_ids\":[";
+                    bool first = true;
+                    // walk each bitmap once, because at() would restart from word 0 each time
+                    for (std::uint64_t word_index = 0; word_index < presence.word_count;
+                         ++word_index)
+                    {
+                        auto word = presence.word_at(word_index);
+                        while (word)
+                        {
+                            const auto bit = static_cast<unsigned>(__builtin_ctzll(word));
+                            const auto ordinal = word_index * 64U + bit;
+                            if (ordinal >= presence.path_count)
+                                throw std::runtime_error(
+                                    "stats export profiles: invalid eligible haplotype ordinal");
+                            if (!first)
+                                out << ',';
+                            out << ordinal;
+                            first = false;
+                            word &= word - 1;
+                        }
+                    }
+                    out << "]}\n";
+                }
             }
         }
     }
@@ -878,6 +997,15 @@ namespace bubblefinder::stats
         std::uint64_t analyze(const StructuralOwner &owner, const std::string &name,
                               const std::string &output, bool trivial, std::uint32_t threads)
         {
+            if (name == "all")
+            {
+                const auto selection = name == "all"          ? haplobubble::CompactSelection::All
+                                       : name == "isobubbles" ? haplobubble::CompactSelection::Iso
+                                                              : haplobubble::CompactSelection::Allo;
+                const auto result = haplobubble::compute_partition_spqr_to_tsv(
+                    owner, output, selection, trivial, threads);
+                return result.merge.final_rows;
+            }
             if (name == "ultrabubbles")
                 return haplobubble::reload_spqr_ultrabubbles_to_tsv(owner, output, trivial,
                                                                     threads);
@@ -947,7 +1075,8 @@ namespace bubblefinder::stats
                     throw std::runtime_error("stats session: invalid thread count");
             }
         }
-        const std::set<std::string> allowed{"snarls", "superbubbles", "ultrabubbles"};
+        const std::set<std::string> allowed{"all",    "isobubbles",   "allobubbles",
+                                            "snarls", "superbubbles", "ultrabubbles"};
         std::vector<std::string> analyses;
         std::size_t begin = 0;
         for (;;)
@@ -978,11 +1107,14 @@ namespace bubblefinder::stats
         std::unique_ptr<spqr_index::NativeStructuralReady> native;
         if (native_input)
         {
+            const bool profiles = std::any_of(analyses.begin(), analyses.end(),
+                                              [](const std::string &a) { return a == "all"; });
             const bool directed =
                 std::find(analyses.begin(), analyses.end(), "superbubbles") != analyses.end();
             native = std::make_unique<spqr_index::NativeStructuralReady>(
                 spqr_index::build_native_gfa_structural_ready(
-                    {input, (bundle.staging / "session.json").string(), workers, directed}));
+                    {input, (bundle.staging / "session.json").string(), workers, profiles,
+                     directed}));
         }
         else
         {
@@ -999,7 +1131,7 @@ namespace bubblefinder::stats
             << ",\"include_trivial\":" << (trivial ? "true" : "false")
             << ",\"structural_owner_opens\":" << owner_opens << ",\"preparation\":{\"contract\":"
             << quote(native_input
-                         ? "read_gfa_build_raw_optional_directed_release_source_transients"
+                         ? "read_gfa_build_raw_optional_directed_profiles_release_source_transients"
                          : "partitioned_mmap_owner_and_directory_only")
             << ",\"native_source\":" << (native_input ? "true" : "false")
             << ",\"seconds\":" << open_s << ",\"sampled_peak_current_rss_bytes\":" << open_peak

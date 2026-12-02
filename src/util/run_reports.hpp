@@ -263,7 +263,15 @@ namespace bfcore::native_metrics
         std::uint64_t unknown_segment_count = 0;
         std::uint64_t unknown_unitig_count = 0;
         std::uint64_t source_record_count = 0;
+        std::uint64_t path_count = 0;
+        std::uint64_t gbwt_lf_cache_hits = 0;
+        std::uint64_t gbwt_lf_cache_misses = 0;
+        std::uint64_t gbwt_lf_cache_bytes = 0;
+        std::uint64_t gbwt_lf_cache_slot_bytes = 0;
+        std::uint64_t gbwt_lf_run_window_hits = 0;
+        std::uint64_t gbwt_lf_run_window_misses = 0;
         std::uint64_t decomposition_ns = 0;
+        bool gbwt_second_load_elided = false;
         bool bp_lengths_complete = false;
         std::vector<std::uint64_t> nodes_per_unitig;
         std::vector<std::uint64_t> distinct_nodes_per_unitig;
@@ -284,6 +292,9 @@ namespace bfcore::native_metrics
     // Mapping records must already be sorted
     void prepare_run(const RunOptions &options);
     void append_source_record(std::string_view canonical_record);
+    void begin_source_record(char category, std::uint64_t canonical_bytes);
+    void append_source_record_bytes(std::string_view canonical_bytes);
+    void finish_source_record();
     void finish_raw_topology(RawTopologySummary summary);
     void begin_solve();
     void finish_solve();
@@ -323,7 +334,7 @@ namespace bfcore::native_metrics
 
 }
 
-// Reports on the graph before the solver changes it.
+// Types for the topology metrics that are computed while haplotype paths stream in.
 struct BiGraph;
 
 namespace gfa_wide
@@ -334,12 +345,49 @@ namespace gfa_wide
 namespace bfcore::metrics_topology
 {
 
-    // Include unitigs with one edge so the table covers the graph.
+    // Write only the unitigs, with no SPQR, haplotype or bubble work
+    // One edge unitigs are included. Keep rows with unitig_edges > 1 to see real merges
     void write_unitigs(const gfa_wide::Graph &graph, std::ostream &out, bool include_paths = false);
     void write_unitigs(const BiGraph &graph, std::ostream &out, bool include_paths = false);
+
+    // One GBZ path. Each handle is node * 2 + reverse
+    // Paths are sent after the U and E records, so the GBZ index and work buffers never use memory together
+    struct StreamedHaplotypePath
+    {
+        char kind = 'G';
+        std::uint64_t input_ordinal = 0;
+        std::string name;
+        std::string sample;
+        std::string locus;
+        std::string metadata;
+        std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
+        std::uint8_t sense = 0;
+        std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
+        std::vector<std::uint64_t> handles;
+    };
+
+    // Speed counters only. They are not written to the output
+    struct StreamedHaplotypeStats
+    {
+        std::uint64_t lf_cache_hits = 0;
+        std::uint64_t lf_cache_misses = 0;
+        std::uint64_t lf_cache_bytes = 0;
+        std::uint64_t lf_cache_slot_bytes = 0;
+        std::uint64_t lf_run_window_hits = 0;
+        std::uint64_t lf_run_window_misses = 0;
+        bool second_gbwt_load_elided = false;
+    };
+
+    using StreamedHaplotypeConsumer = std::function<void(const StreamedHaplotypePath &)>;
+    using StreamedHaplotypeProducer =
+        std::function<StreamedHaplotypeStats(const StreamedHaplotypeConsumer &)>;
 
     // Call on the input graph before any change, and call only one of these per run
     void record(const BiGraph &graph);
     void record(const gfa_wide::Graph &graph);
+    void record(const BiGraph &graph, const StreamedHaplotypeProducer &paths);
+    void record(const gfa_wide::Graph &graph, const StreamedHaplotypeProducer &paths);
 
 }

@@ -247,6 +247,39 @@ namespace gfa_wide
         bool empty() const noexcept { return source.empty(); }
     };
 
+    struct HaplotypePath
+    {
+        char kind = 'G';
+        std::uint64_t input_ordinal = 0;
+        std::string name;
+        std::string sample;
+        std::string locus;
+        std::string metadata;
+        std::uint64_t haplotype = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t phase_block = std::numeric_limits<std::uint64_t>::max();
+        std::uint8_t sense = 0;
+        std::uint64_t range_begin = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t range_end = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t step_begin = 0;
+        std::uint64_t step_end = 0;
+        bool eligible = true;
+    };
+
+    struct HaplotypeSteps
+    {
+        PackedEdgeIndices nodes;
+        std::vector<std::uint8_t> reverse;
+
+        std::size_t size() const noexcept { return nodes.size(); }
+        bool empty() const noexcept { return nodes.empty(); }
+
+        void push_back(std::uint64_t node, std::uint8_t is_reverse)
+        {
+            nodes.push_back(node);
+            reverse.push_back(is_reverse);
+        }
+    };
+
     struct Graph
     {
         std::uint64_t nodes = 0;
@@ -258,6 +291,8 @@ namespace gfa_wide
         std::vector<std::uint64_t> node_bp_lengths;
         std::vector<std::uint8_t> node_bp_length_known;
         EdgeColumns edges;
+        std::vector<HaplotypePath> haplotype_paths;
+        HaplotypeSteps haplotype_steps;
         bool legacy_node_order_identity = false;
 
         std::uint64_t node_count() const noexcept;
@@ -297,7 +332,10 @@ namespace gfa_wide
         std::uint64_t isolated_components = 0;
     };
 
-    Graph read_mmap(const std::string &path, std::uint32_t threads = 1);
+    Graph parse_buffer(const char *data, std::size_t size, std::uint32_t threads = 1,
+                       bool retain_source_metadata = false);
+    Graph read_mmap(const std::string &path, std::uint32_t threads = 1,
+                    bool retain_source_metadata = false);
     // Optional progress callbacks, called once per chunk and not per record.
     // advance() may be called from several threads, so callbacks must be thread safe
     struct ReadProgress
@@ -307,13 +345,19 @@ namespace gfa_wide
         void (*advance)(void *, std::uint64_t) = nullptr;
         void (*pause)(void *) = nullptr;
     };
+    // Reads only what haplotype presence needs (which haplotypes visit each node).
+    // Keeps each oriented path step and its source but not the W line text, so it can't write full path metadata
+    Graph read_mmap_for_haplotype_presence(const std::string &path, std::uint32_t threads = 1,
+                                           ReadProgress progress = {});
     Graph read_mmap_with_progress(const std::string &path, std::uint32_t threads,
-                                  ReadProgress progress);
+                                  bool retain_source_metadata, ReadProgress progress);
     // Reads records in file order on one thread, and fills legacy_to_wide with node ids in the order they first appear
     Graph read_mmap_with_legacy_order(const std::string &path,
                                       std::vector<std::uint64_t> &legacy_to_wide,
-                                      std::uint32_t threads = 1);
-    Graph read_gzip(const std::string &path, std::uint32_t threads = 1);
+                                      std::uint32_t threads = 1,
+                                      bool retain_source_metadata = false);
+    Graph read_gzip(const std::string &path, std::uint32_t threads = 1,
+                    bool retain_source_metadata = false);
     std::vector<std::uint64_t> legacy_first_occurrence_order_mmap(const std::string &path,
                                                                   const Graph &graph,
                                                                   std::uint32_t threads = 1);
@@ -326,9 +370,11 @@ namespace gfa_wide
         return nodes > max || edges > (max - nodes) / 2u;
     }
     std::optional<Graph> read_mmap_if_wide(const std::string &path, std::uint32_t threads = 1,
-                                           bool read_node_lengths = false);
+                                           bool direct_u32_only = false,
+                                           bool retain_source_metadata = false);
     std::optional<Graph> read_gzip_if_wide(const std::string &path, std::uint32_t threads = 1,
-                                           bool read_node_lengths = false);
+                                           bool direct_u32_only = false,
+                                           bool retain_source_metadata = false);
     Partition partition_connected(const Graph &graph, std::uint32_t threads = 1);
     Partition partition_connected_releasing_edges(Graph &graph, std::uint32_t threads = 1);
 

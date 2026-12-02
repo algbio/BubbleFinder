@@ -1,5 +1,5 @@
-// Holds the bubble pairs and cliques found in each block.
-// A bit mask records which types each pair belongs to.
+// Types for the bubble pairs and cliques found by the SPQR search.
+// A bit mask says if each one is a snarl, superbubble, ultrabubble or two node cut.
 #pragma once
 
 #include <array>
@@ -163,7 +163,7 @@ namespace haplobubble::spqr_topology
         std::uint64_t endpoint_count = 0;
         std::uint8_t topology_mask = 0;
         std::uint8_t nontrivial_topology_mask = 0;
-        // Zero when the ends have no signs
+        // 0 when there are no signs. Only the signed ALL query sets it
         std::uint8_t endpoint_signs = 0;
         std::uint64_t factor_id = 0;
         const RawTopologyCliqueException *exceptions = nullptr;
@@ -236,7 +236,7 @@ namespace haplobubble::spqr_topology
     {
       public:
         virtual ~SignedRawSnarlSink() = default;
-        // Match the snarl command when a node has a loop
+        // Only for the standalone pair format. It must not change the unsigned masks of the `all` output
         virtual bool legacy_loop_triviality() const noexcept { return false; }
         // Opt in. The callback borrows the sides, so don't keep the pointer or change state
         virtual bool wants_clique_occurrences() const noexcept { return false; }
@@ -268,7 +268,7 @@ namespace haplobubble::spqr_topology
         virtual void push_pair(const RawTopologyPair &pair) = 0;
         virtual void push_clique(const RawTopologyCliqueView &clique) = 0;
         virtual SignedRawSnarlSink *signed_snarl_sink() noexcept { return nullptr; }
-        // Some searches also need the side of each node in the pair
+        // Only the ALL, isobubbles and allobubbles output asks for node sides with each pair
         virtual bool wants_signed_endpoints() const noexcept { return false; }
         // Off by default. Sinks get every event. Only a collector that opts in gets fewer
         virtual bool accepts_known_p() const noexcept { return false; }

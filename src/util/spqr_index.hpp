@@ -1,5 +1,9 @@
-// Reads SPQR trees and graph data from .spqr and .spqri files.
-// Keeps them in memory for lookup and can save them as a .spqri file.
+// IndexedSpqrTree loads text or binary, keeps data in RAM and saves .spqri.
+//
+//   .spqr  --->  tree  <---->  .spqri
+//                 |
+//                 +-- SPQR and graph tables
+//                 `-- haplotype paths and steps, if present
 
 #pragma once
 

@@ -382,6 +382,7 @@ namespace haplobubble::spqr_topology::query64
         const spqr_partition_index::topology_view::TopologyComponentRecord &component,
         std::uint64_t component_id, SnarlWorkspace &workspace, RawTopologySink &sink);
 
+    // Wrapper for tests and standalone runs. The all command goes through run_spqr_reroot() instead
     SpqrTopologyCertificate run_spqr_snarl_kernel(
         const spqr_partition_index::query64::KernelTreeReader &tree,
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
@@ -645,6 +646,7 @@ namespace haplobubble::spqr_topology::query64
         bool finished_ = false;
     };
 
+    // For tests and standalone use. The `all` command calls the hooks above in one pass
     SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
         const spqr_partition_index::query64::KernelTreeReader &tree,
         const spqr_partition_index::topology_view::QueryMappedTopologyView64 &topology,
@@ -1030,5 +1032,9 @@ namespace wide_bubbles
     std::vector<Bubble> find(gfa_wide::Partition &partition, std::size_t component, Mode mode,
                              bool include_trivial, std::size_t threads,
                              std::vector<Tree> *trees = nullptr);
+
+    // Like find(), but keeps the input edges that the `all` mode needs later
+    std::vector<Bubble> find_preserving_input(gfa_wide::Partition &partition, std::size_t component,
+                                              bool include_trivial, std::size_t threads);
 
 }

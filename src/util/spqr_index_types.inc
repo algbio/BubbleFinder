@@ -205,6 +205,35 @@ struct SnarlReadyNodeRecord
     std::uint8_t reserved[3] = {};
 };
 
+inline constexpr std::uint8_t haplotype_path_ineligible_flag = 1u << 0u;
+inline constexpr std::uint8_t haplotype_path_known_flags = haplotype_path_ineligible_flag;
+
+// Haplotype paths are separate from the SPQR tree. Each one uses a step range.
+//
+//   path record -> steps[step_begin ... step_end)
+//   one step    -> graph node + direction
+
+struct HaplotypePathRecord
+{
+    std::uint32_t name = invalid_id;
+    std::uint32_t sample = invalid_id;
+    std::uint32_t locus = invalid_id;
+    std::uint8_t sense = 0;
+    std::uint8_t flags = 0;
+    std::uint16_t reserved = 0;
+    std::uint64_t haplotype = invalid_u64;
+    std::uint64_t phase_block = invalid_u64;
+    std::uint64_t step_begin = 0;
+    std::uint64_t step_end = 0;
+};
+
+struct HaplotypeStepRecord
+{
+    std::uint32_t node = invalid_id;
+    std::uint8_t is_reverse = 0;
+    std::uint8_t reserved[3] = {};
+};
+
 struct BubbleEdgeTypeRecord
 {
     std::uint32_t edge = invalid_id;
@@ -314,6 +343,7 @@ struct LoadOptions
     bool skip_real_edge_types = false;
     bool graph_only = false;
     bool load_graph_components = false;
+    bool load_haplotypes = false;
     bool load_snarl_ready = false;
     bool skip_macro_tree_cache = false;
     bool skip_spqr_tree_tables = false;

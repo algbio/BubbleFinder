@@ -368,6 +368,8 @@ namespace haplobubble::spqr_topology
         const spqr_partition_index::topology_view::TopologyComponentRecord &component,
         std::uint64_t component_id, SnarlWorkspace &workspace, RawTopologySink &sink);
 
+    // For tests and standalone use. The `all` command runs this
+    // with the other searches in one pass
     SpqrTopologyCertificate
     run_spqr_snarl_kernel(const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
                           const spqr_partition_index::topology_view::MappedTopologyView &topology,
@@ -562,6 +564,7 @@ namespace haplobubble::spqr_topology
         bool finished_ = false;
     };
 
+    // For tests and standalone use. The ALL mode uses the hooks above in one shared pass
     SpqrTopologyCertificate run_spqr_ultrabubble_kernel(
         const spqr_partition_index::spqr_view::BorrowedSpqrTree &tree,
         const spqr_partition_index::topology_view::MappedTopologyView &topology,

@@ -1,4 +1,3 @@
-// Reads command options, builds and loads indexes, and runs the bubble searches.
 #include "util/safe_files.hpp"
 #include "io/snarl_clique_cover.hpp"
 #include "stats/commands.hpp"
@@ -89,10 +88,17 @@
 #include "util/spqr_partition_index.hpp"
 #include "util/spqr_partition_views.hpp"
 #include "util/spqr_bubbles.hpp"
+#include "util/spqr_partition_strict_reload.hpp"
+#include "util/index_haplotypes.hpp"
 #include "util/ready_state.hpp"
 #include "stats/requests.hpp"
 #include "stats/haplotype_commands.hpp"
+#include "stats/provenance/provenance.hpp"
+#include "util/minimality.hpp"
 #include "util/run_reports.hpp"
+#include "util/haplobubble.hpp"
+#include "util/haplobubble_pairs.hpp"
+#include "util/haplobubble_spqri_paths.hpp"
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
 #include "util/spqr_stats_io.hpp"
 #endif
@@ -252,6 +258,8 @@ inline void METRICS_PHASE_END(metrics::Phase p) { metrics::endPhase(p); }
 inline void PHASE_RSS_UPDATE_IO() { metrics::updateRSS(metrics::Phase::IO); }
 inline void PHASE_RSS_UPDATE_BUILD() { metrics::updateRSS(metrics::Phase::BUILD); }
 inline void PHASE_RSS_UPDATE_LOGIC() { metrics::updateRSS(metrics::Phase::LOGIC); }
+
+
 
 using namespace spqr_compat;
 
@@ -453,6 +461,8 @@ static void printVersion()
     std::cout << "BubbleFinder " << BUBBLEFINDER_VERSION << "\n";
 }
 
+static bool g_cli_expand_pairs = false;
+
 [[noreturn]] static void fastSuccessfulExit(int code = 0)
 {
     std::cout.flush();
@@ -461,6 +471,7 @@ static void printVersion()
     std::fflush(stderr);
     std::_Exit(code);
 }
+
 
 static void usage(const char *prog, int exitCode)
 {
@@ -484,6 +495,14 @@ static void usage(const char *prog, int exitCode)
           "Superbubbles (bidirected by default; use --directed for directed mode)" },
         { "snarls",
           "Snarls (typically on bidirected graphs from GFA)" },
+        { "isobubbles",
+          "Write isobubble pairs (snarl/superbubble/ultrabubble/2sep; same non-empty haplotype support on both sides) as six-column factorized TSV" },
+        { "allobubbles",
+          "Write allobubble pairs (snarl/superbubble/ultrabubble/2sep; different non-empty haplotype supports) as six-column factorized TSV" },
+        { "haplobubbles",
+          "Write isobubble and allobubble pairs together as one six-column factorized TSV" },
+        { "all",
+          "Write every canonical 2-separation pair and every snarl, superbubble and ultrabubble pair with topology and haplotype classes as six-column factorized TSV" },
         { "ultrabubbles",
           "Ultrabubbles.\n"
           "      Oriented mode (default): each CC must have at least one tip OR one cut vertex.\n"
@@ -493,13 +512,16 @@ static void usage(const char *prog, int exitCode)
         { "d-bubbles",
           "Dominator bubbles in bidirected GFA / GBZ graphs; -T includes trivial bubbles." },
         { "spqri-create",
-          "Build a .spqri index with the graph and its SPQR trees" },
+          "Build a partitioned outer-v4 index with source identity and durable publication; "
+          "DIRSPQR is included by default and adds construction time and file size" },
         { "spqri-certificate",
           "Load a binary .spqri and certify its stored SPQR decomposition" },
         { "dirspqr-tree-certificate",
           "Validate traversal of partitioned DIRSPQR trees, including reciprocal virtual twins" },
         { "spqri-verify-fast",
           "Recompute and compare a GFA/.spqri exact bounded-memory certificate" },
+        { "spqri-project",
+          "Create a separate compact RAW copy for indexed ALL --minimality on; keep the original archive" },
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
         { "spqr-tree stats",
           "Measure SPQR time/RSS, count S/P/R nodes, and list differing categories" },
@@ -510,7 +532,8 @@ static void usage(const char *prog, int exitCode)
 
     static const OptionHelp options[] = {
         { "-g", "<file>",    "Input graph file (possibly compressed)" },
-        { "-o", "<file>", "Output file" },
+        { "-o", "<file|directory>",
+          "Output file; isobubbles/allobubbles/haplobubbles/all directories publish isobubbles.tsv/allobubbles.tsv/haplobubbles.tsv/bubbles.tsv" },
         { "-j", "<threads>", "Number of threads" },
         { "--progress-sidecar", "<file>", "Atomic live SPQR progress sidecar" },
         { "--progress-work", "", "Sample scoped build work counters (spqri-create only)" },
@@ -521,9 +544,10 @@ static void usage(const char *prog, int exitCode)
         { "--spqri-macro-cache", "<on|off>",
           "Write the optional .spqri macro-tree/core-SPQR cache section (default: off)" },
         { "--directed-spqr-view", nullptr,
-          "Store the directed SPQR trees in the index" },
+          "Write the persistent directed topology view required for fast all reload" },
         { "--no-directed-spqr-view", nullptr,
-          "Leave out the directed SPQR trees to save space" },
+          "Omit the persistent DIRSPQR view to reduce creation cost/size; "
+          "the resulting index fails closed for the all command" },
 
         { "--gfa", nullptr,          "Force GFA input (bidirected)" },
         { "--gfa-directed", nullptr, "Force GFA input interpreted as directed graph" },
@@ -546,7 +570,7 @@ static void usage(const char *prog, int exitCode)
           "Former name of --spqr (ultrabubbles command)" },
 
         { "-T, --include-trivial", nullptr,
-          "Include trivial bubbles in output (default: excluded; ultrabubbles, superbubbles, snarls and d-bubbles commands)" },
+          "Include trivial bubbles in output (default: excluded; ultrabubbles, superbubbles, snarls, isobubbles, allobubbles, haplobubbles, all and d-bubbles commands)" },
         { "--compact-output-chains", nullptr,
           "Compact consecutive output bubbles into maximal chains" },
         { "--spqr-index", "<file>",
@@ -559,13 +583,21 @@ static void usage(const char *prog, int exitCode)
         { "--dump-differences", "<directory>",
           "Write each differing block as block-<id>.gfa" },
 #endif
+        { "--spqr-haplotypes", nullptr,
+          "Include/load GBZ haplotype path metadata and steps in .spqri when available" },
         { "--force-partitioned-spqri", nullptr,
           "Opt in to component-partitioned .spqri construction for a GFA or native GBZ" },
         { "--partitioned-spqri-workers", "<count>",
           "Maximum components built concurrently in forced partitioned mode (default: min(8, threads))" },
 
         { "--sp-compress", "<mode>",
-          "Graph SPQR compression: on (default), off, macro-direct; snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
+          "Graph SPQR compression: on (default), off, macro-direct; all/isobubbles/allobubbles/haplobubbles/snarls/superbubbles/ultrabubbles --spqr. Stored .spqri trees are not rebuilt." },
+        { "--expand-pairs", nullptr,
+          "all/isobubbles/allobubbles/haplobubbles: write one pair row per represented pair (same six columns) instead of factorized rows" },
+        { "--endpoint-haplotypes", nullptr,
+          "all/isobubbles/allobubbles/haplobubbles: also write the endpoint_haplotypes.tsv side file (haplotype support of every TSV endpoint segment; default: not written, not computed)" },
+        { "--minimality", "<on|off>",
+          "Structural series minimality for all/isobubbles/allobubbles/haplobubbles (default: on; --minimality off keeps the full structural universe): keep a pair if at least one admitted region has no exact series decomposition. Independent of haplotype class and native snarl minimality." },
         { "--no-canonicalize-root", nullptr,
           "Skip SPQR root canonicalization (snarls default)" },
         { "--canonicalize-root", nullptr,
@@ -712,6 +744,7 @@ detectCompressionAndCoreExt(const std::string &path,
 
     return comp;
 }
+
 
 static bool inputFileReadable(const std::string &path, std::string &errOut)
 {
@@ -884,6 +917,13 @@ static bool outputTargetWritable(const std::string &path,
     return outputParentDirWritable(path, errOut);
 }
 
+
+static bool isHaplotypeClassCommand(const std::string& cmd)
+{
+    return cmd == "all" || cmd == "isobubbles" || cmd == "allobubbles" ||
+           cmd == "haplobubbles";
+}
+
 void readArgs(int argc, char **argv)
 {
     auto &C = ctx();
@@ -917,6 +957,7 @@ void readArgs(int argc, char **argv)
 
     const std::string cmd = args[i];
     bool sp_compress_explicit = false;
+    bool minimality_explicit = false;
     if (cmd == "-h" || cmd == "--help")
     {
         usage(args[0].c_str(), 0);
@@ -940,7 +981,21 @@ void readArgs(int argc, char **argv)
         C.spCompressMode = Context::SpCompressMode::On;
         C.skipCanonicalizeRoot = true;
     }
-
+    else if (isHaplotypeClassCommand(cmd))
+    {
+        // Same solver and input as `snarls`, so counts and times can be compared
+        C.bubbleType = Context::BubbleType::SNARL;
+        C.strictBubbleMode =
+            cmd == "isobubbles" ? Context::StrictBubbleMode::Iso :
+            cmd == "allobubbles" ? Context::StrictBubbleMode::Allo :
+            cmd == "haplobubbles" ? Context::StrictBubbleMode::Haplo :
+                                    Context::StrictBubbleMode::All;
+        C.directedSuperbubbles = false;
+        C.spCompressMode = Context::SpCompressMode::On;
+        C.skipCanonicalizeRoot = true;
+        // A .spqri input must keep its stored paths
+        C.spqrHaplotypes = true;
+    }
     else if (cmd == "ultrabubbles")
     {
         C.bubbleType = Context::BubbleType::ULTRABUBBLE;
@@ -973,7 +1028,7 @@ void readArgs(int argc, char **argv)
     else
     {
         std::cerr << "Error: unknown command '" << cmd
-                  << "'. Expected one of: superbubbles, snarls, ultrabubbles, spqr-tree, spqri-create, spqr-index, d-bubbles.\n\n";
+                  << "'. Expected one of: superbubbles, snarls, isobubbles, allobubbles, haplobubbles, all, ultrabubbles, spqr-tree, spqri-create, spqr-index, d-bubbles.\n\n";
         usage(args[0].c_str(), 1);
     }
 
@@ -1098,15 +1153,44 @@ void readArgs(int argc, char **argv)
                 C.bubbleType != Context::BubbleType::SNARL && !C.domBubbles)
             {
                 std::cerr << "Error: option '-T' / '--include-trivial' is only supported with the "
-                             "'ultrabubbles', 'superbubbles', 'snarls' or 'd-bubbles' command.\n";
+                             "'ultrabubbles', 'superbubbles', 'snarls', 'isobubbles', 'allobubbles', 'haplobubbles', 'all' or 'd-bubbles' command.\n";
                 std::exit(1);
             }
             C.includeTrivial = true;
         }
-
+        else if (s == "--expand-pairs")
+        {
+            if (!isHaplotypeClassCommand(cmd))
+            {
+                std::cerr << "Error: option '--expand-pairs' is only supported with the "
+                             "'all', 'isobubbles', 'allobubbles' or 'haplobubbles' command.\n";
+                std::exit(1);
+            }
+            bubblefinder::stats::query_expanded_pairs = true;
+            g_cli_expand_pairs = true;
+        }
+        else if (s == "--endpoint-haplotypes")
+        {
+            if (!isHaplotypeClassCommand(cmd))
+            {
+                std::cerr << "Error: option '--endpoint-haplotypes' is only supported with the "
+                             "'all', 'isobubbles', 'allobubbles' or 'haplobubbles' command.\n";
+                std::exit(1);
+            }
+            C.endpointHaplotypes = true;
+        }
+        else if (s == "--include-superbubbles" ||
+                 s == "--include-ultrabubbles")
+        {
+            // Accepted but ignored. The all command always computes every bubble type
+        }
         else if (s == "--compact-output-chains")
         {
-
+            if (C.strictBubbleMode != Context::StrictBubbleMode::None)
+            {
+                std::cerr << "Error: --compact-output-chains is not supported with 'isobubbles', 'allobubbles', 'haplobubbles' or 'all'.\n";
+                std::exit(1);
+            }
             C.compactOutputChains = true;
         }
         else if (s == "--spqr-index")
@@ -1118,7 +1202,13 @@ void readArgs(int argc, char **argv)
                              "'spqr-tree' or 'spqr-index' command.\n";
                 std::exit(1);
             }
-
+            if (C.strictBubbleMode != Context::StrictBubbleMode::None)
+            {
+                std::cerr << "Error: option '--spqr-index' is not supported with "
+                             "'isobubbles', 'allobubbles', 'haplobubbles' or 'all'; those commands rebuild "
+                             "their direct compact SPQR route.\n";
+                std::exit(1);
+            }
             C.spqrIndexPath = nextArgOrDie(args, i, "--spqr-index");
         }
         else if (s == "--spqr-profile")
@@ -1237,7 +1327,10 @@ void readArgs(int argc, char **argv)
             }
         }
 #endif
-
+        else if (s == "--spqr-haplotypes")
+        {
+            C.spqrHaplotypes = true;
+        }
         else if (s == "--force-partitioned-spqri")
         {
             C.forcePartitionedSpqri = true;
@@ -1268,7 +1361,10 @@ void readArgs(int argc, char **argv)
                 nextArgOrDie(args, i, "--internal-block-shard-context");
             C.blockShardContext = true;
         }
-
+        else if (s == "--internal-haplobubble-candidate-sink")
+        {
+            C.haplobubbleCandidateSink = true;
+        }
         else if (s == "-j")
         {
             const std::string v = nextArgOrDie(args, i, "-j");
@@ -1313,7 +1409,18 @@ void readArgs(int argc, char **argv)
         {
             std::exit(0);
         }
-
+        else if (s == "--minimality")
+        {
+            if (minimality_explicit)
+                throw std::invalid_argument("--minimality may only be specified once");
+            minimality_explicit = true;
+            const std::string value = nextArgOrDie(args, i, "--minimality");
+            if (value != "on" && value != "off")
+                throw std::invalid_argument("--minimality expects on or off");
+            if (value == "on" && !isHaplotypeClassCommand(cmd))
+                throw std::invalid_argument("--minimality on requires all, isobubbles, allobubbles or haplobubbles");
+            bf_private_minimality::configure_query(value == "on");
+        }
         else if (s == "--sp-compress")
         {
             sp_compress_explicit = true;
@@ -1366,6 +1473,9 @@ void readArgs(int argc, char **argv)
     if (C.bubbleType == Context::BubbleType::ULTRABUBBLE &&
         C.spqrWeakUltrabubbles && !sp_compress_explicit)
         C.spCompressMode = Context::SpCompressMode::On;
+
+    if (!minimality_explicit && isHaplotypeClassCommand(cmd))
+        bf_private_minimality::configure_query(true);
 
     if (C.graphPath.empty())
     {
@@ -1491,6 +1601,14 @@ void readArgs(int argc, char **argv)
         }
         loadBlockShardContext(g_block_shard_context_path);
     }
+    if (C.haplobubbleCandidateSink &&
+        (C.bubbleType != Context::BubbleType::SNARL ||
+         C.allIncludeSuperbubbles ||
+         C.allIncludeUltrabubbles))
+    {
+        std::cerr << "Error: internal haplobubble candidate sink has an invalid command context.\n";
+        std::exit(1);
+    }
 
     if (C.dominatorUltrabubbles &&
         (C.doubledUltrabubbles || C.spqrWeakUltrabubbles || C.clsdTrees || C.compactOutputChains))
@@ -1505,7 +1623,13 @@ void readArgs(int argc, char **argv)
     std::string outputCoreExt;
     const auto outputCompression =
         detectCompressionAndCoreExt(C.outputPath, outputCoreExt);
-
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        coreExt == "spqr")
+    {
+        std::cerr << "Error: isobubbles, allobubbles, haplobubbles and all require binary .spqri input; "
+                     "text .spqr input is not part of their worst-case linear route.\n";
+        std::exit(1);
+    }
     if ((C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY ||
          C.bubbleType == Context::BubbleType::SPQR_INDEX) &&
         outputCompression != Context::Compression::None)
@@ -1551,6 +1675,14 @@ void readArgs(int argc, char **argv)
         C.inputFormat = Context::InputFormat::GfaDirected;
     }
 
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        C.inputFormat == Context::InputFormat::GfaDirected)
+    {
+        std::cerr << "Error: isobubbles, allobubbles, haplobubbles and all do not support directed GFA input; "
+                     "use bidirected GFA with --gfa or omit --gfa-directed.\n";
+        std::exit(1);
+    }
+
     C.gfaInput = (C.inputFormat == Context::InputFormat::Gfa ||
                   C.inputFormat == Context::InputFormat::GfaDirected);
 
@@ -1572,9 +1704,15 @@ void readArgs(int argc, char **argv)
         std::exit(1);
     }
 
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        C.gfaInput)
+    {
+        C.forcePartitionedSpqri = true;
+    }
+
     if (C.explicitBinarySpqriOutput && C.gfaInput)
     {
-
+        // Use the partitioned layout so one .spqri file can also hold the haplotype data
         C.forcePartitionedSpqri = true;
     }
 
@@ -1591,7 +1729,9 @@ void readArgs(int argc, char **argv)
     }
 
     if (binarySpqriOutputRequested && C.gfaInput &&
-        !C.forcePartitionedSpqri && C.spqrIndexPath.empty() && coreExt != "gbz" &&
+        !C.forcePartitionedSpqri && !C.spqrHaplotypes &&
+        C.strictBubbleMode == Context::StrictBubbleMode::None &&
+        C.spqrIndexPath.empty() && coreExt != "gbz" &&
         std::getenv("BF_AUTO_PARTITIONED_SPQRI") != nullptr)
     {
         C.forcePartitionedSpqri = true;
@@ -3974,6 +4114,7 @@ namespace solver
         };
     }
 
+    
     //     namespace
     //     {
     //         thread_local std::vector<std::pair<spqr_compat::node, spqr_compat::node>> *tls_superbubble_collector = nullptr;
@@ -4579,6 +4720,7 @@ namespace solver
             tryCommitSuperbubble(source, sink);
         }
 
+
         struct FlatDigraphScratch
         {
             static constexpr uint32_t invalid = UINT32_MAX;
@@ -4807,6 +4949,8 @@ namespace solver
                 const Skeleton &skel = spqr.skeleton(curr_node);
                 const uint32_t nSkel = skel.numberOfNodes();
 
+
+
                 thread_local std::vector<int> tls_localInDeg;
                 thread_local std::vector<int> tls_localOutDeg;
                 thread_local std::vector<LightVirtualRef> tls_virtualEdges;
@@ -4819,12 +4963,16 @@ namespace solver
                 std::fill_n(tls_localOutDeg.begin(), nSkel, 0);
                 tls_virtualEdges.clear();
 
+
+
                 for (uint32_t i = 0; i < nSkel; ++i) {
                     spqr_compat::node h{i};
                     blk.blkToSkel[skel.original(h)] = h;
                 }
 
                 const spqr_compat::node parent_of_curr = blk.parent[curr_node];
+
+
 
                 skel.forEachEdge([&](spqr_compat::edge e, spqr_compat::node u, spqr_compat::node v) {
                     if (!skel.isVirtual(e)) {
@@ -4856,6 +5004,8 @@ namespace solver
                     tls_localOutDeg[tH.idx] += opposite->localOutT;
                     tls_localInDeg[tH.idx] += opposite->localInT;
                 });
+
+
 
                 if (spqr.typeOf(curr_node) == StaticSPQRTree::NodeType::PNode)
                 {
@@ -6657,6 +6807,7 @@ namespace solver
                 return true;
             }
 
+
             void processEdge(spqr_compat::edge curr_edge, spqr_compat::EdgeArray<EdgeDP> &dp, NodeArray<NodeDPState> &node_dp, BlockData &blk)
             {
                 // PROFILE_FUNCTION();
@@ -6726,6 +6877,7 @@ namespace solver
                 //     return skelToNew[vSkel];
                 // };
 
+
                 // auto mapBlkToNew = [&](spqr_compat::node bV) -> spqr_compat::node {
                 //     if (!bV) return nullptr;
 
@@ -6740,6 +6892,7 @@ namespace solver
 
                 //     return cc.toOrig[vCc];
                 // };
+
 
                 spqr_compat::node nS{nullptr}, nT{nullptr};
 
@@ -10266,7 +10419,7 @@ namespace solver
                                         {
                                             cc->Gcc = std::make_unique<Graph>();
                                             cc->toOrig.init(*cc->Gcc, nullptr);
-
+                        
                                             std::unordered_map<node, node> orig_to_cc_local;
                                             orig_to_cc_local.reserve(bucket[cid].size());
 
@@ -10729,6 +10882,7 @@ namespace solver
                 }
             }
 
+
             BF_INSTR(
             {
                 const uint64_t b = tip_diag_spqr_blocks.load();
@@ -10751,36 +10905,36 @@ namespace solver
                 static void printPatch1Profiling()
                 {
                     namespace pp = profiling_patch;
-
+                
                     constexpr double NS_TO_MS = 1e-6;
                     const auto pct = [](double v, double total) {
                         return total > 0.0 ? (100.0 * v / total) : 0.0;
                     };
-
+                
                     const uint64_t n_blocks = pp::blocks_with_spqr.load();
                     const uint64_t n_tnodes = pp::total_tree_nodes.load();
                     const uint64_t n_pe = pp::pe_total_calls.load();
                     const uint64_t n_pn_full = pp::phase2_full_count.load();
                     const uint64_t n_pn_light = pp::phase2_light_count.load();
                     const uint64_t n_pn_total = n_pn_full + n_pn_light;
-
+                
                     const double t_p1 = pp::phase1_edge_dp_time_ns.load() * NS_TO_MS;
                     const double t_p2 = pp::phase2_node_dp_time_ns.load() * NS_TO_MS;
                     const double t_p3 = pp::phase3_collect_time_ns.load() * NS_TO_MS;
                     const double t_phases = t_p1 + t_p2 + t_p3;
-
+                
                     auto &os = std::cout;
                     auto old_flags = os.flags();
                     auto old_precision = os.precision();
-
+                
                     auto p3 = [&]() -> std::ostream& { os << std::fixed << std::setprecision(3); return os; };
                     auto p1 = [&]() -> std::ostream& { os << std::fixed << std::setprecision(1); return os; };
-
+                
                     p3() << "\nSPQR solver profile\n"
                         << n_blocks << " blocks, " << n_tnodes << " tree nodes (avg ";
                     p1() << (n_blocks ? (double)n_tnodes / (double)n_blocks : 0.0)
                         << "/block).\n";
-
+                
                     p3() << "\nPhases:\n"
                         << "  1  edge DP   (processEdge)          " << t_p1 << " ms (";
                     p1() << pct(t_p1, t_phases) << "%) / " << n_pe << " calls\n";
@@ -10789,7 +10943,7 @@ namespace solver
                         << n_pn_full << " full, " << n_pn_light << " pruned)\n";
                     p3() << "  3  collect   (collectSuperbubbles)  " << t_p3 << " ms (";
                     p1() << pct(t_p3, t_phases) << "%)\n";
-
+                
                     if (n_pn_total > 0) {
                         const uint64_t both = pp::phase2_pruned_both.load();
                         const uint64_t only_src = pp::phase2_pruned_tip.load()   - both;
@@ -10799,7 +10953,7 @@ namespace solver
                         os << " " << only_src << " by source/sink ancestor, "
                         << only_cyc << " by cycle, " << both << " by both.\n";
                     }
-
+                
                     if (n_blocks > 0) {
                         const uint64_t scanned = pp::reroot_spqr_nodes_scanned.load();
                         p3() << "\nRoot selection (chooseSPQRRootForPruning): "
@@ -10810,13 +10964,13 @@ namespace solver
                             << scanned << " skeletons scanned overall (avg ";
                         p1() << ((double)scanned / (double)n_blocks) << "/block).\n";
                     }
-
+                
                     auto row = [&](const char *label, double t, double sum) {
                         os << "  " << label;
                         p3() << t << " ms (";
                         p1() << pct(t, sum) << "%)\n";
                     };
-
+                
                     if (n_pe > 0) {
                         const double tA = pp::pe_A_setup_ns.load()* NS_TO_MS;
                         const double tB = pp::pe_B_build_ns.load() * NS_TO_MS;
@@ -10833,7 +10987,7 @@ namespace solver
                         row("leakage          ", tD, sum);
                         row("acyclicity       ", tE, sum);
                     }
-
+                
                     if (n_pn_full > 0) {
                         const double tA = pp::pn_A_setup_ns.load()* NS_TO_MS;
                         const double tB = pp::pn_B_build_ns.load()* NS_TO_MS;
@@ -10850,7 +11004,7 @@ namespace solver
                         const uint64_t n_e1 = pp::pn_E1_calls.load();
                         const uint64_t n_e2 = pp::pn_E2_calls.load();
                         const uint64_t n_e3 = pp::pn_E3_calls.load();
-
+                
                         os << "\nprocessNode: " << n_pn_full << " full calls, "
                         << pp::pn_pnode_early_returns.load()
                         << " P-node early returns, total ";
@@ -10875,7 +11029,7 @@ namespace solver
                         row("leakage prop     ", tG, sum);
                         row("pole fixup       ", tH, sum);
                     }
-
+                
                     const uint64_t n_pn_fast = pp::pn_fastpath_calls.load();
                     const uint64_t n_e3_total = pp::pn_E3_calls.load();
                     const uint64_t n_e3_skip = pp::pn_E3_fas_dag_skipped.load();
@@ -10887,11 +11041,12 @@ namespace solver
                         os << ".\n";
                     }
                     os << std::endl;
-
+                
                     os.precision(old_precision);
                     os.flags(old_flags);
                 }
         #endif  // BUBBLEFINDER_INSTRUMENT
+ 
 
         void solve()
         {
@@ -11186,8 +11341,59 @@ namespace solver
             thread_local std::vector<std::vector<std::string>> *tls_snarl_buffer = nullptr;
             thread_local std::vector<uint64_t> *tls_fast_snarl_pair_buffer = nullptr;
             thread_local std::vector<std::vector<uint32_t>> *tls_fast_snarl_clique_buffer = nullptr;
+            thread_local std::vector<uint64_t> *tls_fast_two_sep_pair_buffer = nullptr;
+            thread_local std::size_t tls_fast_two_sep_next_compact = 0;
             static std::mutex g_snarls_mtx;
+            constexpr std::size_t kFastTwoSepInitialReserve = 4096;
+            constexpr std::size_t kFastTwoSepLocalCompactMin = 1u << 20;
+            inline bool strictTwoSepOnlyOutputActive()
+            {
+                const auto &C = ctx();
+                return C.strictBubbleMode != Context::StrictBubbleMode::None &&
+                       C.fastTwoSepPairsEnabled &&
+                       !bfcore::haplobubble::pair_export_requested();
+            }
 
+            inline bool strictTopologyClassRequiresSnarl()
+            {
+                // Every output format has a topology column, so every mode needs snarls
+                switch (ctx().strictBubbleMode) {
+                    case Context::StrictBubbleMode::None:
+                        return false;
+                    case Context::StrictBubbleMode::Iso:
+                    case Context::StrictBubbleMode::Allo:
+                    case Context::StrictBubbleMode::All:
+                    case Context::StrictBubbleMode::Haplo:
+                        return true;
+                }
+                return true;
+            }
+
+            inline bool strictOffTwinPoleFastPathActive()
+            {
+                const auto &C = ctx();
+                const bool pair_export_strict_all_direct =
+                    bfcore::haplobubble::pair_export_requested() &&
+                    C.strictBubbleMode == Context::StrictBubbleMode::All &&
+                    C.fastTwoSepPairsEnabled;
+                return (strictTwoSepOnlyOutputActive() || pair_export_strict_all_direct) &&
+                       C.spCompressMode == Context::SpCompressMode::Off &&
+                       // Not for .spqri input, which reloads this data in its own way
+                       C.inputFormat != Context::InputFormat::SpqrIndex;
+            }
+
+            inline bool strictOffSnarlTopologyPassActive()
+            {
+                return strictOffTwinPoleFastPathActive() &&
+                       strictTopologyClassRequiresSnarl();
+            }
+
+            inline bool allLeanTwoSepActive()
+            {
+                const auto &C = ctx();
+                return C.strictBubbleMode == Context::StrictBubbleMode::All &&
+                       strictTwoSepOnlyOutputActive();
+            }
             inline bool is_fast_snarl_endpoint_packable(uint64_t idx)
             {
                 return graph_index::fits_packed_endpoint_id(idx);
@@ -11233,12 +11439,13 @@ namespace solver
                 return true;
             }
 
+            inline void commitFastTwoSepPairKey(uint64_t key);
 
             inline bool tryCommitFastSnarlPairs(const std::vector<std::string> &s)
             {
                 auto &C = ctx();
-
-                if (!C.fastSnarlPairsEnabled) return false;
+                const bool strictTwoSepUniverse = strictTwoSepOnlyOutputActive();
+                if (!strictTwoSepUniverse && !C.fastSnarlPairsEnabled) return false;
                 if (s.size() < 2) return true;
 
                 thread_local std::vector<std::pair<uint32_t, uint8_t>> endpoints;
@@ -11252,6 +11459,12 @@ namespace solver
                         return false;
                     }
                     endpoints.emplace_back(idx, sign);
+                }
+
+                if (strictTwoSepUniverse && !strictOffSnarlTopologyPassActive()) {
+                    // Without the topology column, keep only real separation pairs,
+                    // not every pair of the clique
+                    return true;
                 }
 
                 addSnarlsFound(s.size() * (s.size() - 1) / 2);
@@ -11351,7 +11564,10 @@ namespace solver
 
             inline void commitFastSnarlPairKey(uint64_t key)
             {
-
+                if (strictTwoSepOnlyOutputActive() &&
+                    !strictOffSnarlTopologyPassActive()) {
+                    return;
+                }
                 auto &C = ctx();
                 addSnarlsFound(1);
                 if (tls_fast_snarl_pair_buffer) {
@@ -11362,12 +11578,202 @@ namespace solver
                 C.fastSnarlPairs.push_back(key);
             }
 
+            inline void sortUniqueFastTwoSepPairs(std::vector<uint64_t>& pairs)
+            {
+                if (pairs.size() < 2u) return;
+                std::sort(pairs.begin(), pairs.end());
+                pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+            }
+
+            inline std::size_t nextFastTwoSepCompactThreshold(std::size_t size)
+            {
+                const std::size_t growth = std::max(kFastTwoSepLocalCompactMin, size / 2u);
+                if (size > std::numeric_limits<std::size_t>::max() - growth) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                return size + growth;
+            }
+
+            inline void maybeCompactThreadLocalFastTwoSepPairs(std::vector<uint64_t>& local)
+            {
+                if (tls_fast_two_sep_next_compact == 0u) {
+                    tls_fast_two_sep_next_compact = kFastTwoSepLocalCompactMin;
+                }
+                if (local.size() < tls_fast_two_sep_next_compact) return;
+                sortUniqueFastTwoSepPairs(local);
+                tls_fast_two_sep_next_compact =
+                    nextFastTwoSepCompactThreshold(local.size());
+            }
+
+            inline void mergeSortedUniqueFastTwoSepPairs(std::vector<uint64_t>& dst,
+                                                         std::vector<uint64_t>& src)
+            {
+                if (src.empty()) return;
+                if (dst.empty()) {
+                    dst.swap(src);
+                    return;
+                }
+                if (dst.back() < src.front()) {
+                    dst.insert(dst.end(), src.begin(), src.end());
+                    src.clear();
+                    return;
+                }
+                if (src.back() < dst.front()) {
+                    dst.insert(dst.begin(), src.begin(), src.end());
+                    src.clear();
+                    return;
+                }
+                const std::size_t dst_size = dst.size();
+                dst.reserve(dst.size() + src.size());
+                dst.insert(dst.end(), src.begin(), src.end());
+                std::inplace_merge(dst.begin(), dst.begin() + dst_size, dst.end());
+                dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+                src.clear();
+            }
+
+            inline void commitFastTwoSepPairKey(uint64_t key)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled)
+                    return;
+                if (tls_fast_two_sep_pair_buffer) {
+                    tls_fast_two_sep_pair_buffer->push_back(key);
+                    maybeCompactThreadLocalFastTwoSepPairs(
+                        *tls_fast_two_sep_pair_buffer);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairs.push_back(key);
+                C.fastTwoSepPairsSortedUnique = false;
+            }
+
+            inline void reserveFastTwoSepPairsBulk(std::size_t extra)
+            {
+                if (extra == 0u) return;
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled) return;
+                if (tls_fast_two_sep_pair_buffer) {
+                    tls_fast_two_sep_pair_buffer->reserve(
+                        tls_fast_two_sep_pair_buffer->size() + extra);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairs.reserve(C.fastTwoSepPairs.size() + extra);
+            }
+
+            inline void commitFastTwoSepPairKeyBulk(uint64_t key)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled) return;
+                if (tls_fast_two_sep_pair_buffer) {
+                    tls_fast_two_sep_pair_buffer->push_back(key);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                C.fastTwoSepPairs.push_back(key);
+                C.fastTwoSepPairsSortedUnique = false;
+            }
+
+            inline bool addFastTwoSepPairOriginalNodesBulk(spqr_compat::node a,
+                                                           spqr_compat::node b)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b)
+                    return false;
+                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
+                    return false;
+                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
+                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
+                    return false;
+                commitFastTwoSepPairKeyBulk(pack_fast_snarl_pair_key(
+                    static_cast<uint32_t>(a.idx), 0u,
+                    static_cast<uint32_t>(b.idx), 0u));
+                return true;
+            }
+
+            inline void addFastTwoSepPairOriginalNodes(spqr_compat::node a,
+                                                       spqr_compat::node b)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b)
+                    return;
+                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
+                    return;
+                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
+                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
+                    return;
+                commitFastTwoSepPairKey(pack_fast_snarl_pair_key(
+                    static_cast<uint32_t>(a.idx), 0u,
+                    static_cast<uint32_t>(b.idx), 0u));
+            }
+
+            inline bool addFastTwoSepPairOriginalEndpoints(spqr_compat::node a,
+                                                          EdgePartType aSign,
+                                                          spqr_compat::node b,
+                                                          EdgePartType bSign)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || !a || !b || a == b ||
+                    aSign == EdgePartType::NONE || bSign == EdgePartType::NONE)
+                    return false;
+                if (isTrashOriginalNode(a) || isTrashOriginalNode(b))
+                    return false;
+                if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(a.idx)) ||
+                    !is_fast_snarl_endpoint_packable(static_cast<uint64_t>(b.idx)))
+                    return false;
+                commitFastTwoSepPairKey(pack_fast_snarl_pair_key(
+                    static_cast<uint32_t>(a.idx), endpoint_sign_bit(aSign),
+                    static_cast<uint32_t>(b.idx), endpoint_sign_bit(bSign)));
+                return true;
+            }
+
+            inline std::uint64_t seedFastTwoSepPairsFromSpqriVirtualEdges()
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled ||
+                    C.strictBubbleMode == Context::StrictBubbleMode::None ||
+                    C.inputFormat != Context::InputFormat::SpqrIndex ||
+                    C.spCompressMode == Context::SpCompressMode::Off ||
+                    !C.spqrIndexInputLoaded || !C.spqrIndex) {
+                    return 0u;
+                }
+                const auto &index = *C.spqrIndex;
+                const std::string view = spqr_index::canonical_graph_profile(
+                    C.spqrIndexInputGraphView.empty()
+                        ? index.graph_view
+                        : C.spqrIndexInputGraphView);
+                if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(view)) {
+                    return 0u;
+                }
+                const std::uint32_t graph_nodes = index.graph_node_count();
+                const std::uint32_t virtual_count = index.virtual_edge_count();
+                if (virtual_count != 0u) {
+                    C.fastTwoSepPairs.reserve(C.fastTwoSepPairs.size() + virtual_count);
+                }
+                std::uint64_t added = 0u;
+                for (std::uint32_t i = 0; i < virtual_count; ++i) {
+                    const auto ve = index.virtual_edge_at(i);
+                    if (ve.pole1 == spqr_index::invalid_id ||
+                        ve.pole2 == spqr_index::invalid_id ||
+                        ve.pole1 >= graph_nodes || ve.pole2 >= graph_nodes ||
+                        ve.pole1 == ve.pole2) {
+                        continue;
+                    }
+                    const std::size_t before = C.fastTwoSepPairs.size();
+                    addFastTwoSepPairOriginalNodes(spqr_compat::node{ve.pole1},
+                                                   spqr_compat::node{ve.pole2});
+                    if (C.fastTwoSepPairs.size() != before) ++added;
+                }
+
+                return added;
+            }
+
             inline bool tryCommitFastSnarlEndpoints(const char *tag,
                                                     const std::vector<SnarlEndpoint> &endpoints)
             {
                 auto &C = ctx();
-
-                if (!C.fastSnarlPairsEnabled)
+                const bool strictTwoSepUniverse = strictTwoSepOnlyOutputActive();
+                if (!strictTwoSepUniverse && !C.fastSnarlPairsEnabled)
                     return false;
                 if (endpoints.size() < 2)
                     return true;
@@ -11377,6 +11783,10 @@ namespace solver
                         return false;
                     if (!is_fast_snarl_endpoint_packable(static_cast<uint64_t>(ep.node.idx)))
                         return false;
+                }
+
+                if (strictTwoSepUniverse && !strictOffSnarlTopologyPassActive()) {
+                    return true;
                 }
 
                 countSnarlTag(tag);
@@ -11408,12 +11818,45 @@ namespace solver
                 return true;
             }
 
-            inline void addSnarlTaggedEndpoints(const char *tag,
-                                                const std::vector<SnarlEndpoint> &endpoints)
+            inline void notifyStatsNativePair(const char *tag,
+                                               const SnarlEndpoint &a,
+                                               const SnarlEndpoint &b,
+                                               const bubblefinder::stats::provenance::RegionAtomEvidence *evidence)
             {
+                auto &C = ctx();
+                if (!C.statsProvenanceExport || !a.node || !b.node ||
+                    a.sign == EdgePartType::NONE || b.sign == EdgePartType::NONE) return;
+                namespace prov = bubblefinder::stats::provenance;
+                const std::string_view label(tag);
+                std::string branch;
+                for (const std::string_view allowed : {"CUT", "RR", "S", "P", "E"}) {
+                    if (label.substr(0, allowed.size()) == allowed &&
+                        (label.size() == allowed.size() || label[allowed.size()] == ':')) {
+                        branch = std::string(allowed);
+                        break;
+                    }
+                }
+                if (branch.empty())
+                    throw std::runtime_error("stats provenance: unsupported native branch");
+                const auto fallback = evidence ? prov::RegionAtomEvidence{} :
+                    prov::incomplete_region_evidence(branch, {}, "branch_region_atoms_not_proven");
+                prov::notify_native_region(tag, GraphIO::contextGraphNodeName(C, a.node),
+                    a.sign == EdgePartType::MINUS, GraphIO::contextGraphNodeName(C, b.node),
+                    b.sign == EdgePartType::MINUS, evidence ? *evidence : fallback);
+            }
 
+            inline void addSnarlTaggedEndpoints(const char *tag,
+                                                const std::vector<SnarlEndpoint> &endpoints,
+                                                const bubblefinder::stats::provenance::RegionAtomEvidence *evidence = nullptr)
+            {
+                if (ctx().statsProvenanceExport) {
+                    for (std::size_t i = 0; i < endpoints.size(); ++i)
+                        for (std::size_t j = i + 1; j < endpoints.size(); ++j)
+                            notifyStatsNativePair(tag, endpoints[i], endpoints[j], evidence);
+                }
                 if (tryCommitFastSnarlEndpoints(tag, endpoints))
                     return;
+                if (strictTwoSepOnlyOutputActive()) return;
 
                 std::vector<std::string> s;
                 s.reserve(endpoints.size());
@@ -11437,7 +11880,9 @@ namespace solver
                                                 spqr_compat::node a,
                                                 EdgePartType aSign,
                                                 spqr_compat::node b,
-                                                EdgePartType bSign)
+                                                EdgePartType bSign,
+                                                const bubblefinder::stats::provenance::RegionAtomEvidence *evidence = nullptr,
+                                                bool provenance_already_observed = false)
             {
                 if (native_factor_output) {
                     if (!a || !b || aSign == EdgePartType::NONE || bSign == EdgePartType::NONE) return;
@@ -11447,7 +11892,12 @@ namespace solver
                         out.next_factor++, out.sink);
                     return;
                 }
-
+                if (ctx().statsProvenanceExport && !provenance_already_observed)
+                    notifyStatsNativePair(tag, {a, aSign}, {b, bSign}, evidence);
+                if (strictTwoSepOnlyOutputActive() &&
+                    !strictOffSnarlTopologyPassActive()) {
+                    return;
+                }
                 auto &C = ctx();
                 if (C.fastSnarlPairsEnabled &&
                     a && b && aSign != EdgePartType::NONE && bSign != EdgePartType::NONE &&
@@ -11514,6 +11964,25 @@ namespace solver
                     C.fastSnarlCliques.push_back(std::move(clique));
                 }
                 local.clear();
+            }
+
+            inline void flushThreadLocalFastTwoSepPairs(std::vector<uint64_t> &local)
+            {
+                if (local.empty()) return;
+                sortUniqueFastTwoSepPairs(local);
+                auto &C = ctx();
+                std::lock_guard<std::mutex> lk(g_snarls_mtx);
+                if (C.fastTwoSepPairs.empty()) {
+                    C.fastTwoSepPairs.swap(local);
+                    C.fastTwoSepPairsSortedUnique = true;
+                } else {
+                    if (!C.fastTwoSepPairsSortedUnique) {
+                        sortUniqueFastTwoSepPairs(C.fastTwoSepPairs);
+                        C.fastTwoSepPairsSortedUnique = true;
+                    }
+                    mergeSortedUniqueFastTwoSepPairs(C.fastTwoSepPairs, local);
+                    C.fastTwoSepPairsSortedUnique = true;
+                }
             }
 
             struct pair_hash
@@ -11695,10 +12164,14 @@ namespace solver
                 const uint32_t rightIdx = static_cast<uint32_t>(rightKey >> 1);
                 const uint8_t rightSign = static_cast<uint8_t>(rightKey & 1u);
 
+                const bool strictDirect =
+                    C.spCompressMode == Context::SpCompressMode::MacroDirect &&
+                    (C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                     C.haplobubbleCandidateSink);
                 const bool directIndexAdjacency =
                     hasCompleteDirectSpqrGraphEdgeRecordsAndTypes(C);
                 const bool compactAdjacency =
-                    (directIndexAdjacency) &&
+                    (strictDirect || directIndexAdjacency) &&
                     ensureMixedSelfLoopAdjacency(C);
 
                 thread_local std::vector<uint8_t> sideMask;
@@ -11867,6 +12340,7 @@ namespace solver
                           << std::endl;
             }
 
+        
             #ifdef BUBBLEFINDER_INSTRUMENT
                         namespace profiling_patch
                         {
@@ -12103,6 +12577,7 @@ namespace solver
             if (tryCommitFastSnarlPairs(s)) {
                 return;
             }
+            if (strictTwoSepOnlyOutputActive()) return;
 
             countSnarlTag(tag);
             addSnarl(std::move(s));
@@ -12203,6 +12678,8 @@ namespace solver
             const uint32_t *coreNodeInv{nullptr};
             uint32_t coreNodeInvLen{0};
             bool directMacroTreeView{false};
+            bool fastTwoSepRawFactorsAuthoritative{false};
+            bool fastTwoSepTwinPolesAuthoritative{false};
             uint32_t directCoreLen{0};
             uint32_t directCoreRoot{0};
             const uint8_t *directCoreTypes{nullptr};
@@ -12244,6 +12721,7 @@ namespace solver
             spqr_compat::EdgeArray<spqr_compat::edge> edgeToOrig;
             std::vector<uint32_t> cutAdjOffsets;
             std::vector<CutAdjEntry> cutAdj;
+            std::vector<std::uint32_t> statsProvenanceCutEdgeIds;
 
             struct BorrowedCutAdjCsr
             {
@@ -12993,7 +13471,6 @@ namespace solver
                 explicit MacroSeriesPathCache(uint32_t macro_count)
                     : neighbors(macro_count), path_ok(macro_count, 0)
                 {}
-
             };
 
             inline MacroSeriesPathCache build_macro_series_path_cache(
@@ -13735,6 +14212,50 @@ namespace solver
                 return EdgePartType::NONE;
             }
 
+            inline bool addFastTwoSepPairFromState(BlockData& blk,
+                                                   const EdgeDPState& state)
+            {
+                if (!state.s || !state.t || state.s == state.t) return false;
+                const spqr_compat::node sOrig = blockNodeToOrig(blk, state.s);
+                const spqr_compat::node tOrig = blockNodeToOrig(blk, state.t);
+                if (strictTwoSepOnlyOutputActive()) {
+                    // Plain endpoints only, because signed variants get merged later and would just add work
+                    return addFastTwoSepPairOriginalNodesBulk(sOrig, tOrig);
+                }
+                const EdgePartType sSign = sign_from_counts(
+                    state.localPlusS, state.localMinusS);
+                const EdgePartType tSign = sign_from_counts(
+                    state.localPlusT, state.localMinusT);
+                if (sSign == EdgePartType::NONE || tSign == EdgePartType::NONE) {
+                    return addFastTwoSepPairOriginalNodesBulk(sOrig, tOrig);
+                }
+                return addFastTwoSepPairOriginalEndpoints(sOrig, sSign, tOrig, tSign);
+            }
+
+            inline std::uint64_t addFastTwoSepFromMacroPolesStrict(
+                const SnarlMacroTreeView& m_view,
+                BlockData& blk)
+            {
+                if (!strictTwoSepOnlyOutputActive() ||
+                    m_view.macros_ptr == nullptr || m_view.macros_len == 0u) {
+                    return 0u;
+                }
+
+                // Each compressed series parallel part gives only its two poles s and t,
+                // so its children are not scanned
+                reserveFastTwoSepPairsBulk(m_view.macros_len);
+                std::uint64_t added = 0u;
+                for (std::uint32_t macro_id = 0u;
+                     macro_id < m_view.macros_len; ++macro_id) {
+                    const SpCompressNode& macro = m_view.macros_ptr[macro_id];
+                    EdgeDPState poles;
+                    poles.s = spqr_compat::node{macro.left};
+                    poles.t = spqr_compat::node{macro.right};
+                    if (addFastTwoSepPairFromState(blk, poles)) ++added;
+                }
+                return added;
+            }
+
             inline EdgePartType state_sign_at_block_node(
                 const EdgeDPState& state,
                 spqr_compat::node vBlk)
@@ -13910,6 +14431,105 @@ namespace solver
                 return tctx.core_node_inv[core_id];
             }
 
+
+            inline std::uint64_t addFastTwoSepFromTCoreVirtualEdges(
+                const TCoreContext& tctx,
+                BlockData& blk)
+            {
+                auto &C = ctx();
+                if (!C.fastTwoSepPairsEnabled || tctx.T_len == 0u ||
+                    tctx.skel_offsets == nullptr || tctx.skel_edges == nullptr ||
+                    tctx.node_mapping_offsets == nullptr ||
+                    tctx.node_mapping == nullptr || tctx.core_node_inv == nullptr) {
+                    return 0u;
+                }
+
+                std::uint64_t added = 0u;
+                for (std::uint32_t tn = 0u; tn < tctx.T_len; ++tn) {
+                    const std::uint32_t skel_begin = tctx.skel_offsets[tn];
+                    const std::uint32_t skel_end = tctx.skel_offsets[tn + 1u];
+                    const std::uint32_t map_begin = tctx.node_mapping_offsets[tn];
+                    const std::uint32_t map_end = tctx.node_mapping_offsets[tn + 1u];
+                    if (map_end < map_begin) {
+                        throw std::runtime_error("invalid SPQR core node mapping offsets");
+                    }
+                    const std::uint32_t local_node_count = map_end - map_begin;
+                    for (std::uint32_t i = skel_begin; i < skel_end; ++i) {
+                        const SkeletonEdge& se = tctx.skel_edges[i];
+                        if (se.real_edge != SPQR_INVALID) continue;
+                        if (se.twin_tree_node >= tctx.T_len || tn >= se.twin_tree_node) continue;
+                        if (se.src >= local_node_count || se.dst >= local_node_count) continue;
+                        const std::uint32_t left_block_id = tcore_local_to_block_id(tctx, tn, se.src);
+                        const std::uint32_t right_block_id = tcore_local_to_block_id(tctx, tn, se.dst);
+                        addFastTwoSepPairOriginalNodes(
+                            blockNodeToOrig(blk, spqr_compat::node{left_block_id}),
+                            blockNodeToOrig(blk, spqr_compat::node{right_block_id}));
+                        ++added;
+                    }
+                }
+
+                return added;
+            }
+
+            inline std::uint64_t addFastTwoSepFromMacroTreeSides(
+                const std::vector<EdgeDPState>& macro_states,
+                const SnarlMacroTreeView& m_view,
+                BlockData& blk,
+                const MacroDownContext* macro_down_context)
+            {
+                auto &C = ctx();
+                const uint32_t M = m_view.macros_len;
+                if (!C.fastTwoSepPairsEnabled || M == 0u ||
+                    m_view.macros_ptr == nullptr || m_view.children_ptr == nullptr ||
+                    macro_states.size() < M) {
+                    return 0u;
+                }
+
+                std::vector<uint8_t> has_macro_parent(M, 0u);
+                for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
+                    const SpCompressNode& parent = m_view.macros_ptr[parent_id];
+                    for (uint32_t i = 0; i < parent.children_count; ++i) {
+                        const SpCompressChildRef cref =
+                            m_view.children_ptr[parent.children_offset + i];
+                        if (!SP_COMPRESS_CHILD_IS_MACRO(cref)) continue;
+                        const uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
+                        if (sub_id < M) has_macro_parent[sub_id] = 1u;
+                    }
+                }
+
+                std::uint64_t added = 0u;
+                auto add_state = [&](const EdgeDPState& state) {
+                    if (addFastTwoSepPairFromState(blk, state)) ++added;
+                };
+
+                for (uint32_t macro_id = 0; macro_id < M; ++macro_id) {
+                    if (has_macro_parent[macro_id] != 0u) continue;
+                    const EdgeDPState* outside = macro_down_context
+                        ? macro_down_context->state_ptr(macro_id) : nullptr;
+                    if (!outside) continue;
+                    add_state(macro_states[macro_id]);
+                    add_state(*outside);
+                }
+
+                for (uint32_t parent_id = 0; parent_id < M; ++parent_id) {
+                    const SpCompressNode& parent = m_view.macros_ptr[parent_id];
+                    for (uint32_t i = 0; i < parent.children_count; ++i) {
+                        const SpCompressChildRef cref =
+                            m_view.children_ptr[parent.children_offset + i];
+                        if (!SP_COMPRESS_CHILD_IS_MACRO(cref)) continue;
+                        const uint32_t sub_id = SP_COMPRESS_CHILD_AS_MACRO(cref);
+                        if (sub_id >= M) continue;
+                        add_state(macro_states[sub_id]);
+                        const EdgeDPState* outside = macro_down_context
+                            ? macro_down_context->state_ptr(sub_id) : nullptr;
+                        if (outside) add_state(*outside);
+                    }
+                }
+
+
+                return added;
+            }
+
             inline std::vector<EdgeDPState> compute_T_core_up_states(
                 const std::vector<EdgeDPState>& macro_states,
                 const SnarlMacroTreeView& m_view,
@@ -14079,6 +14699,8 @@ namespace solver
                 }
                 return down_states;
             }
+
+
 
             inline void compute_tcore_edge_context_state(
                 uint32_t tn,
@@ -16132,7 +16754,7 @@ namespace solver
                         state.localMinusT += child.localMinusS;
                     }
                 }
-
+            
                 BF_INSTR(
                 auto __pe_tB_end = std::chrono::high_resolution_clock::now();
                 profiling_patch::pe_B_build_ns.fetch_add(
@@ -16215,6 +16837,7 @@ namespace solver
 
                     EdgeDPState *child = (B == parent_of_A ? &edge_dp[treeE].up : &edge_dp[treeE].down);
                     EdgeDPState *toUpdate = (B == parent_of_A ? &edge_dp[treeE].down : &edge_dp[treeE].up);
+
 
                     spqr_compat::node nS = blk.blkToSkel[child->s];
                     spqr_compat::node nT = blk.blkToSkel[child->t];
@@ -17038,6 +17661,25 @@ namespace solver
             void solveSPQR(BlockData &blk, const CcData &cc, IntraPlan &plan)
             {
                 PROFILE_FUNCTION();
+                namespace prov = bubblefinder::stats::provenance;
+                const bool collect_provenance = !native_factor_output && ctx().statsProvenanceExport;
+                std::vector<std::string> provenance_all_atoms;
+                if (collect_provenance) {
+                    forEachBlockEdge(blk, [&](spqr_compat::edge edge) {
+                        provenance_all_atoms.push_back(prov::stable_graph_edge_atom(
+                            blockEdgeToOrig(blk, edge).idx));
+                    });
+                    std::sort(provenance_all_atoms.begin(), provenance_all_atoms.end());
+                    provenance_all_atoms.erase(std::unique(provenance_all_atoms.begin(),
+                        provenance_all_atoms.end()), provenance_all_atoms.end());
+                }
+                const auto edge_provenance = [&](spqr_compat::edge edge, bool flipped) {
+                    std::vector<std::string> atoms{prov::stable_graph_edge_atom(
+                        blockEdgeToOrig(blk, edge).idx)};
+                    if (flipped) atoms = prov::atom_difference(provenance_all_atoms, atoms);
+                    return prov::complete_region_evidence("E", std::move(atoms));
+                };
+
                 // A block with 2 nodes and 2 edges is a cycle, so apply the S node rule directly without a skeleton
                 if (blockNodeCount(blk) == 2u && blockEdgeCount(blk) == 2u) {
                     const spqr_compat::node a{0u}, b{1u};
@@ -17064,16 +17706,29 @@ namespace solver
                     if (blockNodeCount(blk) < 3)
                         return;
 
-                    if (!native_factor_output && ctx().fastSnarlPairsEnabled &&
+                    if (!native_factor_output && !ctx().statsProvenanceExport &&
+                        !ctx().fastTwoSepPairsEnabled && ctx().fastSnarlPairsEnabled &&
+                        ctx().strictBubbleMode == Context::StrictBubbleMode::None &&
                         trySolveCompressedSmallCycle(blk, cc))
                         return;
 
                     const SnarlMacroTreeView &m_view = blk.macroTreeView;
                     // Skip the top down state of the compressed tree. It is slow to build and not needed below
                     const bool with_macro_down = false;
-
-                    const bool with_gcc_cuts = !false;
-                    const bool with_macro_series_s = !false;
+                    const bool collectFastTwoSepFromMacroDp =
+                        !native_factor_output && ctx().fastTwoSepPairsEnabled &&
+                        !blk.fastTwoSepRawFactorsAuthoritative;
+                    const bool strict_two_sep_only_route =
+                        !native_factor_output && ctx().fastTwoSepPairsEnabled &&
+                        ctx().strictBubbleMode != Context::StrictBubbleMode::None &&
+                        !bfcore::haplobubble::pair_export_requested();
+                    if (strict_two_sep_only_route &&
+                        blk.fastTwoSepRawFactorsAuthoritative)
+                    {
+                        return;
+                    }
+                    const bool with_gcc_cuts = !strict_two_sep_only_route;
+                    const bool with_macro_series_s = !strict_two_sep_only_route;
                     const bool count_only = false;
                     const bool debugMacroPhases =
                         false;
@@ -17097,10 +17752,21 @@ namespace solver
                                   << "\n";
                     };
                     std::vector<EdgeDPState> states;
-                    {
+                    if (strict_two_sep_only_route) {
+                        if (collectFastTwoSepFromMacroDp) {
+                            MARK_SCOPE_MEM("sn/direct/macro_pole_two_sep");
+                            (void)addFastTwoSepFromMacroPolesStrict(m_view, blk);
+                        }
+                        logMacroPhase("macro_pole_two_sep");
+                    } else {
                         {
                             MARK_SCOPE_MEM("sn/direct/macro_dp_states");
                             states = compute_all_macro_dp_states(m_view, blk);
+                        }
+                        if (collectFastTwoSepFromMacroDp) {
+                            for (const EdgeDPState& st : states) {
+                                addFastTwoSepPairFromState(blk, st);
+                            }
                         }
                         logMacroPhase("macro_dp_states");
                     }
@@ -17131,10 +17797,17 @@ namespace solver
                     {
                         MARK_SCOPE_MEM("sn/direct/build_t_core_context");
                         have_t_core_context = build_T_core_context(
-                            blk, tctx, !false);
+                            blk, tctx, !strict_two_sep_only_route);
                     }
                     logMacroPhase("build_t_core_context");
-
+                    if (strict_two_sep_only_route) {
+                        if (have_t_core_context) {
+                            MARK_SCOPE_MEM("sn/direct/t_core_virtual_edge_two_sep");
+                            (void)addFastTwoSepFromTCoreVirtualEdges(tctx, blk);
+                            logMacroPhase("t_core_virtual_edge_two_sep");
+                        }
+                        return;
+                    }
                     if (have_t_core_context)
                     {
                         std::vector<EdgeDPState> up_states;
@@ -17146,7 +17819,21 @@ namespace solver
                             up_states = compute_T_core_up_states(states, m_view, blk, tctx);
                             down_states =
                                 compute_T_core_down_states(up_states, states, m_view, blk, tctx);
-                            {
+                            if (collectFastTwoSepFromMacroDp) {
+                                for (uint32_t child = 0; child < tctx.T_len &&
+                                                        child < down_states.size(); ++child) {
+                                    if (child == tctx.T_root) continue;
+                                    const EdgeDPState& st = down_states[child];
+                                    addFastTwoSepPairFromState(blk, st);
+                                }
+                                for (uint32_t child = 0; child < tctx.T_len &&
+                                                        child < up_states.size(); ++child) {
+                                    if (child == tctx.T_root) continue;
+                                    const EdgeDPState& st = up_states[child];
+                                    addFastTwoSepPairFromState(blk, st);
+                                }
+                            }
+                            if (!strict_two_sep_only_route) {
                                 absorbed_by_tcore =
                                     compute_macro_absorption_by_tcore(m_view, tctx);
                                 series_inlined_by_tcore_s =
@@ -17160,7 +17847,7 @@ namespace solver
                         logMacroPhase("t_core_up_down_absorb");
 
                         std::vector<GccCutLast3> tcore_s_gcc_cuts;
-                        {
+                        if (!strict_two_sep_only_route) {
                             MARK_SCOPE_MEM("sn/direct/emit_t_core_s");
                             emit_T_core_s_snarls(
                                 states, up_states, down_states,
@@ -17191,7 +17878,7 @@ namespace solver
 	                                MARK_SCOPE_MEM("sn/direct/root_macro_context");
 	                                root_macro_context = compute_root_macro_tcore_contexts(
 	                                    states, m_view, blk, tctx, up_states, down_states,
-	                                    &tcore_s_gcc_cuts);
+	                                    strict_two_sep_only_route ? nullptr : &tcore_s_gcc_cuts);
 	                            }
 	                            logMacroPhase("root_macro_context");
 	                            if (with_macro_series_s)
@@ -17205,7 +17892,16 @@ namespace solver
 	                                logMacroPhase("extend_root_parallel_series_contexts");
 	                            }
 	                            have_root_macro_context = true;
-
+                                if (collectFastTwoSepFromMacroDp)
+                                {
+                                    MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
+                                    (void)addFastTwoSepFromMacroTreeSides(
+                                        states, m_view, blk, &root_macro_context);
+                                    logMacroPhase("macro_tree_side_two_sep");
+                                }
+                                if (strict_two_sep_only_route) {
+                                    return;
+                                }
 	                        }
 
 	                        if (with_macro_series_s)
@@ -17233,6 +17929,12 @@ namespace solver
 	                            auto macro_down = compute_macro_down_states(
 	                                states, m_view, blk, &tctx, &up_states, &down_states);
                                 logMacroPhase("macro_down_states");
+                            if (collectFastTwoSepFromMacroDp) {
+                                MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
+                                (void)addFastTwoSepFromMacroTreeSides(
+                                    states, m_view, blk, &macro_down);
+                                logMacroPhase("macro_tree_side_two_sep");
+                            }
                             {
                                 MARK_SCOPE_MEM("sn/direct/emit_parallel_macro_p");
 	                            emit_all_parallel_macro_snarls(
@@ -17295,6 +17997,12 @@ namespace solver
                         {
                             auto macro_down = compute_macro_down_states(states, m_view, blk);
                             logMacroPhase("macro_down_states");
+                            if (collectFastTwoSepFromMacroDp) {
+                                MARK_SCOPE_MEM("sn/direct/macro_tree_side_two_sep");
+                                (void)addFastTwoSepFromMacroTreeSides(
+                                    states, m_view, blk, &macro_down);
+                                logMacroPhase("macro_tree_side_two_sep");
+                            }
 
                             if (with_macro_series_s) {
                                 emit_macro_series_s_snarls(
@@ -17315,7 +18023,10 @@ namespace solver
                         }
                         else
                         {
-
+                            if (strict_two_sep_only_route) {
+                                // Only the separator ends are needed, and they were added above from the poles
+                                return;
+                            }
                             if (with_macro_series_s) {
                                 auto macro_down_targeted =
                                     compute_macro_down_states(
@@ -17351,6 +18062,7 @@ namespace solver
 		                                p.second.sign);
 		                        }
 		                    }
+
 
                     if (with_macro_series_s)
                     {
@@ -17399,7 +18111,7 @@ namespace solver
                         if (native_factor_output && plan.numThreads == 1 &&
                             blk.flatEdges && !native_factor_output->edge_shared_s.empty()) {
                             const auto shared_s = native_factor_output->edge_shared_s;
-                            if (shared_s.size() != blk.flatEdgeCount)
+                            if (shared_s.size() != blk.flatEdgeCount || collect_provenance)
                                 throw std::logic_error("native E structural binding");
                             for (uint32_t i = 0; i < blk.flatEdgeCount; ++i) {
                                 const spqr_compat::edge eB{i};
@@ -17671,14 +18383,17 @@ namespace solver
                                 if (isFlipCase && shareSnode_md(uB, vB)) return;
 
                                 if (!count_only) {
-
+                                    std::optional<prov::RegionAtomEvidence> evidence;
+                                    if (collect_provenance) evidence = edge_provenance(eB, isFlipCase);
                                     if (local_snarls) {
-
+                                        if (collect_provenance)
+                                            notifyStatsNativePair("E", {uG, signU}, {vG, signV}, &*evidence);
                                         local_snarls->push_back(
                                             {SnarlEndpoint{uG, signU},
                                              SnarlEndpoint{vG, signV}});
                                     } else {
-                                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV);
+                                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV,
+                                            evidence ? &*evidence : nullptr);
                                     }
                                 }
                                 ++local_emitted;
@@ -17747,7 +18462,8 @@ namespace solver
                                             p.first.node,
                                             p.first.sign,
                                             p.second.node,
-                                            p.second.sign);
+                                            p.second.sign,
+                                            nullptr, collect_provenance);
                                     }
                                 }
                             }
@@ -17759,11 +18475,22 @@ namespace solver
                 }
 
                 // Two node blocks have no SPQR work, so buildBlockSpqr only runs for 3+ nodes
-
+                if (collect_provenance && blockNodeCount(blk) >= 3u)
+                    throw std::runtime_error("stats provenance refuses a non-MacroDirect native block");
                 if (!blk.spqr)
                     return;
                 if ((!blk.Gblk && !blk.flatEdges) || blockNodeCount(blk) < 3)
                     return;
+
+                const bool strictOffTwinPoleFastPath =
+                    blk.fastTwoSepTwinPolesAuthoritative &&
+                    strictOffTwinPoleFastPathActive();
+                if (strictOffTwinPoleFastPath &&
+                    !strictTopologyClassRequiresSnarl()) {
+                    // Without the topology column, the pole pairs already written are enough,
+                    // so skip the SPQR tree walk
+                    return;
+                }
 
                 const auto &T = blk.spqr->tree();
 
@@ -17885,6 +18612,13 @@ namespace solver
                 {
                     processNode(v, edge_dp, cc, blk);
                 }
+                if (ctx().fastTwoSepPairsEnabled &&
+                    !strictOffTwinPoleFastPath) {
+                    for (spqr_compat::edge e : edgeOrder) {
+                        addFastTwoSepPairFromState(blk, edge_dp[e].down);
+                        addFastTwoSepPairFromState(blk, edge_dp[e].up);
+                    }
+                }
                 BF_INSTR(
                 auto __sp_t1 = std::chrono::high_resolution_clock::now();
                 uint64_t __dt_p2 = std::chrono::duration_cast<std::chrono::nanoseconds>(__sp_t1 - __sp_t0).count();
@@ -17892,6 +18626,13 @@ namespace solver
                 profiling_patch::phase2_calls.fetch_add(1, std::memory_order_relaxed);
                 if (bt) bt->phase2_ns = __dt_p2;
                 )
+                }
+
+                if (ctx().fastTwoSepPairsEnabled &&
+                    ctx().strictBubbleMode != Context::StrictBubbleMode::None &&
+                    (!strictOffTwinPoleFastPath ||
+                     !strictTopologyClassRequiresSnarl())) {
+                    return;
                 }
 
                 {
@@ -18056,8 +18797,10 @@ namespace solver
                             return;
                         if (isFlipCase && shareSnode(uB, vB))
                             return;
-
-                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV);
+                        std::optional<prov::RegionAtomEvidence> evidence;
+                        if (collect_provenance) evidence = edge_provenance(eB, isFlipCase);
+                        addSnarlTaggedPairNodes("E", uG, signU, vG, signV,
+                            evidence ? &*evidence : nullptr);
                     };
 
                     testCandidate(edgeSignU, edgeSignV, false);
@@ -18337,7 +19080,7 @@ namespace solver
             };
 
             std::vector<SnarlEndpoint> goodNodes;
-
+            std::vector<std::string> stats_region_atoms;
             std::vector<Frame> st;
             goodNodes.reserve(16);
             st.reserve(1024);
@@ -18352,7 +19095,10 @@ namespace solver
                 directSpqrGraphEdgeRecordCount(C) == directSpqrGraphEdgeTypePairCount(C);
             const bool useCutAdj =
                 !useBorrowedCutAdj &&
-                cc.cutAdjOffsets.size() == static_cast<size_t>(nodeCount) + 1u;
+                cc.cutAdjOffsets.size() == static_cast<size_t>(nodeCount) + 1u &&
+                (!C.statsProvenanceExport || cc.statsProvenanceCutEdgeIds.size() == cc.cutAdj.size());
+            if (C.statsProvenanceExport && useBorrowedCutAdj)
+                throw std::runtime_error("stats provenance requires source-owned CUT evidence");
 
             for (spqr_compat::node start : cc.Gcc->nodes)
             {
@@ -18363,7 +19109,7 @@ namespace solver
                         continue;
 
                     goodNodes.clear();
-
+                    stats_region_atoms.clear();
                     st.clear();
                     st.push_back({startId, startBit});
 
@@ -18413,14 +19159,17 @@ namespace solver
 
                         auto pushIfReachable = [&](uint32_t toId,
                                                    uint8_t outBit,
-                                                   uint8_t inBit) {
+                                                   uint8_t inBit,
+                                                   std::uint64_t original_edge) {
                             if (outBit == 0u || inBit == 0u)
                                 return;
                             if (outBit != edgeBit &&
                                 (!canGoOther || outBit != otherBit)) {
                                 return;
                             }
-
+                            if (C.statsProvenanceExport)
+                                stats_region_atoms.push_back(
+                                    bubblefinder::stats::provenance::stable_graph_edge_atom(original_edge));
                             if ((state[toId] & inBit) == 0) {
                                 st.push_back({toId, inBit});
                             }
@@ -18498,7 +19247,7 @@ namespace solver
 
                                 pushIfReachable(
                                     arc.neighbor - cc.borrowedCutAdj.graphNodeBegin,
-                                    outBit, inBit);
+                                    outBit, inBit, arc.edge);
                             }
                         }
                         else if (useCutAdj)
@@ -18508,7 +19257,8 @@ namespace solver
                             for (uint32_t i = begin; i < end; ++i)
                             {
                                 const auto &adj = cc.cutAdj[i];
-                                pushIfReachable(adj.to, adj.outBit, adj.inBit);
+                                pushIfReachable(adj.to, adj.outBit, adj.inBit,
+                                    C.statsProvenanceExport ? cc.statsProvenanceCutEdgeIds[i] : 0u);
                             }
                         }
                         else
@@ -18521,18 +19271,18 @@ namespace solver
                                 if (cc.Gcc->source(eCc) == v && cc.Gcc->target(eCc) == v) {
                                     pushIfReachable(v.idx,
                                                     endpoint_visit_bit(edgeTypes.first),
-                                                    endpoint_visit_bit(edgeTypes.second));
+                                                    endpoint_visit_bit(edgeTypes.second), eOrig.idx);
                                     pushIfReachable(v.idx,
                                                     endpoint_visit_bit(edgeTypes.second),
-                                                    endpoint_visit_bit(edgeTypes.first));
+                                                    endpoint_visit_bit(edgeTypes.first), eOrig.idx);
                                 } else if (cc.Gcc->source(eCc) == v) {
                                     pushIfReachable(otherNode.idx,
                                                     endpoint_visit_bit(edgeTypes.first),
-                                                    endpoint_visit_bit(edgeTypes.second));
+                                                    endpoint_visit_bit(edgeTypes.second), eOrig.idx);
                                 } else {
                                     pushIfReachable(otherNode.idx,
                                                     endpoint_visit_bit(edgeTypes.second),
-                                                    endpoint_visit_bit(edgeTypes.first));
+                                                    endpoint_visit_bit(edgeTypes.first), eOrig.idx);
                                 }
                             });
                         }
@@ -18540,8 +19290,17 @@ namespace solver
 
                     if (goodNodes.size() >= 2)
                     {
-
-                        addSnarlTaggedEndpoints("CUT", goodNodes);
+                        namespace prov = bubblefinder::stats::provenance;
+                        std::optional<prov::RegionAtomEvidence> evidence;
+                        if (C.statsProvenanceExport) {
+                            if (goodNodes.size() == 2u && !stats_region_atoms.empty())
+                                evidence = prov::complete_region_evidence("CUT", stats_region_atoms);
+                            else
+                                evidence = prov::incomplete_region_evidence("CUT", {},
+                                    goodNodes.size() == 2u ? "cut_region_edge_support_empty" :
+                                        "cut_clique_pair_support_not_proven");
+                        }
+                        addSnarlTaggedEndpoints("CUT", goodNodes, evidence ? &*evidence : nullptr);
                     }
                 }
             }
@@ -19385,12 +20144,15 @@ namespace solver
         {
             MARK_SCOPE_MEM("sn/macro_cache/edge_permutation");
             // Stats blocks keep graph edge ids, so match their saved edges without rebuilding
-
-            if ((!blk.flatEdges && !false) ||
+            const bool nativeStatsBlock = !blk.flatEdges && ctx().statsProvenanceExport;
+            if ((!blk.flatEdges && !nativeStatsBlock) ||
                 (blk.flatEdges &&
                  (blk.flatEdgeSrc.size() != blockEdgeCount(blk) ||
                   blk.flatEdgeDst.size() != blockEdgeCount(blk)))) {
-
+                if (ctx().statsProvenanceExport)
+                    throw std::runtime_error("stats macro-cache input storage mismatch: flat=" +
+                        std::to_string(blk.flatEdges) + "; src=" + std::to_string(blk.flatEdgeSrc.size()) +
+                        "; dst=" + std::to_string(blk.flatEdgeDst.size()) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const std::uint64_t edgeCount =
@@ -19410,7 +20172,7 @@ namespace solver
                 return false;
             }
             const bool useTypes =
-                (blk.flatEdgeTypes.size() == blockEdgeCount(blk)) &&
+                (nativeStatsBlock || blk.flatEdgeTypes.size() == blockEdgeCount(blk)) &&
                 !index.graph_edge_type_pairs.empty();
 
             struct RuntimeEdgeRecord {
@@ -19514,7 +20276,18 @@ namespace solver
                     cachedEdgeToRuntimeEdge[cached] = runtime;
                     cachedEdgeReversed[cached] = 1u;
                 } else {
-
+                    if (ctx().statsProvenanceExport) {
+                        std::ostringstream why;
+                        why << "stats macro-cache incidence mismatch: cached=" << cached
+                            << "; original=" << orig << "; local=" << oldU << ',' << oldV
+                            << "; runtime=" << u << ',' << v << "; type=" << unsigned(packed)
+                            << "; flat=" << blk.flatEdges << "; candidates=";
+                        for (std::size_t j = 0; j < std::min<std::size_t>(runtimeEdges.size(), 8u); ++j) {
+                            const auto &e = runtimeEdges[j];
+                            why << '(' << e.src << ',' << e.dst << ',' << unsigned(e.type) << ',' << e.runtime << ')';
+                        }
+                        throw std::runtime_error(why.str());
+                    }
                     return false;
                 }
             }
@@ -19572,6 +20345,7 @@ namespace solver
             return true;
         }
 
+
         bool reorderFlatNodeColumnsToMacroCacheOrder(
             BlockData &blk,
             const std::vector<std::uint32_t> &indexLocalToRuntimeLocal)
@@ -19625,26 +20399,30 @@ namespace solver
                 C.spCompressMode != Context::SpCompressMode::MacroDirect) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
 BF_INSTR(profiling_patch::spqri_macro_cache_wrong_mode.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: wrong_mode; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             if (!C.spqrIndex) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
 BF_INSTR(profiling_patch::spqri_macro_cache_missing_index.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: missing_index; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             if (!spqr_index::graph_profile_is_raw_or_parallel_subdivided(
                     C.spqrIndex->graph_view)) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
 BF_INSTR(profiling_patch::spqri_macro_cache_bad_profile.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: bad_profile; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             if (C.spqrIndex->macro_cache_blocks.empty()) {
                 BF_INSTR(profiling_patch::spqri_macro_cache_unavailable.fetch_add(1, std::memory_order_relaxed);)
 BF_INSTR(profiling_patch::spqri_macro_cache_empty_cache.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: empty_cache; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const auto &index = *C.spqrIndex;
@@ -19652,7 +20430,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_empty_cache.fetch_add(1, std::memory
                 findLoadedIndexBlockForBlockData(index, C, blk);
             if (indexBlock == spqr_index::invalid_id) {
 BF_INSTR(profiling_patch::spqri_macro_cache_no_index_block.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: no_index_block; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
 
@@ -19664,14 +20443,16 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_index_block.fetch_add(1, std::mem
                                              &inputEdgeIdCount);
             if (!rec) {
 BF_INSTR(profiling_patch::spqri_macro_cache_no_record.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: no_record; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             std::vector<std::uint32_t> macroCacheNodeRemap;
             if (!buildMacroCacheNodeRemap(
                     index, C, blk, indexBlock, macroCacheNodeRemap)) {
 BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const bool remapMacroCacheNodes =
@@ -19719,7 +20500,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::
                 !range_ok(rec->core_node_inv_begin, rec->core_node_inv_end,
                           index.macro_cache_core_node_inv.size())) {
 BF_INSTR(profiling_patch::spqri_macro_cache_range_bad.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: range_bad; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const std::uint64_t inputEndpointLen =
@@ -19730,9 +20512,11 @@ BF_INSTR(profiling_patch::spqri_macro_cache_range_bad.fetch_add(1, std::memory_o
                 return false;
             }
             const std::uint64_t macroLen = rec->macro_end - rec->macro_begin;
-            if (macroLen == 0) {
+            if (macroLen == 0 &&
+                !(C.statsProvenanceExport && rec->core_tree_node_count != 0)) {
 BF_INSTR(profiling_patch::spqri_macro_cache_empty_macro.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: empty_macro; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
 
@@ -19750,7 +20534,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_empty_macro.fetch_add(1, std::memory
             std::vector<std::uint32_t> remappedCoreNodeInv;
             std::vector<std::uint32_t> remappedCoreTreeMapping;
             const bool borrowMacroCacheByReorderingFlatBlock =
-                blk.flatEdges && blk.flatNodes &&
+                !C.statsProvenanceExport && blk.flatEdges && blk.flatNodes &&
                 (remapMacroCacheNodes || !macroCacheEdgeToRuntimeEdge.empty()) &&
                 (!remapMacroCacheNodes ||
                  macroCacheEdgeToRuntimeEdge.size() == blockEdgeCount(blk));
@@ -19761,7 +20545,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_empty_macro.fetch_add(1, std::memory
                     if (!remap_node(out.left, out.left) ||
                         !remap_node(out.right, out.right)) {
 BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
-
+                        if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                            throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                         return false;
                     }
                     remappedMacroNodes.push_back(out);
@@ -19774,7 +20559,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::
                     if (!remap_node(out.u, out.u) ||
                         !remap_node(out.v, out.v)) {
 BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
-
+                            if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                                throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                             return false;
                     }
                     remappedCoreEdges.push_back(out);
@@ -19812,7 +20598,17 @@ BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::
                         BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
                         return false;
                     }
-                    {
+                    if (C.statsProvenanceExport) {
+                        // Maps node ids of the reduced block (after SP compression) to ids in the full block.
+                        // Keep the slots and only change the values
+                        remappedCoreNodeInv.reserve(static_cast<std::size_t>(coreInvLen));
+                        for (std::uint64_t i = 0; i < coreInvLen; ++i) {
+                            std::uint32_t mapped = spqr_index::invalid_id;
+                            if (!remap_node(index.macro_cache_core_node_inv[rec->core_node_inv_begin + i], mapped))
+                                throw std::runtime_error("stats macro-cache core vertex outside block");
+                            remappedCoreNodeInv.push_back(mapped);
+                        }
+                    } else {
                     remappedCoreNodeInv.assign(macroCacheNodeRemap.size(),
                                                 spqr_index::invalid_id);
                     for (std::uint64_t oldLocal = 0; oldLocal < coreInvLen;
@@ -19834,7 +20630,14 @@ BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::
                     rec->core_tree_mapping_end - rec->core_tree_mapping_begin));
                 for (std::uint64_t i = rec->core_tree_mapping_begin;
                      i < rec->core_tree_mapping_end; ++i) {
-
+                    if (C.statsProvenanceExport) {
+                        // Skeletons store node ids of the reduced block. core_node_inv turns them into block node ids
+                        const auto core = index.macro_cache_core_tree_mapping[static_cast<std::size_t>(i)];
+                        if (core >= coreInvLen)
+                            throw std::runtime_error("stats macro-cache skeleton vertex outside core");
+                        remappedCoreTreeMapping.push_back(core);
+                        continue;
+                    }
                     std::uint32_t mapped = spqr_index::invalid_id;
                     if (!remap_node(
                             index.macro_cache_core_tree_mapping[
@@ -19879,7 +20682,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::
                               rec->core_tree_skeleton_num_nodes_end,
                               index.macro_cache_core_tree_skeleton_num_nodes.size())) {
 BF_INSTR(profiling_patch::spqri_macro_cache_core_range_bad.fetch_add(1, std::memory_order_relaxed);)
-
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: core_range_bad; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 if (rec->core_tree_node_type_end -
@@ -19895,7 +20699,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_core_range_bad.fetch_add(1, std::mem
                         rec->core_tree_skeleton_num_nodes_begin != n ||
                     rec->core_root >= rec->core_tree_node_count) {
 BF_INSTR(profiling_patch::spqri_macro_cache_core_shape_bad.fetch_add(1, std::memory_order_relaxed);)
-
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: core_shape_bad; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 coreSnapshot.root = rec->core_root;
@@ -19988,20 +20793,23 @@ BF_INSTR(profiling_patch::spqri_macro_cache_core_shape_bad.fetch_add(1, std::mem
 
             const bool canBorrowDirectMacroCache =
                 !remapMacroCacheNodes && macroCacheEdgeToRuntimeEdge.empty();
-            if ((canBorrowDirectMacroCache || borrowMacroCacheByReorderingFlatBlock)) {
+            if (!C.statsProvenanceExport &&
+                (canBorrowDirectMacroCache || borrowMacroCacheByReorderingFlatBlock)) {
                 if (!macroCacheEdgeToRuntimeEdge.empty() &&
                     !reorderFlatEdgeColumnsToMacroCacheOrder(
                         blk, macroCacheEdgeToRuntimeEdge,
                         macroCacheEdgeReversed)) {
 BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
-
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: edge_order_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 if (remapMacroCacheNodes &&
                     !reorderFlatNodeColumnsToMacroCacheOrder(
                         blk, macroCacheNodeRemap)) {
 BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::memory_order_relaxed);)
-
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: endpoint_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 blk.spCompressHandle.reset();
@@ -20068,7 +20876,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_endpoint_mismatch.fetch_add(1, std::
                     blk.coreNodeInv = nullptr;
                     blk.coreNodeInvLen = 0;
 BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
-
+                    if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                        throw std::runtime_error("stats classes macro-cache rejection: no_direct_core; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                     return false;
                 }
                 preferMacroCacheInputEndpoints(blk);
@@ -20078,8 +20887,32 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
 
             // In stats mode, map real edge ids back to graph edge ids in the saved data.
             // Skeleton ids of the reduced block point into core_edges, so leave those alone
-
+            const bool remapNativeStatsEdges = C.statsProvenanceExport &&
+                !blk.flatEdges && !macroCacheEdgeToRuntimeEdge.empty();
             std::vector<SpCompressChildRef> remappedChildren;
+            if (remapNativeStatsEdges) {
+                const auto remap_child = [&](SpCompressChildRef child) {
+                    if (SP_COMPRESS_CHILD_IS_MACRO(child)) return child;
+                    if (child >= macroCacheEdgeToRuntimeEdge.size())
+                        throw std::runtime_error("stats macro-cache real-edge reference out of range");
+                    return static_cast<SpCompressChildRef>(macroCacheEdgeToRuntimeEdge[child]);
+                };
+                remappedChildren.reserve(static_cast<std::size_t>(rec->child_end - rec->child_begin));
+                for (std::uint64_t i = rec->child_begin; i < rec->child_end; ++i)
+                    remappedChildren.push_back(remap_child(index.macro_cache_children[i]));
+                if (!remapMacroCacheNodes) {
+                    remappedCoreEdges.assign(
+                        index.macro_cache_core_edges.begin() + rec->core_edge_begin,
+                        index.macro_cache_core_edges.begin() + rec->core_edge_end);
+                }
+                for (auto &edge : remappedCoreEdges) edge.child = remap_child(edge.child);
+                remappedInputEndpoints.resize(static_cast<std::size_t>(inputEndpointLen));
+                for (std::uint32_t i = 0; i < blockEdgeCount(blk); ++i) {
+                    const spqr_compat::edge edge{i};
+                    remappedInputEndpoints[2ull * i] = blockEdgeSource(blk, edge).idx;
+                    remappedInputEndpoints[2ull * i + 1u] = blockEdgeTarget(blk, edge).idx;
+                }
+            }
 
             SpCompressSnapshotView snapshot{};
             snapshot.macros_ptr = reinterpret_cast<const SpCompressNode*>(
@@ -20090,12 +20923,12 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                                         rec->macro_begin,
                                         rec->macro_end));
             snapshot.macros_len = rec->macro_end - rec->macro_begin;
-            snapshot.children_ptr = false
+            snapshot.children_ptr = remapNativeStatsEdges
                 ? (remappedChildren.empty() ? nullptr : remappedChildren.data())
                 : macroCacheDataPtr(index.macro_cache_children, rec->child_begin, rec->child_end);
             snapshot.children_len = rec->child_end - rec->child_begin;
             snapshot.core_edges_ptr = reinterpret_cast<const SpCompressCoreEdge*>(
-                (remapMacroCacheNodes)
+                (remapMacroCacheNodes || remapNativeStatsEdges)
                     ? (remappedCoreEdges.empty() ? nullptr
                                                  : remappedCoreEdges.data())
                     : macroCacheDataPtr(index.macro_cache_core_edges,
@@ -20108,7 +20941,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                                     rec->core_node_begin,
                                     rec->core_node_end);
             snapshot.core_nodes_len = rec->core_node_end - rec->core_node_begin;
-            snapshot.input_endpoints_ptr = (remapMacroCacheNodes)
+            snapshot.input_endpoints_ptr = (remapMacroCacheNodes || remapNativeStatsEdges)
                 ? (remappedInputEndpoints.empty() ? nullptr
                                                   : remappedInputEndpoints.data())
                 : macroCacheDataPtr(index.macro_cache_input_endpoints,
@@ -20132,7 +20965,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
             if (!raw_handle || sp_compress_success(raw_handle) == 0) {
                 if (raw_handle) sp_compress_free(raw_handle);
 BF_INSTR(profiling_patch::spqri_macro_cache_snapshot_reject.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: snapshot_reject; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             blk.spCompressHandle.reset(raw_handle);
@@ -20140,7 +20974,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_snapshot_reject.fetch_add(1, std::me
             blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
             blk.coreNodeInv = sp_compress_core_node_inv(raw_handle,
                                                         &blk.coreNodeInvLen);
-            if (!macroCacheEdgeToRuntimeEdge.empty() &&
+            if (!remapNativeStatsEdges && !macroCacheEdgeToRuntimeEdge.empty() &&
                 !reorderFlatEdgeColumnsToMacroCacheOrder(
                     blk, macroCacheEdgeToRuntimeEdge,
                     macroCacheEdgeReversed)) {
@@ -20152,14 +20986,34 @@ BF_INSTR(profiling_patch::spqri_macro_cache_snapshot_reject.fetch_add(1, std::me
                 blk.directMacroTreeView = false;
                 blk.directCoreLen = 0;
 BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std::memory_order_relaxed);)
-
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: edge_order_mismatch; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             const bool fullySpReducible =
                 blk.macroTreeView.stats.fully_sp_reducible != 0;
             const bool directCoreAvailable =
                 blk.coreSpqrTree && blk.coreNodeInv && blk.coreNodeInvLen != 0;
-            if (!fullySpReducible && !directCoreAvailable) {
+            // A cycle can reduce to a single self loop, so an empty SPQR tree is fine here
+            bool loopOnlyStatsCore = C.statsProvenanceExport &&
+                rec->core_tree_node_count == 0 && blk.macroTreeView.macros_len != 0 &&
+                blk.macroTreeView.core_edges_len != 0 &&
+                blk.macroTreeView.core_edges_ptr != nullptr;
+            for (std::uint64_t i = 0; loopOnlyStatsCore && i < blk.macroTreeView.core_edges_len; ++i) {
+                const auto &edge = blk.macroTreeView.core_edges_ptr[i];
+                loopOnlyStatsCore = edge.u == edge.v && edge.u < nBlk;
+            }
+            if (!fullySpReducible && !directCoreAvailable && !loopOnlyStatsCore) {
+                blk.spCompressHandle.reset();
+                blk.macroTreeView = SpCompressTreeView{};
+                blk.coreSpqrTree = nullptr;
+                blk.coreNodeInv = nullptr;
+                blk.coreNodeInvLen = 0;
+                blk.directMacroTreeView = false;
+                blk.directCoreLen = 0;
+BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::memory_order_relaxed);)
+                if (C.statsProvenanceExport && C.spqrIndexInputLoaded)
+                    throw std::runtime_error("stats classes macro-cache rejection: no_direct_core; nodes=" + std::to_string(blockNodeCount(blk)) + "; edges=" + std::to_string(blockEdgeCount(blk)));
                 return false;
             }
             preferMacroCacheInputEndpoints(blk);
@@ -20218,6 +21072,96 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
         inline constexpr std::uint64_t strict_sp_compress_compact_payload_max =
             graph_index::packed_endpoint_id_max;
 
+        inline void appendStatsHistoricalSeparatorFactors(BlockData &blk,
+                                               const SpCompressHandle *handle)
+        {
+            auto &C = ctx();
+            if (!C.statsProvenanceExport)
+                return;
+
+            const auto raw_factor_t0 = std::chrono::high_resolution_clock::now();
+            SpCompressSeparatorFactors *rawFactors = nullptr;
+            if (C.spqrIndexInputLoaded) {
+                // Endpoints already follow the cached tree order. Renumbering them again breaks remapped blocks
+                rawFactors = sp_compress_build_separator_factors(
+                    const_cast<SpCompressHandle*>(handle));
+            }
+            else if (blk.flatEdges)
+            {
+                if (blk.flatEdgeSrc.size() != blk.flatEdgeCount ||
+                    blk.flatEdgeDst.size() != blk.flatEdgeCount)
+                    throw std::runtime_error("stats raw factors lack source-bound flat endpoints");
+                const uint32_t edges_len = graph_index::require_spqr_count_size(
+                    blk.flatEdgeCount, "flat SP-compress separator edge count");
+                rawFactors = sp_compress_build_separator_factors_indexed(
+                    const_cast<SpCompressHandle *>(handle),
+                    blk.flatEdgeSrc.empty() ? nullptr : blk.flatEdgeSrc.data(),
+                    blk.flatEdgeDst.empty() ? nullptr : blk.flatEdgeDst.data(),
+                    edges_len);
+            }
+            else if (blk.Gblk)
+            {
+                rawFactors = sp_compress_build_separator_factors_graph(
+                    const_cast<SpCompressHandle *>(handle), blk.Gblk->raw().raw());
+            }
+            std::unique_ptr<SpCompressSeparatorFactors,
+                            SpCompressSeparatorFactorsDeleter>
+                factors(rawFactors);
+            if (!factors)
+            {
+                throw std::runtime_error(
+                    "stats historical-universe SP-compression could not expose "
+                    "normalized raw 2-separator factors");
+            }
+            const SpCompressSeparatorFactorView view =
+                sp_compress_get_separator_factors(factors.get());
+            if (view.factors_len != 0u && view.factors_ptr == nullptr)
+            {
+                throw std::runtime_error(
+                    "stats historical-universe raw separator view is invalid");
+            }
+
+            const std::size_t block_nodes = blockNodeCount(blk);
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> local;
+            local.reserve(static_cast<std::size_t>(view.factors_len));
+            std::uint64_t kept = 0u;
+            for (std::uint64_t i = 0; i < view.factors_len; ++i)
+            {
+                const SpCompressSeparatorFactor &factor = view.factors_ptr[i];
+                // This filter is for the exporter only, not for the all command
+                if (factor.child_has_internal_alt == 0u &&
+                    factor.parent_has_internal_alt == 0u) continue;
+                if (factor.first >= block_nodes || factor.second >= block_nodes ||
+                    factor.first == factor.second)
+                {
+                    throw std::runtime_error(
+                        "stats historical-universe raw separator has invalid block poles");
+                }
+                const auto first = blockNodeToOrig(blk, spqr_compat::node{factor.first});
+                const auto second = blockNodeToOrig(blk, spqr_compat::node{factor.second});
+                if (!first || !second || first == second)
+                    throw std::runtime_error("stats separator lost an original pole");
+                if (isTrashOriginalNode(first) || isTrashOriginalNode(second)) continue;
+                local.emplace_back(std::min(first.idx, second.idx), std::max(first.idx, second.idx));
+                ++kept;
+            }
+            if (!local.empty()) {
+                std::lock_guard<std::mutex> lock(g_snarls_mtx);
+                C.statsProvenanceRawPairs.insert(C.statsProvenanceRawPairs.end(),
+                    local.begin(), local.end());
+            }
+            if (false &&
+                (kept != 0u || view.factors_len != 0u))
+            {
+                const auto raw_factor_t1 = std::chrono::high_resolution_clock::now();
+                const auto raw_factor_ms = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(raw_factor_t1 - raw_factor_t0).count();
+                std::cerr << "[HAPLOBUBBLE_DETAIL] raw_separator_two_sep_pairs added="
+                          << kept << " factors=" << view.factors_len
+                          << " ms=" << raw_factor_ms << "\n";
+            }
+        }
+
         inline bool buildBlockSpqr(BlockData &blk)
         {
             SPQR_RUST_ASSERT(blk.Gblk != nullptr || blk.flatEdges);
@@ -20231,6 +21175,10 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 return true;
             }
 
+            const bool strictMacroDirect =
+                mode == Context::SpCompressMode::MacroDirect &&
+                (ctx().strictBubbleMode != Context::StrictBubbleMode::None ||
+                 ctx().haplobubbleCandidateSink || ctx().statsProvenanceExport);
             if (mode != Context::SpCompressMode::On &&
                 mode != Context::SpCompressMode::MacroDirect)
             {
@@ -20254,7 +21202,12 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             if (!graph_index::fits_sp_compress_count_size(blockNodeCount(blk)) ||
                 !graph_index::fits_sp_compress_count_size(blockEdgeCount(blk)))
             {
-
+                if (strictMacroDirect)
+                {
+                    throw std::runtime_error(
+                        "strict snarl SP-compression input exceeds the 32-bit backend; "
+                        "partition the input before running isobubbles, allobubbles, haplobubbles or all");
+                }
                 if (bfcore::native_metrics::active()) {
                     throw std::runtime_error(
                         "compression-statistics SP-compress block exceeds the exact 32-bit backend; "
@@ -20267,14 +21220,27 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 }
                 return buildBlockSpqrPlain(blk);
             }
-
+            if (strictMacroDirect &&
+                static_cast<std::uint64_t>(blockEdgeCount(blk)) >
+                    strict_sp_compress_compact_payload_max)
+            {
+                throw std::runtime_error(
+                    "strict snarl SP-compression input exceeds the compact child-ref "
+                    "payload; partition the input before running isobubbles, allobubbles, haplobubbles or all");
+            }
             const uint32_t n_blk = graph_index::require_spqr_count_size(
                 blockNodeCount(blk), "block SPQR node count");
             if ((mode == Context::SpCompressMode::On ||
                  mode == Context::SpCompressMode::MacroDirect) &&
                 tryLoadBlockMacroTreeFromLoadedIndex(blk, n_blk))
             {
-
+                if (ctx().statsProvenanceExport) {
+                    if (!blk.spCompressHandle)
+                        throw std::runtime_error("stats classes lost the loaded macro snapshot");
+                    appendStatsHistoricalSeparatorFactors(blk, blk.spCompressHandle.get());
+                    std::lock_guard<std::mutex> lock(g_snarls_mtx);
+                    ++ctx().statsProvenanceLoadedBlocks;
+                }
                 if (bfcore::native_metrics::active())
                 {
                     const SpCompressStats &stats = blk.macroTreeView.stats;
@@ -20309,7 +21275,13 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 }
                 return false;
             }
-
+            if (ctx().statsProvenanceExport && ctx().spqrIndexInputLoaded)
+                throw std::runtime_error(
+                    "stats classes index lacks an exact reusable macro/core snapshot for a block; "
+                    "SPQR reconstruction during the index route is forbidden (nodes=" +
+                    std::to_string(blockNodeCount(blk)) + ", edges=" +
+                    std::to_string(blockEdgeCount(blk)) + ", indexed_block=" +
+                    std::to_string(findLoadedIndexBlockForBlockData(*ctx().spqrIndex, ctx(), blk)) + ")");
             // One per thread, reused across millions of tiny blocks, so no new vector each time
             static thread_local std::vector<uint8_t> contractible;
             buildContractibleMask(blk, contractible);
@@ -20352,7 +21324,22 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     max_original_edge_id =
                         blk.flatEdgeCount == 0 ? 0u : blk.flatEdgeCount - 1u;
                 }
-
+                if (strictMacroDirect)
+                {
+                    for (uint32_t i = 0; i < ffi_edges_len; ++i)
+                    {
+                        max_original_edge_id = std::max(
+                            max_original_edge_id, ffi_edges_ptr[i].original_edge_id);
+                    }
+                    if (max_original_edge_id >
+                        strict_sp_compress_compact_payload_max)
+                    {
+                        throw std::runtime_error(
+                            "strict snarl SP-compression input contains an original "
+                            "edge id outside the compact child-ref payload; partition "
+                            "the input before running isobubbles, allobubbles, haplobubbles or all");
+                    }
+                }
                 const bool stats_blocks = bfcore::native_metrics::query_blocks_active();
                 bfcore::native_metrics::QueryBackendProbe stats_probe;
                 SpCompressHandle *raw_handle = nullptr;
@@ -20389,7 +21376,12 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 if (!raw_handle || sp_compress_success(raw_handle) == 0)
                 {
                     if (raw_handle) sp_compress_free(raw_handle);
-
+                    if (strictMacroDirect)
+                    {
+                        throw std::runtime_error(
+                            "strict snarl SP-compression failed; refusing the "
+                            "non-linear StaticSPQR fallback");
+                    }
                     if (mode == Context::SpCompressMode::On)
                     {
                         throw std::runtime_error(
@@ -20402,6 +21394,13 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 blk.macroTreeView = sp_compress_get_tree(raw_handle);
                 blk.coreSpqrTree = sp_compress_get_core_spqr(raw_handle);
                 blk.coreNodeInv = sp_compress_core_node_inv(raw_handle, &blk.coreNodeInvLen);
+                if (ctx().statsProvenanceExport) {
+                    appendStatsHistoricalSeparatorFactors(blk, raw_handle);
+                    // The call above may reset the tree storage, so fetch the tree again before the DP
+                    blk.macroTreeView = sp_compress_get_tree(raw_handle);
+                }
+                // Don't build the all, allobubble and isobubble results from separation pair factors only.
+                // That would miss valid pairs
 
                 // Only blocks made only of series and parallel parts use the direct DP. Others rebuild the SPQR tree
                 const bool fullySpReducible =
@@ -20534,12 +21533,52 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             return true;
         }
 
+        std::uint64_t addFastTwoSepFromBlockVirtualEdges(BlockData &blk)
+        {
+            if (!ctx().fastTwoSepPairsEnabled || !blk.spqr)
+                return 0u;
+
+            const auto &view = blk.spqr->flatView();
+            std::uint64_t added = 0u;
+            const std::uint32_t enumerated =
+                view.forEachTreeEdgeTwinPoles([&](const auto &pair) {
+                    const spqr_compat::node uBlk{pair.first_pole};
+                    const spqr_compat::node vBlk{pair.second_pole};
+                    if (!uBlk || !vBlk)
+                        return;
+                    addFastTwoSepPairOriginalNodes(blockNodeToOrig(blk, uBlk),
+                                                   blockNodeToOrig(blk, vBlk));
+                    ++added;
+                });
+
+
+            return enumerated;
+        }
+
         void finishStaticBlockSpqrForDP(BlockData &blk)
         {
             SPQR_RUST_ASSERT(blk.spqr != nullptr);
 
             const auto &T = blk.spqr->tree();
             const auto &view = blk.spqr->flatView();
+
+            blk.fastTwoSepTwinPolesAuthoritative = false;
+            const auto &C = ctx();
+            const bool strictRawTreeSideUniverse =
+                C.fastTwoSepPairsEnabled &&
+                C.strictBubbleMode != Context::StrictBubbleMode::None &&
+                C.spCompressMode == Context::SpCompressMode::Off;
+            if (strictOffTwinPoleFastPathActive()) {
+                const std::uint64_t enumerated =
+                    addFastTwoSepFromBlockVirtualEdges(blk);
+                if (enumerated != static_cast<std::uint64_t>(T.numberOfEdges())) {
+                    throw std::runtime_error(
+                        "live SPQR twin-pole enumeration disagrees with tree edge count");
+                }
+                blk.fastTwoSepTwinPolesAuthoritative = true;
+            } else if (!strictRawTreeSideUniverse) {
+                (void)addFastTwoSepFromBlockVirtualEdges(blk);
+            }
 
             blk.skel2tree.clear();
             blk.skel2tree.reserve(2 * T.numberOfEdges());
@@ -21151,6 +22190,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             if (u > maxNodeId) maxNodeId = u;
                             if (v > maxNodeId) maxNodeId = v;
                         }
+
 
                         if (maxNodeId == std::numeric_limits<uint32_t>::max())
                             throw std::runtime_error(
@@ -21779,8 +22819,10 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             if (C.inputFormat != Context::InputFormat::SpqrIndex ||
                 !C.spqrIndexInputLoaded ||
                 C.bubbleType != Context::BubbleType::SNARL ||
+                C.strictBubbleMode != Context::StrictBubbleMode::None ||
                 (C.includeTrivial && !mappedDirectReload) ||
                 C.clsdTrees ||
+                C.haplobubbleCandidateSink ||
                 bfcore::native_metrics::active())
                 return false;
             if (C.spCompressMode != Context::SpCompressMode::Off &&
@@ -22488,6 +23530,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             std::atomic<size_t> *nextIndex = targs->nextIndex;
             std::vector<std::unique_ptr<CcData>> *components = targs->components;
             ComponentWork *work = targs->work;
+            const bool leanAllTwoSep = allLeanTwoSepActive();
 
             size_t chunkSize = 1;
             size_t processed = 0;
@@ -22556,7 +23599,12 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
 
                         auto prepareCutAdj = [&](auto &&forEachMappedEdge) {
                             CcData &cc = *(*components)[cid];
-
+                            if (leanAllTwoSep) {
+                                cc.cutAdjOffsets.clear();
+                                cc.cutAdj.clear();
+                                cutAdjWrite.clear();
+                                return;
+                            }
                             const uint32_t localNodeCount = cc.Gcc->numberOfNodes();
                             cc.cutAdjOffsets.assign(static_cast<size_t>(localNodeCount) + 1u, 0u);
 
@@ -22588,7 +23636,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             }
 
                             cc.cutAdj.assign(static_cast<size_t>(totalAdj), {});
-
+                            if (ctx().statsProvenanceExport)
+                                cc.statsProvenanceCutEdgeIds.resize(static_cast<size_t>(totalAdj));
                             cutAdjWrite = cc.cutAdjOffsets;
                         };
 
@@ -22611,6 +23660,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             }
                             auto eC = (*components)[cid]->Gcc->newEdge(uC, vC);
                             (*components)[cid]->edgeToOrig[eC] = e;
+                            if (leanAllTwoSep) {
+                                return;
+                            }
 
                             auto [srcType, dstType] = edgePartTypes(ctx(), e);
                             if (!(*components)[cid]->cutAdjOffsets.empty())
@@ -22624,7 +23676,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                                     cutAdj[pos] = {to.idx,
                                                    endpoint_visit_bit(outType),
                                                    endpoint_visit_bit(inType)};
-
+                                    if (ctx().statsProvenanceExport)
+                                        (*components)[cid]->statsProvenanceCutEdgeIds[pos] = e.idx;
                                 };
                                 addCutAdj(uC, vC, srcType, dstType);
                                 addCutAdj(vC, uC, dstType, srcType);
@@ -22678,7 +23731,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             addMappedEdges(orig_to_cc);
                         }
                         else if (work->nodeCount(cid) >= 1000000 &&
-                                 ((ctx().spCompressMode != Context::SpCompressMode::MacroDirect)))
+                                 (strictTwoSepOnlyOutputActive() ||
+                                  (ctx().strictBubbleMode == Context::StrictBubbleMode::None &&
+                                   ctx().spCompressMode != Context::SpCompressMode::MacroDirect)))
                         {
                             spqr_compat::NodeArray<node> orig_to_cc(G, nullptr);
 
@@ -22697,7 +23752,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                                 return mapped;
                             });
                         }
-                        else if (ctx().spCompressMode == Context::SpCompressMode::MacroDirect)
+                        else if (ctx().strictBubbleMode != Context::StrictBubbleMode::None ||
+                                 ctx().spCompressMode == Context::SpCompressMode::MacroDirect)
                         {
                             // No hash table. This is on the hot path and bad node ids could slow it down.
                             // Join edge ends to the sorted node table with four radix passes instead.
@@ -23022,6 +24078,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             return nullptr;
         }
 
+
         namespace
         {
             struct PartitionedSpqrViewBridgeRuntime
@@ -23327,6 +24384,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         return MappedPartitionedBlockSpqrResult::DirectMacroTree;
                     }
 
+
+
                     blk.spCompressHandle.reset();
                     blk.directMacroTreeView = true;
                     blk.macroTreeView = mapped_snapshot.tree;
@@ -23408,6 +24467,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         blk.mappedSpReductionSnapshot = std::move(mapped_snapshot_owner);
                         return MappedPartitionedBlockSpqrResult::DirectMacroTree;
                     }
+
 
                     blk.directMacroTreeView = false;
                     blk.macroTreeView = SpCompressTreeView{};
@@ -24435,6 +25495,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
         }
         #endif
 
+
         void solve()
         {
             std::cout << "Finding snarls...\n";
@@ -24442,6 +25503,17 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             auto &C = ctx();
 
             ::spqr_set_canonicalize_root_enabled(C.skipCanonicalizeRoot ? 0 : 1);
+            if (C.statsProvenanceExport) {
+                if (C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                    (C.spCompressMode != Context::SpCompressMode::MacroDirect &&
+                     C.spCompressMode != Context::SpCompressMode::On) ||
+                    !C.includeTrivial || !C.spqrHaplotypes ||
+                    !bubblefinder::stats::provenance::native_region_observer_enabled())
+                    throw std::runtime_error("stats provenance solver contract is not active");
+                C.statsProvenanceRawPairs.clear();
+                C.statsProvenanceLoadedBlocks = 0;
+                C.statsProvenanceSolverEntered = true;
+            }
 
             const uint64_t maxPackedEndpointIdx =
                 C.G.numberOfNodes() == 0
@@ -24449,9 +25521,17 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     : static_cast<uint64_t>(C.G.numberOfNodes() - 1);
             const bool fastSnarlOutputPackable =
                 graph_index::fits_packed_endpoint_id(maxPackedEndpointIdx);
-
+            if ((C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                 C.haplobubbleCandidateSink) &&
+                !fastSnarlOutputPackable) {
+                throw std::runtime_error(
+                    "compact haplobubble factors need graph-local node ids below 2^31; "
+                    "partition the input before running a compact haplobubble command");
+            }
             const bool standardDirectSnarlOutput =
                 C.bubbleType == Context::BubbleType::SNARL &&
+                C.strictBubbleMode == Context::StrictBubbleMode::None &&
+                !C.haplobubbleCandidateSink &&
                 !hasBlockShardContext() &&
                 (C.spCompressMode == Context::SpCompressMode::Off ||
                  C.spCompressMode == Context::SpCompressMode::On);
@@ -24460,14 +25540,34 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             C.fastSnarlPairsEnabled =
                 (!disableFastSnarlPairs &&
                  (C.spCompressMode == Context::SpCompressMode::MacroDirect ||
+                  C.strictBubbleMode != Context::StrictBubbleMode::None ||
+                  C.haplobubbleCandidateSink ||
                   standardDirectSnarlOutput) &&
                  fastSnarlOutputPackable &&
-                 (!hasBlockShardContext() || standardDirectSnarlOutput) &&
+                 (!hasBlockShardContext() || C.haplobubbleCandidateSink ||
+                  standardDirectSnarlOutput) &&
                  !bfcore::native_metrics::active());
+            C.fastTwoSepPairsEnabled =
+                C.strictBubbleMode != Context::StrictBubbleMode::None &&
+                fastSnarlOutputPackable &&
+                (!hasBlockShardContext() || C.haplobubbleCandidateSink ||
+                 standardDirectSnarlOutput) &&
+                !bfcore::native_metrics::active();
             C.fastSnarlPairs.clear();
+            C.fastTwoSepPairs.clear();
+            C.fastTwoSepPairsSortedUnique = true;
             C.fastSnarlCliques.clear();
+            if (C.fastTwoSepPairsEnabled &&
+                C.inputFormat == Context::InputFormat::SpqrIndex) {
+                const std::uint64_t seeded_spqri_two_sep =
+                    seedFastTwoSepPairsFromSpqriVirtualEdges();
+                if (seeded_spqri_two_sep != 0u) {
+                    C.fastTwoSepPairsSortedUnique = false;
+                }
+            }
             const bool streamBlockBuildSolve =
                 C.threads <= 1 ||
+                strictTwoSepOnlyOutputActive() ||
                 C.spCompressMode == Context::SpCompressMode::MacroDirect ||
                 (standardDirectSnarlOutput &&
                  C.spCompressMode == Context::SpCompressMode::On);
@@ -24551,6 +25651,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     rawDirectComponentPartition &&
                     (snarlReadyStructural || mappedTopologyProvidesSnarlPrepForPartition) &&
                     directComponentsMatchMaterializedGraph;
+
 
                 if (directComponentPartition)
                 {
@@ -24895,6 +25996,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                               << " fast_pairs=" << C.fastSnarlPairsEnabled
                               << "\n";
                 };
+                if (!allLeanTwoSepActive())
                 {
                     MARK_SCOPE_MEM("sn/phase/tips_cuts");
 
@@ -24957,16 +26059,21 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     }
                     logLogicPhase("tips_cuts");
                 }
+                else
+                {
+                    logLogicPhase("tips_cuts_skipped_strict_2sep");
+                }
 
                 auto releaseBlockComponent = [&](BlockPrep &prep) {
-
-                    if (C.threads <= 1) return;
+                    const bool strict_two_sep_only = strictTwoSepOnlyOutputActive();
+                    if (!strict_two_sep_only && C.threads <= 1) return;
                     if (prep.ccIndex < ccBlocksRemaining.size() &&
                         ccBlocksRemaining[prep.ccIndex].fetch_sub(1, std::memory_order_acq_rel) == 1)
                     {
                         auto &component = components[prep.ccIndex];
                         if (component && component->Gcc &&
-                            (component->Gcc->numberOfNodes() <= 10000000))
+                            (strict_two_sep_only ||
+                             component->Gcc->numberOfNodes() <= 10000000))
                         {
                             component.reset();
                         }
@@ -25022,17 +26129,31 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             std::vector<std::vector<std::string>> localSnarls;
                             std::vector<uint64_t> localFastSnarlPairs;
                             std::vector<std::vector<uint32_t>> localFastSnarlCliques;
+                            std::vector<uint64_t> localFastTwoSepPairs;
                             if (P <= 1 && C.fastSnarlPairsEnabled) {
                                 std::lock_guard<std::mutex> lk(g_snarls_mtx);
                                 // Keeps the same output order as a serial run. The final flush is only a few swaps
                                 localFastSnarlPairs.swap(C.fastSnarlPairs);
                                 localFastSnarlCliques.swap(C.fastSnarlCliques);
+                                localFastTwoSepPairs.swap(C.fastTwoSepPairs);
+                                C.fastTwoSepPairsSortedUnique = true;
+                            }
+                            if (C.fastTwoSepPairsEnabled) {
+                                if (localFastTwoSepPairs.capacity() <
+                                    kFastTwoSepInitialReserve) {
+                                    localFastTwoSepPairs.reserve(
+                                        kFastTwoSepInitialReserve);
+                                }
+                                tls_fast_two_sep_next_compact =
+                                    kFastTwoSepLocalCompactMin;
                             }
                             tls_snarl_buffer = &localSnarls;
                             tls_fast_snarl_pair_buffer =
                                 C.fastSnarlPairsEnabled ? &localFastSnarlPairs : nullptr;
                             tls_fast_snarl_clique_buffer =
                                 C.fastSnarlPairsEnabled ? &localFastSnarlCliques : nullptr;
+                            tls_fast_two_sep_pair_buffer =
+                                C.fastTwoSepPairsEnabled ? &localFastTwoSepPairs : nullptr;
                             auto flushLocalStringsIfNeeded = [&]() {
                                 if (localSnarls.size() >= (1u << 12)) {
                                     flushThreadLocalSnarls(localSnarls);
@@ -25184,8 +26305,11 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             tls_snarl_buffer = nullptr;
                             tls_fast_snarl_pair_buffer = nullptr;
                             tls_fast_snarl_clique_buffer = nullptr;
+                            tls_fast_two_sep_pair_buffer = nullptr;
                             flushThreadLocalFastSnarlPairs(localFastSnarlPairs);
                             flushThreadLocalFastSnarlCliques(localFastSnarlCliques);
+                            flushThreadLocalFastTwoSepPairs(localFastTwoSepPairs);
+                            tls_fast_two_sep_next_compact = 0;
                             flushThreadLocalSnarls(localSnarls);
                         };
 
@@ -25253,11 +26377,19 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         std::vector<std::vector<std::string>> localSnarls;
                         std::vector<uint64_t> localFastSnarlPairs;
                         std::vector<std::vector<uint32_t>> localFastSnarlCliques;
+                        std::vector<uint64_t> localFastTwoSepPairs;
+                        if (C.fastTwoSepPairsEnabled) {
+                            localFastTwoSepPairs.reserve(kFastTwoSepInitialReserve);
+                            tls_fast_two_sep_next_compact =
+                                kFastTwoSepLocalCompactMin;
+                        }
                         tls_snarl_buffer = &localSnarls;
                         tls_fast_snarl_pair_buffer =
                             C.fastSnarlPairsEnabled ? &localFastSnarlPairs : nullptr;
                         tls_fast_snarl_clique_buffer =
                             C.fastSnarlPairsEnabled ? &localFastSnarlCliques : nullptr;
+                        tls_fast_two_sep_pair_buffer =
+                            C.fastTwoSepPairsEnabled ? &localFastTwoSepPairs : nullptr;
                         size_t chunkSize = 1;
                         size_t processed = 0;
                         bool hotDone = hotBlocks.empty();
@@ -25365,8 +26497,11 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                         tls_snarl_buffer = nullptr;
                         tls_fast_snarl_pair_buffer = nullptr;
                         tls_fast_snarl_clique_buffer = nullptr;
+                        tls_fast_two_sep_pair_buffer = nullptr;
                         flushThreadLocalFastSnarlPairs(localFastSnarlPairs);
                         flushThreadLocalFastSnarlCliques(localFastSnarlCliques);
+                        flushThreadLocalFastTwoSepPairs(localFastTwoSepPairs);
+                        tls_fast_two_sep_next_compact = 0;
                         flushThreadLocalSnarls(localSnarls);
                     }
                     }
@@ -25394,7 +26529,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             print_phase("I/O", g_stats_io);
             print_phase("BUILD", g_stats_build);
             print_phase("LOGIC", g_stats_logic);
-
+        
             BF_INSTR(printSnarlsProfiling();)
         }
 
@@ -25578,6 +26713,65 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 return directNodeNameIds[v.idx];
             };
 
+            auto appendHaplotypesToDirectIndex = [&]()
+            {
+                if (!directBinaryIndex || !C.spqrHaplotypes ||
+                    C.inputHaplotypePaths.empty() ||
+                    C.inputHaplotypeSteps.empty()) {
+                    return;
+                }
+                directIndex->haplotype_paths.reserve(C.inputHaplotypePaths.size());
+                directIndex->haplotype_steps.reserve(C.inputHaplotypeSteps.size());
+                auto intern_optional = [&](const std::string& value) -> std::uint32_t {
+                    if (value.empty()) return spqr_index::invalid_id;
+                    return directIndex->intern(value);
+                };
+                const std::size_t graph_node_count =
+                    static_cast<std::size_t>(C.G.numberOfNodes());
+                for (const InputHaplotypePath& in_path : C.inputHaplotypePaths)
+                {
+                    if (in_path.step_begin > in_path.step_end ||
+                        in_path.step_end > C.inputHaplotypeSteps.size()) {
+                        throw std::runtime_error(
+                            "input haplotype path range is invalid");
+                    }
+                    spqr_index::HaplotypePathRecord rec;
+                    rec.name = intern_optional(in_path.name);
+                    rec.sample = intern_optional(in_path.sample);
+                    rec.locus = intern_optional(in_path.locus);
+                    rec.haplotype = in_path.haplotype;
+                    rec.phase_block = in_path.phase_block;
+                    rec.sense = in_path.sense;
+                    if (!in_path.eligible) {
+                        rec.flags |= spqr_index::haplotype_path_ineligible_flag;
+                    }
+                    rec.step_begin =
+                        static_cast<std::uint64_t>(directIndex->haplotype_steps.size());
+                    for (std::uint64_t i = in_path.step_begin;
+                         i < in_path.step_end;
+                         ++i) {
+                        const InputHaplotypeStep& in_step =
+                            C.inputHaplotypeSteps[static_cast<std::size_t>(i)];
+                        if (in_step.node >= graph_node_count ||
+                            in_step.is_reverse > 1u) {
+                            throw std::runtime_error(
+                                "input haplotype step references an invalid graph node");
+                        }
+                        spqr_index::HaplotypeStepRecord step;
+                        step.node = graphNodeNameId(spqr_compat::node(in_step.node));
+                        step.is_reverse = in_step.is_reverse;
+                        directIndex->haplotype_steps.push_back(step);
+                    }
+                    rec.step_end =
+                        static_cast<std::uint64_t>(directIndex->haplotype_steps.size());
+                    if (rec.step_end > rec.step_begin) {
+                        directIndex->haplotype_paths.push_back(rec);
+                    }
+                }
+                std::vector<InputHaplotypePath>().swap(C.inputHaplotypePaths);
+                std::vector<InputHaplotypeStep>().swap(C.inputHaplotypeSteps);
+            };
+
             uint64_t compCtr = 0;
             uint64_t blockCtr = 0;
             uint64_t cutCtr = 0;
@@ -25588,7 +26782,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 directBinaryIndex &&
                 C.spqriMacroTreeCache &&
                 spqr_index::graph_profile_is_raw_or_parallel_subdivided(C.spqrTreeView);
-            const uint64_t macroTreeCacheMinEdges = 64;
+            const uint64_t macroTreeCacheMinEdges = C.statsBuildCompleteMacroCache ? 0 : 64;
             std::uint64_t macroCacheAttempts = 0;
             std::uint64_t macroCacheWritten = 0;
             std::uint64_t macroCacheSkippedSmall = 0;
@@ -26103,7 +27297,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     std::unique_ptr<SpCompressHandle, SpCompressHandleDeleter>
                         handle(raw_handle);
                     SpCompressTreeView view = sp_compress_get_tree(raw_handle);
-                    if (view.macros_len == 0)
+                    if (view.macros_len == 0 && !C.statsBuildCompleteMacroCache)
                     {
                         ++macroCacheEmptyMacro;
                         return false;
@@ -26371,7 +27565,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
             {
                 ccNodes[component[v]].push_back(v);
             }
-
+            
             // Track which edges were output already to avoid duplicating self-loops
             std::unordered_set<spqr_compat::edge> self_loops_output;
             // A node can be in millions of skeletons. Scan its loops only the first time
@@ -26451,7 +27645,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
 
                         spqr_compat::node src = C.G.source(e);
                         spqr_compat::node tgt = C.G.target(e);
-
+                        
                         // Self-loops cannot be deduplicated by the above condition about the source side.
                         // Hence, we deduplicate them via a set.
                         if (src == tgt) {
@@ -26912,7 +28106,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                             spqr_compat::node vOrig = ccToOrig[vCc];
                             if (self_loop_adjacency_scanned[vOrig.idx]) continue;
                             self_loop_adjacency_scanned[vOrig.idx] = 1u;
-
+                            
                             C.G.forEachAdj(vOrig, [&](node /*neighbor*/, edge e) {
                                 spqr_compat::node src = C.G.source(e);
                                 spqr_compat::node tgt = C.G.target(e);
@@ -27425,7 +28619,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                               << " records=" << directIndex->macro_cache_blocks.size()
                               << '\n';
                 }
-
+                appendHaplotypesToDirectIndex();
                 auto dropUnorderedLookup = [](auto &table) {
                     using Table = std::remove_reference_t<decltype(table)>;
                     Table empty;
@@ -27834,6 +29028,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     }
                 }
             }
+
 
             if (plus_count == 1 && minus_count > 1)
             return false;
@@ -28758,6 +29953,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                 can_start[v] = is_tip_saved[v] || is_cut[v];
             { std::vector<bool>().swap(is_cut); }
 
+
             std::vector<int> localId(N, -1);
             std::vector<std::vector<uint32_t>> comps;
             {
@@ -28902,6 +30098,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_edge_order_mismatch.fetch_add(1, std
                     }
                 }
 	            };
+
 
             const bool needGlobalGraph = !(C.weakSuperbubbles && !C.includeTrivial);
 
@@ -30132,7 +31329,8 @@ static void runSpqrIndexCommand()
 
     spqr_index::LoadOptions loadOptions;
     loadOptions.load_graph_components = true;
-
+    // Keep the haplotype data even when reindexing without --spqr-haplotypes
+    loadOptions.load_haplotypes = true;
     auto index = std::make_unique<spqr_index::IndexedSpqrTree>(
         spqr_index::IndexedSpqrTree::load(C.graphPath, loadOptions));
     const bool hasBlockInputOrder =
@@ -30169,7 +31367,7 @@ static void maybeLoadOptionalSpqrIndex()
     loadOptions.skip_graph_edge_tables = true;
     loadOptions.skip_graph_node_degrees = true;
     loadOptions.prefer_precomputed_graph_node_numeric_lookup = true;
-
+    loadOptions.load_haplotypes = C.spqrHaplotypes;
     if (C.bubbleType == Context::BubbleType::SUPERBUBBLE)
     {
         loadOptions.skip_real_edge_types = true;
@@ -30198,7 +31396,8 @@ static void maybeLoadOptionalSpqrIndex()
 
 static void runWideBubbleComponents(gfa_wide::Graph& graph);
 static void runWideGraphInMemory(
-    gfa_wide::Graph& graph);
+    gfa_wide::Graph& graph,
+    const std::vector<haplobubble::EvidencePath>* strict_paths = nullptr);
 
 namespace partitioned_snarls {
 
@@ -30291,6 +31490,20 @@ void writeLittleU64(std::ostream& out, std::uint64_t value)
         out.put(static_cast<char>(value >> shift));
             }
     if (!out) throw std::runtime_error("cannot write wide shard output");
+}
+
+void writeHaplobubbleCandidateOutput(
+    std::ostream& out, const haplobubble::CompactCandidates& candidates)
+{
+    haplobubble::write_compact_candidates(out, candidates);
+}
+
+haplobubble::CompactCandidates
+readHaplobubbleCandidateOutput(const std::string& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot read haplobubble candidate output");
+    return haplobubble::read_compact_candidates(input);
 }
 
 struct ShardMapping
@@ -30530,6 +31743,42 @@ readGlobalNodeNames(const spqr_partition_index::Reader& reader, const std::strin
     return names;
 }
 
+std::optional<spqr_partition_index::GlobalHaplotypes>
+readGlobalHaplotypes(const spqr_partition_index::Reader& reader,
+                     const std::string& path)
+{
+    std::optional<spqr_partition_index::GlobalHaplotypes> haplotypes;
+    for (std::size_t i = 0; i < reader.sections().size(); ++i) {
+        if (reader.sections()[i].type !=
+            spqr_partition_index::global_haplotypes_section_type) {
+            continue;
+        }
+        if (haplotypes) throw std::runtime_error("duplicate global haplotype table");
+        const auto& section = reader.sections()[i];
+        if (section.offset > std::numeric_limits<std::streamoff>::max() ||
+            section.size > std::numeric_limits<std::uint64_t>::max() - section.offset ||
+            section.offset + section.size >
+                static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+            throw std::runtime_error("global haplotype section is too large");
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot open global haplotype table");
+        input.seekg(static_cast<std::streamoff>(section.offset), std::ios::beg);
+        if (!input) throw std::runtime_error("cannot seek global haplotype table");
+        haplotypes = spqr_partition_index::GlobalHaplotypes::read(input, section.size);
+        const std::streampos end = input.tellg();
+        if (end == std::streampos(-1) ||
+            static_cast<std::streamoff>(end) !=
+                static_cast<std::streamoff>(section.offset + section.size)) {
+            throw std::runtime_error("global haplotype table has trailing data");
+        }
+        if (haplotypes->graph_nodes != reader.global_counts().nodes) {
+            throw std::runtime_error("global haplotype node count mismatch");
+        }
+    }
+    return haplotypes;
+}
+
 std::string readGraphProfile(const spqr_partition_index::Reader& reader)
 {
     std::optional<std::string> profile;
@@ -30753,10 +32002,34 @@ void validatePartitionedIndexDeep(
             "block-cut manifest articulation is absent from wide components");
     }
 
+    bool sawHaplotypes = false;
     bool sawResidualEdges = false;
     std::uint64_t residualEdgeCount = 0;
     for (const auto& section : reader.sections()) {
-        if (section.type ==
+        if (section.type == spqr_partition_index::global_haplotypes_section_type) {
+            if (sawHaplotypes) {
+                throw std::runtime_error("duplicate global haplotype table");
+            }
+            sawHaplotypes = true;
+            if (section.offset >
+                static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                throw std::runtime_error("global haplotype table is too large");
+            }
+            std::ifstream input(path, std::ios::binary);
+            if (!input) throw std::runtime_error("cannot open global haplotype table");
+            input.seekg(static_cast<std::streamoff>(section.offset), std::ios::beg);
+            if (!input) throw std::runtime_error("cannot seek global haplotype table");
+            const auto haplotypes =
+                spqr_partition_index::GlobalHaplotypes::read(input, section.size);
+            if (haplotypes.graph_nodes != reader.global_counts().nodes) {
+                throw std::runtime_error("global haplotype node count mismatch");
+            }
+            const auto end = input.tellg();
+            if (end == std::streampos(-1) ||
+                static_cast<std::uint64_t>(end) != section.offset + section.size) {
+                throw std::runtime_error("global haplotype table has trailing data");
+            }
+        } else if (section.type ==
                    spqr_partition_index::residual_graph_edges_section_type) {
             if (sawResidualEdges) {
                 throw std::runtime_error("duplicate residual graph edge table");
@@ -31191,7 +32464,7 @@ void validatePartitionedIndexDeep(
             } else {
                 spqr_index::LoadOptions options;
                 options.load_graph_components = true;
-
+                options.load_haplotypes = true;
                 const auto index = spqr_index::IndexedSpqrTree::load_binary_region(
                     path, payloadLocation.offset, payloadLocation.size, options);
                 if (index.graph_node_count() != descriptor.counts.nodes ||
@@ -31774,6 +33047,486 @@ bool isGeneratedTrashNode(const spqr_partition_index::GlobalNodeNames& names,
     const std::size_t end = static_cast<std::size_t>(names.offsets[node + 1]);
     return spqr_generated_name::is_trash_name(
         std::string_view(names.bytes.data() + begin, end - begin), node);
+}
+
+struct HaplobubblePhysicalEndpoint
+{
+    std::uint64_t node = 0;
+    std::uint8_t side = 0;
+
+    bool operator==(const HaplobubblePhysicalEndpoint& other) const noexcept
+    {
+        return node == other.node && side == other.side;
+    }
+};
+
+struct HaplobubblePhysicalEdge
+{
+    HaplobubblePhysicalEndpoint first;
+    HaplobubblePhysicalEndpoint second;
+
+    bool operator==(const HaplobubblePhysicalEdge& other) const noexcept
+    {
+        return first == other.first && second == other.second;
+    }
+};
+
+bool haplobubblePhysicalEndpointLess(const HaplobubblePhysicalEndpoint& left,
+                             const HaplobubblePhysicalEndpoint& right) noexcept
+{
+    return left.node < right.node ||
+           (left.node == right.node && left.side < right.side);
+}
+
+HaplobubblePhysicalEdge canonicalHaplobubblePhysicalEdge(HaplobubblePhysicalEndpoint first,
+                                          HaplobubblePhysicalEndpoint second) noexcept
+{
+    if (haplobubblePhysicalEndpointLess(second, first)) std::swap(first, second);
+    return {first, second};
+}
+
+std::uint8_t haplobubblePhysicalSide(std::uint8_t reverse) noexcept
+{
+    return reverse == 0u ? 1u : 2u;
+}
+
+std::uint8_t flipHaplobubblePhysicalSide(std::uint8_t side) noexcept
+{
+    return side == 1u ? 2u : 1u;
+}
+
+std::size_t haplobubblePhysicalEdgeHash(const HaplobubblePhysicalEdge& key) noexcept
+{
+    std::uint64_t value = key.first.node;
+    value ^= key.second.node + 0x9e3779b97f4a7c15ull +
+             (value << 6u) + (value >> 2u);
+    value ^= static_cast<std::uint64_t>(key.first.side) *
+             0xbf58476d1ce4e5b9ull;
+    value ^= static_cast<std::uint64_t>(key.second.side) *
+             0x94d049bb133111ebull;
+    value ^= value >> 30u;
+    value *= 0xbf58476d1ce4e5b9ull;
+    value ^= value >> 27u;
+    value *= 0x94d049bb133111ebull;
+    value ^= value >> 31u;
+    if constexpr (sizeof(std::size_t) < sizeof(value)) value ^= value >> 32u;
+    return static_cast<std::size_t>(value);
+}
+
+std::size_t haplobubbleFlatCapacity(std::size_t count)
+{
+    if (count == 0u) return 0u;
+    const std::size_t extra = count / 3u + (count % 3u == 0u ? 0u : 1u);
+    if (count > std::numeric_limits<std::size_t>::max() - extra) {
+        throw std::length_error(
+            "too many partitioned haplotype transitions for topology validation");
+    }
+    return count + extra;
+}
+
+// Stores indexes into an existing column, not edge copies.
+// Each probe compares the full 130 bit key, so a hash collision cannot match.
+template<class Slot, bool TrackMatches>
+class HaplobubblePartitionKeyIndex
+{
+public:
+    explicit HaplobubblePartitionKeyIndex(std::size_t count)
+        : slots_(haplobubbleFlatCapacity(count), 0u)
+    {
+    }
+
+    template<class KeyAt>
+    void insert(const HaplobubblePhysicalEdge& key, std::size_t step, const KeyAt& key_at)
+    {
+        Slot& slot = findSlot(key, key_at);
+        if (slot == 0u) slot = encode(step);
+    }
+
+    template<class KeyAt>
+    void markIfPresent(const HaplobubblePhysicalEdge& key, const KeyAt& key_at)
+    {
+        Slot* slot = findExisting(key, key_at);
+        if constexpr (TrackMatches) {
+            if (slot != nullptr) *slot |= match_bit;
+        }
+    }
+
+    template<class KeyAt>
+    bool matched(const HaplobubblePhysicalEdge& key, const KeyAt& key_at) const
+    {
+        const Slot* slot = findExisting(key, key_at);
+        if constexpr (TrackMatches) {
+            return slot != nullptr && (*slot & match_bit) != 0u;
+        }
+        return slot != nullptr;
+    }
+
+    template<class KeyAt>
+    bool contains(const HaplobubblePhysicalEdge& key, const KeyAt& key_at) const
+    {
+        return findExisting(key, key_at) != nullptr;
+    }
+
+    bool hasUnmatched() const noexcept
+    {
+        if constexpr (!TrackMatches) return false;
+        for (const Slot slot : slots_) {
+            if (slot != 0u && (slot & match_bit) == 0u) return true;
+        }
+        return false;
+    }
+
+private:
+    static_assert(std::is_unsigned<Slot>::value, "partitioned index slots must be unsigned");
+    static constexpr unsigned slot_bits = std::numeric_limits<Slot>::digits;
+    static constexpr Slot match_bit = TrackMatches
+        ? static_cast<Slot>(Slot{1} << (slot_bits - 1u))
+        : Slot{0};
+    static constexpr Slot reference_mask = TrackMatches
+        ? static_cast<Slot>(match_bit - 1u)
+        : std::numeric_limits<Slot>::max();
+
+    static Slot encode(std::size_t reference)
+    {
+        if (static_cast<std::uintmax_t>(reference) >=
+            static_cast<std::uintmax_t>(reference_mask)) {
+            throw std::length_error(
+                "partitioned topology validation index is too large");
+        }
+        return static_cast<Slot>(reference) + 1u;
+    }
+
+    static std::size_t decode(Slot slot) noexcept
+    {
+        if constexpr (TrackMatches) slot &= reference_mask;
+        return static_cast<std::size_t>(slot) - 1u;
+    }
+
+    template<class KeyAt>
+    Slot& findSlot(const HaplobubblePhysicalEdge& key, const KeyAt& key_at)
+    {
+        if (slots_.empty()) {
+            throw std::logic_error("empty partitioned topology validation index");
+        }
+        std::size_t position = haplobubblePhysicalEdgeHash(key) % slots_.size();
+        for (std::size_t probes = 0; probes < slots_.size(); ++probes) {
+            Slot& slot = slots_[position];
+            if (slot == 0u || key == key_at(decode(slot))) return slot;
+            if (++position == slots_.size()) position = 0u;
+        }
+        throw std::runtime_error("partitioned topology validation index is full");
+    }
+
+    template<class KeyAt>
+    Slot* findExisting(const HaplobubblePhysicalEdge& key, const KeyAt& key_at)
+    {
+        return const_cast<Slot*>(
+            static_cast<const HaplobubblePartitionKeyIndex&>(*this)
+                .findExisting(key, key_at));
+    }
+
+    template<class KeyAt>
+    const Slot* findExisting(const HaplobubblePhysicalEdge& key,
+                             const KeyAt& key_at) const
+    {
+        if (slots_.empty()) return nullptr;
+        std::size_t position = haplobubblePhysicalEdgeHash(key) % slots_.size();
+        for (std::size_t probes = 0; probes < slots_.size(); ++probes) {
+            const Slot& slot = slots_[position];
+            if (slot == 0u) return nullptr;
+            if (key == key_at(decode(slot))) return &slot;
+            if (++position == slots_.size()) position = 0u;
+        }
+        return nullptr;
+    }
+
+    std::vector<Slot> slots_;
+};
+
+using HaplobubblePartitionTransitionIndex = HaplobubblePartitionKeyIndex<std::uint64_t, true>;
+
+template<class Visit>
+void forEachPartitionedRawEdge(
+    const spqr_partition_index::Reader& reader,
+    const std::string& bundle_path,
+    const std::vector<std::string>& payload_paths,
+    const std::optional<spqr_partition_index::BlockCutManifest>& manifest,
+    const std::vector<std::size_t>& wide_sections,
+    Visit&& visit)
+{
+    if (payload_paths.size() != reader.shards().size()) {
+        throw std::runtime_error("partitioned graph payload count mismatch");
+    }
+    std::vector<std::size_t> block_by_shard(reader.shards().size(), no_id);
+    if (manifest) {
+        for (std::size_t block = 0; block < manifest->blocks.size(); ++block) {
+            const std::size_t shard = static_cast<std::size_t>(
+                manifest->blocks[block].shard);
+            if (shard >= block_by_shard.size() || block_by_shard[shard] != no_id) {
+                throw std::runtime_error("invalid partitioned block shard mapping");
+            }
+            block_by_shard[shard] = block;
+        }
+    }
+
+    std::uint64_t count = 0;
+    const auto append = [&](std::uint64_t source, std::uint64_t target,
+                            std::uint8_t orientation) {
+        if (source >= reader.global_counts().nodes ||
+            target >= reader.global_counts().nodes || orientation > 3u ||
+            count == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::runtime_error("invalid partitioned raw graph edge");
+        }
+        ++count;
+        visit(source, target, orientation);
+    };
+
+    bool saw_residual = false;
+    for (const auto& section : reader.sections()) {
+        if (section.type != spqr_partition_index::residual_graph_edges_section_type) {
+            continue;
+        }
+        if (saw_residual || section.offset >
+            static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+            throw std::runtime_error("invalid residual graph edge table");
+        }
+        saw_residual = true;
+        std::ifstream input(bundle_path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot open residual graph edge table");
+        input.seekg(static_cast<std::streamoff>(section.offset), std::ios::beg);
+        if (!input) throw std::runtime_error("cannot seek residual graph edge table");
+        const std::uint64_t edges = readLittleU64(input, "residual graph edge count");
+        if (edges > (section.size < 8u ? 0u : (section.size - 8u) / 17u) ||
+            section.size != 8u + edges * 17u) {
+            throw std::runtime_error("invalid residual graph edge table size");
+        }
+        for (std::uint64_t edge = 0; edge < edges; ++edge) {
+            const std::uint64_t source =
+                readLittleU64(input, "residual graph edge source");
+            const std::uint64_t target =
+                readLittleU64(input, "residual graph edge target");
+            const int orientation = input.get();
+            if (orientation < 0) throw std::runtime_error("truncated residual graph edge table");
+            append(source, target, static_cast<std::uint8_t>(orientation));
+        }
+        const std::streampos end = input.tellg();
+        if (end == std::streampos(-1) ||
+            static_cast<std::uint64_t>(end) != section.offset + section.size) {
+            throw std::runtime_error("residual graph edge table has trailing data");
+        }
+    }
+
+    for (const std::size_t section : wide_sections) {
+        auto component = readWideGraphComponent(reader, bundle_path, section);
+        const auto global = [&](std::uint64_t local) {
+            if (local >= component.node_count) {
+                throw std::runtime_error("wide graph component edge is outside its node table");
+            }
+            return component.identity_mapping
+                ? local
+                : component.local_to_global.at(static_cast<std::size_t>(local));
+        };
+        for (std::size_t edge = 0; edge < component.edges.size(); ++edge) {
+            append(global(component.edges.source[edge]),
+                   global(component.edges.target[edge]),
+                   component.edges.orientation[edge]);
+        }
+    }
+
+    for (std::size_t shard = 0; shard < reader.shards().size(); ++shard) {
+        if (!wide_sections.empty() && block_by_shard[shard] != no_id) continue;
+        auto loaded = loadShard(bundle_path, reader.shards()[shard], payload_paths[shard]);
+        forEachSourceEdge(loaded, [&](std::uint64_t source, std::uint64_t target,
+                                      std::uint8_t orientation) {
+            append(shardGlobalNode(loaded, static_cast<std::size_t>(source)),
+                   shardGlobalNode(loaded, static_cast<std::size_t>(target)),
+                   orientation);
+        });
+    }
+    if (count != reader.global_counts().edges) {
+        throw std::runtime_error("partitioned global edge count mismatch");
+    }
+}
+
+std::vector<haplobubble::EvidencePath> partitionedStrictEvidence(
+    const spqr_partition_index::Reader& reader,
+    const std::string& bundle_path,
+    const std::vector<std::string>& payload_paths,
+    const std::optional<spqr_partition_index::BlockCutManifest>& manifest,
+    const std::vector<std::size_t>& wide_sections)
+{
+    const auto haplotypes = readGlobalHaplotypes(reader, bundle_path);
+    if (!haplotypes) return {};
+    const bool has_paths = !haplotypes->paths.empty();
+    const bool has_steps = !haplotypes->steps.empty();
+    if (has_paths != has_steps) {
+        throw std::runtime_error(
+            "partitioned SPQRI haplotype paths and steps must be present together");
+    }
+    if (!has_paths) return {};
+
+    const auto names = readGlobalNodeNames(reader, bundle_path);
+    if (!names) {
+        throw std::runtime_error(
+            "partitioned SPQRI haplotype evidence needs global node names");
+    }
+    const std::size_t step_count = haplotypes->steps.size();
+    std::size_t transition_count = 0;
+    for (std::size_t path_index = 0; path_index < haplotypes->paths.size(); ++path_index) {
+        const auto& path = haplotypes->paths[path_index];
+        if (path.sense > 2u || path.step_begin >= path.step_end ||
+            path.step_end > step_count) {
+            throw std::runtime_error("invalid partitioned SPQRI haplotype path");
+        }
+        const std::size_t begin = static_cast<std::size_t>(path.step_begin);
+        const std::size_t end = static_cast<std::size_t>(path.step_end);
+        const std::size_t additions = end - begin - 1u;
+        if (transition_count > std::numeric_limits<std::size_t>::max() - additions) {
+            throw std::length_error("too many partitioned haplotype transitions");
+        }
+        transition_count += additions;
+        for (std::size_t step = begin; step < end; ++step) {
+            if (haplotypes->steps.nodes[step] >= names->count ||
+                haplotypes->steps.reverse[step] > 1u) {
+                throw std::runtime_error("invalid partitioned SPQRI haplotype step");
+            }
+        }
+    }
+
+    const auto transition_key_at = [&](std::size_t step) {
+        const std::uint64_t previous = haplotypes->steps.nodes[step - 1u];
+        const std::uint64_t current = haplotypes->steps.nodes[step];
+        return canonicalHaplobubblePhysicalEdge(
+            {previous, haplobubblePhysicalSide(haplotypes->steps.reverse[step - 1u])},
+            {current, flipHaplobubblePhysicalSide(
+                haplobubblePhysicalSide(haplotypes->steps.reverse[step]))});
+    };
+    const auto for_each_transition = [&](auto&& visit) {
+        for (std::size_t path_index = 0;
+             path_index < haplotypes->paths.size(); ++path_index) {
+            const auto& path = haplotypes->paths[path_index];
+            const std::size_t begin = static_cast<std::size_t>(path.step_begin);
+            const std::size_t end = static_cast<std::size_t>(path.step_end);
+            for (std::size_t step = begin + 1u; step < end; ++step) {
+                visit(transition_key_at(step), path_index + 1u,
+                      step - begin, step);
+            }
+        }
+    };
+    const auto report_missing_transition = [&](const auto& is_present) {
+        for_each_transition([&](const HaplobubblePhysicalEdge& key,
+                                std::size_t path, std::size_t transition,
+                                std::size_t) {
+            if (is_present(key)) return;
+            throw std::runtime_error(
+                "partitioned SPQRI haplotype path " + std::to_string(path) +
+                " transition " + std::to_string(transition) + "->" +
+                std::to_string(transition + 1u) +
+                " is absent from the raw graph-edge table");
+        });
+    };
+    const std::uint64_t graph_edge_count = reader.global_counts().edges;
+    const bool index_edges =
+        graph_edge_count <= static_cast<std::uint64_t>(
+            std::numeric_limits<std::size_t>::max()) &&
+        static_cast<std::size_t>(graph_edge_count) <= transition_count;
+    if (index_edges) {
+        const std::size_t edge_count = static_cast<std::size_t>(graph_edge_count);
+        gfa_wide::EdgeColumns edge_keys;
+        edge_keys.resize(edge_count, reader.global_counts().nodes == 0u
+                                       ? 0u
+                                       : reader.global_counts().nodes - 1u);
+        std::size_t edge = 0;
+        forEachPartitionedRawEdge(
+            reader, bundle_path, payload_paths, manifest, wide_sections,
+            [&](std::uint64_t source, std::uint64_t target,
+                std::uint8_t orientation) {
+                if (edge >= edge_count) {
+                    throw std::runtime_error("partitioned global edge count mismatch");
+                }
+                edge_keys.source[edge] = source;
+                edge_keys.target[edge] = target;
+                edge_keys.orientation[edge++] = orientation;
+            });
+        if (edge != edge_count) {
+            throw std::runtime_error("partitioned global edge count mismatch");
+        }
+        const auto edge_key_at = [&](std::size_t index) {
+            const std::uint8_t orientation = edge_keys.orientation[index];
+            return canonicalHaplobubblePhysicalEdge(
+                {edge_keys.source[index], haplobubblePhysicalSide(orientation & 1u)},
+                {edge_keys.target[index], static_cast<std::uint8_t>(
+                    (orientation & 2u) != 0u ? 1u : 2u)});
+        };
+        if (edge_count <= static_cast<std::size_t>(
+                              std::numeric_limits<std::uint32_t>::max())) {
+            HaplobubblePartitionKeyIndex<std::uint32_t, false> edges(edge_count);
+            for (std::size_t index = 0; index < edge_count; ++index) {
+                edges.insert(edge_key_at(index), index, edge_key_at);
+            }
+            report_missing_transition([&](const HaplobubblePhysicalEdge& key) {
+                return edges.contains(key, edge_key_at);
+            });
+        } else {
+            HaplobubblePartitionKeyIndex<std::uint64_t, false> edges(edge_count);
+            for (std::size_t index = 0; index < edge_count; ++index) {
+                edges.insert(edge_key_at(index), index, edge_key_at);
+            }
+            report_missing_transition([&](const HaplobubblePhysicalEdge& key) {
+                return edges.contains(key, edge_key_at);
+            });
+        }
+    } else if (transition_count != 0u) {
+        HaplobubblePartitionTransitionIndex transitions(transition_count);
+        for_each_transition([&](const HaplobubblePhysicalEdge& key, std::size_t,
+                                std::size_t, std::size_t step) {
+            transitions.insert(key, step, transition_key_at);
+        });
+        forEachPartitionedRawEdge(
+            reader, bundle_path, payload_paths, manifest, wide_sections,
+            [&](std::uint64_t source, std::uint64_t target,
+                std::uint8_t orientation) {
+                const HaplobubblePhysicalEdge key = canonicalHaplobubblePhysicalEdge(
+                    {source, haplobubblePhysicalSide(orientation & 1u)},
+                    {target, static_cast<std::uint8_t>(
+                        (orientation & 2u) != 0u ? 1u : 2u)});
+                transitions.markIfPresent(key, transition_key_at);
+            });
+        if (transitions.hasUnmatched()) {
+            report_missing_transition([&](const HaplobubblePhysicalEdge& key) {
+                return transitions.matched(key, transition_key_at);
+            });
+            throw std::logic_error(
+                "partitioned topology validation lost an unmatched transition");
+        }
+    }
+
+    std::vector<haplobubble::EvidencePath> result;
+    result.reserve(haplotypes->paths.size());
+    for (std::size_t path_index = 0; path_index < haplotypes->paths.size(); ++path_index) {
+        const auto& path = haplotypes->paths[path_index];
+        haplobubble::EvidencePath evidence;
+        evidence.source_thread_id = "spqri:" + std::to_string(path_index + 1u);
+        const std::size_t begin = static_cast<std::size_t>(path.step_begin);
+        const std::size_t end = static_cast<std::size_t>(path.step_end);
+        evidence.endpoints.reserve(end - begin);
+        for (std::size_t step = begin; step < end; ++step) {
+            const std::uint64_t node = haplotypes->steps.nodes[step];
+            if (isGeneratedTrashNode(*names, node)) {
+                throw std::runtime_error(
+                    "partitioned SPQRI haplotype references a generated graph node");
+            }
+            std::string name = names->get(node);
+            if (name.empty() || name.find_first_of("\t\r\n") != std::string::npos ||
+                name.find('\0') != std::string::npos) {
+                throw std::runtime_error("invalid partitioned SPQRI graph node name");
+            }
+            evidence.endpoints.push_back(
+                {std::move(name), haplotypes->steps.reverse[step] != 0u});
+        }
+        result.push_back(std::move(evidence));
+    }
+    return result;
 }
 
 std::string globalNodeName(
@@ -32364,7 +34117,8 @@ PreparedBlockSolve prepareBlockSolve(
     for (std::size_t endpoint = 0; endpoint < endpoints.size(); ++endpoint) {
         grouped[endpoint_sets.find(endpoint)].push_back(endpoint);
     }
-
+    const bool compact_strict =
+        ctx().strictBubbleMode != Context::StrictBubbleMode::None;
     for (const auto& group : grouped) {
         if (group.empty()) continue;
         std::vector<std::pair<std::string, EndpointKey>> endpoints_in_order;
@@ -32377,7 +34131,7 @@ PreparedBlockSolve prepareBlockSolve(
             endpoints_in_order.emplace_back(std::move(value), record.key);
         }
         if (endpoints_in_order.size() < 2) continue;
-        {
+        if (!compact_strict) {
             std::sort(endpoints_in_order.begin(), endpoints_in_order.end(),
                       [](const auto& left, const auto& right) {
                           return left.first < right.first;
@@ -32392,7 +34146,7 @@ PreparedBlockSolve prepareBlockSolve(
         }
         prepared.cut_snarls.push_back(std::move(snarl));
     }
-    {
+    if (!compact_strict) {
         std::sort(prepared.cut_snarls.begin(), prepared.cut_snarls.end(),
                   [](const PreparedSnarl& left, const PreparedSnarl& right) {
                       return left.names < right.names;
@@ -32471,7 +34225,8 @@ std::vector<PreparedRawSnarl> solveWideCutSnarls(
     const std::vector<std::uint64_t>& bad_global_cuts,
     std::size_t threads)
 {
-
+    const bool compact_strict =
+        ctx().strictBubbleMode != Context::StrictBubbleMode::None;
     std::vector<std::uint64_t> bad_local_cuts;
     bad_local_cuts.reserve(
         std::min(component.cut_vertices.size(), bad_global_cuts.size()));
@@ -32504,7 +34259,7 @@ std::vector<PreparedRawSnarl> solveWideCutSnarls(
                 {node, static_cast<std::uint8_t>(endpoint.plus ? 0 : 1)});
         }
         if (prepared.snarl.names.size() < 2) continue;
-        {
+        if (!compact_strict) {
             std::vector<std::size_t> order(prepared.snarl.names.size());
             std::iota(order.begin(), order.end(), std::size_t{0});
             std::sort(order.begin(), order.end(), [&](std::size_t left, std::size_t right) {
@@ -32521,7 +34276,7 @@ std::vector<PreparedRawSnarl> solveWideCutSnarls(
         }
         result.push_back(std::move(prepared));
     }
-    {
+    if (!compact_strict) {
         std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
             return left.snarl.names < right.snarl.names;
         });
@@ -32631,6 +34386,32 @@ OutputSnarl makeOutputSnarl(const PreparedSnarl& snarl)
     output.endpoints.reserve(snarl.endpoints.size());
     for (const auto& endpoint : snarl.endpoints) output.endpoints.push_back(endpoint);
     return output;
+}
+
+void appendCandidateSnarls(std::vector<OutputSnarl>& output,
+                           const haplobubble::CompactCandidates& candidates,
+                           const PreparedBlockSolve& prepared)
+{
+    const auto append = [&](const std::vector<haplobubble::Endpoint>& endpoints) {
+        if (endpoints.size() < 2) return;
+        OutputSnarl snarl;
+        snarl.names.reserve(endpoints.size());
+        snarl.endpoints.reserve(endpoints.size());
+        for (const haplobubble::Endpoint& endpoint : endpoints) {
+            std::string name = endpoint.name;
+            name.push_back(endpoint.reverse ? '-' : '+');
+            snarl.endpoints.push_back(resolveOutputEndpoint(name, prepared));
+            snarl.names.push_back(std::move(name));
+        }
+        output.push_back(std::move(snarl));
+    };
+
+    for (const haplobubble::CompactSnarlClique& clique : candidates.snarls) {
+        append(clique.endpoints);
+    }
+    for (const haplobubble::CandidatePair& pair : candidates.explicit_pairs) {
+        append({pair.first, pair.second});
+    }
 }
 
 void addUniqueNeighbor(
@@ -32795,6 +34576,88 @@ bool isTrivialPair(
 }
 
 template<class LoadShard>
+void appendHaplobubbleBlockCliques(
+    haplobubble::CompactCandidates& destination,
+    std::size_t shard_count,
+    const PreparedBlockSolve& prepared,
+    const std::vector<OutputSnarl>& snarls,
+    LoadShard&& load_shard)
+{
+    const auto neighbors = findUniqueBlockNeighbors(
+        shard_count, prepared, snarls, std::forward<LoadShard>(load_shard));
+    for (const auto& snarl : snarls) {
+        haplobubble::CompactSnarlClique clique;
+        clique.endpoints.reserve(snarl.names.size());
+        std::vector<std::size_t> source_positions;
+        source_positions.reserve(snarl.names.size());
+        for (std::size_t position = 0; position < snarl.names.size(); ++position) {
+            haplobubble::Endpoint endpoint = haplobubble::parse_snarl_endpoint(snarl.names[position]);
+            if (endpoint.name == "_trash") continue;
+            clique.endpoints.push_back(std::move(endpoint));
+            source_positions.push_back(position);
+        }
+        if (clique.endpoints.size() < 2) continue;
+
+        struct Positions {
+            std::array<std::int64_t, 2> by_sign{{-1, -1}};
+        };
+        std::unordered_map<std::uint64_t, Positions> positions;
+        positions.reserve(source_positions.size());
+        for (std::size_t compact = 0; compact < source_positions.size(); ++compact) {
+            const auto& endpoint = snarl.endpoints[source_positions[compact]];
+            if (!endpoint) continue;
+            Positions& position = positions[endpoint->node];
+            if (position.by_sign[endpoint->sign] < 0) {
+                position.by_sign[endpoint->sign] =
+                    static_cast<std::int64_t>(compact);
+            }
+        }
+        for (std::size_t left = 0; left < source_positions.size(); ++left) {
+            const auto& endpoint = snarl.endpoints[source_positions[left]];
+            if (!endpoint) continue;
+            const auto found_neighbor = neighbors.find(*endpoint);
+            if (found_neighbor == neighbors.end() || !found_neighbor->second.seen ||
+                found_neighbor->second.multiple) {
+                continue;
+            }
+            const auto found_positions = positions.find(found_neighbor->second.node);
+            if (found_positions == positions.end()) continue;
+            for (const std::int64_t right_position : found_positions->second.by_sign) {
+                if (right_position <= static_cast<std::int64_t>(left)) continue;
+                const std::size_t right = static_cast<std::size_t>(right_position);
+                const auto& other = snarl.endpoints[source_positions[right]];
+                if (clique.endpoints[left].name == clique.endpoints[right].name ||
+                    !isTrivialPair(endpoint, other, neighbors)) {
+                    continue;
+                }
+                clique.trivial_pairs.emplace_back(left, right);
+            }
+        }
+        destination.snarls.push_back(std::move(clique));
+    }
+}
+
+void appendHaplobubbleRawCliques(
+    haplobubble::CompactCandidates& destination,
+    const std::vector<PreparedRawSnarl>& snarls)
+{
+    for (const auto& snarl : snarls) {
+        haplobubble::CompactSnarlClique clique;
+        clique.default_nontrivial = !snarl.trivial;
+        clique.endpoints.reserve(snarl.snarl.names.size());
+        for (const std::string& name : snarl.snarl.names) {
+            haplobubble::Endpoint endpoint = haplobubble::parse_snarl_endpoint(name);
+            if (endpoint.name != "_trash") {
+                clique.endpoints.push_back(std::move(endpoint));
+            }
+        }
+        if (clique.endpoints.size() >= 2) {
+            destination.snarls.push_back(std::move(clique));
+        }
+    }
+}
+
+template<class LoadShard>
 std::vector<std::pair<std::string, std::string>> collectBlockPairs(
     std::size_t shard_count,
     const PreparedBlockSolve& prepared,
@@ -32882,6 +34745,8 @@ std::vector<std::pair<std::string, std::string>> collectBlockPairs(
             return loadShard(bundle_path, reader.shards()[shard], payload_paths[shard]);
         });
 }
+
+
 
 struct EndpointPairKey
 {
@@ -33598,6 +35463,7 @@ IndexedDirectPreparedShard prepareIndexedDirectManifest(
     return prepared;
 }
 
+
 std::vector<std::pair<std::string, std::string>> solveIndexedDirectShardSnarls(
     const spqr_index::IndexedSpqrTree& index,
     const ShardMapping& outer_mapping,
@@ -33672,6 +35538,7 @@ makeGlobalNamesFromStandardIndex(const spqr_index::IndexedSpqrTree& index)
     }
     return names;
 }
+
 
 std::uint64_t solveIndexedDirectShardSnarlsToFile(
     const spqr_index::IndexedSpqrTree& index,
@@ -33795,8 +35662,10 @@ bool tryRunDirectIndexedStandardSpqriSnarls()
         C.inputFormat == Context::InputFormat::SpqrIndex &&
         C.spqrIndexInputLoaded &&
         C.bubbleType == Context::BubbleType::SNARL &&
+        C.strictBubbleMode == Context::StrictBubbleMode::None &&
         !C.includeTrivial &&
         !C.clsdTrees &&
+        !C.haplobubbleCandidateSink &&
         C.spqrIndex != nullptr &&
         !partitionedInput;
     if (!baseEligible) {
@@ -33805,10 +35674,10 @@ bool tryRunDirectIndexedStandardSpqriSnarls()
                       << " inputFormatSpqri=" << (C.inputFormat == Context::InputFormat::SpqrIndex)
                       << " indexLoaded=" << C.spqrIndexInputLoaded
                       << " isSnarl=" << (C.bubbleType == Context::BubbleType::SNARL)
-
+                      << " strictNone=" << (C.strictBubbleMode == Context::StrictBubbleMode::None)
                       << " includeTrivial=" << C.includeTrivial
                       << " clsdTrees=" << C.clsdTrees
-
+                      << " haplobubble=" << static_cast<bool>(C.haplobubbleCandidateSink)
                       << " hasIndex=" << static_cast<bool>(C.spqrIndex)
                       << " partitioned=" << partitionedInput
                       << "\n";
@@ -33957,6 +35826,7 @@ std::vector<std::pair<std::string, std::string>> solveIndexedDirectShardSnarls(
         block_snarls,
         load_block);
 }
+
 
 void streamCountedShardOutput(const std::string& path,
                               std::uint64_t expected_count,
@@ -34117,6 +35987,7 @@ private:
     const spqr_index::IndexedSpqrTree& index_;
     const std::vector<std::uint8_t>* trash_ = nullptr;
 };
+
 
 static std::vector<std::uint8_t> buildDirectTrashNodes(
     const spqr_index::IndexedSpqrTree& index)
@@ -34325,11 +36196,11 @@ static void initializeNodesOnlyIndexedSnarlContext(
     shard_context.bubbleType = Context::BubbleType::SNARL;
     shard_context.inputFormat = Context::InputFormat::SpqrIndex;
     shard_context.spCompressMode = parent.spCompressMode;
-
+    shard_context.strictBubbleMode = Context::StrictBubbleMode::None;
     shard_context.includeTrivial = parent.includeTrivial;
     shard_context.compactOutputChains = false;
     shard_context.clsdTrees = false;
-
+    shard_context.haplobubbleCandidateSink = false;
     shard_context.threads = parent.threads;
     shard_context.threadsExplicit = true;
     shard_context.stackSize = parent.stackSize;
@@ -34453,6 +36324,7 @@ static void initializeNodesOnlyIndexedSnarlContext(
     shard_context.spqrIndex = std::move(index);
 }
 
+
 bool tryRunNodesOnlyIndexedPartitionedSnarls(
     const spqr_partition_index::Reader& reader,
     const std::string& index_path,
@@ -34464,6 +36336,8 @@ bool tryRunNodesOnlyIndexedPartitionedSnarls(
     const Context& parent = ctx();
     if (parent.bubbleType != Context::BubbleType::SNARL ||
         parent.includeTrivial || parent.clsdTrees || parent.compactOutputChains ||
+        parent.strictBubbleMode != Context::StrictBubbleMode::None ||
+        parent.haplobubbleCandidateSink ||
         active_shards.size() != reader.shards().size()) {
         return false;
     }
@@ -34492,7 +36366,7 @@ bool tryRunNodesOnlyIndexedPartitionedSnarls(
 
         spqr_index::LoadOptions options;
         options.load_graph_components = true;
-
+        options.load_haplotypes = false;
         options.skip_graph_node_degrees = true;
         options.skip_macro_tree_cache =
             parent.spCompressMode != Context::SpCompressMode::On;
@@ -34598,6 +36472,7 @@ bool tryRunNodesOnlyIndexedPartitionedSnarls(
     return true;
 }
 
+
 bool tryRunDirectIndexedPartitionedSnarlsFromRegions(
     const spqr_partition_index::Reader& reader,
     const std::string& index_path,
@@ -34607,7 +36482,8 @@ bool tryRunDirectIndexedPartitionedSnarlsFromRegions(
         return false;
     auto& C = ctx();
     if (C.bubbleType != Context::BubbleType::SNARL ||
-        C.includeTrivial || C.clsdTrees || active_shards.size() != reader.shards().size()) {
+        C.includeTrivial || C.clsdTrees || C.strictBubbleMode != Context::StrictBubbleMode::None ||
+        C.haplobubbleCandidateSink || active_shards.size() != reader.shards().size()) {
         return false;
     }
     auto global_names = readGlobalNodeNames(reader, index_path);
@@ -34693,7 +36569,8 @@ bool tryRunDirectIndexedPartitionedSnarls(
         return false;
     auto& C = ctx();
     if (C.bubbleType != Context::BubbleType::SNARL ||
-        C.includeTrivial || C.clsdTrees || payload_paths.size() != reader.shards().size() ||
+        C.includeTrivial || C.clsdTrees || C.strictBubbleMode != Context::StrictBubbleMode::None ||
+        C.haplobubbleCandidateSink || payload_paths.size() != reader.shards().size() ||
         active_shards.size() != reader.shards().size()) {
         return false;
     }
@@ -35022,6 +36899,7 @@ std::vector<OutputSnarl> solveWidePayload(
     }
     return records;
 }
+
 
 namespace {
 
@@ -35420,7 +37298,8 @@ bool tryRunMappedPartitionedSpqrViewSnarls(
         (parent.spCompressMode != Context::SpCompressMode::Off &&
          parent.spCompressMode != Context::SpCompressMode::On) ||
         parent.includeTrivial || parent.clsdTrees || parent.compactOutputChains ||
-        active_shards.size() != reader.shards().size()) {
+        parent.strictBubbleMode != Context::StrictBubbleMode::None ||
+        parent.haplobubbleCandidateSink || active_shards.size() != reader.shards().size()) {
         throw std::runtime_error("mapped in-process route requested for an unsupported command shape");
     }
 
@@ -35651,7 +37530,9 @@ bool tryRunMappedMixedPartitionedSnarls(
         (parent.spCompressMode != Context::SpCompressMode::Off &&
          parent.spCompressMode != Context::SpCompressMode::On &&
          parent.spCompressMode != Context::SpCompressMode::MacroDirect) ||
-        parent.clsdTrees) {
+        parent.clsdTrees ||
+        parent.strictBubbleMode != Context::StrictBubbleMode::None ||
+        parent.haplobubbleCandidateSink) {
         throw std::runtime_error(
             "mapped block/cut recomposition received an unsupported command");
     }
@@ -36027,14 +37908,19 @@ static void resetWholeGraphMaterializationState(Context& C)
     C.name2node.clear();
     C.node2name.clear();
     C.nodeNamesByIndex.clear();
+    C.nodeBpLengthsByIndex.clear();
+    C.segmentBpLengthsByName.clear();
     C.nodeNumericNamesByIndex.clear();
     C.nodeNumericNameValidByIndex.clear();
     C.sparseNodeNameOrdinalByIndex.clear();
     C.sparseNodeNames.clear();
     C.isTrashNodeByIndex.clear();
     C.fastSnarlPairsEnabled = false;
+    C.fastTwoSepPairsEnabled = false;
     C.fastSnarlPairs.clear();
     C.fastSnarlCliques.clear();
+    C.fastTwoSepPairs.clear();
+    C.fastTwoSepPairsSortedUnique = true;
     C.snarls.clear();
     C.superbubbles.clear();
     C.nodeByGlobalId.clear();
@@ -36173,6 +38059,97 @@ static void runPartitionedSpqrInput(int argc,
             return;
         }
     }
+    const bool strict = C.strictBubbleMode != Context::StrictBubbleMode::None;
+    if (strict && !bfcore::haplobubble::pair_export_requested()) {
+        haplobubble::CompactSelection selection = haplobubble::CompactSelection::All;
+        const char* default_name = "bubbles.tsv";
+        switch (C.strictBubbleMode) {
+            case Context::StrictBubbleMode::Iso:
+                selection = haplobubble::CompactSelection::Iso;
+                default_name = "isobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::Allo:
+                selection = haplobubble::CompactSelection::Allo;
+                default_name = "allobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::All:
+                selection = haplobubble::CompactSelection::All;
+                default_name = "bubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::Haplo:
+                selection = haplobubble::CompactSelection::Haplo;
+                default_name = "haplobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::None:
+            default:
+                throw std::logic_error(
+                    "partitioned strict reload has no command mode");
+        }
+
+        struct stat metadata {};
+        const bool separator =
+            !C.outputPath.empty() &&
+            (C.outputPath.back() == '/' || C.outputPath.back() == '\\');
+        const bool directory =
+            ::stat(C.outputPath.c_str(), &metadata) == 0 &&
+            S_ISDIR(metadata.st_mode);
+        std::string output_path = C.outputPath;
+        if (separator || directory) {
+            if (!separator) output_path.push_back('/');
+            output_path += default_name;
+        }
+        std::optional<haplobubble::EndpointHaplotypesRequest> endpoint_haplotypes;
+        if (C.endpointHaplotypes ||
+            !bubblefinder::stats::query_endpoint_haplotypes_output.empty())
+            endpoint_haplotypes.emplace(
+                !bubblefinder::stats::query_endpoint_haplotypes_output.empty()
+                    ? bubblefinder::stats::query_endpoint_haplotypes_output
+                    : haplobubble::endpoint_haplotypes_path(output_path, separator || directory));
+
+        const std::uint32_t workers =
+            C.partitionedSpqriWorkers == 0u
+                ? std::max<std::uint32_t>(1u, C.threads)
+                : C.partitionedSpqriWorkers;
+        // Fast exit when only the plain TSV is asked for. Extra debug output still needs the full run
+        if ((selection == haplobubble::CompactSelection::Iso ||
+             selection == haplobubble::CompactSelection::Allo ||
+             selection == haplobubble::CompactSelection::Haplo) &&
+            !bubblefinder::stats::query_expanded_pairs &&
+            !bubblefinder::stats::query_count_unique_pairs &&
+            !bubblefinder::stats::query_endpoint_hooks.read_ready &&
+            !bubblefinder::stats::query_endpoint_hooks.output_begin &&
+            !bubblefinder::stats::query_endpoint_hooks.output_end &&
+            !bfcore::native_metrics::active() &&
+            haplobubble::try_write_empty_partition_haplotype_selection(
+                index_path, output_path, selection)) {
+            std::cout << "Bubbles found: 0" << std::endl;
+            return;
+        }
+        const auto certificate = haplobubble::reload_partition_strict_to_tsv(
+            index_path, output_path, selection, C.includeTrivial, workers);
+        const std::uint64_t emitted =
+            certificate.writer.sinks.empty()
+                ? 0u : certificate.writer.sinks.front().emitted_pairs;
+        std::cout << "Bubbles found: " << emitted
+                  << std::endl;
+        return;
+    }
+
+    // Every pair export run reaches this point, so the rows are always the final pairs of `all`
+    if (bfcore::haplobubble::pair_export_requested() &&
+        strict &&
+        C.strictBubbleMode == Context::StrictBubbleMode::All) {
+        const std::uint32_t workers =
+            C.partitionedSpqriWorkers == 0u
+                ? std::max<std::uint32_t>(1u, C.threads)
+                : C.partitionedSpqriWorkers;
+
+        spqr_partition_index::Reader mapped_reader(index_path);
+        const auto summary = bfcore::haplobubble::run_mapped_partition_pair_export(
+            C, mapped_reader, index_path, workers);
+        std::cout << "Bubbles found: " << summary.pair_count << std::endl;
+        return;
+    }
 
     // Keep the default 32 bit Rust setup. 40 and 64 bit ids are only for partitioned or very big graphs
     ::spqr_set_thread_count(C.threads);
@@ -36182,7 +38159,15 @@ static void runPartitionedSpqrInput(int argc,
     spqr_partition_index::Reader reader(index_path);
     reader.validate();
     C.spqrIndexInputGraphView = partitioned_snarls::readGraphProfile(reader);
-
+    if (strict && !spqr_index::graph_profile_is_raw(C.spqrIndexInputGraphView)) {
+        throw std::runtime_error(
+            "isobubbles, allobubbles, haplobubbles and all require a raw partitioned .spqri graph profile");
+    }
+    if (strict && C.strictBubbleMode == Context::StrictBubbleMode::All &&
+        (C.allIncludeSuperbubbles || C.allIncludeUltrabubbles)) {
+        throw std::runtime_error(
+            "all topology annotations are not yet supported for partitioned .spqri input");
+    }
     const bool matching_oriented =
         C.bubbleType == Context::BubbleType::SUPERBUBBLE &&
         spqr_index::graph_profile_matches_oriented_double(
@@ -36198,7 +38183,13 @@ static void runPartitionedSpqrInput(int argc,
     const auto oriented_shards = partitioned_snarls::readOrientedShards(reader);
     const auto wide_sections =
         partitioned_snarls::wideGraphComponentSections(reader);
-
+    if (strict && oriented_shards) {
+        throw std::runtime_error(
+            "isobubbles, allobubbles, haplobubbles and all do not support oriented partitioned shard selection");
+    }
+    if (strict && !bfcore::haplobubble::pair_export_requested()) {
+        haplobubble::verify_direct_input_identity(C, "before partitioned payload extraction");
+    }
     const bool manifestHasWideBlocks =
         manifest &&
         std::any_of(
@@ -36207,12 +38198,13 @@ static void runPartitionedSpqrInput(int argc,
                 return (block.flags &
                         spqr_partition_index::block_cut_wide_spqr_flag) != 0;
             });
-    if (C.bubbleType == Context::BubbleType::SNARL) {
+    if (!strict && C.bubbleType == Context::BubbleType::SNARL) {
         const bool needs_mapped_recomposition =
             !wide_sections.empty() || manifestHasWideBlocks;
         if (!wide_sections.empty() && !manifest) {
             // Tree only files may have no cyclic block and so no block cut section, and that's OK
-            if (!C.clsdTrees && !C.compactOutputChains && !oriented_shards && !partitioned_snarls::hasResidualGraph(reader) &&
+            if (!C.clsdTrees && !C.compactOutputChains && !C.haplobubbleCandidateSink &&
+                !oriented_shards && !partitioned_snarls::hasResidualGraph(reader) &&
                 !bfcore::native_metrics::active() &&
                 C.spCompressMode != Context::SpCompressMode::MacroDirect &&
                 std::getenv("BF_LEGACY_STANDALONE_SNARLS") == nullptr) {
@@ -36241,7 +38233,7 @@ static void runPartitionedSpqrInput(int argc,
                         spqr_partition_index::global_node_names_section_type;
                 });
             if (hasGlobalNodeNames && !C.clsdTrees && !C.compactOutputChains &&
-                !bfcore::native_metrics::active() &&
+                !C.haplobubbleCandidateSink && !bfcore::native_metrics::active() &&
                 C.spCompressMode != Context::SpCompressMode::MacroDirect &&
                 std::getenv("BF_LEGACY_STANDALONE_SNARLS") == nullptr &&
                 // This path also uses mmap. Skip it so a request to turn off mmap still fails below
@@ -36300,6 +38292,7 @@ static void runPartitionedSpqrInput(int argc,
         !C.spqrIndexPath.empty() && sameInputFile(C.spqrIndexPath, index_path);
     const bool residualGraph = partitioned_snarls::hasResidualGraph(reader);
     const bool structuralSnarlsEligible =
+        !strict &&
         C.bubbleType == Context::BubbleType::SNARL &&
         !C.clsdTrees &&
         !manifestHasWideBlocks &&
@@ -36308,7 +38301,7 @@ static void runPartitionedSpqrInput(int argc,
         !residualGraph;
     const bool directIndexedSnarlsEligible = structuralSnarlsEligible && !C.includeTrivial;
     if (structuralSnarlsEligible && active_count == shard_count &&
-        !C.compactOutputChains && !bfcore::native_metrics::active() &&
+        !C.compactOutputChains && !C.haplobubbleCandidateSink && !bfcore::native_metrics::active() &&
         C.spCompressMode != Context::SpCompressMode::MacroDirect &&
         std::getenv("BF_LEGACY_STANDALONE_SNARLS") == nullptr) {
         const auto count = haplobubble::try_reload_spqr_snarls(
@@ -36457,6 +38450,21 @@ static void runPartitionedSpqrInput(int argc,
     for (auto& extractor : extractors) extractor.join();
     if (payload_error) std::rethrow_exception(payload_error);
 
+    std::optional<std::vector<haplobubble::EvidencePath>> strict_paths;
+    if (strict) {
+        if (C.inputFormat == Context::InputFormat::SpqrIndex ||
+            bfcore::haplobubble::pair_export_requested()) {
+            strict_paths.emplace(partitioned_snarls::partitionedStrictEvidence(
+                reader, index_path, payload_paths, manifest, wide_sections));
+        } else {
+            strict_paths.emplace(haplobubble::take_prepared_direct_path_evidence(C));
+        }
+        if (!bfcore::haplobubble::pair_export_requested()) {
+            haplobubble::verify_direct_input_identity(
+                C, "after partitioned evidence loading");
+        }
+    }
+
     if (!wide_sections.empty() &&
         C.bubbleType != Context::BubbleType::SNARL) {
         runPartitionedWideBubbleComponents(
@@ -36512,7 +38520,13 @@ static void runPartitionedSpqrInput(int argc,
     if (manifest && residualGraph) {
         auto graph = partitioned_snarls::loadGraph(reader, index_path, payload_paths);
         if (C.bubbleType == Context::BubbleType::SNARL) {
-            {
+            if (strict) {
+                if (!bfcore::haplobubble::pair_export_requested()) {
+                    haplobubble::verify_direct_input_identity(
+                        C, "before partitioned wide classification");
+                }
+                runWideGraphInMemory(graph, &*strict_paths);
+            } else {
                 runWideGraphInMemory(graph);
             }
         }
@@ -36521,13 +38535,20 @@ static void runPartitionedSpqrInput(int argc,
         return;
     }
 
+
     // This compression mode needs the cut links of the whole graph, but the index splits them
     // into parts. So load the whole graph for this mode only
     if (manifest && !residualGraph &&
         C.spCompressMode == Context::SpCompressMode::MacroDirect) {
         auto graph = partitioned_snarls::loadGraph(reader, index_path, payload_paths);
         if (C.bubbleType == Context::BubbleType::SNARL) {
-            {
+            if (strict) {
+                if (!bfcore::haplobubble::pair_export_requested()) {
+                    haplobubble::verify_direct_input_identity(
+                        C, "before partitioned macro-direct classification");
+                }
+                runWideGraphInMemory(graph, &*strict_paths);
+            } else {
                 runWideGraphInMemory(graph);
             }
         } else {
@@ -36623,7 +38644,7 @@ static void runPartitionedSpqrInput(int argc,
 
                     const bool block_shard =
                         block_solve && block_solve->block_shards[shard] != 0;
-
+                    const bool candidate_sink = strict;
                     std::vector<std::string> args;
                     args.reserve(static_cast<std::size_t>(argc) + 7);
                     bool has_output = false;
@@ -36640,7 +38661,11 @@ static void runPartitionedSpqrInput(int argc,
                              std::strcmp(argv[i], "--compact-output-chains") == 0)) {
                             continue;
                         }
-
+                        if (strict && block_shard &&
+                            (std::strcmp(argv[i], "--include-superbubbles") == 0 ||
+                             std::strcmp(argv[i], "--include-ultrabubbles") == 0)) {
+                            continue;
+                        }
                         if (std::strcmp(argv[i], "--partitioned-spqri-workers") == 0) {
                             if (++i >= argc) {
                                 failed.store(1, std::memory_order_relaxed);
@@ -36680,7 +38705,9 @@ static void runPartitionedSpqrInput(int argc,
                             }
                             continue;
                         }
-                        {
+                        if (strict && block_shard && i == 1) {
+                            args.emplace_back("snarls");
+                        } else {
                             args.emplace_back(argv[i]);
                         }
                         if (args.back() == "-g" && i + 1 < argc) {
@@ -36709,11 +38736,14 @@ static void runPartitionedSpqrInput(int argc,
                         args.emplace_back("-j");
                         args.emplace_back(std::to_string(child_threads));
                     }
-
+                    if (strict && !has_trivial) args.emplace_back("-T");
                     if (block_shard) {
-                        if (!has_trivial) args.emplace_back("-T");
+                        if (!strict && !has_trivial) args.emplace_back("-T");
                         args.emplace_back("--internal-block-shard-context");
                         args.emplace_back(block_solve->context_paths[shard]);
+                    }
+                    if (candidate_sink) {
+                        args.emplace_back("--internal-haplobubble-candidate-sink");
                     }
 
                     std::vector<char *> raw;
@@ -36762,6 +38792,60 @@ static void runPartitionedSpqrInput(int argc,
     if (solve_error) std::rethrow_exception(solve_error);
     if (failed.load(std::memory_order_relaxed) != 0) {
         throw std::runtime_error("a partitioned .spqri shard failed");
+    }
+
+    if (strict) {
+        haplobubble::CompactCandidates candidates;
+        if (block_solve) {
+            std::vector<partitioned_snarls::OutputSnarl> block_snarls;
+            for (std::size_t shard = 0; shard < shard_count; ++shard) {
+                if (active_shards[shard] == 0) continue;
+                if (block_solve->wide_contexts[shard]) {
+                    auto records = partitioned_snarls::readWideShardOutput(
+                        dir + "/output_" + std::to_string(shard),
+                        *block_solve->global_names);
+                    block_snarls.insert(
+                        block_snarls.end(),
+                        std::make_move_iterator(records.begin()),
+                        std::make_move_iterator(records.end()));
+                    continue;
+                }
+                if (block_solve->block_shards[shard] != 0) {
+                    const auto factors = partitioned_snarls::readHaplobubbleCandidateOutput(
+                        dir + "/output_" + std::to_string(shard));
+                    partitioned_snarls::appendCandidateSnarls(
+                        block_snarls, factors, *block_solve);
+                    continue;
+                }
+                auto records = partitioned_snarls::readHaplobubbleCandidateOutput(
+                    dir + "/output_" + std::to_string(shard));
+                haplobubble::append_compact_candidates(candidates, std::move(records));
+            }
+            for (const auto& snarl : block_solve->cut_snarls) {
+                block_snarls.push_back(
+                    partitioned_snarls::makeOutputSnarl(snarl));
+            }
+            partitioned_snarls::appendHaplobubbleBlockCliques(
+                candidates, shard_count, *block_solve, block_snarls,
+                [&](std::size_t shard) {
+                    return partitioned_snarls::loadShard(
+                        index_path, reader.shards()[shard], payload_paths[shard]);
+                });
+        } else {
+            for (std::size_t shard = 0; shard < shard_count; ++shard) {
+                if (active_shards[shard] == 0) continue;
+                auto records = partitioned_snarls::readHaplobubbleCandidateOutput(
+                    dir + "/output_" + std::to_string(shard));
+                haplobubble::append_compact_candidates(candidates, std::move(records));
+            }
+        }
+        partitioned_snarls::appendHaplobubbleRawCliques(candidates, raw_snarls);
+        if (!bfcore::haplobubble::pair_export_requested()) {
+            haplobubble::verify_direct_input_identity(
+                C, "before partitioned compact output");
+        }
+        haplobubble::write_compact_output(C, *strict_paths, std::move(candidates));
+        return;
     }
 
     std::ofstream output_file;
@@ -36947,6 +39031,139 @@ static void solveCurrentGraph()
         solver::snarls::output_spqr_tree_only();
         VLOG << "[main] SPQR tree solve finished." << std::endl;
     }
+}
+
+class HaplobubbleCanonicalizeRootScope
+{
+public:
+    explicit HaplobubbleCanonicalizeRootScope(bool enabled)
+        : previous_(::spqr_get_canonicalize_root_enabled())
+    {
+        ::spqr_set_canonicalize_root_enabled(enabled ? 1u : 0u);
+    }
+
+    ~HaplobubbleCanonicalizeRootScope()
+    {
+        ::spqr_set_canonicalize_root_enabled(previous_);
+    }
+
+    HaplobubbleCanonicalizeRootScope(const HaplobubbleCanonicalizeRootScope&) = delete;
+    HaplobubbleCanonicalizeRootScope& operator=(const HaplobubbleCanonicalizeRootScope&) = delete;
+
+private:
+    std::uint8_t previous_;
+};
+
+static void configureHaplobubbleTopologyReplay(Context& target, const Context& source,
+                                        Context::BubbleType bubble_type,
+                                        bool include_trivial)
+{
+    target.graphPath = source.graphPath;
+    target.inputFormat = source.inputFormat;
+    target.compression = source.compression;
+    target.gfaInput = source.gfaInput;
+    target.threads = source.threads;
+    target.threadsExplicit = source.threadsExplicit;
+    target.stackSize = source.stackSize;
+    target.logLevel = source.logLevel;
+    target.timingEnabled = source.timingEnabled;
+    target.spqrTreeView = source.spqrTreeView;
+    target.bubbleType = bubble_type;
+    target.directedSuperbubbles = false;
+    target.doubledUltrabubbles = false;
+    target.spqrWeakUltrabubbles = bubble_type == Context::BubbleType::ULTRABUBBLE;
+    target.weakSuperbubbles = false;
+    target.includeTrivial = include_trivial;
+    target.compactOutputChains = false;
+    target.clsdTrees = false;
+    target.spqrHaplotypes = false;
+    target.forcePartitionedSpqri = false;
+    target.spqrIndexPath.clear();
+    target.spCompressMode = Context::SpCompressMode::Off;
+    target.strictBubbleMode = Context::StrictBubbleMode::None;
+}
+
+static std::vector<haplobubble::CandidatePair>
+collectHaplobubbleWideSuperbubbleCandidates(gfa_wide::Graph& graph,
+                                    const Context& options);
+
+static std::vector<haplobubble::CandidatePair>
+collectHaplobubbleWideUltrabubbleCandidates(gfa_wide::Graph& graph,
+                                    const Context& options);
+
+static std::vector<haplobubble::CandidatePair>
+runHaplobubbleSuperbubbleReplay(const Context& source)
+{
+    haplobubble::verify_direct_input_identity(source, "before superbubble replay");
+    Context local;
+    configureHaplobubbleTopologyReplay(
+        local, source, Context::BubbleType::SUPERBUBBLE, true);
+    std::vector<haplobubble::CandidatePair> candidates;
+    {
+        // This separate superbubble run uses the usual root setting, unlike the main snarl pass
+        HaplobubbleCanonicalizeRootScope canonicalize_root(true);
+        ContextOverride override_context(local);
+        if (auto wide = GraphIO::readGraphDynamic()) {
+            candidates = collectHaplobubbleWideSuperbubbleCandidates(*wide, local);
+        } else {
+            solver::superbubble::solve();
+            candidates = haplobubble::extract_superbubble_candidates(local);
+        }
+    }
+    haplobubble::verify_direct_input_identity(source, "after superbubble replay");
+    return candidates;
+}
+
+static std::vector<haplobubble::CandidatePair>
+runHaplobubbleUltrabubbleReplay(const Context& source, bool include_trivial)
+{
+    haplobubble::verify_direct_input_identity(source, "before ultrabubble replay");
+    Context local;
+    configureHaplobubbleTopologyReplay(
+        local, source, Context::BubbleType::ULTRABUBBLE, include_trivial);
+    std::vector<haplobubble::CandidatePair> candidates;
+    {
+        // Use a Context separate from the snarl run. The Rust root setting is put back on every exit
+        HaplobubbleCanonicalizeRootScope canonicalize_root(true);
+        ContextOverride override_context(local);
+        if (auto wide = GraphIO::readGraphDynamic()) {
+            candidates = collectHaplobubbleWideUltrabubbleCandidates(*wide, local);
+        } else {
+            solver::ultrabubble_spqr::solve();
+            candidates = haplobubble::extract_ultrabubble_candidates(local, !include_trivial);
+        }
+    }
+    haplobubble::verify_direct_input_identity(source, "after ultrabubble replay");
+    return candidates;
+}
+
+static void appendHaplobubbleCandidates(std::vector<haplobubble::CandidatePair>& target,
+                                std::vector<haplobubble::CandidatePair>&& source)
+{
+    target.insert(target.end(), std::make_move_iterator(source.begin()),
+                  std::make_move_iterator(source.end()));
+}
+
+static std::vector<haplobubble::CandidatePair>
+collectHaplobubbleOptionalTopologyCandidates(const Context& source)
+{
+    std::vector<haplobubble::CandidatePair> result;
+    if (source.strictBubbleMode != Context::StrictBubbleMode::All) return result;
+
+    if (source.allIncludeSuperbubbles) {
+        appendHaplobubbleCandidates(result, runHaplobubbleSuperbubbleReplay(source));
+    }
+    if (!source.allIncludeUltrabubbles) return result;
+
+    if (!source.includeTrivial) {
+        appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, false));
+        return result;
+    }
+
+    // Keep the full and the nontrivial results as separate factors. Their flags are merged later
+    appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, true));
+    appendHaplobubbleCandidates(result, runHaplobubbleUltrabubbleReplay(source, false));
+    return result;
 }
 
 class WideComponentOutput
@@ -37159,6 +39376,196 @@ static std::uint64_t wideGlobalNode(const gfa_wide::Partition& partition,
     return partition.local_to_global_nodes[static_cast<std::size_t>(position)];
 }
 
+static bool isHaplobubbleWideRealNode(const gfa_wide::Graph& graph,
+                              std::uint64_t node)
+{
+    return node < graph.named_node_count() &&
+        (!graph.has_stored_node_names() ||
+         !spqr_generated_name::is_trash_name(graph.node_name(node), node));
+}
+
+static std::optional<haplobubble::CandidatePair> makeHaplobubbleWideBubbleCandidate(
+    const gfa_wide::Graph& graph,
+    const gfa_wide::Partition& partition,
+    std::size_t component,
+    const wide_bubbles::Bubble& bubble,
+    std::uint8_t topology_mask,
+    bool nontrivial)
+{
+    const std::uint64_t first =
+        wideGlobalNode(partition, component, bubble.first.node);
+    const std::uint64_t second =
+        wideGlobalNode(partition, component, bubble.second.node);
+    if (!isHaplobubbleWideRealNode(graph, first) || !isHaplobubbleWideRealNode(graph, second)) {
+        return std::nullopt;
+    }
+
+    haplobubble::CandidatePair result;
+    result.first = {graph.node_name_string(first), !bubble.first.plus};
+    result.second = {graph.node_name_string(second), !bubble.second.plus};
+    if (result.first.name == result.second.name) return std::nullopt;
+    result.topology_mask = topology_mask;
+    result.nontrivial_topology_mask = nontrivial ? topology_mask : 0;
+    return result;
+}
+
+struct HaplobubbleWideSuperbubbleCandidate
+{
+    haplobubble::CandidatePair candidate;
+    std::uint64_t source_side = 0;
+    std::uint64_t target_side = 0;
+};
+
+struct HaplobubbleWideOutNeighbor
+{
+    std::uint64_t target_side = 0;
+    bool active = false;
+    bool seen = false;
+    bool has_other = false;
+};
+
+static std::vector<haplobubble::CandidatePair>
+collectHaplobubbleWideSuperbubbleCandidates(gfa_wide::Graph& graph,
+                                    const Context& options)
+{
+    auto partition =
+        gfa_wide::partition_connected_releasing_edges(graph, options.threads);
+    const WideBubblePlan plan = wideBubblePlan(options);
+    std::vector<haplobubble::CandidatePair> result;
+    for (std::size_t component = 0;
+         component < partition.components.size();
+         ++component) {
+        if (plan.fitsLegacy(partition.components[component])) {
+            BiGraph local_graph = materializeWideComponent(
+                graph, partition, component, options.threads);
+            Context local;
+            copyWideComponentOptions(local, options);
+            std::vector<haplobubble::CandidatePair> candidates;
+            {
+                ContextOverride override_context(local);
+                GraphIO::buildGfaGraph(local_graph);
+                GraphIO::initializeGraphState();
+                solver::superbubble::solve();
+                candidates = haplobubble::extract_superbubble_candidates(local);
+            }
+            appendHaplobubbleCandidates(result, std::move(candidates));
+            continue;
+        }
+        std::vector<wide_bubbles::Bubble> bubbles =
+            wide_bubbles::find_preserving_input(
+                partition, component, true, options.threads);
+        const auto& range = partition.components[component];
+        if (range.node_count >
+            std::numeric_limits<std::size_t>::max() / 2u) {
+            throw std::runtime_error("wide haplobubble component has too many endpoint sides");
+        }
+        const auto side = [&](std::uint64_t node, bool plus) {
+            if (node >= range.node_count) {
+                throw std::runtime_error("wide haplobubble endpoint is outside its component");
+            }
+            return node * 2u + static_cast<std::uint64_t>(plus);
+        };
+        std::vector<HaplobubbleWideSuperbubbleCandidate> candidates;
+        candidates.reserve(bubbles.size());
+        std::vector<HaplobubbleWideOutNeighbor> by_source(
+            static_cast<std::size_t>(range.node_count) * 2u);
+        for (const wide_bubbles::Bubble& bubble : bubbles) {
+            auto candidate = makeHaplobubbleWideBubbleCandidate(
+                graph, partition, component, bubble, haplobubble::TopologySuperbubble,
+                false);
+            if (!candidate) continue;
+            const std::uint64_t source = side(bubble.first.node, bubble.first.plus);
+            const std::uint64_t target = side(bubble.second.node, bubble.second.plus);
+            by_source[static_cast<std::size_t>(source)].active = true;
+            candidates.push_back({std::move(*candidate), source, target});
+        }
+
+        const auto observe = [&](std::uint64_t source, std::uint64_t target) {
+            HaplobubbleWideOutNeighbor& neighbor =
+                by_source[static_cast<std::size_t>(source)];
+            if (!neighbor.active) return;
+            if (!neighbor.seen) {
+                neighbor.target_side = target;
+                neighbor.seen = true;
+            } else if (neighbor.target_side != target) {
+                neighbor.has_other = true;
+            }
+        };
+
+        for (std::uint64_t offset = 0; offset < range.edge_count; ++offset) {
+            const std::size_t edge =
+                static_cast<std::size_t>(range.edge_begin + offset);
+            const std::uint64_t source = range.uses_u32_local_ids
+                ? partition.local_sources[edge]
+                : partition.wide_edge_indices.source[edge];
+            const std::uint64_t target = range.uses_u32_local_ids
+                ? partition.local_targets[edge]
+                : partition.wide_edge_indices.target[edge];
+            const std::uint8_t orientation = range.uses_u32_local_ids
+                ? partition.local_orientations[edge]
+                : partition.wide_edge_indices.orientation[edge];
+            const bool forward_source_plus = (orientation & 1u) == 0u;
+            const bool forward_target_plus = (orientation & 2u) == 0u;
+            observe(side(source, forward_source_plus),
+                    side(target, forward_target_plus));
+            observe(side(target, !forward_target_plus),
+                    side(source, !forward_source_plus));
+        }
+
+        for (auto& candidate : candidates) {
+            const HaplobubbleWideOutNeighbor& source =
+                by_source[static_cast<std::size_t>(candidate.source_side)];
+            if (!source.active || !source.seen || source.has_other ||
+                source.target_side != candidate.target_side) {
+                candidate.candidate.nontrivial_topology_mask =
+                    haplobubble::TopologySuperbubble;
+            }
+            result.push_back(std::move(candidate.candidate));
+        }
+    }
+    return result;
+}
+
+static std::vector<haplobubble::CandidatePair>
+collectHaplobubbleWideUltrabubbleCandidates(gfa_wide::Graph& graph,
+                                    const Context& options)
+{
+    auto partition =
+        gfa_wide::partition_connected_releasing_edges(graph, options.threads);
+    const WideBubblePlan plan = wideBubblePlan(options);
+    std::vector<haplobubble::CandidatePair> result;
+    for (std::size_t component = 0;
+         component < partition.components.size();
+         ++component) {
+        if (plan.fitsLegacy(partition.components[component])) {
+            BiGraph local_graph = materializeWideComponent(
+                graph, partition, component, options.threads);
+            Context local;
+            copyWideComponentOptions(local, options);
+            std::vector<haplobubble::CandidatePair> candidates;
+            {
+                ContextOverride override_context(local);
+                GraphIO::buildGfaGraph(local_graph);
+                GraphIO::initializeGraphState();
+                solver::ultrabubble_spqr::solve();
+                candidates = haplobubble::extract_ultrabubble_candidates(
+                    local, !options.includeTrivial);
+            }
+            appendHaplobubbleCandidates(result, std::move(candidates));
+            continue;
+        }
+        auto bubbles = solver::ultrabubble_spqr::solve_wide_component(
+            partition, component, options);
+        for (const wide_bubbles::Bubble& bubble : bubbles) {
+            auto candidate = makeHaplobubbleWideBubbleCandidate(
+                graph, partition, component, bubble, haplobubble::TopologyUltrabubble,
+                !options.includeTrivial);
+            if (candidate) result.push_back(std::move(*candidate));
+        }
+    }
+    return result;
+}
+
 static void addWideCutNeighbors(
     partitioned_snarls::PreparedBlockSolve& prepared,
     const gfa_wide::Partition& partition,
@@ -37186,7 +39593,8 @@ static std::vector<partitioned_snarls::PreparedRawSnarl> mapWideCutSnarls(
     std::size_t component,
     std::vector<wide_bubbles::Snarl> raw)
 {
-
+    const bool compact_strict =
+        ctx().strictBubbleMode != Context::StrictBubbleMode::None;
     std::vector<partitioned_snarls::PreparedRawSnarl> result;
     result.reserve(raw.size());
     for (auto& item : raw) {
@@ -37208,7 +39616,7 @@ static std::vector<partitioned_snarls::PreparedRawSnarl> mapWideCutSnarls(
                 {node, static_cast<std::uint8_t>(endpoint.plus ? 0 : 1)});
         }
         if (prepared.snarl.names.size() < 2) continue;
-        {
+        if (!compact_strict) {
             std::vector<std::size_t> order(prepared.snarl.names.size());
             std::iota(order.begin(), order.end(), std::size_t{0});
             std::sort(order.begin(), order.end(), [&](std::size_t left, std::size_t right) {
@@ -37444,15 +39852,17 @@ static void runPartitionedWideBubbleComponents(
 }
 
 static void runWideGraphInMemory(
-    gfa_wide::Graph& graph)
+    gfa_wide::Graph& graph,
+    const std::vector<haplobubble::EvidencePath>* strict_paths)
 {
     auto& C = ctx();
     if (C.bubbleType != Context::BubbleType::SNARL) {
         throw std::runtime_error("wide in-memory graph input currently supports snarls only");
     }
-
+    const bool strict = C.strictBubbleMode != Context::StrictBubbleMode::None;
     auto partition = gfa_wide::partition_connected_releasing_edges(graph, C.threads);
     std::set<std::vector<std::string>> snarls;
+    haplobubble::CompactCandidates strict_candidates;
 
     for (std::size_t component = 0; component < partition.components.size(); ++component) {
         const auto& range = partition.components[component];
@@ -37461,7 +39871,7 @@ static void runWideGraphInMemory(
         const bool shared_snarl_mode =
             C.spCompressMode == Context::SpCompressMode::On ||
             C.spCompressMode == Context::SpCompressMode::Off;
-        if (shared_snarl_mode &&
+        if (!strict && shared_snarl_mode &&
             graph.node_count() < UINT32_MAX && range.node_count < UINT32_MAX) {
             // Both modes build the same query data. Turning SP compression off only changes how it is built
             spqr_index::ScopedSpReductionPolicy reduction_policy(
@@ -37623,6 +40033,24 @@ static void runWideGraphInMemory(
             }
         }
 
+        if (strict) {
+            if (prepared) {
+                for (const auto& snarl : prepared->cut_snarls) {
+                    block_snarls.push_back(
+                        partitioned_snarls::makeOutputSnarl(snarl));
+                }
+                partitioned_snarls::appendHaplobubbleBlockCliques(
+                    strict_candidates, shards.size(), *prepared, block_snarls,
+                    [&](std::size_t shard)
+                        -> const partitioned_snarls::LoadedShard& {
+                        return shards[shard];
+                    });
+            }
+            partitioned_snarls::appendHaplobubbleRawCliques(
+                strict_candidates, raw_snarls);
+            continue;
+        }
+
         if (C.includeTrivial) {
             for (auto& snarl : block_snarls) {
                 snarls.insert(std::move(snarl.names));
@@ -37645,6 +40073,28 @@ static void runWideGraphInMemory(
                 if (!snarl.trivial) snarls.insert(std::move(snarl.snarl.names));
             }
         }
+    }
+
+    if (strict) {
+        if (C.strictBubbleMode == Context::StrictBubbleMode::All &&
+            (C.allIncludeSuperbubbles || C.allIncludeUltrabubbles)) {
+            appendHaplobubbleCandidates(
+                strict_candidates.explicit_pairs,
+                collectHaplobubbleOptionalTopologyCandidates(C));
+        }
+        if (strict_paths == nullptr) {
+            haplobubble::verify_direct_input_identity(C, "before wide compact output");
+        }
+        if (strict_paths != nullptr) {
+            haplobubble::write_compact_output(
+                C, *strict_paths, std::move(strict_candidates));
+        } else {
+            const std::vector<haplobubble::EvidencePath> paths =
+                haplobubble::take_prepared_direct_path_evidence(C);
+            haplobubble::write_compact_output(
+                C, paths, std::move(strict_candidates));
+        }
+        return;
     }
 
     if (bfcore::native_metrics::active()) {
@@ -37673,7 +40123,11 @@ static void runWideGraphInMemory(
 static void runWideGraphInput(gfa_wide::Graph& graph)
 {
     auto& C = ctx();
-
+    if (C.strictBubbleMode != Context::StrictBubbleMode::None) {
+        throw std::runtime_error(
+            "isobubbles, allobubbles, haplobubbles and all require the direct compact SPQR route; "
+            "wide graph execution is not part of their worst-case linear contract");
+    }
     // Set the Rust thread count only for big graphs with 64 bit ids. 32 bit graphs keep the default
     ::spqr_set_thread_count(C.threads);
     if (C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY) {
@@ -37685,7 +40139,8 @@ static void runWideGraphInput(gfa_wide::Graph& graph)
         }
         spqr_index::build_partitioned_spqri(
             graph, C.outputPath, C.threads, 0, C.spqrTreeView,
-            C.spqriMacroTreeCache, C.buildDirectedSpqrView, nullptr);
+            C.spqriMacroTreeCache, C.buildDirectedSpqrView, nullptr,
+            C.buildDirectedSpqrView);
         return;
     }
     if (!C.spqrIndexPath.empty()) {
@@ -37697,6 +40152,82 @@ static void runWideGraphInput(gfa_wide::Graph& graph)
     } else {
         runWideBubbleComponents(graph);
     }
+}
+
+static bool runNativeMacroSnarlFactors(
+    const spqr_partition_index::spqr_view::BorrowedSpqrTree& tree,
+    const spqr_partition_index::topology_view::MappedTopologyView& topology,
+    const spqr_partition_index::topology_view::TopologyBlockRecord& block,
+    haplobubble::spqr_topology::SnarlWorkspace& workspace,
+    std::uint32_t threads, haplobubble::spqr_topology::RawTopologySink& sink)
+{
+    using namespace solver::snarls;
+    namespace topov = spqr_partition_index::topology_view;
+    const auto* owner = tree.compact_owner();
+    if (!owner || !owner->native_macro_view()) return false;
+    const SnarlMacroTreeView macro(*owner->native_macro_view());
+    const auto checked = [](std::uint64_t value) {
+        if (value > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error("macro snarl local domain exceeds u32");
+        return static_cast<std::uint32_t>(value);
+    };
+    const auto required = topov::has_snarl_ready_node_metadata_flag |
+        topov::has_block_node_degree_codes_flag;
+    if ((topology.header().flags & required) != required)
+        throw std::runtime_error("macro snarl requires exact snarl-ready topology");
+    BlockData blk;
+    CcData cc;
+    blk.flatNodes = blk.flatEdges = true;
+    blk.directMacroTreeView = true;
+    blk.macroTreeView = macro;
+    blk.coreSpqrTree = owner->native_core_tree();
+    blk.coreNodeInv = macro.core_nodes_ptr;
+    blk.coreNodeInvLen = checked(macro.core_nodes_len);
+    blk.flatEdgeCount = checked(block.input_edge_end - block.input_edge_begin);
+    blk.bNode = spqr_compat::node{block.block};
+    blk.loadedIndexBlockHint = block.block;
+    auto& borrowed = blk.borrowedMappedFlat;
+    borrowed.nodeToOrig = topology.block_nodes().data + block.node_begin;
+    borrowed.nodeCount = checked(block.node_end - block.node_begin);
+    borrowed.componentNodeBegin = 0u;
+    borrowed.componentNodeEnd = checked(topology.nodes().size);
+    borrowed.edgeToOrig = topology.block_input_edge_ids().data + block.input_edge_begin;
+    borrowed.endpoints = topology.block_input_endpoints().data + block.input_edge_begin;
+    borrowed.orientations = topology.block_input_orientations().data + block.input_edge_begin;
+    borrowed.degreeCodes = topology.block_node_degree_codes().data + block.node_begin;
+    borrowed.edgeCount = blk.flatEdgeCount;
+    if (macro.stats.input_nodes != borrowed.nodeCount || macro.stats.input_edges != blk.flatEdgeCount)
+        throw std::runtime_error("macro snarl block/reduction mismatch");
+    cc.borrowedIdentityNodeToOrig = true;
+    cc.borrowedNodeToOrigBegin = 0u;
+    cc.borrowedNodeToOrigEnd = borrowed.componentNodeEnd;
+    cc.borrowedNodeMetadata.nodes = topology.nodes().data;
+    cc.borrowedNodeMetadata.nodeCount = topology.nodes().size;
+    cc.borrowedNodeMetadata.graphNodeBegin = 0u;
+    cc.borrowedNodeMetadata.graphNodeEnd = borrowed.componentNodeEnd;
+    const auto macro_owners = sink.accepts_known_p()
+        ? owner->native_macro_p_owners() : std::vector<std::uint32_t>{};
+    NativeFactorOutput output(topology, block, sink, workspace, &macro_owners);
+    if (threads == 1u) {
+        const auto shared_s = tree.real_edge_s_memberships();
+        if (!shared_s.empty() && shared_s.size() != blk.flatEdgeCount)
+            throw std::runtime_error("native E shared-S column length");
+        // Use the saved S node of each edge only without self loops, because a self loop can share an S node
+        bool loop_free = true;
+        if ((topology.header().flags & topov::has_self_loop_incidences_flag) != 0u) {
+            for (std::uint32_t e = 0; e < blk.flatEdgeCount; ++e) {
+                if (borrowed.endpoints[e].source == borrowed.endpoints[e].target) {
+                    loop_free = false;
+                    break;
+                }
+            }
+        }
+        if (loop_free) output.edge_shared_s = shared_s;
+    }
+    IntraPlan plan;
+    plan.numThreads = checked(std::max<std::uint32_t>(1u, threads));
+    SPQRsolve::solveSPQR(blk, cc, plan);
+    return true;
 }
 
 static bool runWideGfaInput(int argc, char **argv)
@@ -37774,11 +40305,22 @@ static bool runWideGfaInput(int argc, char **argv)
               << max_component_workers << '\n';
     const bool persistent_index =
         C.bubbleType == Context::BubbleType::SPQR_TREE_ONLY;
-
+    const bool disable_query_reduction =
+        C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        C.spCompressMode == Context::SpCompressMode::Off;
+    if (disable_query_reduction) {
+        std::cerr << "[spqri] SP reduction disabled for raw and directed query trees\n";
+    }
     // A saved index holds only graph and SPQR data, never bubble results
-
+    // Pair export reads its index back the normal way, which would reject this extra section
+    const bool build_top_view = !persistent_index &&
+        C.strictBubbleMode != Context::StrictBubbleMode::None &&
+        !bfcore::haplobubble::pair_export_requested();
+    spqr_index::ScopedMacroSnarlRunner macro_snarl_runner(
+        build_top_view && !disable_query_reduction ? &runNativeMacroSnarlFactors : nullptr,
+        false);  // only the skeleton and tree data are read
     const bool build_dir_spqr =
-        persistent_index ? C.buildDirectedSpqrView : false;
+        persistent_index ? C.buildDirectedSpqrView : build_top_view;
     const auto build_partitioned = [&](const std::string& output_path) {
         auto* const progress = g_spqri_progress_work
             ? g_spqr_command_live_progress.get() : nullptr;
@@ -37786,13 +40328,23 @@ static bool runWideGfaInput(int argc, char **argv)
             spqr_index::build_partitioned_gbz_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
                 C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
-                nullptr, progress);
+                nullptr, false, progress);
             // The GBZ fallback writes only the structure. The query below computes results
-        } else {
+        } else if (persistent_index &&
+                   bubblefinder::stats::ProductionBuildRequest::source_carriers_requested()) {
+            spqr_index::build_partitioned_spqri_with_source_carriers(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, build_dir_spqr,
+                nullptr, build_top_view, progress);
+        } else if (persistent_index || !build_top_view) {
             spqr_index::build_partitioned_spqri(
                 C.graphPath, output_path, C.threads, max_component_workers,
-                C.spqrTreeView, C.spqriMacroTreeCache,
-                build_dir_spqr, nullptr, progress);
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
+                build_dir_spqr, nullptr, build_top_view, progress);
+        } else {
+            spqr_index::build_transient_top_view_spqri(
+                C.graphPath, output_path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes);
         }
     };
 
@@ -37824,6 +40376,113 @@ static bool runWideGfaInput(int argc, char **argv)
         ~RemoveFile() { std::remove(path.c_str()); }
     } remove_file{path};
 
+    if (build_top_view && !is_gbz && !bfcore::haplobubble::pair_export_requested()) {
+        haplobubble::CompactSelection selection = haplobubble::CompactSelection::All;
+        const char* default_name = "bubbles.tsv";
+        switch (C.strictBubbleMode) {
+            case Context::StrictBubbleMode::Iso:
+                selection = haplobubble::CompactSelection::Iso;
+                default_name = "isobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::Allo:
+                selection = haplobubble::CompactSelection::Allo;
+                default_name = "allobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::All:
+                selection = haplobubble::CompactSelection::All;
+                default_name = "bubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::Haplo:
+                selection = haplobubble::CompactSelection::Haplo;
+                default_name = "haplobubbles.tsv";
+                break;
+            case Context::StrictBubbleMode::None:
+            default:
+                throw std::logic_error(
+                    "direct in-memory TOPVIEW has no strict command mode");
+        }
+
+        struct stat metadata {};
+        const bool separator =
+            !C.outputPath.empty() &&
+            (C.outputPath.back() == '/' || C.outputPath.back() == '\\');
+        const bool directory =
+            ::stat(C.outputPath.c_str(), &metadata) == 0 &&
+            S_ISDIR(metadata.st_mode);
+        std::string output_path = C.outputPath;
+        if (separator || directory) {
+            if (!separator) output_path.push_back('/');
+            output_path += default_name;
+        }
+        std::optional<haplobubble::EndpointHaplotypesRequest> endpoint_haplotypes;
+        if (C.endpointHaplotypes ||
+            !bubblefinder::stats::query_endpoint_haplotypes_output.empty())
+            endpoint_haplotypes.emplace(
+                !bubblefinder::stats::query_endpoint_haplotypes_output.empty()
+                    ? bubblefinder::stats::query_endpoint_haplotypes_output
+                    : haplobubble::endpoint_haplotypes_path(output_path, separator || directory));
+
+        bool consumed = false;
+        std::uint64_t emitted = 0u;
+        std::function<void()> empty_haplotype_consumer;
+        if ((selection == haplobubble::CompactSelection::Iso ||
+             selection == haplobubble::CompactSelection::Allo ||
+             selection == haplobubble::CompactSelection::Haplo) &&
+            !bubblefinder::stats::query_expanded_pairs &&
+            !bubblefinder::stats::query_count_unique_pairs &&
+            !bubblefinder::stats::query_endpoint_hooks.read_ready &&
+            !bubblefinder::stats::query_endpoint_hooks.output_begin &&
+            !bubblefinder::stats::query_endpoint_hooks.output_end &&
+            !bfcore::native_metrics::active()) {
+            empty_haplotype_consumer = [&] {
+                if (consumed) throw std::logic_error("empty haplotype consumer replay");
+                haplobubble::write_empty_haplotype_selection_atomic(selection, output_path);
+                emitted = 0u;
+                consumed = true;
+            };
+        }
+        bf_private_minimality::ScopedSourceMinimumCatalogue minimum_catalogue(
+            selection == haplobubble::CompactSelection::All &&
+            !bubblefinder::stats::query_count_unique_pairs &&
+            !bubblefinder::stats::query_endpoint_hooks.read_ready &&
+            !bubblefinder::stats::query_endpoint_hooks.output_begin &&
+            !bubblefinder::stats::query_endpoint_hooks.output_end);
+        if (selection == haplobubble::CompactSelection::All && C.spqrTreeView == "raw" && C.spqrHaplotypes &&
+            spqr_index::private_detail::all_topology_tsv_can_release_source_node_lengths()) {
+            emitted = spqr_index::private_detail::build_all_topology_tsv_with_released_source_node_lengths(
+                C.graphPath, path, output_path, C.threads, max_component_workers,
+                C.spqriMacroTreeCache, C.includeTrivial);
+            consumed = true;
+        } else {
+            spqr_index::build_transient_top_view_in_memory(
+                C.graphPath, path, C.threads, max_component_workers,
+                C.spqrTreeView, C.spqriMacroTreeCache, C.spqrHaplotypes,
+                [&](const gfa_wide::Graph& graph,
+                    const spqr_partition_index::haplotype_postings::
+                        PreparedProfileView& profiles,
+                    const std::vector<
+                        spqr_partition_index::top_view::TopViewData>& top_views) {
+                    if (consumed) {
+                        throw std::logic_error(
+                            "direct in-memory TOPVIEW consumer replay");
+                    }
+                    consumed = true;
+                    const auto certificate =
+                        haplobubble::stream_prepared_top_view_to_tsv(
+                            top_views, graph, profiles, output_path,
+                            selection, C.includeTrivial, C.threads);
+                    emitted = certificate.writer.sinks.empty()
+                        ? 0u : certificate.writer.sinks.front().emitted_pairs;
+                }, empty_haplotype_consumer);
+        }
+        if (!consumed) {
+            throw std::logic_error(
+                "direct in-memory TOPVIEW consumer was not called");
+        }
+        std::cout << "Bubbles found: " << emitted << std::endl;
+        return true;
+    }
+
     build_partitioned(path);
     runPartitionedSpqrInput(argc, argv, path);
     return true;
@@ -37849,7 +40508,7 @@ static bfcore::ready_state::ReadyState buildNativeReadyState(
         native_context.directedSuperbubbles = false;
         native_context.spqrTreeView = "raw";
         native_context.spqrTreeViewExplicit = true;
-
+        native_context.spqrHaplotypes = request.include_haplotypes;
         native_context.forcePartitionedSpqri = false;
         native_context.retainSpqrReadyState = true;
         native_context.threads = request.threads;
@@ -37867,7 +40526,7 @@ static bfcore::ready_state::ReadyState buildNativeReadyState(
             retained_partitioned = std::make_unique<spqr_index::NativeStructuralReady>(
                 spqr_index::build_native_gfa_structural_ready(
                     {request.input_path, request.report_path, request.threads,
-                     false, false, true},
+                     request.include_haplotypes, false, false, true},
                     std::make_unique<gfa_wide::Graph>(std::move(*wide_graph))));
         } else {
             solveCurrentGraph();
@@ -37895,7 +40554,7 @@ static bfcore::ready_state::ReadyState buildStatsReady(const bubblefinder::stats
     request.threads = options.threads;
     request.generic_contract = true;
     request.allow_partitioned_native = allow_partitioned_native;
-
+    request.include_haplotypes = options.haplotypes;
     if (extension == "spqri") {
         if (compression != Context::Compression::None)
             throw std::runtime_error("stats ready: .spqri must be uncompressed");
@@ -37917,6 +40576,7 @@ static std::string runStatsReady(const bubblefinder::stats::ReadyRequest& option
     auto state = buildStatsReady(options, true);
     return bfcore::ready_state::receipt_json(state);
 }
+
 
 static std::uint32_t staticSpqrBlockOriginalNode(
     const spqr_partition_index::spqr_view::SpqrBlockView& block,
@@ -38214,6 +40874,7 @@ static int maybeRunSpqriCertificateCli(int argc, char **argv)
     return 0;
 }
 
+
 #ifndef BUBBLEFINDER_NO_CLI_MAIN
 int main(int argc, char **argv)
 {
@@ -38253,6 +40914,8 @@ int main(int argc, char **argv)
         argc = static_cast<int>(stats_build->argv().size() - 1);
         argv = stats_build->argv().data();
     }
+    if (const auto status = bubblefinder::stats::maybe_run_provenance_cli(argc, argv, [] { solveCurrentGraph(); }); status)
+        return *status;
     if (const int status = bubblefinder::stats::maybe_run_backend_preparation_cli(argc, argv); status >= 0)
         return status;
     if (const int status = bubblefinder::stats::maybe_run_index_cli(argc, argv); status >= 0)
@@ -38290,6 +40953,11 @@ int main(int argc, char **argv)
         status >= 0) {
         return status;
     }
+    if (const int status = bfcore::spqri_projection::maybe_run_cli(argc, argv);
+        status >= 0) {
+        return status;
+    }
+
     rlimit rl;
     rl.rlim_cur = RLIM_INFINITY;
     rl.rlim_max = RLIM_INFINITY;
@@ -38298,12 +40966,15 @@ int main(int argc, char **argv)
         perror("setrlimit");
     }
 
+    std::optional<bf_private_minimality::ScopedQuery> minimum_query_lifetime;
     {
         TIME_BLOCK("Starting graph reading...");
         logger::init();
 
+        bfcore::haplobubble::preprocess_haplobubble_pairs_cli(argc, argv);
         readArgs(argc, argv);
-
+        if (bf_private_minimality::query_enabled()) minimum_query_lifetime.emplace();
+        bfcore::haplobubble::configure_haplobubble_pairs_after_parse(ctx());
         if (ctx().bubbleType == Context::BubbleType::SNARL) {
             ::spqr_set_canonicalize_root_enabled(ctx().skipCanonicalizeRoot ? 0 : 1);
         }
@@ -38319,8 +40990,10 @@ int main(int argc, char **argv)
                 return 1;
             }
 
+            const bool strictDirectoryOutputAllowed =
+                ctx().strictBubbleMode != Context::StrictBubbleMode::None;
             if (!outputTargetWritable(ctx().outputPath,
-                                      false,
+                                      strictDirectoryOutputAllowed,
                                       err))
             {
                 std::cerr << "Error: cannot write output target '"
@@ -38356,6 +41029,45 @@ int main(int argc, char **argv)
                           << "'.\n";
                 return true;
             };
+
+            const auto strictTsvDefaultNameForAlias = [](Context::StrictBubbleMode mode)
+                -> const char* {
+                switch (mode) {
+                    case Context::StrictBubbleMode::Iso: return "isobubbles.tsv";
+                    case Context::StrictBubbleMode::Allo: return "allobubbles.tsv";
+                    case Context::StrictBubbleMode::All: return "bubbles.tsv";
+                    case Context::StrictBubbleMode::Haplo: return "haplobubbles.tsv";
+                    case Context::StrictBubbleMode::None: break;
+                }
+                return nullptr;
+            };
+            const auto pathEndsWithSeparatorForAlias = [](const std::string& path) {
+                return !path.empty() && (path.back() == '/' || path.back() == '\\');
+            };
+            const auto pathIsExistingDirectoryForAlias = [](const std::string& path) {
+                struct stat metadata {};
+                return ::stat(path.c_str(), &metadata) == 0 &&
+                       S_ISDIR(metadata.st_mode);
+            };
+            const auto strictVisibleOutputPathForAlias = [&]() -> std::string {
+                if (ctx().strictBubbleMode == Context::StrictBubbleMode::None ||
+                    ctx().outputPath.empty()) {
+                    return ctx().outputPath;
+                }
+                const char* default_name =
+                    strictTsvDefaultNameForAlias(ctx().strictBubbleMode);
+                if (default_name == nullptr) return ctx().outputPath;
+                if (pathEndsWithSeparatorForAlias(ctx().outputPath) ||
+                    pathIsExistingDirectoryForAlias(ctx().outputPath)) {
+                    std::string visible = ctx().outputPath;
+                    if (!pathEndsWithSeparatorForAlias(visible)) visible.push_back('/');
+                    visible += default_name;
+                    return visible;
+                }
+                return ctx().outputPath;
+            };
+            const std::string visibleOutputPathForAlias =
+                strictVisibleOutputPathForAlias();
 
             if (!allowedSpqrIndexInPlace &&
                 rejectAlias("output file", ctx().outputPath,
@@ -38443,7 +41155,25 @@ int main(int argc, char **argv)
         }
     }
     // Replay the GFA stored in a non partitioned .spqri, so output matches a run on the same GFA
-
+    if (ctx().strictBubbleMode != Context::StrictBubbleMode::None &&
+        ctx().inputFormat == Context::InputFormat::SpqrIndex &&
+        !spqr_partition_index::is_partitioned(ctx().graphPath))
+    {
+        const std::string replayed_index = ctx().graphPath;
+        materialized_spqr_inputs.push_back(
+            haplobubble::materialize_raw_spqri_as_gfa(replayed_index));
+        ctx().graphPath = materialized_spqr_inputs.back();
+        ctx().inputFormat = Context::InputFormat::Gfa;
+        ctx().gfaInput = true;
+        ctx().forcePartitionedSpqri = true;
+        if (sameInputFile(ctx().spqrIndexPath, replayed_index) ||
+            ctx().spqrIndexPath == replayed_index) {
+            ctx().spqrIndexPath.clear();
+        }
+        std::cerr << "Note: " << replayed_index
+                  << " is a direct .spqri; all/isobubbles/allobubbles/haplobubbles replay its stored "
+                     "graph and paths through the GFA route.\n";
+    }
     const auto successful_exit = [&]() {
 #if defined(BF_ENABLE_SPQR_STATS) && BF_ENABLE_SPQR_STATS
         finishSpqrStats();
@@ -38465,7 +41195,11 @@ int main(int argc, char **argv)
             stats_compression.reset();
         }
         remove_materialized_spqr_input.finish();
-
+        if (g_cli_expand_pairs && !bubblefinder::stats::query_expanded_pair_output_completed)
+        {
+            std::cerr << "Error: --expand-pairs is not supported by the route selected for this input.\n";
+            fastSuccessfulExit(1);
+        }
         fastSuccessfulExit(0);
     };
 
@@ -38488,6 +41222,7 @@ int main(int argc, char **argv)
     if (stats_compression) {
         auto& options = ctx();
         if (options.bubbleType != Context::BubbleType::SNARL ||
+            options.strictBubbleMode != Context::StrictBubbleMode::None ||
             options.inputFormat == Context::InputFormat::SpqrIndex ||
             options.includeTrivial || options.compactOutputChains ||
             options.fastSnarlPairsEnabled || options.forcePartitionedSpqri) {
@@ -38514,11 +41249,14 @@ int main(int argc, char **argv)
     {
         MARK_SCOPE_MEM("io/read_graph");
         PROFILE_BLOCK("Graph reading");
-
+        if (ctx().strictBubbleMode != Context::StrictBubbleMode::None) {
+            haplobubble::prepare_direct_path_evidence(ctx());
+        }
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
         if (std::getenv("BF_DIAGNOSTIC_WIDE_SNARLS") != nullptr) {
             const auto& options = ctx();
             if (options.bubbleType != Context::BubbleType::SNARL ||
+                options.strictBubbleMode != Context::StrictBubbleMode::None ||
                 options.inputFormat != Context::InputFormat::Gfa ||
                 options.compression != Context::Compression::None ||
                 options.forcePartitionedSpqri || !options.spqrIndexPath.empty()) {
@@ -38526,8 +41264,8 @@ int main(int argc, char **argv)
             }
             std::vector<std::uint64_t> legacy_order;
             wide_graph = options.spCompressMode == Context::SpCompressMode::On && options.threads == 1u
-                ? gfa_wide::read_mmap_with_legacy_order(options.graphPath, legacy_order, 1)
-                : gfa_wide::read_mmap(options.graphPath, options.threads);
+                ? gfa_wide::read_mmap_with_legacy_order(options.graphPath, legacy_order, 1, false)
+                : gfa_wide::read_mmap(options.graphPath, options.threads, false);
             if (wide_graph->node_count() > 32u || wide_graph->edge_count() > 256u) {
                 throw std::logic_error("wide snarl diagnostic exceeds bounded fixture size");
             }
@@ -38579,6 +41317,28 @@ int main(int argc, char **argv)
     bfcore::native_metrics::query_blocks_solve_finished();
     if (bfcore::native_metrics::active()) {
         bfcore::native_metrics::finish_solve();
+    }
+
+    if (ctx().haplobubbleCandidateSink)
+    {
+        std::ofstream output(ctx().outputPath, std::ios::binary);
+        if (!output) {
+            throw std::runtime_error("cannot create internal haplobubble candidate output");
+        }
+        partitioned_snarls::writeHaplobubbleCandidateOutput(
+            output, haplobubble::extract_snarl_factors(ctx()));
+        output.close();
+        if (!output) {
+            throw std::runtime_error("cannot finish internal haplobubble candidate output");
+        }
+        successful_exit();
+    }
+
+    if (ctx().strictBubbleMode != Context::StrictBubbleMode::None)
+    {
+        MARK_SCOPE_MEM("haplobubble/direct_path_classification");
+        haplobubble::write_direct_snarl_output(ctx());
+        successful_exit();
     }
 
     {
