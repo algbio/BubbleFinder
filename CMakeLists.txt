@@ -450,3 +450,11 @@ target_link_libraries(BubbleFinder PRIVATE ${CRYPTO_TARGET})
 # Bubble metrics collected during stats compression.
 target_sources(BubbleFinder PRIVATE)
 
+# Keep frequently used functions fast.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    foreach(t BubbleFinder BubbleFinder_spqr_ogdf sbio sbutil spqr_partition_index bubblefinder_all_topology bf_stats_provenance)
+        if(TARGET ${t})
+            target_compile_options(${t} PRIVATE --param=inline-unit-growth=100)
+        endif()
+    endforeach()
+endif()

@@ -6,41 +6,40 @@
 [![GPLv3 License](https://img.shields.io/badge/License-GPL%20v3-yellow.svg)](https://opensource.org/licenses/)
 [![Open Source](https://badges.frapsoft.com/os/v1/open-source.svg?v=103)](https://opensource.org/)
 
-**BubbleFinder** identifies potential sites of genetic variation in pangenome graphs. In these graphs, nodes represent DNA sequences and links connect them. For example, the paths in region (a) share the same flanking sequences, `u` and `v`, and differ only at one base: A or G.
+**BubbleFinder** finds potential sites of genetic variation in pangenome graphs, where nodes are DNA sequences and links connect them. In (a), `u` and `v` mark the two ends of the region. The paths between them differ by one base, A or G.
 
 <p align="center">
-  <img src="docs/bubble-examples.svg" width="1000" alt="A single pangenome graph with an ultrabubble/snarl that is an isobubble (a), a snarl containing a loop that is an allobubble (b), and a d-bubble with an extra link (c). Colored dots show the haplotypes that go through each boundary node.">
+  <img src="docs/bubble-examples.svg" width="1000" alt="A single pangenome graph with an ultrabubble/snarl that is an isobubble (a), a snarl containing a loop that is an allobubble (b), and a d-bubble with an extra link, with an isobubble at the same ends (c). Colored dots show which haplotypes visit the nodes at the ends of each region.">
 </p>
 
-Arrow-shaped nodes show sequence orientation. A path can follow links in either direction, but must leave each node through the opposite end from which it entered.
+Arrow-shaped nodes show sequence orientation. A path leaves each node through the side opposite to the one it entered.
 
-The colored dots are haplotypes, the paths given in the input (P or W lines of a GFA, or the haplotypes of a GBZ). A dot above a node means that this haplotype goes through it. The blue and orange haplotypes go through the whole graph. The green one starts inside (b), so it goes through `w` and `x` but not `v`. In (a), `u` and `v` have the same haplotypes, so (a) is an **isobubble**. In (b), `v` and `w` have different haplotypes, so (b) is an **allobubble**. See [Haplobubbles](#haplobubbles).
+Colored dots mark the haplotypes (P or W lines in GFA, or paths in GBZ) that visit each end node. In (a), `u` and `v` have the same haplotypes, so (a) is an **isobubble**. The green haplotype starts inside (b), so `v` and `w` have different haplotypes and (b) is an **allobubble**. In (c), removing `w` and `x` isolates the lower branch (G). Both ends have the same haplotypes, so this branch is an isobubble. The red link keeps the upper branch (CT) connected to the rest of the graph. See [Haplobubbles](#haplobubbles).
 
 For genome and pangenome graphs in GFA or GBZ format, BubbleFinder can:
 
-- Find **superbubbles** ([Onodera et al., 2013](#ref-onodera2013)), **snarls** and **ultrabubbles** ([Paten et al., 2017](#ref-paten2017)) efficiently using algorithms we developed.
-- Find **d-bubbles**, a type of variation site we defined using dominator trees ([Sena et al., forthcoming](#ref-dominator-bubbles)).
-- Classify bubbles by the haplotypes that traverse them: **isobubbles** and **allobubbles**, together called **haplobubbles**. See [Haplobubbles](#haplobubbles).
+- Find **superbubbles** ([Onodera et al., 2013](#ref-onodera2013)), **snarls** and **ultrabubbles** ([Paten et al., 2017](#ref-paten2017)), and **d-bubbles** ([Sena et al., forthcoming](#ref-dominator-bubbles)).
+- Find **haplobubbles** and classify them as **isobubbles** or **allobubbles**. See [Haplobubbles](#haplobubbles).
 - Export ultrabubble nesting hierarchies and SPQR-tree decompositions.
 - Save the SPQR trees of a graph in a `.spqri` index, so later runs skip that work. See [Index files](#index-files).
 
 ### Choosing a bubble type
 
-| Command | Regions to look for |
+| Command | When to choose it |
 |---|---|
-| `ultrabubbles` | Regions without loops or branches ending inside them (a). |
-| `snarls` | Regions that also allow loops or branches ending inside them (b). |
-| `d-bubbles` | Regions that allow links between internal nodes and nodes outside their boundaries (c). See [details](docs/d-bubbles.md). |
-| `superbubbles` | Regions with one entrance, one exit and no internal loops in a directed sequence graph. |
-| `haplobubbles` | Bubbles of any of the types above whose two ends are traversed by haplotypes, classified as isobubbles or allobubbles. See [Haplobubbles](#haplobubbles). |
-| `isobubbles` | Bubbles whose two ends are traversed by exactly the same haplotypes. |
-| `allobubbles` | Bubbles whose two ends are both traversed, but by different haplotypes. |
+| `snarls` | Regions cut off at one side of each end node. Loops and dead ends are allowed (b). |
+| `ultrabubbles` | Snarls with no loops or dead ends inside (a). |
+| `d-bubbles` | Paths can split and must *all* rejoin, even with a link like the red one in (c). The search follows paths between free graph ends, such as chromosome or contig ends. See [details](docs/d-bubbles.md). |
+| `superbubbles` | In one direction, paths enter through one node only and leave through one other. No cycles inside. |
+| `haplobubbles` | Regions cut off by removing their two end nodes, each end visited by at least one haplotype. See [Haplobubbles](#haplobubbles). |
+| `isobubbles` | Haplobubbles with the same haplotypes at both ends (a). |
+| `allobubbles` | Haplobubbles with different haplotypes at the two ends (b). |
 
 See [Quickstart](#quickstart) for installation and an example.
 
 The commands `snarls`, `superbubbles` and `ultrabubbles --spqr-weak-superbubbles` use a unified SPQR-tree framework ([Sena et al., 2026](#ref-sena2026)) built with our [SPQR-Rust](https://github.com/algbio/spqr-rust) library. SPQR trees split the pangenome graph into smaller parts, making bubbles easier to find ([Di Battista and Tamassia, 1990](#ref-dibattista1990)).
 
-BubbleFinder has been tested on real and synthetic graphs (see [Validation](../../wiki/Validation), [Sena et al., 2026](#ref-sena2026) and [Harviainen et al., 2026](#ref-harviainen2026)). The papers also provide correctness proofs for the algorithms.
+BubbleFinder has been tested on real and synthetic graphs, and the papers prove the algorithms correct (see [Validation](../../wiki/Validation), [Sena et al., 2026](#ref-sena2026) and [Harviainen et al., 2026](#ref-harviainen2026)).
 
 ---
 
@@ -173,14 +172,14 @@ D-bubbles use reciprocal immediate dominators in the augmented doubled graph. Th
 
 ### Haplobubbles
 
-A **haplobubble** is a bubble whose two ends are both traversed by haplotypes. The haplotypes at the two ends tell two kinds apart:
+A **haplobubble** is a 2-separation (two ends that cut the graph into separate parts) whose two ends are both traversed by haplotypes. The haplotypes at the two ends tell two kinds apart:
 
 - an **isobubble**: exactly the same haplotypes pass through both ends;
 - an **allobubble**: both ends are traversed, but not by the same haplotypes (for example, one starts, ends or breaks inside the region).
 
-For an end `x`, `H(x)` is the set of haplotypes that visit `x` at least once. A bubble with ends `a` and `b` is an isobubble when `H(a) = H(b)` (non-empty). It is an allobubble when both sets are non-empty and differ. If one set is empty, it is not a haplobubble: only `all` reports it, as `unknown`.
+For an end `x`, `H(x)` is the set of haplotypes that visit `x` at least once. A 2-separation with ends `a` and `b` is an isobubble when `H(a) = H(b)` (non-empty). It is an allobubble when both sets are non-empty and differ. If one set is empty, it is not a haplobubble: only `all` reports it, as `unknown`.
 
-Haplobubbles are looked for among all snarls, superbubbles, ultrabubbles and 2-separations. One table covers every bubble type.
+The output also lists the structural types for each pair, such as snarl, superbubble or ultrabubble.
 
 | Command | Rows written |
 |---|---|
