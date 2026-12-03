@@ -2,6 +2,7 @@
 // by part.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -1892,7 +1893,8 @@ namespace gfa_wide
                             ReadProgress progress = {}, bool retain_w_walk_text = true,
                             private_detail::PresenceOnlyReceiver *presence_receiver = nullptr,
                             bool *presence_streamed_out = nullptr,
-                            bool defer_presence_names = false)
+                            bool defer_presence_names = false,
+                            private_detail::PresenceStepBatchWriter presence_batch_writer = nullptr)
     {
         require_positive_threads(threads);
         if (legacy_order_out != nullptr && threads != 1)
@@ -2284,8 +2286,19 @@ namespace gfa_wide
                 ranges.size(), threads,
                 [&](std::size_t begin, std::size_t end)
                 {
+                    struct StepBatch
+                    {
+                        std::array<std::uint64_t, 4096> nodes;
+                        std::array<std::uint8_t, 4096> reverse;
+                        std::size_t size = 0;
+                    };
+                    std::unique_ptr<StepBatch> batch;
+                    if (stream_presence && presence_batch_writer != nullptr)
+                        batch = std::make_unique<StepBatch>();
                     for (std::size_t range = begin; range < end; ++range)
                     {
+                        if (batch)
+                            batch->size = 0;
                         std::uint64_t path = path_starts[range];
                         std::uint64_t step = step_starts[range];
                         const std::uint64_t path_end =
@@ -2323,7 +2336,21 @@ namespace gfa_wide
                                             const auto node = resolver.resolve(name);
                                             if (stream_presence)
                                             {
-                                                presence_receiver->step(path, node, reverse);
+                                                if (batch)
+                                                {
+                                                    batch->nodes[batch->size] = node;
+                                                    batch->reverse[batch->size] = reverse;
+                                                    if (++batch->size == batch->nodes.size())
+                                                    {
+                                                        presence_batch_writer(
+                                                            *presence_receiver, path,
+                                                            batch->nodes.data(),
+                                                            batch->reverse.data(), batch->size);
+                                                        batch->size = 0;
+                                                    }
+                                                }
+                                                else
+                                                    presence_receiver->step(path, node, reverse);
                                             }
                                             else
                                             {
@@ -2332,6 +2359,13 @@ namespace gfa_wide
                                             }
                                             step = checked_add(step, 1, "too many GFA path steps");
                                         });
+                                    if (batch && batch->size != 0)
+                                    {
+                                        presence_batch_writer(*presence_receiver, path,
+                                                              batch->nodes.data(),
+                                                              batch->reverse.data(), batch->size);
+                                        batch->size = 0;
+                                    }
                                     HaplotypePath materialized = materialize_wide_path(
                                         parsed, path, path_step_begin, retain_w_walk_text);
                                     if (materialized.step_end != step)
@@ -2513,6 +2547,13 @@ namespace gfa_wide
         const std::string &path, std::uint32_t threads, PresenceOnlyReceiver &receiver,
         ReadProgress progress)
     {
+        return read_mmap_presence_only_deferred_names(path, threads, receiver, progress, nullptr);
+    }
+
+    private_detail::GfaPresenceOnly private_detail::read_mmap_presence_only_deferred_names(
+        const std::string &path, std::uint32_t threads, PresenceOnlyReceiver &receiver,
+        ReadProgress progress, PresenceStepBatchWriter batch_writer)
+    {
         require_positive_threads(threads);
         if ((progress.begin || progress.advance || progress.pause) &&
             (!progress.begin || !progress.advance || !progress.pause))
@@ -2521,7 +2562,7 @@ namespace gfa_wide
         GfaPresenceOnly result;
         result.topology = parse_buffer_impl(
             file.data(), file.size(), threads, true, nullptr, true, nullptr, progress, false,
-            threads == 1 ? &receiver : nullptr, &result.streamed, true);
+            threads == 1 ? &receiver : nullptr, &result.streamed, true, batch_writer);
         return result;
     }
 

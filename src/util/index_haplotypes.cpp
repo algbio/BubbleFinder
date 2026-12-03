@@ -760,27 +760,40 @@ namespace spqr_partition_index
     void GlobalHaplotypesV4StreamEncoder::step(std::uint64_t record, std::uint64_t node,
                                                std::uint8_t reverse)
     {
+        steps(record, &node, &reverse, 1u);
+    }
+
+    void GlobalHaplotypesV4StreamEncoder::steps(std::uint64_t record,
+                                                const std::uint64_t *nodes,
+                                                const std::uint8_t *reverse_values,
+                                                std::size_t count)
+    {
         auto &s = *impl_;
-        if (!s.begun || s.done || s.failed || s.seen >= s.total || node >= s.nodes || reverse > 1u)
-            s.reject("invalid global haplotype stream step");
-        // Skip empty paths, but nonempty records must come in order
-        while (s.record < s.ends.size() && s.ends[s.record] == s.seen)
-            ++s.record;
-        if (record != s.record)
-            s.reject("invalid global haplotype stream record order");
-        encode_packed_step(s.buffer.data() + s.used, node, reverse);
-        s.used += sizeof(std::uint32_t);
-        ++s.seen;
-        if (s.used == s.buffer.size())
+        for (std::size_t index = 0; index < count; ++index)
         {
-            try
+            const auto node = nodes[index];
+            const auto reverse = reverse_values[index];
+            if (!s.begun || s.done || s.failed || s.seen >= s.total || node >= s.nodes || reverse > 1u)
+                s.reject("invalid global haplotype stream step");
+            // Skip empty paths, but nonempty records must come in order
+            while (s.record < s.ends.size() && s.ends[s.record] == s.seen)
+                ++s.record;
+            if (record != s.record)
+                s.reject("invalid global haplotype stream record order");
+            encode_packed_step(s.buffer.data() + s.used, node, reverse);
+            s.used += sizeof(std::uint32_t);
+            ++s.seen;
+            if (s.used == s.buffer.size())
             {
-                s.flush();
-            }
-            catch (...)
-            {
-                s.failed = true;
-                throw;
+                try
+                {
+                    s.flush();
+                }
+                catch (...)
+                {
+                    s.failed = true;
+                    throw;
+                }
             }
         }
     }

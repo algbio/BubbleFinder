@@ -3209,6 +3209,15 @@ namespace spqr_partition_index
             impl_->matrix[as_size(word, "matrix word offset")] |= std::uint64_t{1} << (bit & 63u);
         }
 
+        void private_detail::StreamingDensePresence::steps(std::uint64_t record,
+                                                           const std::uint64_t *nodes,
+                                                           const std::uint8_t *reverse,
+                                                           std::size_t count)
+        {
+            for (std::size_t index = 0; index < count; ++index)
+                step(record, nodes[index], reverse[index]);
+        }
+
         void private_detail::StreamingDensePresence::complete(std::uint64_t records,
                                                               std::uint64_t source_steps)
         {
@@ -4734,6 +4743,30 @@ namespace spqr_partition_index
             try
             {
                 s.encoder.step(record, node, reverse);
+            }
+            catch (...)
+            {
+                s.failed = true;
+                throw;
+            }
+        }
+
+        void private_detail::StreamingGlobalHaplotypesV4::steps(std::uint64_t record,
+                                                                const std::uint64_t *nodes,
+                                                                const std::uint8_t *reverse,
+                                                                std::size_t count)
+        {
+            if (count == 0)
+                return;
+            auto &s = *impl_;
+            if (!s.begun || s.done || s.failed)
+            {
+                s.failed = true;
+                fail("GLOBHAPS stream step lifecycle");
+            }
+            try
+            {
+                s.encoder.steps(record, nodes, reverse, count);
             }
             catch (...)
             {

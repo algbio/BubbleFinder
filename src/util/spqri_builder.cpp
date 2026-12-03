@@ -2983,11 +2983,11 @@ namespace spqr_index
             throw std::runtime_error("unknown SPQR node type");
         }
 
-        BlockDraft build_block_tail(const SpqrBCTreeFFI *bc, std::uint32_t block, BlockDraft draft,
-                                    const std::vector<std::uint32_t> &sources,
-                                    const std::vector<std::uint32_t> &targets,
-                                    std::string_view profile, bool capture_spqr_view,
-                                    bool skip_legacy_tree_payload);
+        void build_block_tail(const SpqrBCTreeFFI *bc, std::uint32_t block, BlockDraft &draft,
+                              const std::vector<std::uint32_t> &sources,
+                              const std::vector<std::uint32_t> &targets,
+                              std::string_view profile, bool capture_spqr_view,
+                              bool skip_legacy_tree_payload);
 
         BlockDraft build_block(const SpqrBCTreeFFI *bc, std::uint32_t block,
                                const std::uint32_t *component_sources,
@@ -3065,16 +3065,17 @@ namespace spqr_index
                 }
             }
 
-            return build_block_tail(bc, block, std::move(draft), sources, targets, profile,
-                                    capture_spqr_view, skip_legacy_tree_payload);
+            build_block_tail(bc, block, draft, sources, targets, profile, capture_spqr_view,
+                             skip_legacy_tree_payload);
+            return draft;
         }
 
-        // The rest of build_block, run once the block inputs, sources and targets are built
-        BlockDraft build_block_tail(const SpqrBCTreeFFI *bc, std::uint32_t block, BlockDraft draft,
-                                    const std::vector<std::uint32_t> &sources,
-                                    const std::vector<std::uint32_t> &targets,
-                                    std::string_view profile, bool capture_spqr_view,
-                                    bool skip_legacy_tree_payload)
+        // Finish the caller-owned draft after its inputs are built, preserving NRVO in the caller.
+        void build_block_tail(const SpqrBCTreeFFI *bc, std::uint32_t block, BlockDraft &draft,
+                              const std::vector<std::uint32_t> &sources,
+                              const std::vector<std::uint32_t> &targets,
+                              std::string_view profile, bool capture_spqr_view,
+                              bool skip_legacy_tree_payload)
         {
             std::uint32_t node_count = 0;
             std::uint32_t edge_count = 0;
@@ -3095,7 +3096,7 @@ namespace spqr_index
             if (node_count < 3 || edge_count < 2)
             {
                 draft.loose_edges.assign(edges, edges + edge_count);
-                return draft;
+                return;
             }
 
             const std::string canonical_profile = canonical_graph_profile(profile);
@@ -3135,7 +3136,7 @@ namespace spqr_index
                         draft.spqr_view_block = make_spqr_view_block_from_compact_tree(
                             block, edge_count, compact, {},
                             graph_profile_is_raw_or_parallel_subdivided(canonical_profile));
-                        return draft;
+                        return;
                     }
                     const auto snapshot_begin = std::chrono::steady_clock::now();
                     const bool snapshot_added = add_sp_reduction_snapshot_to_spqr_view(
@@ -3205,7 +3206,7 @@ namespace spqr_index
                 draft.spqr_view_block = make_spqr_view_block_from_compact_tree(
                     block, edge_count, compact, {},
                     graph_profile_is_raw_or_parallel_subdivided(canonical_profile));
-                return draft;
+                return;
             }
 
             spqr_ffi::GraphPtr graph(
@@ -3233,7 +3234,7 @@ namespace spqr_index
             {
                 draft.spqr_view_block = make_empty_spqr_view_block(block);
                 draft.loose_edges.assign(edges, edges + edge_count);
-                return draft;
+                return;
             }
 
             const SpqrTree *tree = spqr_result_tree(result.get());
@@ -3241,14 +3242,14 @@ namespace spqr_index
             {
                 draft.spqr_view_block = make_empty_spqr_view_block(block);
                 draft.loose_edges.assign(edges, edges + edge_count);
-                return draft;
+                return;
             }
             const std::uint32_t tree_count = spqr_tree_len(tree);
             if (tree_count == 0)
             {
                 draft.spqr_view_block = make_empty_spqr_view_block(block);
                 draft.loose_edges.assign(edges, edges + edge_count);
-                return draft;
+                return;
             }
             if (capture_spqr_view)
             {
@@ -3311,7 +3312,7 @@ namespace spqr_index
                 if (!assigned[edge])
                     draft.loose_edges.push_back(edges[edge]);
             }
-            return draft;
+            return;
         }
 
         BlockDraft prepare_block_input(const SpqrBCTreeFFI *bc, std::uint32_t block,
@@ -3416,8 +3417,9 @@ namespace spqr_index
                 sources[i] = draft.input_local_endpoints[i].src;
                 targets[i] = draft.input_local_endpoints[i].dst;
             }
-            return build_block_tail(bc, block, std::move(draft), sources, targets, profile,
-                                    capture_spqr_view, skip_legacy_tree_payload);
+            build_block_tail(bc, block, draft, sources, targets, profile, capture_spqr_view,
+                             skip_legacy_tree_payload);
+            return draft;
         }
 
         void prepare_transient_dir_spqr_catalogue_layout(const SpqrBCTreeFFI *bc,
@@ -12536,7 +12538,14 @@ namespace spqr_index
         {
             // begin() opens and complete() closes the section, and a declined layout writes nothing
             auto source = gfa_wide::private_detail::read_mmap_presence_only_deferred_names(
-                path, 1u, *this, progress);
+                path, 1u, *this, progress,
+                [](gfa_wide::private_detail::PresenceOnlyReceiver &receiver,
+                   std::uint64_t record, const std::uint64_t *nodes,
+                   const std::uint8_t *reverse, std::size_t count)
+                {
+                    static_cast<StreamedGfaIndex &>(receiver).steps(record, nodes, reverse,
+                                                                   count);
+                });
             if (source.streamed && !globhaps_closed_)
                 throw std::logic_error("streaming GLOBHAPS section was not closed");
             return source;
@@ -12572,6 +12581,13 @@ namespace spqr_index
         {
             presence_.step(record, node, reverse);
             haplotypes_->step(record, node, reverse);
+        }
+
+        void steps(std::uint64_t record, const std::uint64_t *nodes,
+                   const std::uint8_t *reverse, std::size_t count)
+        {
+            presence_.steps(record, nodes, reverse, count);
+            haplotypes_->steps(record, nodes, reverse, count);
         }
 
         void complete(std::uint64_t records, std::uint64_t source_steps) override

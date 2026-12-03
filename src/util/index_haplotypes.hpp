@@ -741,6 +741,8 @@ namespace spqr_partition_index
         void begin(std::uint64_t graph_nodes, const std::vector<gfa_wide::HaplotypePath> &paths,
                    std::uint64_t source_steps);
         void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse);
+        void steps(std::uint64_t record, const std::uint64_t *nodes,
+                   const std::uint8_t *reverse, std::size_t count);
         void complete(std::uint64_t records, std::uint64_t source_steps);
         bool completed() const noexcept;
 
@@ -2112,6 +2114,12 @@ namespace gfa_wide::private_detail
         virtual void complete(std::uint64_t records, std::uint64_t source_steps) = 0;
     };
 
+    // A synchronous batch belongs to one record; pointers expire on return.
+    // The optional callback leaves existing receiver vtables unchanged.
+    using PresenceStepBatchWriter = void (*)(PresenceOnlyReceiver &, std::uint64_t record,
+                                             const std::uint64_t *nodes,
+                                             const std::uint8_t *reverse, std::size_t count);
+
     struct GfaPresenceOnly
     {
         // If streamed is true, the path lists in topology stay empty. Otherwise they hold all paths
@@ -2137,6 +2145,12 @@ namespace gfa_wide::private_detail
                                                            PresenceOnlyReceiver &receiver,
                                                            ReadProgress progress = {});
 
+    GfaPresenceOnly read_mmap_presence_only_deferred_names(const std::string &path,
+                                                           std::uint32_t threads,
+                                                           PresenceOnlyReceiver &receiver,
+                                                           ReadProgress progress,
+                                                           PresenceStepBatchWriter);
+
 }
 
 // Receives haplotype steps from a stream and records which nodes each haplotype visits.
@@ -2155,6 +2169,8 @@ namespace spqr_partition_index::haplotype_postings::private_detail
         bool begin(const gfa_wide::Graph &, const std::vector<gfa_wide::HaplotypePath> &,
                    std::uint64_t source_steps) override;
         void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) override;
+        void steps(std::uint64_t record, const std::uint64_t *nodes,
+                   const std::uint8_t *reverse, std::size_t count);
         void complete(std::uint64_t records, std::uint64_t source_steps) override;
         bool completed() const noexcept;
         // After begin() succeeds, tells if the packed storage format was picked
@@ -2187,6 +2203,8 @@ namespace spqr_partition_index::haplotype_postings::private_detail
         bool begin(const gfa_wide::Graph &, const std::vector<gfa_wide::HaplotypePath> &,
                    std::uint64_t source_steps) override;
         void step(std::uint64_t record, std::uint64_t node, std::uint8_t reverse) override;
+        void steps(std::uint64_t record, const std::uint64_t *nodes,
+                   const std::uint8_t *reverse, std::size_t count);
         void complete(std::uint64_t records, std::uint64_t source_steps) override;
         bool completed() const noexcept;
         std::uint64_t source_steps() const noexcept;
