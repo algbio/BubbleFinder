@@ -10731,7 +10731,12 @@ namespace haplobubble::spqr_topology
             }
             if (node != plan->root())
             {
-                state.down = compute_direct(node, parent_edge(node));
+                // Mapped skeletons repeat the full parent-edge check in compute_direct().
+                // Compact leaf recipes can return before it, so keep their validating lookup.
+                const auto excluded = tree->has_transient_parent_edges() && !tree->compact_backed()
+                                          ? tree->transient_parent_edge(node)
+                                          : parent_edge(node);
+                state.down = compute_direct(node, excluded);
             }
             state.postorder_done = true;
         }

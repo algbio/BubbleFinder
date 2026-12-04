@@ -4577,8 +4577,7 @@ namespace spqr_partition_index
             std::vector<std::uint32_t>().swap(first_block_);
             std::vector<std::uint8_t>().swap(signs_);
             std::vector<std::uint8_t>().swap(shared_);
-            if constexpr (wide)
-                std::vector<std::uint64_t>().swap(cursor);
+            std::vector<std::uint64_t>().swap(cursor);
             // CSR offsets need u64, because 2*edges can pass UINT32_MAX even if each edge id fits
             if constexpr (wide)
             {
@@ -4635,7 +4634,6 @@ namespace spqr_partition_index
                 for (std::size_t v = 1; v < data_.csr_offsets.size(); ++v)
                     data_.csr_offsets[v] += data_.csr_offsets[v - 1];
                 data_.csr_arcs.resize(data_.csr_offsets.back());
-                cursor = data_.csr_offsets;
                 for (EdgeWord e = 0; e < data_.edges.size(); ++e)
                 {
                     const auto &edge = data_.edges[e];
@@ -4643,13 +4641,19 @@ namespace spqr_partition_index
                     if (loop)
                         data_.flags |= tv::has_self_loop_incidences_flag;
                     using Arc = typename decltype(data_.csr_arcs)::value_type;
-                    data_.csr_arcs[cursor[edge.source]++] = wide_query_detail::topology_arc<Arc>(
-                        edge.target, e,
-                        static_cast<std::uint8_t>(loop ? tv::arc_self_loop_first_flag : 0u));
-                    data_.csr_arcs[cursor[edge.target]++] = wide_query_detail::topology_arc<Arc>(
-                        edge.source, e,
-                        static_cast<std::uint8_t>(loop ? tv::arc_self_loop_second_flag : 0u));
+                    data_.csr_arcs[data_.csr_offsets[edge.source]++] =
+                        wide_query_detail::topology_arc<Arc>(
+                            edge.target, e,
+                            static_cast<std::uint8_t>(loop ? tv::arc_self_loop_first_flag : 0u));
+                    data_.csr_arcs[data_.csr_offsets[edge.target]++] =
+                        wide_query_detail::topology_arc<Arc>(
+                            edge.source, e,
+                            static_cast<std::uint8_t>(loop ? tv::arc_self_loop_second_flag : 0u));
                 }
+                // Restore the row starts after using them as cursors, as in the wide branch.
+                for (std::size_t v = data_.nodes.size(); v > 0; --v)
+                    data_.csr_offsets[v] = data_.csr_offsets[v - 1u];
+                data_.csr_offsets[0] = 0u;
             }
             data_.components.push_back({0u, data_.nodes.size(), 0u, input_edge_count(), 0u,
                                         data_.blocks.size(), 0u, data_.cuts.size()});
@@ -4974,8 +4978,8 @@ namespace spqr_partition_index
                     vertices.reserve(payload.source_node_count);
                     for (std::uint64_t v = 0; v < payload.source_node_count; ++v)
                         vertices.push_back(inverse.at(global(record.shard, v)));
-                    const auto block = context.append(vertices, payload.sources, payload.targets,
-                                                      payload.orientations);
+                    const auto block = context.append_consuming_vertices(
+                        vertices, payload.sources, payload.targets, payload.orientations);
                     auto tree = std::make_unique<spqr_view::SpqrTreeBlockData>(
                         make_wide_query_tree(std::move(payload), block));
                     owner->trees.push_back(spqr_view::BorrowedSpqrTree::bind_owned(*tree));

@@ -1374,6 +1374,7 @@ namespace haplobubble
         {
             bool on = false;
             bool include_trivial = false;
+            bool derive_superbubble_mirrors = false;
         };
         SignedRenderState g_signed_render;
 
@@ -2610,9 +2611,10 @@ namespace haplobubble
             bool empty_ = true;
         };
 
-        // For signed `all` output. Relations join node sides, and a directed superbubble
-        // gives itself and its reverse complement. Uses 12 bytes per row, only while the output is written
-        SignedRelationTable build_signed_relations(const std::vector<tv::TopViewRef> &views)
+        // A directed superbubble gives both displayed endpoint orders. Serial minimal ALL can
+        // retain only the canonical fact and derive the SB-only reverse row after global merging.
+        SignedRelationTable build_signed_relations(const std::vector<tv::TopViewRef> &views,
+                                                   bool canonical_only)
         {
             SignedRelationTable result(views.size());
             std::vector<SignedRelationRow> reverse;
@@ -2636,22 +2638,48 @@ namespace haplobubble
                             1u, std::memory_order_relaxed);
                         continue;
                     }
-                    // A relation can be a directed superbubble and undirected too, so key each part alone
+                    // Both directions of a superbubble are emitted. Put any undirected predicates
+                    // into the direction with canonical endpoint order, rather than making a third
+                    // temporary row that the final coalescing pass would merge into it again.
                     constexpr std::uint8_t directed = tv::predicate_superbubble;
                     const auto undirected =
                         static_cast<std::uint8_t>(row.topology_mask & ~directed);
-                    if (row.topology_mask & directed)
+                    if (canonical_only)
+                    {
+                        if (second < first)
+                        {
+                            std::swap(first, second);
+                            std::swap(first_minus, second_minus);
+                        }
+                        rows.push_back({first, second,
+                                        signed_endpoints::row_code(first_minus, second_minus),
+                                        row.topology_mask, row.nontrivial_mask, 0u});
+                    }
+                    else if (row.topology_mask & directed)
                     {
                         const auto nontrivial =
                             static_cast<std::uint8_t>(row.nontrivial_mask & directed);
+                        const auto undirected_nontrivial =
+                            static_cast<std::uint8_t>(row.nontrivial_mask & ~directed);
+                        const bool forward_canonical = first < second;
                         rows.push_back({first, second,
                                         signed_endpoints::row_code(first_minus, second_minus),
-                                        directed, nontrivial, 0u});
+                                        static_cast<std::uint8_t>(
+                                            directed | (forward_canonical ? undirected : 0u)),
+                                        static_cast<std::uint8_t>(
+                                            nontrivial |
+                                            (forward_canonical ? undirected_nontrivial : 0u)),
+                                        0u});
                         reverse.push_back({second, first,
                                            signed_endpoints::row_code(second_minus, first_minus),
-                                           directed, nontrivial, 0u});
+                                           static_cast<std::uint8_t>(
+                                               directed | (forward_canonical ? 0u : undirected)),
+                                           static_cast<std::uint8_t>(
+                                               nontrivial |
+                                               (forward_canonical ? 0u : undirected_nontrivial)),
+                                           0u});
                     }
-                    if (undirected)
+                    else if (undirected)
                     {
                         if (second < first)
                         {
@@ -4675,6 +4703,13 @@ namespace haplobubble
             {
                 if (signed_rows_.empty())
                     return;
+                const auto represented = [](std::uint64_t count, std::uint8_t topology)
+                {
+                    return g_signed_render.derive_superbubble_mirrors &&
+                                   (topology & tv::predicate_superbubble)
+                               ? multiply_groups(count, 2u)
+                               : count;
+                };
                 if (signed_rows_.size() == 1u)
                 {
                     const auto &row = signed_rows_.front();
@@ -4689,8 +4724,9 @@ namespace haplobubble
                                          false};
                     pair.signs = row.code;
                     writer.push(pair);
-                    add(certificate.final_rows, 1u, "TOPVIEW final row count overflow");
-                    add_strength(certificate, row.strength, 1u);
+                    const auto count = represented(1u, row.topology);
+                    add(certificate.final_rows, count, "TOPVIEW final row count overflow");
+                    add_strength(certificate, row.strength, count);
                     signed_rows_.clear();
                     return;
                 }
@@ -4737,8 +4773,9 @@ namespace haplobubble
                     factor.nontrivial_topology_mask = group.nontrivial;
                     factor.represented_pairs = group.rows;
                     writer.push_factor(factor);
-                    add(certificate.final_rows, group.rows, "TOPVIEW final row count overflow");
-                    add_strength(certificate, group.strength, group.rows);
+                    const auto count = represented(group.rows, group.topology);
+                    add(certificate.final_rows, count, "TOPVIEW final row count overflow");
+                    add_strength(certificate, group.strength, count);
                 }
                 for (std::size_t i = 0; i != signed_rows_.size(); ++i)
                 {
@@ -4757,8 +4794,9 @@ namespace haplobubble
                                          false};
                     pair.signs = row.code;
                     writer.push(pair);
-                    add(certificate.final_rows, 1u, "TOPVIEW final row count overflow");
-                    add_strength(certificate, row.strength, 1u);
+                    const auto count = represented(1u, row.topology);
+                    add(certificate.final_rows, count, "TOPVIEW final row count overflow");
+                    add_strength(certificate, row.strength, count);
                 }
                 signed_rows_.clear();
             }
@@ -5107,7 +5145,8 @@ namespace haplobubble
                         superbubble_only &&
                         (topology[code] == 0u || topology[code] == tv::predicate_superbubble);
                 if (key.first_reverse || key.second_reverse || key.first == key.second ||
-                    (key.first > key.second && !superbubble_only))
+                    (key.first > key.second &&
+                     (g_signed_render.derive_superbubble_mirrors || !superbubble_only)))
                     fail("TOPVIEW signed row key");
                 if (topology[0] & signed_predicates)
                     fail("TOPVIEW sideless row carries a bubble class");
@@ -5808,6 +5847,18 @@ namespace haplobubble
                         "ALL TSV: TOPVIEW factors carry no endpoint sides; recompute them from the graph or .spqri");
             if (g_presence_capture.consumer != nullptr)
                 return capture_presence_pairs(views, names, postings, authority);
+            // The minimum ALL base stream excludes native SB facts, and its separately
+            // emitted plain cliques carry only snarls. Thus every SB factor below is a
+            // checked singleton-left PairRun factor, with canonical right endpoints.
+            const bool derive_superbubble_mirrors =
+                workers == 1u && selection == CompactSelection::All &&
+                bf_private_minimality::query_enabled() &&
+                !bubblefinder::stats::query_expanded_pairs &&
+                !bubblefinder::stats::query_count_unique_pairs &&
+                !std::getenv("BF_DIAGNOSTIC_SOURCE_MINIMUM_SEMANTICS") &&
+                !std::getenv("BF_DIAGNOSTIC_FORCE_RELOAD_QUERY64") &&
+                !std::getenv("BF_TEST_PARALLEL_FACTOR_OUTPUT") &&
+                !std::getenv("BF_DISABLE_DERIVED_SB_MIRRORS");
             // Every row kept by the minimality check gets its sides, from the join or from the collector
             SignedRelationTable signed_relations;
             struct SignedBinding
@@ -5826,8 +5877,8 @@ namespace haplobubble
             } signed_binding;
             if (g_signed_relations || g_signed_render.on)
                 fail("nested signed-endpoint query");
-            signed_relations = build_signed_relations(views);
-            g_signed_render = {true, include_trivial};
+            signed_relations = build_signed_relations(views, derive_superbubble_mirrors);
+            g_signed_render = {true, include_trivial, derive_superbubble_mirrors};
             g_signed_relations = &signed_relations;
             signed_binding.bound = true;
 
@@ -5886,10 +5937,19 @@ namespace haplobubble
             // Write the TSV, then endpoint_haplotypes.tsv if asked, and keep none if the TSV fails
             const auto write_tsv = [&](const PartitionAllRowStream &producer)
             {
+                const PartitionAllRowStream selected_producer =
+                    [&](PartitionAllStreamWriter &writer)
+                {
+                    if (derive_superbubble_mirrors)
+                        writer.with_canonical_superbubble_mirrors(producer);
+                    else
+                        producer(writer);
+                };
                 const std::string *side = requested_endpoint_haplotypes_path();
                 if (side == nullptr)
                     return write_partition_all_streams_atomic_mapped(
-                        sinks, namespace_view.size(), append_name, include_trivial, producer);
+                        sinks, namespace_view.size(), append_name, include_trivial,
+                        selected_producer);
                 if (*side == output_path)
                     fail("endpoint haplotypes side file aliases the TSV");
                 const auto *carrier_names = postings.haplotype_names();
@@ -5904,7 +5964,7 @@ namespace haplobubble
                         {
                             certificate = write_partition_all_streams_atomic_mapped(
                                 sinks, namespace_view.size(), append_name, include_trivial,
-                                producer);
+                                selected_producer);
                             write_endpoint_haplotypes_header(output, nullptr, 0u);
                         });
                     return certificate;
@@ -5918,7 +5978,8 @@ namespace haplobubble
                     {
                         PartitionAllEndpointSet endpoints(namespace_view.size());
                         certificate = write_partition_all_streams_atomic_mapped(
-                            sinks, namespace_view.size(), append_name, include_trivial, producer,
+                            sinks, namespace_view.size(), append_name, include_trivial,
+                            selected_producer,
                             &endpoints,
                             [&](const PartitionAllEndpointSet &written)
                             {
@@ -6075,16 +6136,20 @@ namespace haplobubble
                 fail("TOPVIEW stream producer not called");
             validate_partition_top_view_merge_certificate(result.merge, result.writer);
             {
-                std::uint64_t relation_rows = 0u;
+                std::uint64_t stored_relation_rows = 0u;
                 for (const auto &rows : signed_relations)
-                    relation_rows += rows.size();
+                    stored_relation_rows += rows.size();
                 const auto &counters = signed_endpoints::counters();
                 std::cerr << "[signed-endpoints] format=v2 convention=snarl_node_sides rows="
                           << result.writer.input_pairs
                           << " rendered=" << result.writer.rendered_pairs
                           << " unsigned_placeholder_rows="
                           << result.writer.unsigned_placeholder_rows
-                          << " node_side_relation_rows=" << relation_rows
+                          << " node_side_relation_rows=" << stored_relation_rows
+                          << " canonical_pair_input_order_only="
+                          << result.writer.canonical_pair_input_order_only
+                          << " derived_superbubble_pairs="
+                          << result.writer.derived_superbubble_pairs
                           << " kernel_same_node_pairs_dropped="
                           << counters.same_raw_pairs.load(std::memory_order_relaxed)
                           << " clique_double_sided_endpoints="
@@ -6205,14 +6270,46 @@ namespace haplobubble
         inline constexpr bool query_edge64_source =
             std::is_same_v<Source, spqr_partition_index::WidePartitionQuerySource64>;
 
+        bool prefer_mapped_wide_query(const spqr_partition_index::MappedOuterV4Index &index)
+        {
+            namespace spi = spqr_partition_index;
+            // Check every complete header before choosing a reader, including later sections.
+            const bool edge64_required =
+                spi::wide_width::probe_complete_component_headers(index) ==
+                spi::wide_width::Probe::edge64_required;
+            if (edge64_required)
+                return true;
+            const auto *section = index.find_unique_section(spi::block_cut_section_type);
+            if (!section)
+                return false;
+            const auto bytes = index.section_payload(*section);
+            const auto manifest = spi::wide_query_detail::read(
+                bytes, [&](std::istream &input)
+                { return spi::BlockCutManifest::read(input, bytes.size); });
+            const bool has_wide_blocks =
+                std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
+                            { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; });
+            if (has_wide_blocks)
+            {
+                std::vector<std::uint64_t> counts;
+                counts.reserve(index.shards().size());
+                for (const auto &shard : index.shards())
+                    counts.push_back(shard.descriptor.counts.nodes);
+                manifest.validate(index.global_counts().nodes, counts);
+            }
+            // Only the bool survives this call; the source reads its own manifest afterwards.
+            return has_wide_blocks;
+        }
+
         template <class Callback>
         decltype(auto)
         with_wide_query_source(const spqr_partition_index::MappedPartitionViews &mapped,
-                               std::uint64_t trash_begin, Callback &&callback,
+                               std::uint64_t trash_begin, bool prefer_mapped,
+                               Callback &&callback,
                                bool validate_minimum_before_publication = false)
         {
             namespace spi = spqr_partition_index;
-            // The headers tell if 64 bit edge ids are needed. If not, keep all the 32 bit size checks
+            // Mapped BFW rows avoid expanding the stored skeletons. Source validation still runs.
 #ifdef BF_PRIVATE_DIAGNOSTIC_SEAMS
             // Test hook that forces a small index through the 64 bit edge code. Not in normal builds
             const bool force_query64 = std::getenv("BF_DIAGNOSTIC_FORCE_RELOAD_QUERY64") != nullptr;
@@ -6221,8 +6318,7 @@ namespace haplobubble
 #else
             constexpr bool force_query64 = false;
 #endif
-            if (force_query64 || spi::wide_width::probe_complete_component_headers(
-                                     mapped.index()) == spi::wide_width::Probe::edge64_required)
+            if (force_query64 || prefer_mapped)
             {
                 const spi::WidePartitionQuerySource64 source(mapped, trash_begin,
                                                              validate_minimum_before_publication);
@@ -6493,10 +6589,11 @@ namespace haplobubble
         const bool validate_minimum_before_publication =
             bf_private_minimality::query_enabled() &&
             !std::getenv("BF_DISABLE_WIDE_OWNER_S_MEMBERSHIPS");
-        if (spi::wide_query_detail::has_complete_components(outer))
+        const bool prefer_mapped = prefer_mapped_wide_query(outer);
+        if (prefer_mapped || spi::wide_query_detail::has_complete_components(outer))
         {
             return with_wide_query_source(
-                mapped, names.trash_begin(),
+                mapped, names.trash_begin(), prefer_mapped,
                 [&](const auto &source)
                 {
                     return compute_structural_partition_spqr_to_tsv(
@@ -6504,26 +6601,6 @@ namespace haplobubble
                         output_path, selection, include_trivial, workers, begin);
                 },
                 validate_minimum_before_publication);
-        }
-        if (const auto *section = outer.find_unique_section(spi::block_cut_section_type))
-        {
-            const auto bytes = outer.section_payload(*section);
-            const auto manifest = spi::wide_query_detail::read(
-                bytes, [&](std::istream &input)
-                { return spi::BlockCutManifest::read(input, bytes.size); });
-            if (std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
-                            { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; }))
-            {
-                return with_wide_query_source(
-                    mapped, names.trash_begin(),
-                    [&](const auto &source)
-                    {
-                        return compute_structural_partition_spqr_to_tsv(
-                            source, GlobalNamesRef::borrow(names), profiles, namespace_view,
-                            output_path, selection, include_trivial, workers, begin);
-                    },
-                    validate_minimum_before_publication);
-            }
         }
         return compute_structural_partition_spqr_to_tsv(mapped, GlobalNamesRef::borrow(names),
                                                         profiles, namespace_view, output_path,
@@ -8568,33 +8645,16 @@ namespace haplobubble
             fail("ultrabubble reload requires GLOBNAME");
         const auto names =
             spi::MappedGlobalNodeNamesView::bind_shallow(outer.section_payload(*section));
-        if (spi::wide_query_detail::has_complete_components(outer))
+        const bool prefer_mapped = prefer_mapped_wide_query(outer);
+        if (prefer_mapped || spi::wide_query_detail::has_complete_components(outer))
         {
-            return with_wide_query_source(mapped, names.trash_begin(),
+            return with_wide_query_source(mapped, names.trash_begin(), prefer_mapped,
                                           [&](const auto &source)
                                           {
                                               return query_structural_ultrabubbles(
                                                   source, GlobalNamesRef::borrow(names),
                                                   output_path, include_trivial, threads);
                                           });
-        }
-        if (const auto *blockcut = outer.find_unique_section(spi::block_cut_section_type))
-        {
-            const auto bytes = outer.section_payload(*blockcut);
-            const auto manifest = spi::wide_query_detail::read(
-                bytes, [&](std::istream &input)
-                { return spi::BlockCutManifest::read(input, bytes.size); });
-            if (std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
-                            { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; }))
-            {
-                return with_wide_query_source(mapped, names.trash_begin(),
-                                              [&](const auto &source)
-                                              {
-                                                  return query_structural_ultrabubbles(
-                                                      source, GlobalNamesRef::borrow(names),
-                                                      output_path, include_trivial, threads);
-                                              });
-            }
         }
         return query_structural_ultrabubbles(mapped, GlobalNamesRef::borrow(names), output_path,
                                              include_trivial, threads);
@@ -9174,33 +9234,16 @@ namespace haplobubble
             spi::MappedGlobalNodeNamesView::bind_shallow(outer.section_payload(*names_section));
         if (names.count() != outer.global_counts().nodes)
             fail("standalone snarl name count");
-        if (spi::wide_query_detail::has_complete_components(outer))
+        const bool prefer_mapped = prefer_mapped_wide_query(outer);
+        if (prefer_mapped || spi::wide_query_detail::has_complete_components(outer))
         {
-            return with_wide_query_source(mapped, names.trash_begin(),
+            return with_wide_query_source(mapped, names.trash_begin(), prefer_mapped,
                                           [&](const auto &source)
                                           {
                                               return query_structural_snarls(
                                                   source, GlobalNamesRef::borrow(names),
                                                   output_path, include_trivial, threads);
                                           });
-        }
-        if (const auto *blockcut = outer.find_unique_section(spi::block_cut_section_type))
-        {
-            const auto bytes = outer.section_payload(*blockcut);
-            const auto manifest = spi::wide_query_detail::read(
-                bytes, [&](std::istream &input)
-                { return spi::BlockCutManifest::read(input, bytes.size); });
-            if (std::any_of(manifest.blocks.begin(), manifest.blocks.end(), [](const auto &block)
-                            { return (block.flags & spi::block_cut_wide_spqr_flag) != 0u; }))
-            {
-                return with_wide_query_source(mapped, names.trash_begin(),
-                                              [&](const auto &source)
-                                              {
-                                                  return query_structural_snarls(
-                                                      source, GlobalNamesRef::borrow(names),
-                                                      output_path, include_trivial, threads);
-                                              });
-            }
         }
         return query_structural_snarls(mapped, GlobalNamesRef::borrow(names), output_path,
                                        include_trivial, threads);

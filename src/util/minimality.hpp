@@ -1383,7 +1383,11 @@ namespace bf_private_minimality
         std::uint8_t verdict(std::size_t slot) const
         {
             if (!borrowed_storage_)
-                return side(slot).atomic;
+            {
+                if (compact_.empty())
+                    return links_.at(slot / 2).sides[slot % 2].atomic;
+                return static_cast<std::uint8_t>(compact_.at(slot / 2).sides[slot % 2] >> 62);
+            }
             return static_cast<std::uint8_t>(
                 (borrowed_flags_.at(link_index(slot / 2)) >> (2 * (slot % 2))) & 3u);
         }

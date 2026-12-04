@@ -150,6 +150,10 @@ namespace haplobubble
         bool include_trivial = false;
         // Set by --signed-endpoints. Rows written with the '.' placeholder are counted below
         bool signed_endpoints = false;
+        // Only canonical input pairs are ordered in this serial mode. Derived
+        // reverse superbubble pair lines may occur between canonical rows.
+        bool canonical_pair_input_order_only = false;
+        std::uint64_t derived_superbubble_pairs = 0;
         std::uint64_t unsigned_placeholder_rows = 0;
         std::uint64_t canonical_names = 0;
         // Counts all pairs before the all, isobubble, allobubble or -T filters. A clique adds all its pairs
@@ -278,6 +282,12 @@ namespace haplobubble
 
         void push(const PartitionAllRow &row);
         void push_factor(const PartitionAllFactorRow &row);
+
+        // Serial ALL producer only, once before any rows. Canonical pairs must
+        // remain strictly ordered and unique. Writes the same SB-only reverse
+        // pair lines without imposing a global order on physical output lines.
+        // A canonical SB factor must be a singleton-left bipartite group.
+        void with_canonical_superbubble_mirrors(const PartitionAllRowStream &producer);
 
         // Merges runs of consecutive ranks without sorting names. Call before the first row
         void use_canonical_endpoint_ranges_only();

@@ -1092,9 +1092,9 @@ namespace haplobubble
             return left * right;
         }
 
-        void push(const PartitionAllRow &row)
+        PartitionAllOrientedKey validate_pair(const PartitionAllRow &row) const
         {
-            if (finished)
+            if (finished || canonical_mirror_scope_finished)
                 writer_fail("push after finalization");
             if (row.first >= canonical_names || row.second >= canonical_names ||
                 (row.first == row.second && row.first_reverse == row.second_reverse))
@@ -1111,10 +1111,6 @@ namespace haplobubble
                                            (row.nontrivial_topology_mask &
                                             static_cast<std::uint8_t>(~TopologySuperbubble)) != 0u))
                 writer_fail("signed TSV row with first > second is not a superbubble");
-            if (have_previous &&
-                !(previous_key < key || (previous_key == key && previous_signs < row.signs)))
-                writer_fail("signed TSV row order");
-            previous_signs = row.signs;
             if (row.topology_mask == 0u ||
                 (row.topology_mask & static_cast<std::uint8_t>(~writer_allowed_topology_mask)) !=
                     0u ||
@@ -1126,6 +1122,11 @@ namespace haplobubble
                 writer_fail("TSV row topology masks");
             }
 
+            return key;
+        }
+
+        void consume_pair(const PartitionAllRow &row, bool derived)
+        {
             const char *rendered_strength = strength_name(row.strength);
             add_strength_counts(row.strength, 1u);
 
@@ -1153,10 +1154,13 @@ namespace haplobubble
                     const char second_sign = dot                                             ? '.'
                                              : signed_endpoints::row_second_minus(row.signs) ? '-'
                                                                                              : '+';
-                    append_cached_endpoint(row.first, first_sign, cached_left_id, cached_left_name);
+                    append_cached_endpoint(row.first, first_sign,
+                                           derived ? mirror_cached_left_id : cached_left_id,
+                                           derived ? mirror_cached_left_name : cached_left_name);
                     row_buffer.push_back('	');
-                    append_cached_endpoint(row.second, second_sign, cached_right_id,
-                                           cached_right_name);
+                    append_cached_endpoint(row.second, second_sign,
+                                           derived ? mirror_cached_right_id : cached_right_id,
+                                           derived ? mirror_cached_right_name : cached_right_name);
                 }
                 row_buffer.push_back('	');
                 append_topology(row_buffer, topology);
@@ -1184,16 +1188,50 @@ namespace haplobubble
                     }
                 }
             }
+        }
 
+        void emit_superbubble_mirror(const PartitionAllRow &canonical)
+        {
+            if (!canonical_superbubble_mirrors || canonical.first >= canonical.second ||
+                !(canonical.topology_mask & TopologySuperbubble) ||
+                !signed_endpoints::valid_row_signs(canonical.signs) ||
+                signed_endpoints::row_sides(canonical.signs) == 0u)
+                writer_fail("derived superbubble source");
+            PartitionAllRow reverse{canonical.second, canonical.first, canonical.strength,
+                                    TopologySuperbubble,
+                                    static_cast<std::uint8_t>(canonical.nontrivial_topology_mask &
+                                                              TopologySuperbubble),
+                                    invalid_partition_profile_id, invalid_partition_profile_id,
+                                    false, false};
+            reverse.signs = signed_endpoints::row_code(
+                signed_endpoints::row_second_minus(canonical.signs),
+                signed_endpoints::row_first_minus(canonical.signs));
+            validate_pair(reverse);
+            consume_pair(reverse, true);
+            add_count(certificate.derived_superbubble_pairs, 1u, "derived superbubble pair");
+        }
+
+        void push(const PartitionAllRow &row)
+        {
+            const auto key = validate_pair(row);
+            if (canonical_superbubble_mirrors && row.first >= row.second)
+                writer_fail("canonical mirrored input endpoints");
+            if (have_previous &&
+                !(previous_key < key || (previous_key == key && previous_signs < row.signs)))
+                writer_fail("signed TSV row order");
+            consume_pair(row, false);
+            previous_signs = row.signs;
             if (!have_previous)
                 first_key = key;
             previous_key = key;
             have_previous = true;
+            if (canonical_superbubble_mirrors && (row.topology_mask & TopologySuperbubble))
+                emit_superbubble_mirror(row);
         }
 
         void push_factor(const PartitionAllFactorRow &row)
         {
-            if (finished)
+            if (finished || canonical_mirror_scope_finished)
                 writer_fail("factor push after finalization");
             constexpr std::size_t reusable_endpoint_limit = 64u;
             std::vector<NameId> large_left;
@@ -1322,6 +1360,18 @@ namespace haplobubble
                 writer_fail("factor kind");
             }
 
+            const bool mirror =
+                canonical_superbubble_mirrors && (row.topology_mask & TopologySuperbubble);
+            if (mirror &&
+                (row.kind != PartitionAllFactorKind::Bipartite || left_endpoints.size() != 1u ||
+                 row.left_signs.front() == 2u ||
+                 std::any_of(right_endpoints.begin(), right_endpoints.end(),
+                             [&](NameId id) { return id <= left_endpoints.front(); }) ||
+                 std::any_of(row.right_signs.begin(), row.right_signs.end(),
+                             [](std::uint8_t sign) { return sign == 2u; })))
+                writer_fail("canonical mirrored superbubble factor");
+            have_factor_input = true;
+
             const char *rendered_strength = strength_name(row.strength);
             if (!excluded)
             {
@@ -1379,6 +1429,17 @@ namespace haplobubble
                     }
                 }
             }
+            // These explicit reverse pairs were previously separate sorted input rows.
+            // Count and filter them even when the canonical factor itself is not rendered.
+            if (mirror)
+                for (std::size_t i = 0u; i != right_endpoints.size(); ++i)
+                {
+                    PartitionAllRow pair{left_endpoints.front(), right_endpoints[i], row.strength,
+                                         row.topology_mask, row.nontrivial_topology_mask};
+                    pair.signs = signed_endpoints::row_code(row.left_signs.front() != 0u,
+                                                          row.right_signs[i] != 0u);
+                    emit_superbubble_mirror(pair);
+                }
         }
 
         void finish()
@@ -1422,6 +1483,9 @@ namespace haplobubble
         const PartitionAllNameAppender &append_name;
         bool include_trivial = false;
         bool canonical_endpoint_ranges_only = false;
+        bool canonical_superbubble_mirrors = false;
+        bool canonical_mirror_scope_finished = false;
+        bool have_factor_input = false;
         std::uint8_t previous_signs = 0u;
         std::vector<NameId> signed_group_scratch;
         const std::vector<PartitionAllStreamSinkSpec> &sink_specs;
@@ -1434,6 +1498,10 @@ namespace haplobubble
         std::uint64_t cached_right_id = ~std::uint64_t{0};
         std::string cached_left_name;
         std::string cached_right_name;
+        std::uint64_t mirror_cached_left_id = ~std::uint64_t{0};
+        std::uint64_t mirror_cached_right_id = ~std::uint64_t{0};
+        std::string mirror_cached_left_name;
+        std::string mirror_cached_right_name;
         std::vector<NameId> factor_left_scratch;
         std::vector<NameId> factor_right_scratch;
         PartitionAllOrientedKey previous_key{};
@@ -1468,6 +1536,33 @@ namespace haplobubble
         implementation_->push_factor(row);
     }
 
+    void PartitionAllStreamWriter::with_canonical_superbubble_mirrors(
+        const PartitionAllRowStream &producer)
+    {
+        if (!implementation_ || !producer || implementation_->finished ||
+            implementation_->batch_outputs || implementation_->canonical_superbubble_mirrors ||
+            implementation_->canonical_mirror_scope_finished || implementation_->have_previous ||
+            implementation_->have_factor_input || implementation_->certificate.input_pairs ||
+            std::any_of(implementation_->sink_specs.begin(), implementation_->sink_specs.end(),
+                        [](const auto &sink) { return sink.selection != CompactSelection::All; }))
+            writer_fail("canonical superbubble mirror scope");
+        auto &target = *implementation_;
+        target.certificate.canonical_pair_input_order_only = true;
+        target.canonical_superbubble_mirrors = true;
+        try
+        {
+            producer(*this);
+        }
+        catch (...)
+        {
+            target.canonical_superbubble_mirrors = false;
+            target.canonical_mirror_scope_finished = true;
+            throw;
+        }
+        target.canonical_superbubble_mirrors = false;
+        target.canonical_mirror_scope_finished = true;
+    }
+
     void PartitionAllStreamWriter::use_canonical_endpoint_ranges_only()
     {
         if (!implementation_ || implementation_->finished ||
@@ -1496,7 +1591,9 @@ namespace haplobubble
         bool ordered_pairs)
     {
         if (!implementation_ || implementation_->finished || !producer || workers == 0u ||
-            implementation_->batch_outputs != nullptr)
+            implementation_->batch_outputs != nullptr ||
+            implementation_->canonical_superbubble_mirrors ||
+            implementation_->canonical_mirror_scope_finished)
             writer_fail("factor batch binding");
         if (count == 0u)
             return;
