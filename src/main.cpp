@@ -29283,22 +29283,8 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                                     (std::uint32_t(y) << 1) |
                                     (yplus ? 1u : 0u);
 
-                                const std::uint32_t xpack_flip = xpack ^ 1u;
-                                const std::uint32_t ypack_flip = ypack ^ 1u;
-
-                                std::uint32_t a1, b1;
-                                if (x <= y) { a1 = xpack;      b1 = ypack; }
-                                else { a1 = ypack;      b1 = xpack; }
-
-                                std::uint32_t a2, b2;
-                                if (x <= y) { a2 = xpack_flip; b2 = ypack_flip; }
-                                else { a2 = ypack_flip; b2 = xpack_flip; }
-
-                                if (std::tie(a2, b2) < std::tie(a1, b1)) {
-                                    inc.emplace_back(a2, b2);
-                                } else {
-                                    inc.emplace_back(a1, b1);
-                                }
+                                // xpack/ypack are the node sides facing the bubble. Reading the bubble backwards keeps the same two sides, so only order them. Flipping both signs would name the opposite sides, which is a different (usually invalid) pair
+                                inc.emplace_back(std::min(xpack, ypack), std::max(xpack, ypack));
                             }
                         }
                     } catch (...) {
@@ -29848,21 +29834,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                                    std::uint32_t xpack,
                                    std::uint32_t ypack)
         {
-            uint32_t x = xpack >> 1, y = ypack >> 1;
-            std::uint32_t a1, b1;
-            if (x <= y) { a1 = xpack; b1 = ypack; }
-            else { a1 = ypack; b1 = xpack; }
-
-            std::uint32_t xflip = xpack ^ 1u, yflip = ypack ^ 1u;
-            std::uint32_t a2, b2;
-            if (x <= y) { a2 = xflip; b2 = yflip; }
-            else { a2 = yflip; b2 = xflip; }
-
-            if (std::tie(a2, b2) < std::tie(a1, b1)) {
-                out.emplace_back(a2, b2);
-            } else {
-                out.emplace_back(a1, b1);
-            }
+            out.emplace_back(std::min(xpack, ypack), std::max(xpack, ypack));
         }
 
         static bool parse_packed_endpoint(
@@ -29908,9 +29880,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                 std::uint32_t a, b;
                 const std::string &s = C.node2name[sb.first];
                 const std::string &t = C.node2name[sb.second];
-                if (!parse_packed_endpoint(s, ids, true, a))
+                if (!parse_packed_endpoint(s, ids, false, a))
                     continue;
-                if (!parse_packed_endpoint(t, ids, false, b))
+                if (!parse_packed_endpoint(t, ids, true, b))
                     continue;
                 add_packed_raw(C.ultrabubbleIncPacked, a, b);
             }
@@ -30437,10 +30409,7 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
 	                uint32_t b = (y << 1) | (yplus ? 1u : 0u);
 	                uint32_t ar = a >> 1;
 	                uint32_t br = b >> 1;
-	                PackedInc p1 = (ar <= br) ? PackedInc{a, b} : PackedInc{b, a};
-	                PackedInc p2 = (ar <= br) ? PackedInc{a ^ 1u, b ^ 1u} : PackedInc{b ^ 1u, a ^ 1u};
-	                return (p2.first < p1.first ||
-	                        (p2.first == p1.first && p2.second < p1.second)) ? p2 : p1;
+	                return (ar <= br) ? PackedInc{a, b} : PackedInc{b, a};
 	            };
 	            std::vector<PackedInc> rejectedRiskyPacked;
 	            if (checkRiskyRegions)
@@ -30584,6 +30553,50 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
 
     namespace ultrabubble_doubled {
 
+        static std::string enteredNodeSide(const std::string &handle)
+        {
+            std::string side = handle;
+            if (!side.empty() && (side.back() == '+' || side.back() == '-'))
+                side.back() = (side.back() == '+') ? '-' : '+';
+            return side;
+        }
+
+        static void exportNodeSidePairs()
+        {
+            auto &C = ctx();
+            std::unordered_map<std::string, uint32_t> ids;
+            C.ubNodeNames.clear();
+            for (spqr_compat::node v : C.G.nodes)
+            {
+                auto it = C.node2name.find(v);
+                if (it == C.node2name.end()) continue;
+                const std::string &name = it->second;
+                if (name.size() < 2 || (name.back() != '+' && name.back() != '-'))
+                    continue;
+                std::string base = name.substr(0, name.size() - 1);
+                if (ids.emplace(base, static_cast<uint32_t>(C.ubNodeNames.size())).second)
+                    C.ubNodeNames.push_back(std::move(base));
+            }
+
+            C.ultrabubbleIncPacked.clear();
+            C.ultrabubbleIncPacked.reserve(C.superbubbles.size());
+            for (const auto &sb : C.superbubbles)
+            {
+                std::uint32_t a, b;
+                if (!ultrabubble_spqr::parse_packed_endpoint(C.node2name[sb.first], ids, false, a))
+                    continue;
+                if (!ultrabubble_spqr::parse_packed_endpoint(C.node2name[sb.second], ids, true, b))
+                    continue;
+                // x+ -> x- turns around through a loop and comes back to the same node side: not an ultrabubble
+                if (a == b)
+                    continue;
+                C.ultrabubbleIncPacked.emplace_back(std::min(a, b), std::max(a, b));
+            }
+            // x -> y and its mirror flip(y) -> flip(x) give the same pair
+            ultrabubble_spqr::radix_sort_unique(C.ultrabubbleIncPacked);
+            C.superbubbles.clear();
+        }
+
         static bool tryCommitSuperbubble(spqr_compat::node source, spqr_compat::node sink)
         {
             auto &C = ctx();
@@ -30714,7 +30727,9 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                         const std::string &xName = ctx().node2name[xg];
                         const std::string &yName = ctx().node2name[yg];
                             if (xName == "_trash" || yName == "_trash") return {};
-                            return std::make_pair(xName, yName);
+                            std::string ySide = enteredNodeSide(yName);
+                            if (ySide == xName) return {};
+                            return std::make_pair(xName, std::move(ySide));
                         });
                     (*targs.clsdTextByCC)[i] = clsd_buf.str();
                 }
@@ -30825,8 +30840,10 @@ BF_INSTR(profiling_patch::spqri_macro_cache_no_direct_core.fetch_add(1, std::mem
                         C.clsdTreesPath);
             }
 
+            exportNodeSidePairs();
+
             std::cout << "ULTRABUBBLES (doubled) found: "
-                      << C.superbubbles.size()
+                      << C.ultrabubbleIncPacked.size()
                       << (C.includeTrivial ? " (trivial included)" : " (trivial excluded)")
                       << "\n";
         }
@@ -39031,7 +39048,6 @@ static void solveCurrentGraph()
     } else if (C.bubbleType == Context::BubbleType::ULTRABUBBLE) {
         if (C.doubledUltrabubbles) {
             solver::ultrabubble_doubled::solve();
-            C.bubbleType = Context::BubbleType::SUPERBUBBLE;
         } else if (C.spqrWeakUltrabubbles) {
             solver::ultrabubble_spqr::solve();
         } else {
@@ -39364,10 +39380,9 @@ static WideBubblePlan wideBubblePlan(const Context& C)
         return {wide_bubbles::Mode::ultrabubbles,
                 GraphIO::WideBubbleOutput::Ultrabubble};
     }
+    // wide_bubbles::find reports doubled ultrabubbles as node sides, like the other ultrabubble methods
     return {wide_bubbles::Mode::doubled_ultrabubbles,
-            directed
-                ? GraphIO::WideBubbleOutput::Directed
-                : GraphIO::WideBubbleOutput::Bidirected};
+            GraphIO::WideBubbleOutput::Ultrabubble};
 }
 
 static std::uint64_t wideGlobalNode(const gfa_wide::Partition& partition,
@@ -39723,12 +39738,14 @@ static void runWideBubbleComponent(gfa_wide::Graph& graph,
             const bool oriented =
                 plan.mode == wide_bubbles::Mode::oriented_superbubbles;
             nested_tree::write(tree_output, trees,
-                [&](wide_bubbles::Endpoint entrance, wide_bubbles::Endpoint exit) {
+                [&](wide_bubbles::Endpoint entrance, wide_bubbles::Endpoint exit)
+                    -> std::optional<std::pair<std::string, std::string>> {
+                    // doubled mode: x+ -> x- comes back to the same node side
+                    if (entrance.node == exit.node && entrance.plus == exit.plus)
+                        return std::nullopt;
                     return std::make_optional(std::make_pair(
-                        wideTreeNodeName(graph, entrance,
-                                         !oriented && !C.doubledUltrabubbles, oriented),
-                        wideTreeNodeName(graph, exit,
-                                         !oriented && !C.doubledUltrabubbles, oriented)));
+                        wideTreeNodeName(graph, entrance, !oriented, oriented),
+                        wideTreeNodeName(graph, exit, !oriented, oriented)));
                 });
         }
         return;

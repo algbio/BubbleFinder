@@ -250,7 +250,7 @@ Force the input format with `--gfa`, `--gfa-directed`, or `--graph`. Input files
 
 Each segment has two states, `a+` and `a-`, representing its two sequence orientations. In bidirected mode, a GFA link `L a + b - 0M` gives `a+ → b-` and its reverse-complement arc `b+ → a-`.
 
-With automatic format detection, `superbubbles --directed` follows only the direction written in each GFA link record. To read the GFA as bidirected while reporting oriented endpoints, use `superbubbles --directed --gfa`.
+`superbubbles --directed` follows only the direction written in each GFA link record, with or without `--gfa`. Without `--directed`, the GFA is read as bidirected and the output gives segment IDs without orientation.
 
 ### Index files
 

@@ -13661,12 +13661,11 @@ namespace wide_bubbles
 
         Bubble canonical_ultrabubble(Bubble bubble)
         {
-            if (bubble.second.node < bubble.first.node)
+            // The two ends are node sides. Reversal keeps them, so only order them
+            if (bubble.second.node < bubble.first.node ||
+                (bubble.second.node == bubble.first.node && bubble.second.plus < bubble.first.plus))
                 std::swap(bubble.first, bubble.second);
-            Bubble mirror = bubble;
-            mirror.first.plus = !mirror.first.plus;
-            mirror.second.plus = !mirror.second.plus;
-            return bubble_less(mirror, bubble) ? mirror : bubble;
+            return bubble;
         }
 
         std::vector<Bubble> light_ultrabubbles(ComponentEdges &input, bool include_trivial,
@@ -14303,7 +14302,36 @@ namespace wide_bubbles
         case Mode::bidirected_superbubbles:
             return oriented_double<true>(input, false, false, include_trivial, threads, trees);
         case Mode::doubled_ultrabubbles:
-            return oriented_double<true>(input, false, true, include_trivial, threads, trees);
+        {
+            // A weak superbubble x -> y of the doubled graph is the ultrabubble with node sides {x, flip(y)}: walks enter y through its other side
+            auto bubbles =
+                oriented_double<true>(input, false, true, include_trivial, threads, trees);
+            for (auto &bubble : bubbles)
+                bubble.second.plus = !bubble.second.plus;
+            // x+ -> x- turns around through a loop and comes back to the same node side: not an ultrabubble
+            bubbles.erase(std::remove_if(bubbles.begin(), bubbles.end(),
+                                         [](const Bubble &bubble)
+                                         {
+                                             return bubble.first.node == bubble.second.node &&
+                                                    bubble.first.plus == bubble.second.plus;
+                                         }),
+                          bubbles.end());
+            if (trees != nullptr)
+            {
+                std::vector<Tree *> pending;
+                for (auto &tree : *trees)
+                    pending.push_back(&tree);
+                while (!pending.empty())
+                {
+                    Tree *tree = pending.back();
+                    pending.pop_back();
+                    tree->exit.plus = !tree->exit.plus;
+                    for (auto &child : tree->children)
+                        pending.push_back(&child);
+                }
+            }
+            return bubbles;
+        }
         case Mode::ultrabubbles:
             return light_ultrabubbles(input, include_trivial, threads, trees);
         }

@@ -62,3 +62,19 @@ jobs:
             --n-graphs 10000 \
             --min-tips-per-cc 1 \
             --threads 1 4
+
+      - name: Run bruteforce tests (ultrabubbles, other methods)
+        run: |
+          for method in --spqr-weak-superbubbles --doubled; do
+            python3 src/bruteforce.py \
+              --bruteforce-bin ./build/ultrabubbles_bf \
+              --bubblefinder-bin ./build/BubbleFinder \
+              --bubblefinder-args="$method" \
+              --n-graphs 10000 \
+              --min-tips-per-cc 1 \
+              --threads 1 4
+          done
+
+      - name: Run bubble output tests (signs, trivial bubbles without -T)
+        run: |
+          tests/bubble_output/run.sh ./build/BubbleFinder

@@ -8355,11 +8355,6 @@ namespace haplobubble
                 auto b = (event.second_raw_ordinal << 1u) | (event.second_sign == 0u);
                 if (a > b)
                     std::swap(a, b);
-                if (std::pair{a ^ 1u, b ^ 1u} < std::pair{a, b})
-                {
-                    a ^= 1u;
-                    b ^= 1u;
-                }
                 if (!bounded_pages)
                 {
                     pairs.push_back({a, b});

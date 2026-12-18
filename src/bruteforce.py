@@ -1,5 +1,6 @@
 import argparse
 import random
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -167,9 +168,7 @@ def make_canonical_snarl(epts):
     def flip(s):
         return "+" if s == "-" else "-"
 
-    norm = tuple(sorted(epts))
-    inv = tuple(sorted((n, flip(s)) for n, s in epts))
-    return min(norm, inv)
+    return tuple(sorted(epts))
 
 
 def parse_snarls_bruteforce_output(txt):
@@ -324,7 +323,7 @@ def run_superbubbles_bf(bin_path, gfa_path):
     return parse_superbubbles_bruteforce_output(_decode_bytes(proc.stdout))
 
 
-def run_bubblefinder(bin_path, gfa_path, out_path, threads, mode="snarls"):
+def run_bubblefinder(bin_path, gfa_path, out_path, threads, mode="snarls", extra_args=()):
     cmd = [
         bin_path,
         mode,
@@ -338,6 +337,7 @@ def run_bubblefinder(bin_path, gfa_path, out_path, threads, mode="snarls"):
     ]
     if mode == "ultrabubbles" or mode == "superbubbles" or mode == "snarls":
         cmd.append("-T")
+    cmd.extend(extra_args)
     proc = subprocess.run(cmd, capture_output=True)
 
     sout = _decode_bytes(proc.stdout)
@@ -409,6 +409,11 @@ def main():
         type=int,
         default=5,
         help="Max number of failing graphs whose full GFA is printed at the end",
+    )
+    parser.add_argument(
+        "--bubblefinder-args",
+        default="",
+        help="Extra BubbleFinder options; write --bubblefinder-args=--doubled, with '=', when they start with '-'",
     )
     parser.add_argument(
         "--superbubbles",
@@ -537,7 +542,8 @@ def main():
                     out = tmp / f"out_t{th}.sbfind"
                     try:
                         per_thread[th] = run_bubblefinder(
-                            bf_bin, gfa_path, out, threads=th, mode=mode
+                            bf_bin, gfa_path, out, threads=th, mode=mode,
+                            extra_args=shlex.split(args.bubblefinder_args),
                         )
                     except subprocess.CalledProcessError as e:
                         bad = True
